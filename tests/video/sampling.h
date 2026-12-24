@@ -112,13 +112,60 @@ static int checkSamplingControls() {
         source.legacy = true;
         REQUIRE(source.arguments(false).contains(QString::fromLatin1(value)));
     }
-    const QStringList flags{"fast_bilinear", "bicubic", "bilinear"};
+    const QStringList flags{"fast_bilinear", "bicubic", "bilinear", "fast_bilinear"};
+    auto *quality = combo("videoImageFlag");
+    REQUIRE(quality && quality->count() == 4 && quality->itemText(3) == "最快速度");
     for (int i = 0; i < flags.size(); ++i) {
-        combo("videoImageFlag")->setCurrentIndex(i);
-        media::Source src{media::Source::Demo};
-        src.imageFlag = combo("videoImageFlag")->currentIndex();
-        REQUIRE(src.arguments(false).join(' ').contains("flags=" + flags[i]));
+        quality->setCurrentIndex(i);
+        REQUIRE(media::selectedImageFlag() == i);
+        for (auto mode : {media::Source::Demo, media::Source::Local, media::Source::Http, media::Source::Tcp,
+                          media::Source::Udp}) {
+            media::Source src{mode, "rtsp://127.0.0.1/live"};
+            src.imageFlag = quality->currentIndex();
+            const auto args = src.arguments(false);
+            REQUIRE(args.join(' ').contains("flags=" + flags[i]));
+            const bool live = i == 3 && (mode == media::Source::Tcp || mode == media::Source::Udp);
+            REQUIRE(args.contains("-thread_type:v") == live && args.contains("slice") == live);
+            if (live)
+                REQUIRE(args.indexOf("-thread_type:v") < args.indexOf("-i"));
+            if (mode == media::Source::Local)
+                REQUIRE(args.contains("-re"));
+            src.audio = true;
+            REQUIRE(src.arguments(false).contains("-max_interleave_delta") == live);
+            const auto archive = src.arguments(true);
+            src.replay = true;
+            REQUIRE(!src.arguments(false).contains("slice"));
+            REQUIRE(!src.arguments(false).contains("-max_interleave_delta"));
+            src.imageFlag = 0;
+            REQUIRE(src.arguments(true) == archive);
+        }
     }
+    {
+        VideoPage restored;
+        REQUIRE(restored.findChild<QComboBox *>("videoImageFlag")->currentIndex() == 3);
+    }
+    // Decode the exact same still through each FFmpeg playback path. No camera, audio or wall-clock race.
+    const auto path = tmp.filePath("scaling.png");
+    QImage pattern(1600, 900, QImage::Format_RGB32);
+    for (int y = 0; y < pattern.height(); ++y) {
+        auto *row = reinterpret_cast<QRgb *>(pattern.scanLine(y));
+        for (int x = 0; x < pattern.width(); ++x)
+            row[x] = qRgb((x * 47 + y) % 256, (y * 71 + x) % 256, (x * y) % 256);
+    }
+    REQUIRE(pattern.save(path));
+    QList<QImage> scaled;
+    for (int i = 0; i < flags.size(); ++i) {
+        quality->setCurrentIndex(i);
+        media::Channel playback;
+        QObject::connect(&playback, &media::Channel::frame, [&](const QImage &f) { scaled.append(f); });
+        REQUIRE(playback.start({media::Source::Local, path}, media::tool("ffmpeg")));
+        REQUIRE(playback.source().imageFlag == i);
+        REQUIRE(waitFor([&] { return !playback.active(); }));
+        REQUIRE(scaled.size() == i + 1 && scaled.last().size() == QSize(1280, 720));
+    }
+    REQUIRE(scaled[0] != scaled[1] && scaled[1] != scaled[2] && scaled[0] != scaled[2]);
+    REQUIRE(scaled[0] == scaled[3]);
+    qInfo() << "PASS all four image flags, persisted choice, distinct FFmpeg scaling, live-only low delay";
     for (int px = 0; px <= 5; ++px) {
         combo("videoBorder")->setCurrentIndex(px);
         const auto pic = tile(1)->grab().toImage();
@@ -126,7 +173,7 @@ static int checkSamplingControls() {
     }
     REQUIRE(QSettings().value("video/border").toInt() == 5 &&
             QSettings().value("video/checkTime").toInt() == 30000);
-    REQUIRE(QSettings().value("video/imageFlag").toInt() == 2);
+    REQUIRE(QSettings().value("video/imageFlag").toInt() == 3);
     button("videoCloseSettings")->click();
     page.openSource("rtsp://127.0.0.1/not-opened");
     REQUIRE(combo("videoMode")->currentIndex() == media::Source::Udp);

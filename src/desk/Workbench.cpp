@@ -4,6 +4,7 @@
 #include "ConsoleStyle.h"
 #include "ai/LocalAIPage.h"
 #include "Fleet.h"
+#include "ImageMap.h"
 #include "SerialBridge.h"
 #include "CaptureInput.h"
 #include "Nvr.h"
@@ -174,11 +175,14 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     center->addWidget(stack, 1);
     video = new VideoPage;
     device = new DevicePage;
+    device->setMaintenanceAdmin(store.permissions == 127);
     tofu = new TofuPage;
     localAI = new LocalAIPage(video, tofu);
     onvif = new OnvifPage;
     fleet = new Fleet(s);
-    atlas = new Atlas(s, true);
+    auto *imageMap = new ImageMap(s);
+    atlas = new Atlas(s, true, imageMap);
+    connect(imageMap, &ImageMap::selected, this, &Workbench::route);
     events = new Journal(s, false);
     logs = new Journal(s, true);
     monitor = new QWidget;
@@ -511,7 +515,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         analyze->setText(ch ? "停止识别" : "本地识别");
         report(msg);
     });
-    if (!Operators::allowed(store.permissions, initial))
+    if (!Operators::allowed(store.permissions, initial) || (initial == 13 && sections[13]->isHidden()))
         initial = Operators::landing(store.permissions);
     setPage(initial);
     renderProfiles();
@@ -1029,7 +1033,7 @@ void Workbench::route(const Profile &p, int action) {
 void Workbench::setPage(int i) {
     if (i < 0 || i >= pages.size())
         return;
-    if (!Operators::allowed(store.permissions, i)) {
+    if (!Operators::allowed(store.permissions, i) || (i == 13 && sections[13]->isHidden())) {
         statusBar()->showMessage("当前操作员无此页面权限", tipMs);
         return;
     }

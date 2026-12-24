@@ -63,6 +63,7 @@ class Workbench final : public QMainWindow {
     QString lastUploadSource;
     void monitorPreferences(QFormLayout *form);
     void editShortcuts();
+    void databaseSettings();
     QWidget *extraClock, *primaryBar;
     QTimer *alarmRepeat;
     int alarmSoundsLeft = 0;

@@ -23,6 +23,7 @@ class Review final : public QWidget {
     void setFolder(const QString &directory, bool configured = false);
     void setTool(const QString &path) { preferred = path; }
     QImage previewFrame() const { return current; }
+    void setImagesEnabled(bool on);
     void refresh();
     void stop();
     void clearMedia();

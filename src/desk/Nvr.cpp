@@ -384,6 +384,7 @@ struct Nvr::Ui {
             return;
         }
         media::Source input{media::Source::Tcp, target, r.channel};
+        input.replay = r.replay;
         auto endpoint = QUrl(target, QUrl::StrictMode);
         if (!input.valid() || endpoint.host() != r.ip || endpoint.port(554) != r.port ||
             !endpoint.userInfo().isEmpty()) {

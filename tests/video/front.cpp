@@ -279,7 +279,8 @@ int main(int argc, char **argv) {
     page.findChild<QPushButton *>("playbackStop")->click();
     REQUIRE(!save->isEnabled() && page.previewFrame(0).isNull() && table->currentRow() == -1);
     page.findChild<QPushButton *>("playbackReset")->click();
-    REQUIRE(first->date() == today && last->date() == today && table->rowCount() == 5);
+    REQUIRE(first->date() == today.addDays(-20) && last->date() == today.addDays(1) &&
+            table->rowCount() == 5);
     type->setCurrentIndex(1);
     REQUIRE(table->rowCount() == 1);
     table->setCurrentCell(0, 0);

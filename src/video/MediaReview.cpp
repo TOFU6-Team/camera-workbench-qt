@@ -2,6 +2,7 @@
 #include "SoundButton.h"
 #include "VideoPage.h"
 #include "desk/ConsoleStyle.h"
+#include "desk/Language.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <QPushButton>
 #include <QSlider>
+#include <QStyleOptionSlider>
 #include <QTableWidget>
 #include <QToolButton>
 #include <QUrl>
@@ -79,6 +81,50 @@ class MediaList final : public QTableWidget {
     }
     QTimer click;
     QPersistentModelIndex pending;
+};
+
+// Clicking the original seek bar selects the pointed position, including between ticks.
+// Keep native handle dragging and use the same release signal for a direct track click.
+class PlaybackSlider final : public QSlider {
+  public:
+    PlaybackSlider() : QSlider(Qt::Horizontal) {}
+
+  protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        QStyleOptionSlider option;
+        initStyleOption(&option);
+        const auto handle =
+            style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, this);
+        if (event->button() != Qt::LeftButton || handle.contains(event->position().toPoint()))
+            return QSlider::mousePressEvent(event);
+        direct = true;
+        setSliderDown(true);
+        selectAt(event);
+    }
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (!direct)
+            return QSlider::mouseMoveEvent(event);
+        selectAt(event);
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (!direct || event->button() != Qt::LeftButton)
+            return QSlider::mouseReleaseEvent(event);
+        selectAt(event);
+        direct = false;
+        setSliderDown(false);
+    }
+
+  private:
+    bool direct = false;
+    void selectAt(QMouseEvent *event) {
+        QStyleOptionSlider option;
+        initStyleOption(&option);
+        const int length = style()->pixelMetric(QStyle::PM_SliderLength, &option, this);
+        const int span = style()->pixelMetric(QStyle::PM_SliderSpaceAvailable, &option, this);
+        setSliderPosition(QStyle::sliderValueFromPosition(
+            minimum(), maximum(), qRound(event->position().x()) - length / 2, span, option.upsideDown));
+        event->accept();
+    }
 };
 
 bool isPicture(const QString &file) {
@@ -194,7 +240,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     actions->addStretch();
     clock = new QLabel("00:00:00");
     timeline->addWidget(clock);
-    progress = new QSlider(Qt::Horizontal);
+    progress = new PlaybackSlider;
     progress->setObjectName("playbackProgress");
     progress->setRange(0, 10000);
     progress->setEnabled(false);
@@ -246,9 +292,14 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         channelNumber->addItem(QString("通道 %1").arg(i));
     kind = new QComboBox;
     kind->setObjectName("playbackKind");
-    kind->addItems({"全部媒体", "录像", "图片", "告警录像", "告警图片"});
-    day = new QDateEdit(QDate::currentDate());
-    until = new QDateEdit(QDate::currentDate());
+    kind->addItem("全部媒体", 0);
+    kind->addItem("录像", 1);
+    kind->addItem("图片", 2);
+    kind->addItem("告警录像", 3);
+    kind->addItem("告警图片", 4);
+    const auto today = QDate::currentDate();
+    day = new QDateEdit(today.addDays(-20));
+    until = new QDateEdit(today.addDays(1));
     day->setObjectName("playbackStartDate");
     until->setObjectName("playbackEndDate");
     for (auto *edit : {day, until}) {
@@ -265,11 +316,12 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     rows->addWidget(new QLabel("结束日期"), 3, 0);
     rows->addWidget(until, 3, 1);
     rows->addWidget(byDay, 4, 0, 1, 2);
-    speedLabel = new QLabel("1 张/秒");
-    speed = new QSlider(Qt::Horizontal);
+    speedLabel = new QLabel("100 ms");
+    speedLabel->setObjectName("playbackImageInterval");
+    speed = new PlaybackSlider;
     speed->setRange(1, 10);
     speed->setObjectName("playbackImageSpeed");
-    speed->setToolTip("图片播放速度，每秒 1 至 10 张");
+    speed->setToolTip("每张图片显示 100 至 1000 毫秒，向右调慢");
     rows->addWidget(speedLabel, 5, 0);
     rows->addWidget(speed, 5, 1);
     auto *buttons = new QGridLayout;
@@ -337,12 +389,13 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         side->addWidget(label);
     }
-    connect(movies, &QToolButton::clicked, this, [this] { kind->setCurrentIndex(1); });
+    connect(movies, &QToolButton::clicked, this, [this] { kind->setCurrentIndex(kind->findData(1)); });
     connect(photos, &QToolButton::clicked, this, [this] { kind->setCurrentIndex(2); });
     movies->setAutoExclusive(true);
     photos->setAutoExclusive(true);
     connect(stats, &QToolButton::clicked, this, &Review::showStatistics);
-    connect(kind, &QComboBox::currentIndexChanged, this, [movies, photos](int type) {
+    connect(kind, &QComboBox::currentIndexChanged, this, [this, movies, photos] {
+        const int type = kind->currentData().toInt();
         const bool picture = type == 2 || type == 4;
         (picture ? photos : movies)->setChecked(true);
         QSettings().setValue("playback/view", type == 0 ? 0 : picture ? 2 : 1);
@@ -351,8 +404,9 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     connect(clear, &QPushButton::clicked, this, [this] {
         QSignalBlocker number(channelNumber), dates(byDay), first(day), last(until);
         channelNumber->setCurrentIndex(0);
-        day->setDate(QDate::currentDate());
-        until->setDate(day->date());
+        const auto today = QDate::currentDate();
+        day->setDate(today.addDays(-20));
+        until->setDate(today.addDays(1));
         byDay->setChecked(false);
         if (kind->currentIndex())
             kind->setCurrentIndex(0);
@@ -461,12 +515,16 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     });
     connect(prev, &QPushButton::clicked, this, [this] { changeRow(-1); });
     connect(next, &QPushButton::clicked, this, [this] { changeRow(1); });
-    slides.setInterval(1000);
-    connect(speed, &QSlider::valueChanged, this, [this](int fps) {
-        speedLabel->setText(QString("%1 张/秒").arg(fps));
-        slides.setInterval(1000 / fps);
+    // frmVideoPlayImage uses units of 100 ms. A larger value means a slower slideshow.
+    slides.setTimerType(Qt::PreciseTimer);
+    slides.setInterval(speed->value() * 100);
+    connect(speed, &QSlider::valueChanged, this, [this](int step) {
+        speedLabel->setText(QString("%1 ms").arg(step * 100));
+        slides.setInterval(step * 100);
     });
     connect(&slides, &QTimer::timeout, this, [this] {
+        if (progress->isSliderDown())
+            return;
         if (files->currentRow() + 1 >= files->rowCount()) {
             slides.stop();
             syncMediaActions();
@@ -500,8 +558,10 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         else if (duration > 0)
             play(qMin(duration - 1, duration * progress->value() / 10000));
     });
-    connect(progress, &QSlider::sliderMoved, this,
-            [this](int value) { clock->setText(clockText(duration * value / 10000)); });
+    connect(progress, &QSlider::sliderMoved, this, [this](int value) {
+        clock->setText(photosOnly() && !video ? QString("第 %1 张").arg(value + 1)
+                                              : clockText(duration * value / 10000));
+    });
     connect(&channel, &Channel::frame, this, &Review::draw);
     connect(&channel, &Channel::ended, this, [this](bool natural) {
         if (natural)
@@ -525,6 +585,33 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     connect(timer, &QTimer::timeout, this, &Review::updateTime);
     timer->start(250);
     syncMediaActions();
+}
+
+void Review::setImagesEnabled(bool on) {
+    auto *photos = findChild<QToolButton *>("playbackPhotos");
+    photos->setVisible(on);
+    photos->setEnabled(on);
+    if (on == (kind->findData(2) >= 0))
+        return;
+    const int filter = kind->currentData().toInt();
+    {
+        QSignalBlocker block(kind);
+        if (on) {
+            kind->insertItem(0, ui::text("全部媒体"), 0);
+            kind->insertItem(2, ui::text("图片"), 2);
+            kind->addItem(ui::text("告警图片"), 4);
+        } else {
+            for (int value : {4, 2, 0})
+                kind->removeItem(kind->findData(value));
+        }
+        kind->setCurrentIndex(kind->findData(!on && filter % 2 == 0 ? 1 : filter));
+    }
+    if (!on && filter % 2 == 0) {
+        findChild<QToolButton *>("playbackMovies")->setChecked(true);
+        QSettings().setValue("playback/view", 1);
+        clearMedia();
+        refresh();
+    }
 }
 
 void Review::setFolder(const QString &directory, bool configured) {
@@ -597,7 +684,7 @@ void Review::refresh() {
     // The original software used Ch1_... and local recordings use [ALARM-]CH01-....
     const QRegularExpression prefix(QString("^(?:ALARM-|.*_)?CH0?%1[-_]").arg(channelNumber->currentIndex()),
                                     QRegularExpression::CaseInsensitiveOption);
-    const int filter = kind->currentIndex();
+    const int filter = kind->currentData().toInt();
     QSet<QString> seen;
     for (const auto &info : listing) {
         const auto canonical = info.canonicalFilePath();
@@ -720,6 +807,9 @@ void Review::play(qint64 ms) {
     channel.stop();
     channel.waitForStop(0);
     position = ms;
+    // stop() emits ended() synchronously with the previous position. Keep the requested
+    // position on screen while the replacement decoder starts.
+    updateTime();
     Source source{Source::Local, location, 1, ms,
                   rate->currentIndex() == 0   ? .5
                   : rate->currentIndex() == 1 ? 1.

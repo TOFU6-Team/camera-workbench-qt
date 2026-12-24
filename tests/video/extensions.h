@@ -213,6 +213,9 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     const bool legacy = qEnvironmentVariableIsSet("VIDEO_OLD_FFMPEG");
     configure->click();
     mode->setCurrentIndex(0);
+    // Exercise the direct RTSP path with both audio settings and an independent recorder.
+    combo("videoImageFlag")->setCurrentIndex(3);
+    REQUIRE(media::selectedImageFlag() == 3);
     auto *address = page.findChild<QLineEdit *>("videoLocation");
     address->setText(url);
     bool opened = false;
@@ -348,6 +351,7 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     file.hardware = media::selectedDecoder();
     REQUIRE(file.hardware == "auto");
     REQUIRE(audio.start(file, media::tool("ffmpeg")));
+    REQUIRE(audio.source().imageFlag == 3 && audio.source().arguments(false).contains("-re"));
     REQUIRE(waitFor([&] { return audio.audioBytes() > 0 && audio.ready(); }));
     REQUIRE(audio.outputBytes() == 0);
     audio.setSound(37);
@@ -410,10 +414,18 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
             table->setCurrentCell(row, 0);
             auto *position = page.findChild<QSlider *>("playbackProgress");
             REQUIRE(waitFor([&] { return position->isEnabled() && !page.previewFrame(0).isNull(); }));
-            position->setSliderDown(true);
-            position->setValue(1500);
-            position->setSliderDown(false);
-            REQUIRE(waitFor([&] { return position->value() > 1600 && toggle->text() == "暂停"; }, 3000));
+            if (rate == 1) {
+                const QPoint at = position->mapToGlobal(position->rect().center());
+                mouseAt(position, QEvent::MouseButtonPress, at);
+                mouseAt(position, QEvent::MouseButtonRelease, at);
+                REQUIRE(position->value() > 4300 && position->value() < 5700);
+            } else {
+                position->setSliderDown(true);
+                position->setValue(1500);
+                position->setSliderDown(false);
+            }
+            const int target = position->value() + 100;
+            REQUIRE(waitFor([&] { return position->value() > target && toggle->text() == "暂停"; }, 3000));
             click("playbackStop");
         }
     }

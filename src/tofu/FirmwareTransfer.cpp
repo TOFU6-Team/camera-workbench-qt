@@ -38,7 +38,8 @@ QString FirmwareTransfer::check(const File &file) {
         if (file.tableKind < 1 || file.tableKind > 5 || info.fileName() != "table.db" ||
             (file.blockSize != 512 && file.blockSize != 1024))
             return "倍率表文件或传输选项无效";
-    } else if (info.suffix().compare("dev", Qt::CaseInsensitive) != 0 || file.blockSize != 1024)
+    } else if (info.suffix().compare("dev", Qt::CaseInsensitive) != 0 ||
+               (file.blockSize != 1024 && file.blockSize != 512))
         return "请选择常规 .dev 固件文件";
     const auto name = info.fileName().toLatin1();
     if (name.isEmpty() || name.size() > 255 || QString::fromLatin1(name) != info.fileName() ||

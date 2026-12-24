@@ -18,6 +18,7 @@ class Store : public QObject {
     Q_OBJECT
   public:
     explicit Store(const QString &path);
+    static QString initializeSchema(QSqlDatabase database);
     QString error;
     QSqlDatabase db;
     QList<Profile> profiles() const;

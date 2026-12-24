@@ -59,8 +59,19 @@ Store::Store(const QString &path) {
         return;
     }
     QSqlQuery q(db);
+    if (!q.exec("PRAGMA journal_mode=WAL")) {
+        error = q.lastError().text();
+        return;
+    }
+    q.finish();
+    error = initializeSchema(db);
+}
+
+QString Store::initializeSchema(QSqlDatabase db) {
+    if (!db.transaction())
+        return db.lastError().text();
+    QSqlQuery q(db);
     const QStringList ddl = {
-        "PRAGMA journal_mode=WAL",
         "CREATE TABLE IF NOT EXISTS local_operator(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE "
         "NOCASE, salt BLOB, verifier BLOB,rights INTEGER NOT NULL, note TEXT, active INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS device (id INTEGER PRIMARY KEY, name TEXT NOT NULL "
@@ -75,11 +86,18 @@ Store::Store(const QString &path) {
         "CREATE INDEX IF NOT EXISTS event_idx ON event(stamp, source)",
         "CREATE INDEX IF NOT EXISTS event_kind_stamp ON event(kind, stamp)",
         "CREATE INDEX IF NOT EXISTS diary_idx ON diary(stamp)"};
-    for (const QString &s : ddl)
+    for (const QString &s : ddl) {
         if (!q.exec(s)) {
-            error = q.lastError().text();
-            return;
+            const auto message = q.lastError().text();
+            db.rollback();
+            return message;
         }
+    }
+    if (db.commit())
+        return {};
+    const auto message = db.lastError().text();
+    db.rollback();
+    return message;
 }
 QList<Profile> Store::profiles() const {
     QList<Profile> list;

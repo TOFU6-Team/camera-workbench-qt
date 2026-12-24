@@ -1063,7 +1063,7 @@ class TileCanvas final : public QWidget {
         e->accept();
     }
 };
-Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
+Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(deferLocal) {
     auto *row = new QHBoxLayout(this);
     row->setContentsMargins(4, 4, 4, 4);
     row->setSpacing(5);
@@ -1082,6 +1082,7 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
         bar->addWidget(b);
         return b;
     };
+    auto *photo = imageView ? nav("图 片 地 图", console::Camera) : nullptr;
     auto *local = nav("离 线 地 图", console::Map);
     auto *online = nav("在 线 地 图", console::Network);
     online->setObjectName("mapOnline");
@@ -1231,6 +1232,19 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
         lat->setValue(point.y());
         nearby->clear();
     };
+    if (imageView) {
+        photo->setObjectName("mapImage");
+        row->addWidget(imageView, 1);
+        imageView->hide();
+        connect(photo, &QToolButton::toggled, this, [=](bool selected) {
+            if (selected)
+                canvas->online.stop();
+            for (QWidget *control : QList<QWidget *>{canvas, panel, positionStatus, showZoom, devices,
+                                                     snapshot, overview, folder})
+                control->setVisible(!selected);
+            imageView->setVisible(selected);
+        });
+    }
     auto showLayer = [=](bool images, bool useNetwork = false) {
         if (!useNetwork)
             canvas->online.stop();
@@ -1506,9 +1520,20 @@ void Atlas::showLocation(double longitude, double latitude, int zoom) {
     canvas->view(project(latitude, longitude), zoom);
 }
 
+void Atlas::enableImageView(bool enabled) {
+    if (auto *photo = findChild<QToolButton *>("mapImage")) {
+        if (!enabled && photo->isChecked())
+            findChild<QToolButton *>("mapOffline")->click();
+        photo->setVisible(enabled);
+        photo->setEnabled(enabled);
+    }
+}
+
 void Atlas::locate(const Profile &p) {
     loadLocalOnce();
-    auto *list = findChild<QComboBox *>();
+    if (auto *photo = findChild<QToolButton *>("mapImage"); photo && photo->isChecked())
+        findChild<QToolButton *>("mapOffline")->click();
+    auto *list = findChild<QComboBox *>("mapDevice");
     if (list)
         list->setCurrentIndex(list->findData(p.id));
     canvas->view(project(p.lat, p.lon), 14);

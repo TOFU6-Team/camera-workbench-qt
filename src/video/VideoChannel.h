@@ -13,6 +13,7 @@ QProcessEnvironment toolEnvironment();
 QString tool(const QString &name, const QString &preferred = {});
 QString clockText(qint64 milliseconds);
 QString selectedDecoder();
+int selectedImageFlag();
 
 struct Source {
     enum Mode { Tcp, Udp, Http, Demo, Local };
@@ -25,8 +26,9 @@ struct Source {
     bool audio = false;
     QString hardware;
     int demoPattern = 0;
-    int imageFlag = 0;
+    int imageFlag = -1; // Resolve the saved preference once when this channel starts.
     int networkTimeoutMs = 6000;
+    bool replay = false; // NVR playback over RTSP keeps its normal timing.
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;
     bool matchesIPv4(const QString &ip) const;

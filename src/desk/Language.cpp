@@ -57,9 +57,10 @@ class Labels final : public QObject {
         if (auto *combo = qobject_cast<QComboBox *>(widget)) {
             combo->setPlaceholderText(text(combo->placeholderText()));
             const auto key = combo->objectName();
-            if (combo->isEditable() || key == "mapDevice" || key == "operatorList" || key == "nvrHost" ||
-                key == "lensTableLocal" || key == "searchFilter" || key == "fleetKind" ||
-                key.startsWith("serialPort") || key.startsWith("serialRate") || key == "desktop/language")
+            if (combo->isEditable() || key == "mapDevice" || key == "imageMapDevice" ||
+                key == "operatorList" || key == "nvrHost" || key == "lensTableLocal" ||
+                key == "searchFilter" || key == "fleetKind" || key.startsWith("serialPort") ||
+                key.startsWith("serialRate") || key == "desktop/language")
                 return;
             QSignalBlocker block(combo);
             for (int row = 0; row < combo->count(); ++row) {
@@ -127,7 +128,7 @@ QString text(const QString &source) {
     if (source.endsWith(" 分屏") || source.endsWith(" 画面") || source.endsWith(" 分钟")) {
         const auto number = source.chopped(3);
         if (number.toInt() > 0)
-            return number + (source.endsWith(" 分钟") ? " min" : " views");
+            return number + (source.endsWith(" 分钟") ? " min" : number == "1" ? " view" : " views");
     }
     if (source.startsWith("移除所选 (") && source.endsWith(')'))
         return "Remove " + source.mid(5);

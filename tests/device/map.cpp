@@ -1,5 +1,7 @@
 // Runs an offscreen Atlas with isolated settings, a temporary SQLite store and local XYZ fixtures.
 #include "desk/Fleet.h"
+#include "desk/ConsoleStyle.h"
+#include "desk/ImageMap.h"
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <array>
@@ -381,6 +383,263 @@ bool exerciseEditing(const QString &db, const QDir &out) {
 #undef CHECK_MAP
 }
 
+bool exerciseImageMap(const QString &db, const QDir &out) {
+#define CHECK_PLAN(expr)                                                                                     \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            qCritical() << "Image map failed" << __LINE__ << #expr;                                          \
+            return false;                                                                                    \
+        }                                                                                                    \
+    } while (0)
+    QTemporaryDir files;
+    const auto file = files.filePath("一层平面图.png");
+    const auto second = files.filePath("二层平面图.jpg");
+    QImage image(1000, 600, QImage::Format_RGB32);
+    image.fill(QColor("#eff3f6"));
+    {
+        QPainter p(&image);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(QPen(QColor("#dee5ec"), 1));
+        for (int i = 0; i < 1000; i += 20) {
+            p.drawLine(i, 0, i, 600);
+            p.drawLine(0, i, 1000, i);
+        }
+        p.setFont(QFont("Sans Serif", 18));
+        for (int i = 0; i < 6; ++i) {
+            QRect r(40 + i % 3 * 320, 40 + i / 3 * 340, 280, 180);
+            p.setBrush(i == 2 ? QColor("#c4e1da") : QColor("#d0dfea"));
+            p.setPen(QPen(QColor("#587284"), 3));
+            p.drawRoundedRect(r, 2, 2);
+            p.drawText(r, Qt::AlignCenter, QString("A%1").arg(i + 1, 2, 10, QChar('0')));
+        }
+        p.drawText(42, 310, "模拟园区  /  01");
+    }
+    CHECK_PLAN(files.isValid() && image.save(file));
+    image.fill(QColor("#bee9ee"));
+    CHECK_PLAN(image.save(second));
+    QFile broken(files.filePath("bad.png"));
+    CHECK_PLAN(broken.open(QIODevice::WriteOnly) && broken.write("bad") == 3);
+    broken.close();
+    Store store(db);
+    Profile p;
+    p.kind = "IPC";
+    p.name = "一层东门";
+    p.ip = "127.0.0.1";
+    CHECK_PLAN(store.save(p));
+    p = store.profiles().first();
+    QSqlQuery sql(store.db);
+    auto value = [&](const QString &field) {
+        if (!sql.exec("SELECT " + field + " FROM image_pin") || !sql.next())
+            return -1;
+        const auto result = sql.value(0).toInt();
+        sql.finish();
+        return result;
+    };
+    auto mouse = [](QWidget *w, QEvent::Type type, QPoint pt) {
+        QMouseEvent e(type, pt, w->mapToGlobal(pt), type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                      type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(w, &e);
+    };
+    auto click = [&](QWidget *w, QPoint pt) {
+        mouse(w, QEvent::MouseButtonPress, pt);
+        mouse(w, QEvent::MouseButtonRelease, pt);
+    };
+    auto prompt = [](bool yes, std::function<void()> action) {
+        bool shown = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                qFatal("Expected a map confirmation");
+            shown = box->defaultButton() == box->button(QMessageBox::Cancel);
+            box->button(yes ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+        });
+        timer.start(15);
+        action();
+        return shown;
+    };
+    const auto palette = qApp->palette();
+    const auto style = qApp->styleSheet();
+    console::theme();
+    {
+        ImageMap page(store);
+        page.resize(1180, 775);
+        page.show();
+        QApplication::processEvents();
+        auto button = [&](const char *name) {
+            auto *b = page.findChild<QPushButton *>(name);
+            return b && b->isVisible() ? b : nullptr;
+        };
+        auto *add = button("imageMapAdd"), *folder = button("imageMapFolder"),
+             *forget = button("imageMapForget");
+        auto *place = button("imageMapPlace"), *remove = button("imageMapRemove"),
+             *video = button("imageMapVideo");
+        auto *canvas = page.findChild<QWidget *>("imageMapCanvas");
+        auto *maps = page.findChild<QListWidget *>("imageMapList");
+        auto *devices = page.findChild<QComboBox *>("imageMapDevice");
+        auto *status = page.findChild<QLabel *>("imageMapStatus");
+        CHECK_PLAN(add && folder && forget && place && remove && video && canvas && maps && devices &&
+                   status);
+        CHECK_PLAN(!place->isEnabled() && !video->isEnabled() && devices->currentData().toInt() == p.id);
+        auto browse = [&](QPushButton *b, const QString &path) {
+            QTimer timer;
+            timer.setSingleShot(true);
+            QObject::connect(&timer, &QTimer::timeout, [&] {
+                auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    qFatal("Missing image map chooser");
+                if (path.isEmpty())
+                    return dialog->reject();
+                dialog->setDirectory(files.path());
+                if (b == add) {
+                    dialog->selectFile(path);
+                    if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                        edit->setText(path);
+                }
+                QMetaObject::invokeMethod(dialog, "accept");
+                if (dialog->isVisible())
+                    dialog->reject();
+            });
+            timer.start(40);
+            b->click();
+            QApplication::processEvents();
+        };
+        browse(add, {});
+        browse(add, broken.fileName());
+        CHECK_PLAN(maps->count() == 0 && status->text().contains("跳过 1"));
+        browse(add, file);
+        CHECK_PLAN(maps->count() == 1 && place->isEnabled() && !maps->item(0)->icon().isNull());
+        const auto at = canvas->rect().center();
+        const auto moved = at + QPoint(116, 0);
+        place->click();
+        click(canvas, {0, 1});
+        CHECK_PLAN(place->isChecked() && value("count(*)") == 0);
+        place->click();
+        CHECK_PLAN(!place->isChecked());
+        place->click();
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &escape);
+        CHECK_PLAN(!place->isChecked() && value("count(*)") == 0);
+        place->click();
+        click(canvas, at);
+        CHECK_PLAN(!place->isChecked() && video->isEnabled() && qAbs(value("x") - 500) < 3);
+        mouse(canvas, QEvent::MouseButtonPress, at);
+        mouse(canvas, QEvent::MouseMove, moved);
+        mouse(canvas, QEvent::MouseButtonRelease, moved);
+        CHECK_PLAN(value("x") > 600 && qAbs(value("y") - 300) < 3);
+        auto edit = [&](const char *name, double val) {
+            auto *spin = page.findChild<QDoubleSpinBox *>(name);
+            if (!spin || !spin->isVisible() || !spin->isEnabled())
+                qFatal("Image map field disabled");
+            spin->setValue(val);
+            QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+            QApplication::sendEvent(spin, &enter);
+            return spin->value();
+        };
+        CHECK_PLAN(edit("imageMapScale", 0) == 1 && edit("imageMapScale", .5) == .5);
+        edit("imageMapDiameter", 280);
+        edit("imageMapHeading", 30);
+        edit("imageMapAngle", 72);
+        CHECK_PLAN(value("angle") == 72 && value("diameter") == 280 && value("heading") == 30);
+        QList<int> actions;
+        QObject::connect(&page, &ImageMap::selected, [&](const Profile &device, int action) {
+            if (device.id == p.id && device.ip == p.ip)
+                actions << action;
+        });
+        QSettings settings;
+        settings.setValue("desktop/stream", 1);
+        video->click();
+        settings.setValue("desktop/stream", 2);
+        mouse(canvas, QEvent::MouseButtonDblClick, moved);
+        settings.setValue("desktop/stream", 0);
+        settings.setValue(QString("access/profile-%1/sub").arg(p.id), true);
+        video->click();
+        CHECK_PLAN(actions == QList<int>({2, 3, 3}));
+        browse(folder, {});
+        browse(folder, files.path());
+        CHECK_PLAN(maps->count() == 2 && maps->currentRow() == 1 && !video->isEnabled());
+        auto move = [&] {
+            place->click();
+            click(canvas, at);
+        };
+        CHECK_PLAN(prompt(false, move) && !video->isEnabled() && value("image") == 1);
+        CHECK_PLAN(prompt(true, move) && video->isEnabled() &&
+                   value("image") == maps->currentItem()->data(Qt::UserRole).toInt());
+        CHECK_PLAN(prompt(false, [&] { remove->click(); }) && value("count(*)") == 1);
+        CHECK_PLAN(prompt(true, [&] { remove->click(); }) && value("count(*)") == 0 &&
+                   store.profiles().size() == 1);
+        move();
+        CHECK_PLAN(prompt(false, [&] { forget->click(); }) && maps->count() == 2);
+        CHECK_PLAN(prompt(true, [&] { forget->click(); }) && maps->count() == 1 && value("count(*)") == 0);
+        CHECK_PLAN(QFile::exists(second) && !video->isEnabled());
+        browse(folder, files.path());
+        click(maps->viewport(), maps->visualItemRect(maps->item(0)).center());
+        CHECK_PLAN(maps->currentRow() == 0);
+        place->click();
+        click(canvas, moved);
+        edit("imageMapDiameter", 280);
+        edit("imageMapHeading", 30);
+        edit("imageMapAngle", 72);
+        CHECK_PLAN(sql.exec("PRAGMA query_only=on"));
+        move();
+        CHECK_PLAN(value("x") > 600 && status->text().contains("失败") && sql.exec("PRAGMA query_only=off"));
+        Profile other = p;
+        other.id = 0;
+        other.name = "一层西门";
+        other.ip = "127.0.0.2";
+        CHECK_PLAN(store.save(other) && devices->count() == 2);
+        devices->setCurrentIndex(devices->findText(other.name));
+        CHECK_PLAN(!video->isEnabled());
+        place->click();
+        click(canvas, at - QPoint(165, 0));
+        CHECK_PLAN(video->isEnabled() && value("count(*)") == 2);
+        click(canvas, moved);
+        CHECK_PLAN(devices->currentData().toInt() == p.id && video->isEnabled());
+        CHECK_PLAN(QFile::remove(file));
+    }
+    {
+        Store reopened(db);
+        ImageMap page(reopened);
+        page.resize(1250, 780);
+        page.show();
+        QApplication::processEvents();
+        auto *maps = page.findChild<QListWidget *>("imageMapList");
+        auto *video = page.findChild<QPushButton *>("imageMapVideo");
+        auto *canvas = page.findChild<QWidget *>("imageMapCanvas");
+        CHECK_PLAN(maps->count() == 2 && maps->currentRow() == 0 && video->isEnabled());
+        CHECK_PLAN(page.findChild<QDoubleSpinBox *>("imageMapScale")->value() == .5 &&
+                   page.findChild<QDoubleSpinBox *>("imageMapAngle")->value() == 72);
+        CHECK_PLAN(page.grab().save(out.filePath("image-map.png")));
+        int opens = 0;
+        QObject::connect(&page, &ImageMap::selected, [&](const Profile &, int) { ++opens; });
+        const auto point =
+            canvas->rect().center() + QPoint(qRound((value("x") - 500) * canvas->width() / 1000.), 0);
+        mouse(canvas, QEvent::MouseButtonDblClick, point);
+        CHECK_PLAN(opens == 1);
+        page.hide();
+        reopened.permissions = 4;
+        page.show();
+        QApplication::processEvents();
+        CHECK_PLAN(!video->isEnabled() && !page.findChild<QPushButton *>("imageMapAdd")->isEnabled());
+        mouse(canvas, QEvent::MouseButtonDblClick, point);
+        CHECK_PLAN(opens == 1 && reopened.remove(p.id) && value("count(*)") == 1);
+        reopened.permissions = 127;
+        page.hide();
+        page.show();
+        QApplication::processEvents();
+        CHECK_PLAN(video->isEnabled());
+        const int other = reopened.profiles().first().id;
+        CHECK_PLAN(store.remove(other) && value("count(*)") == 0);
+        video->click();
+        CHECK_PLAN(opens == 1 && !video->isEnabled());
+    }
+    qApp->setStyleSheet(style);
+    qApp->setPalette(palette);
+    return true;
+#undef CHECK_PLAN
+}
+
 bool exerciseOnline(Store &store, QDir out) {
     QTcpServer server;
     if (!server.listen(QHostAddress::LocalHost, 0))
@@ -535,6 +794,9 @@ int main(int argc, char **argv) {
     if (!exerciseEditing(work.filePath("edit.sqlite"), out))
         return 17;
     qInfo() << "PASS map controls, local coordinates, concurrent edit, read-only failure, reload, JPEG/PNG and bounds";
+    if (!exerciseImageMap(work.filePath("plans.sqlite"), out))
+        return 18;
+    qInfo() << "PASS image maps, imports, drag, preview, scale, sectors, permissions, deletion and reopen";
     const auto root = work.filePath("tiles");
     QImage image(256, 256, QImage::Format_RGB32);
     image.fill(Qt::red);

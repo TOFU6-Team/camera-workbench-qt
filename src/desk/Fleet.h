@@ -45,7 +45,8 @@ class Fleet final : public QWidget {
 class Atlas final : public QWidget {
     Q_OBJECT
   public:
-    explicit Atlas(Store &s, bool deferLocal = false);
+    explicit Atlas(Store &s, bool deferLocal = false, QWidget *imageView = nullptr);
+    void enableImageView(bool enabled);
     void loadLocalOnce();
     void setHome(double longitude, double latitude, int level);
     void resetHome();

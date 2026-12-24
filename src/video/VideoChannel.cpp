@@ -135,6 +135,11 @@ QString selectedDecoder() {
                : "none";
 }
 
+int selectedImageFlag() {
+    const int flag = QSettings().value("video/imageFlag", 0).toInt();
+    return flag >= 0 && flag <= 3 ? flag : 0;
+}
+
 QString clockText(qint64 ms) {
     qint64 sec = qMax(qint64(0), ms / 1000);
     return QString("%1:%2:%3")
@@ -214,6 +219,12 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
                      "2",        "-filter_threads", "1"};
     if (!record && mode != Demo && !hardware.isEmpty() && hardware != "none")
         args << "-hwaccel" << hardware;
+    // The original Fastest mode bypasses its timestamp wait for live RTSP. The CLI already
+    // reads live packets without -re. Restrict decode threading to slices within each frame
+    // so a frame need not wait for the next one. Keep codec reordering for B-frames intact.
+    const bool direct = imageFlag == 3 && !record && !replay && (mode == Tcp || mode == Udp);
+    if (direct)
+        args << "-thread_type:v" << "slice";
     if (mode == Demo) {
         args << "-re"
              << "-f"
@@ -300,6 +311,9 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
         }
         args << "pipe:1";
     } else {
+        // Bound AVI interleaving when the optional live audio track goes quiet.
+        if (direct && audio)
+            args << "-max_interleave_delta" << "100000";
         args << "-vf"
              << QString("scale=w=min(1280\\,iw):h=min(720\\,ih):force_original_aspect_ratio=decrease:"
                         "force_divisible_by=2:flags=%1")
@@ -404,6 +418,8 @@ bool Channel::start(const Source &source, const QString &program) {
     diagnosticTail.clear();
     playerError.clear();
     current = source;
+    if (current.imageFlag < 0)
+        current.imageFlag = selectedImageFlag();
     if (current.mode == Source::Demo && !current.demoPattern)
         current.demoPattern = source.channel;
     current.legacy = old;

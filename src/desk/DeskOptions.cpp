@@ -5,6 +5,7 @@
 #include "CaptureInput.h"
 #include "ai/LocalAIPage.h"
 #include "video/VideoPage.h"
+#include "video/MediaReview.h"
 #include "Operators.h"
 #include "Journal.h"
 #include <QKeySequenceEdit>
@@ -311,7 +312,10 @@ QWidget *Workbench::buildPreferences() {
     common->addRow("窗口信息", limit);
     common->addRow("图文警情", alarms);
     auto *keys = cmd("快捷键设置", "shortcutSettings"), *restart = cmd("软件重启", "appRestart");
-    common->addRow(bar({keys, restart}));
+    auto *db = cmd("数据库设置", "databaseSettings");
+    db->setEnabled(store.permissions == 127);
+    connect(db, &QPushButton::clicked, this, &Workbench::databaseSettings);
+    common->addRow(bar({keys, db, restart}));
     connect(keys, &QPushButton::clicked, this, &Workbench::editShortcuts);
     connect(restart, &QPushButton::clicked, w, [this] {
         if (QMessageBox::question(this, "软件重启",
@@ -327,6 +331,20 @@ QWidget *Workbench::buildPreferences() {
         } else
             QMessageBox::warning(this, "启动失败", "请手动重新打开程序。");
     });
+    auto *photos = toggle(common, "图片回放", "desktop/showImages", true,
+                          [this](bool on) { video->findChild<media::Review *>()->setImagesEnabled(on); });
+    auto *nvr = toggle(common, "录像机回放", "desktop/showNvr", true,
+                       [this](bool on) { video->findChild<QToolButton *>("playbackNvr")->setVisible(on); });
+    merge(common, photos, nvr);
+    auto *maps = toggle(common, "图片地图", "desktop/showImageMap", false,
+                        [this](bool on) { atlas->enableImageView(on); });
+    auto *users = toggle(common, "用户管理", "desktop/showUsers", true, [this](bool on) {
+        sections[13]->setVisible(on);
+        if (!on && lastOptions == 13)
+            lastOptions = 10;
+    });
+    users->setEnabled(store.permissions == 127);
+    merge(common, maps, users);
     auto *vid = panel(left, "视频参数");
     auto *split = video->findChild<QComboBox *>("videoSplit");
     auto *choice = new QComboBox;
@@ -345,17 +363,31 @@ QWidget *Workbench::buildPreferences() {
     connect(decoder, &QComboBox::currentIndexChanged, hardware, &QComboBox::setCurrentIndex);
     connect(hardware, &QComboBox::currentIndexChanged, decoder, &QComboBox::setCurrentIndex);
     vid->addRow("硬件加速", decoder);
-    auto *extra = new QHBoxLayout;
-    for (int n : {25, 36, 64}) {
-        auto key = QString("desktop/layout%1").arg(n);
+    auto *grid = new QGridLayout;
+    QList<QCheckBox *> layouts;
+    for (int n : VideoPage::layoutsAvailable) {
         auto *box = new QCheckBox(QString("%1 分屏").arg(n));
-        box->setObjectName(key);
-        box->setChecked(cfg.value(key, false).toBool());
-        extra->addWidget(box);
-        connect(box, &QCheckBox::toggled, w,
-                [this, n](bool enabled) { video->setLayoutEnabled(n, enabled); });
+        box->setObjectName("desktop/layout" + QString::number(n));
+        box->setChecked(split->findData(n) >= 0);
+        const int pos = layouts.size();
+        grid->addWidget(box, pos / 5, pos % 5);
+        layouts.append(box);
     }
-    vid->addRow("扩展分屏", extra);
+    auto limitLayouts = [layouts, split] {
+        for (auto *box : layouts)
+            box->setEnabled(!box->isChecked() || split->count() > 1);
+    };
+    limitLayouts();
+    for (auto *box : layouts) {
+        const int n = VideoPage::layoutsAvailable[layouts.indexOf(box)];
+        connect(box, &QCheckBox::toggled, w, [this, n, split, choice, limitLayouts](bool enabled) {
+            QSignalBlocker block(choice);
+            video->setLayoutEnabled(n, enabled);
+            choice->setCurrentIndex(split->currentIndex());
+            limitLayouts();
+        });
+    }
+    vid->addRow("分屏按钮", grid);
     const auto mirrorCheck = [this](QString key, QString title) {
         auto *source = video->findChild<QCheckBox *>(key);
         auto *other = new QCheckBox(title);

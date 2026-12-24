@@ -82,7 +82,7 @@ void Workbench::bindDeviceActions() {
             return report("请先登录同一设备的控制通道，并等待当前操作结束");
         setPage(1);
     });
-    auto stopAddress = [this](const QString &ip) {
+    auto stopAddress = [this](const QString &ip, bool maintenance) {
         if (ip.isEmpty())
             return;
         if (restart && restart->plan.device.ip == ip)
@@ -103,13 +103,17 @@ void Workbench::bindDeviceActions() {
         if (manual)
             tofu->stopAll();
         video->stopHost(ip);
-        report(ip + " 的网络配置已提交，已停止该地址的预览，请重新核对连接");
+        report(ip + (maintenance ? " 已确认维护操作，已停止该地址的预览，请核实设备状态后重新连接"
+                                 : " 的网络配置已提交，已停止该地址的预览，请重新核对连接"));
     };
-    connect(device, &DevicePage::networkRestartRequested, this, stopAddress);
+    connect(device, &DevicePage::networkRestartRequested, this,
+            [stopAddress](const QString &ip) { stopAddress(ip, false); });
+    connect(device, &DevicePage::maintenancePreviewStopped, this,
+            [stopAddress](const QString &ip) { stopAddress(ip, true); });
     connect(device, &DevicePage::maintenanceResult, this,
             [stopAddress](const QString &ip, int code, const QString &issue) {
                 if (code == 0x0B14 && issue.isEmpty())
-                    stopAddress(ip);
+                    stopAddress(ip, false);
             });
     auto *port = device->findChild<QSpinBox *>("devicePort");
     auto *host = device->findChild<QLineEdit *>("deviceIp");

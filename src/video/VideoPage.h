@@ -9,6 +9,7 @@ class VideoPage final : public QWidget {
     Q_OBJECT
   public:
     static constexpr int ChannelCount = 64;
+    static constexpr int layoutsAvailable[] = {1, 4, 6, 8, 9, 13, 16, 25, 36, 64};
     explicit VideoPage(QWidget *parent = nullptr);
     ~VideoPage() override;
     void stopAll();

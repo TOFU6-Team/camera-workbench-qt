@@ -6,6 +6,7 @@
 #include "MonitorPanel.h"
 #include "NetworkSettings.h"
 #include "LensTablePage.h"
+#include "MainMaintenance.h"
 #include "PtzFormats.h"
 #include <QCheckBox>
 #include <QElapsedTimer>
@@ -129,6 +130,12 @@ bool maintenancePayload(int code, const QByteArray &payload, const QString &targ
 
 class DevicePanel : public QWidget {
   public:
+    void setMaintenanceAdmin(bool enabled) {
+        maintenanceAdmin = enabled;
+        if (!enabled && maintenance->online())
+            maintenance->disconnected();
+        maintenance->refresh();
+    }
     std::function<QImage(const QString &)> frameProvider;
     explicit DevicePanel(DevicePage *parent) : QWidget(parent), owner(parent) {
         auto *layout = new QVBoxLayout(this);
@@ -178,6 +185,51 @@ class DevicePanel : public QWidget {
         tableScroll->setWidgetResizable(true);
         tableScroll->setWidget(tables);
         tabs->addTab(tableScroll, "倍率表更新");
+        auto *serviceScroll = new QScrollArea;
+        serviceScroll->setWidgetResizable(true);
+        serviceScroll->setWidget(maintenance);
+        tabs->addTab(serviceScroll, "设备维护");
+        maintenance->session = [this] {
+            const bool active =
+                connected && session.ready() && loggedIn && announced && !queryOnly && !userStopped;
+            const bool ready = active && session.idle() && !cameraBusy() && !moving && !pendingQuery &&
+                               !pendingMaintenance && !firmware && !editingFence && !fenceRequest &&
+                               !encodingTimer.isActive();
+            return MainMaintenance::Session{active ? connectedHost : QString(), cache.value(0x0E05),
+                                            generation, maintenanceAdmin, ready};
+        };
+        maintenance->request = [this](int code, const QByteArray &payload) {
+            const bool displayRead = (code == 0x0B20 || code == 0x0B27) && payload.isEmpty();
+            const bool displayWrite = (code == 0x0B1B || code == 0x0B28) && payload == QByteArray(1, 0);
+            const bool service = (code == 0x0E02 || code == 0x0E03 || code == 0x0E04) &&
+                                 maintenancePayload(code, payload, connectedHost);
+            if ((!service && !displayRead && !displayWrite) || !maintenanceAdmin || !maintenance->online() ||
+                !session.idle() || !connected || queryOnly || !loggedIn || !announced || userStopped ||
+                firmware || pendingQuery || moving || cameraBusy() || editingFence ||
+                (pendingMaintenance && !mainDispatch) || (code == 0x0E03 && pendingMaintenance != 0x0E02))
+                return false;
+            mainDispatch = true;
+            pendingMaintenance = code;
+            if (displayWrite)
+                clearReading(code == 0x0B1B ? 0x0B20 : 0x0B27);
+            enableTools(false);
+            return session.request(code, payload);
+        };
+        maintenance->complete = [this](const QString &text, bool close, bool stopVideo) {
+            if (!mainDispatch)
+                return;
+            mainDispatch = false;
+            pendingMaintenance = 0;
+            logLine(text);
+            if (close || !session.idle()) {
+                userStopped = true;
+                if (stopVideo)
+                    emit owner->maintenancePreviewStopped(connectedHost);
+                session.cancel();
+            } else {
+                enableTools(session.ready());
+            }
+        };
         connect(
             tables, &LensTablePage::request, this, [this](const QString &ip, int code, const QByteArray &p) {
                 const bool begin = code == 0x0D0F && !pendingMaintenance && tables->isVisible() && !moving &&
@@ -260,6 +312,10 @@ class DevicePanel : public QWidget {
         });
         connect(&session, &Session::ended, this, [this] {
             finishEncoding(false);
+            if (mainDispatch) {
+                userStopped = true;
+                maintenance->disconnected();
+            }
             if (pendingMaintenance == 0x0D0F || pendingMaintenance == 0x0D10) {
                 pendingMaintenance = 0;
                 userStopped = true;
@@ -447,6 +503,11 @@ class DevicePanel : public QWidget {
         auto refuse = [&](const QString &reason) {
             emit owner->maintenanceResult(address.isEmpty() ? ip : address, code, reason);
         };
+        if (mainDispatch) {
+            if (code)
+                refuse("当前操作尚未结束，未发送维护指令。");
+            return;
+        }
         if (!code && payload.isEmpty()) {
             if (!address.isEmpty() && address == connectedHost) {
                 if (pendingMaintenance == 0x0E02 || pendingMaintenance == 0x0E03) {
@@ -614,6 +675,8 @@ class DevicePanel : public QWidget {
     int pendingQuery = 0, pendingBand = 0, pendingMaintenance = 0;
     NetworkSettings *network = new NetworkSettings;
     LensTablePage *tables = new LensTablePage;
+    MainMaintenance *maintenance = new MainMaintenance;
+    bool maintenanceAdmin = false, mainDispatch = false;
     QScrollArea *networkScroll = new QScrollArea;
     int networkWrite = 0;
     QString expectedServer;
@@ -924,6 +987,7 @@ class DevicePanel : public QWidget {
     bool cameraBusy() const { return monitor && monitor->tools->busy(); }
 
     void syncMonitor(int code = 0) {
+        maintenance->refresh();
         const bool validId = session.ready() && cache.contains(0x0D08);
         const bool idle = !cameraBusy() && !pendingQuery && !pendingMaintenance && !firmware && session.idle();
         tables->setSession(
@@ -1517,6 +1581,12 @@ class DevicePanel : public QWidget {
     }
 
     void receive(int code, const QByteArray &p, QString err, const QByteArray &frame) {
+        if (mainDispatch && code == pendingMaintenance) {
+            if ((code == 0x0B20 || code == 0x0B27) && err.isEmpty())
+                cache[code] = p;
+            maintenance->reply(code, p, err);
+            return;
+        }
         if (code == 0x0E0F && err.isEmpty() && p.size() != 1)
             err = "视频编码应答长度不符";
         const auto name = commandName(code);
@@ -1720,6 +1790,9 @@ DevicePage::DevicePage(QWidget *parent) : QWidget(parent), panel(new DevicePanel
 }
 DevicePage::~DevicePage() {
     panel->shutdown();
+}
+void DevicePage::setMaintenanceAdmin(bool enabled) {
+    panel->setMaintenanceAdmin(enabled);
 }
 void DevicePage::setHost(const QString &ip) {
     panel->setHost(ip);

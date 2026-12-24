@@ -588,9 +588,9 @@ struct VideoPage::Impl {
         options->addLayout(form);
         split = new QComboBox;
         split->setObjectName("videoSplit");
-        for (int count : {1, 4, 6, 8, 9, 13, 16, 25, 36, 64}) {
+        for (int count : VideoPage::layoutsAvailable) {
             const bool enabled =
-                count <= 16 || QSettings().value("desktop/layout" + QString::number(count), false).toBool();
+                QSettings().value("desktop/layout" + QString::number(count), count <= 16).toBool();
             if (enabled)
                 split->addItem(QString("%1 画面").arg(count), count);
             auto *btn = new GlyphButton(count, QString("%1 画面").arg(count), strip);
@@ -601,8 +601,10 @@ struct VideoPage::Impl {
             QObject::connect(btn, &QToolButton::clicked, page,
                              [this, count] { showGroup(count, count == 1 ? first : 0); });
         }
+        if (!split->count())
+            enableLayout(4, true);
         const int initial = split->findData(QSettings().value("video/layout", 4).toInt());
-        split->setCurrentIndex(initial < 0 ? 1 : initial);
+        split->setCurrentIndex(initial < 0 ? split->findData(fallbackLayout()) : initial);
         if (count() != 1)
             previousSplit = count();
         selector = new QComboBox;
@@ -613,7 +615,7 @@ struct VideoPage::Impl {
         if (count() == 1) {
             previousSplit = saved.value("video/previousSplit", 4).toInt();
             if (previousSplit == 1 || split->findData(previousSplit) < 0)
-                previousSplit = 4;
+                previousSplit = fallbackLayout();
         }
         first =
             qBound(1, saved.value("video/first", 1).toInt(), VideoPage::ChannelCount - previousSplit + 1) - 1;
@@ -646,9 +648,10 @@ struct VideoPage::Impl {
         auto *pictureOptions = new QHBoxLayout;
         imageFlag = new QComboBox;
         imageFlag->setObjectName("videoImageFlag");
-        imageFlag->addItems({"速度优先", "质量优先", "均衡处理"});
-        imageFlag->setCurrentIndex(qBound(0, saved.value("video/imageFlag", 0).toInt(), 2));
-        imageFlag->setToolTip("下次监控预览时启用对应的 FFmpeg 缩放算法，录像保存原始码流");
+        imageFlag->addItems({"速度优先", "质量优先", "均衡处理", "最快速度"});
+        imageFlag->setCurrentIndex(media::selectedImageFlag());
+        imageFlag->setToolTip(
+            "下次预览或回放时生效。最快速度减少 RTSP 实时预览的等待，回放保留原有节奏，录像保留原始码流。");
         QObject::connect(imageFlag, &QComboBox::currentIndexChanged, page,
                          [](int i) { QSettings().setValue("video/imageFlag", i); });
         pictureOptions->addWidget(imageFlag, 1);
@@ -932,7 +935,8 @@ struct VideoPage::Impl {
             QObject::connect(tile, &QWidget::customContextMenuRequested, page, [this, tile](QPoint p) {
                 tile->select();
                 QMenu menu(tile);
-                menu.addAction(zoom || count() == 1 ? "恢复分屏" : "放大画面", page, tile->maximize);
+                if (count() > 1 || previousSplit > 1)
+                    menu.addAction(zoom || count() == 1 ? "恢复分屏" : "放大画面", page, tile->maximize);
                 menu.addAction("视频接入与录像设置…", page, [this] { showSettings(); });
                 menu.addAction("停止当前通道", stop, &QPushButton::click)->setEnabled(stop->isEnabled());
                 auto *audio = menu.addAction(current().source().audio ? "停止接收本路音频" : "接收本路音频",
@@ -961,8 +965,10 @@ struct VideoPage::Impl {
                     ->setEnabled(allPhotos->isEnabled());
                 menu.addAction("全部停止", page, &VideoPage::stopAll);
                 menu.addSeparator();
-                for (int index = 1; index < split->count(); ++index) {
+                for (int index = 0; index < split->count(); ++index) {
                     const int n = split->itemData(index).toInt();
+                    if (n == 1)
+                        continue;
                     auto *group = menu.addMenu(QString("切换到%1画面").arg(n));
                     const int limit = (n == 4 || n == 6) ? 36 : VideoPage::ChannelCount;
                     auto add = [this, group, n](int base) {
@@ -1671,23 +1677,37 @@ struct VideoPage::Impl {
 
     bool inGroup() const { return selected() >= first && selected() < first + count(); }
 
+    int fallbackLayout(int omit = 0) const {
+        if (omit != 4 && split->findData(4) >= 0)
+            return 4;
+        for (int i = 0; i < split->count(); ++i) {
+            const int value = split->itemData(i).toInt();
+            if (value > 1 && value != omit)
+                return value;
+        }
+        return 1;
+    }
+
     void enableLayout(int n, bool enabled) {
-        if (n != 25 && n != 36 && n != 64)
+        const auto &valid = VideoPage::layoutsAvailable;
+        if (std::find(std::begin(valid), std::end(valid), n) == std::end(valid))
+            return;
+        const int row = split->findData(n);
+        if (enabled == (row >= 0) || (!enabled && split->count() == 1))
             return;
         QSettings().setValue("desktop/layout" + QString::number(n), enabled);
-        const int row = split->findData(n);
-        if (enabled == (row >= 0))
-            return;
-        if (!enabled && count() == n)
-            showGroup(4, 0);
         if (!enabled && previousSplit == n)
-            previousSplit = 4;
+            previousSplit = fallbackLayout(n);
+        if (!enabled && count() == n)
+            showGroup(fallbackLayout(n), 0);
+        if (enabled && previousSplit == 1 && n != 1)
+            previousSplit = n;
         QScopedValueRollback<bool> guard(changingGroup, true);
         if (enabled) {
             int pos = 0;
             while (pos < split->count() && split->itemData(pos).toInt() < n)
                 ++pos;
-            split->insertItem(pos, QString("%1 画面").arg(n), n);
+            split->insertItem(pos, ui::text("%1 画面").arg(n), n);
         } else
             split->removeItem(row);
         for (auto *button : layouts)

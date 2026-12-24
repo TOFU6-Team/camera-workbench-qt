@@ -48,7 +48,7 @@ bool drawReport(QPagedPaintDevice &device, const QStringList &paths) {
 } // namespace
 
 bool Review::photosOnly() const {
-    return kind->currentIndex() == 2 || kind->currentIndex() == 4;
+    return kind->currentData().toInt() == 2 || kind->currentData().toInt() == 4;
 }
 
 QStringList Review::checkedFiles(bool all) const {
@@ -77,6 +77,9 @@ void Review::syncMediaActions() {
     speed->setVisible(images);
     speedLabel->setVisible(images);
     rate->setVisible(!images);
+    const bool manual = files->rowCount() && !slides.isActive();
+    prev->setEnabled(manual && files->currentRow() != 0);
+    next->setEnabled(manual && files->currentRow() + 1 < files->rowCount());
     prev->setToolTip(images ? "上一张" : "上一个");
     next->setToolTip(images ? "下一张" : "下一个");
     prev->setAccessibleName(prev->toolTip());

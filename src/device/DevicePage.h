@@ -9,6 +9,7 @@ class DevicePage final : public QWidget {
     Q_OBJECT
   public:
     explicit DevicePage(QWidget *parent = nullptr);
+    void setMaintenanceAdmin(bool enabled);
     ~DevicePage() override;
     static int cli(const QStringList &args);
     QWidget *createMonitorPanel(QWidget *parent);
@@ -36,6 +37,7 @@ class DevicePage final : public QWidget {
     void sessionClosed();
     void bandResult(const QString &ip, int band, bool ok);
     void maintenanceResult(const QString &ip, int code, const QString &issue);
+    void maintenancePreviewStopped(const QString &ip);
     void networkRestartRequested(const QString &ip);
     void encodingPreviewPaused(const QString &ip);
     void encodingPreviewResumeRequested(const QString &ip);

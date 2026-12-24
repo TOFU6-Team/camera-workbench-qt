@@ -129,6 +129,8 @@ static int checkReviewControls() {
         if (box->text() == "按修改日期筛选")
             filter = box;
     REQUIRE(filter && filter->isVisible() && !filter->isChecked());
+    REQUIRE(page.findChild<QDateEdit *>("playbackStartDate")->date() == QDate::currentDate().addDays(-20));
+    REQUIRE(page.findChild<QDateEdit *>("playbackEndDate")->date() == QDate::currentDate().addDays(1));
     page.findChild<QDateEdit *>("playbackEndDate")->setDate(QDate::currentDate().addDays(-1));
     REQUIRE(filter->isChecked() && !table->rowCount());
     filter->click();
@@ -165,9 +167,32 @@ static int checkReviewControls() {
     REQUIRE(table->currentRow() == 1 && original != page.previewFrame(0));
     button("playbackPrevious")->click();
     REQUIRE(table->currentRow() == 0 && original == page.previewFrame(0));
-    page.findChild<QSlider *>("playbackImageSpeed")->setValue(5);
+    auto *speed = page.findChild<QSlider *>("playbackImageSpeed");
+    auto *delay = page.findChild<QLabel *>("playbackImageInterval");
+    REQUIRE(speed && delay && speed->value() == 1 && delay->text() == "100 ms");
+    for (int i = 1; i <= 10; ++i) {
+        speed->setValue(i);
+        REQUIRE(delay->text() == QString("%1 ms").arg(i * 100));
+    }
+    auto trackClick = [](QSlider *slider, int x) {
+        const QPoint point(x, slider->height() / 2);
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent event(type, point, slider->mapToGlobal(point), Qt::LeftButton,
+                              type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, {});
+            QApplication::sendEvent(slider, &event);
+        }
+    };
+    trackClick(speed, 1);
+    REQUIRE(speed->value() == 1 && delay->text() == "100 ms");
+    trackClick(speed, speed->width() - 2);
+    REQUIRE(speed->value() == 10 && delay->text() == "1000 ms");
+    speed->setValue(5);
+    QElapsedTimer tick;
+    tick.start();
     button("playbackToggle")->click();
+    REQUIRE(!button("playbackPrevious")->isEnabled() && !button("playbackNext")->isEnabled());
     REQUIRE(waitFor([&] { return table->currentRow() == 1; }, 1500));
+    REQUIRE(tick.elapsed() >= 460);
     button("playbackToggle")->click();
     spin(300);
     REQUIRE(table->currentRow() == 1);
@@ -176,6 +201,15 @@ static int checkReviewControls() {
     progress->setValue(2);
     progress->setSliderDown(false);
     REQUIRE(table->currentRow() == 2);
+    REQUIRE(button("playbackPrevious")->isEnabled() && !button("playbackNext")->isEnabled());
+    trackClick(progress, progress->width() / 2);
+    REQUIRE(table->currentRow() == 1);
+    speed->setValue(1);
+    button("playbackToggle")->click();
+    REQUIRE(waitFor([&] { return table->currentRow() == 2 && button("playbackToggle")->text() == "播放"; },
+                    1000));
+    REQUIRE(button("playbackPrevious")->isEnabled() && !button("playbackNext")->isEnabled());
+    qInfo() << "PASS 10 slideshow intervals, timed advance, click and drag seek, end and button state";
     REQUIRE(context(table->viewport(), "全部勾选"));
     REQUIRE(table->item(0, 0)->checkState() == Qt::Checked);
     auto selectPath = [&](const QString &path) {

@@ -1,4 +1,4 @@
-// Synthetic local server and offscreen GUI. No camera, account, settings file or port reservation needed.
+// Offscreen GUI and synthetic local peers. The firmware receiver uses loopback TCP 5555.
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
 #include "device/Panorama.h"
@@ -1454,7 +1454,7 @@ bool networkEditorChecks() {
             if (cmd == 0x0B13)
                 send(cmd, network);
             else if (cmd == 0x0E05 && !fw.isEmpty())
-                send(cmd, QByteArray(1, 0) + fw + QByteArray(43, 0));
+                send(cmd, QByteArray(1, 0) + fw + "TEST_SW" + QByteArray(36, 0));
             else if (cmd == 0x0B34 || cmd == 0x0B09)
                 send(cmd, QByteArray(cmd == 0x0B34 ? 17 : 2, 0));
             else
@@ -1659,6 +1659,127 @@ bool networkEditorChecks() {
     page.stopAll();
     qInfo()
         << "PASS video encoding controls, invalid acknowledgments, interrupted readback and older firmware";
+    auto *service = page.findChild<QWidget *>("mainMaintenance");
+    auto *restart = page.findChild<QPushButton *>("btnDeviceRestart");
+    auto *restore = page.findChild<QPushButton *>("btnRestoreFactory");
+    auto *upgrade = page.findChild<QPushButton *>("btnUpDate");
+    auto *trial = page.findChild<QPushButton *>("deviceFirmwareTrial");
+    auto *cancel = page.findChild<QPushButton *>("deviceFirmwareCancel");
+    auto *choice = page.findChild<QComboBox *>("deviceRestoreItem");
+    auto *result = page.findChild<QLabel *>("deviceMaintenanceResult");
+    CHECK_NET(service && restart && restore && upgrade && trial && cancel && choice && result);
+    tabs->setCurrentIndex(tabs->count() - 1);
+    QApplication::processEvents();
+    CHECK_NET(service->isVisible() && !restart->isEnabled() && !trial->isEnabled());
+    page.setMaintenanceAdmin(true);
+    CHECK_NET(!restart->isEnabled() && !restore->isEnabled() && !upgrade->isEnabled() && trial->isEnabled());
+    QStringList stopped;
+    QObject::connect(&page, &DevicePage::maintenancePreviewStopped, &page,
+                     [&](const QString &ip) { stopped << ip; });
+    CHECK_NET(start(true, "unknown") && !upgrade->isEnabled() && !restart->isEnabled() &&
+              !restore->isEnabled());
+    page.stopAll();
+    CHECK_NET(start(true, "2.1.3.9"));
+    page.setMaintenanceAdmin(false);
+    CHECK_NET(!restart->isEnabled() && !restore->isEnabled() && !trial->isEnabled());
+    page.setMaintenanceAdmin(true);
+    CHECK_NET(confirm(restart, false) && confirm(restore, false) && !peer->bytesAvailable());
+    CHECK_NET(confirm(restart, true) && expect(0x0E04));
+    send(0x0E04, QByteArray(1, char(0xff)));
+    CHECK_NET(waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) &&
+              stopped.isEmpty());
+    CHECK_NET(start(true, "2.1.3.9") && restart->isEnabled() && upgrade->isEnabled());
+    if (!dest.isEmpty())
+        CHECK_NET(page.grab().save(QDir(dest).filePath("device-maintenance.png")));
+    const QByteArray zero(1, 0);
+    for (int i = 0; i < 2; ++i) {
+        choice->setCurrentIndex(i);
+        const int query = i ? 0x0B27 : 0x0B20;
+        CHECK_NET(confirm(restore, true) && expect(query) && !restart->isEnabled());
+        send(query, zero + char(1));
+        CHECK_NET(expect(i ? 0x0B28 : 0x0B1B, zero));
+        send(i ? 0x0B28 : 0x0B1B, zero);
+        CHECK_NET(expect(query));
+        send(query, zero + zero);
+        CHECK_NET(waitFor([&] { return result->text().contains("读回一致") && restore->isEnabled(); }));
+    }
+    CHECK_NET(confirm(restore, true) && expect(0x0B27));
+    send(0x0B27, zero + char(9));
+    CHECK_NET(waitFor([&] { return restore->isEnabled(); }) && !peer->bytesAvailable());
+    CHECK_NET(confirm(restore, true) && expect(0x0B27));
+    send(0x0B27, zero + char(1));
+    CHECK_NET(expect(0x0B28, zero));
+    send(0x0B28, zero);
+    CHECK_NET(expect(0x0B27));
+    send(0x0B27, zero + char(1));
+    CHECK_NET(waitFor([&] { return result->text().contains("不同"); }));
+    CHECK_NET(confirm(restart, true) && expect(0x0E04));
+    send(0x0E04, zero);
+    CHECK_NET(waitFor([&] { return stopped.size() == 1 && !restart->isEnabled(); }) && stopped[0] == host);
+    QTemporaryDir files;
+    const auto path = files.filePath("test.dev");
+    QFile dev(path);
+    const QByteArray raw(1024, 'x');
+    CHECK_NET(files.isValid() && dev.open(QIODevice::WriteOnly) && dev.write(raw) == raw.size());
+    dev.close();
+    auto chooseFirmware = [&](QPushButton *key, bool yes) {
+        bool selected = false, reviewed = false, accepted = false;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &page, [&] {
+            auto *d = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (auto *file = qobject_cast<QFileDialog *>(d)) {
+                file->findChild<QLineEdit *>("fileNameEdit")->setText(path);
+                selected = true;
+                QMetaObject::invokeMethod(file, "accept", Qt::DirectConnection);
+            } else if (d && d->objectName() == "deviceFirmwareReview") {
+                auto *ok = d->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok);
+                reviewed = !ok->isEnabled();
+                d->findChild<QCheckBox *>("deviceFirmwareConsent")->click();
+                ok->click();
+            } else if (auto *box = qobject_cast<QMessageBox *>(d)) {
+                accepted = box->text().contains(path);
+                box->button(yes ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            }
+        });
+        timer.start(30);
+        key->click();
+        return selected && accepted && (key == trial || reviewed);
+    };
+    CHECK_NET(chooseFirmware(trial, true) &&
+              waitFor([&] { return result->text().contains("模拟收发一致"); }));
+    const auto offer = QByteArray::fromHex("09") + host.toLatin1() + char(8) + "test.dev" + be16(5555);
+    CHECK_NET(start(true, "2.0.2.3") && chooseFirmware(upgrade, false) && !peer->bytesAvailable());
+    CHECK_NET(chooseFirmware(upgrade, true) && expect(0x0E02, offer) && cancel->isEnabled());
+    cancel->click();
+    CHECK_NET(waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) &&
+              stopped.size() == 1);
+    for (int block : {512, 1024}) {
+        CHECK_NET(start(true, block == 512 ? "2.0.2.3" : "2.0.2.4"));
+        CHECK_NET(chooseFirmware(upgrade, true) && expect(0x0E02, offer));
+        send(0x0E02, zero);
+        QTcpSocket callback;
+        callback.setProxy(QNetworkProxy::NoProxy);
+        callback.connectToHost(QHostAddress::LocalHost, 5555);
+        CHECK_NET(waitFor([&] { return callback.state() == QAbstractSocket::ConnectedState; }));
+        for (int n = 0; n <= 1024 / block; ++n) {
+            QByteArray packet(8, 0);
+            qToBigEndian<quint32>(3, packet.data());
+            qToBigEndian<quint32>(n + 1, packet.data() + 4);
+            packet += raw.mid(n * block, block);
+            CHECK_NET(callback.write("R", 1) == 1 &&
+                      waitFor([&] { return callback.bytesAvailable() >= packet.size(); }) &&
+                      callback.readAll() == packet);
+        }
+        QElapsedTimer lastBlock;
+        lastBlock.start();
+        CHECK_NET(callback.write("R", 1) == 1 && expect(0x0E03) && lastBlock.elapsed() >= 195 &&
+                  !cancel->isEnabled());
+        send(0x0E03, zero);
+        CHECK_NET(waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) &&
+                  result->text().contains("传输已应答"));
+    }
+    CHECK_NET(stopped == QStringList({host, host, host}));
+    qInfo() << "PASS main maintenance controls, role lock, restart, display defaults and 512/1024 firmware";
     return true;
 #undef CHECK_NET
 }
