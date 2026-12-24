@@ -2464,4 +2464,6 @@ inline constexpr EnglishLabel englishLabels[] = {
     {"启动自动接入仅限完整权限管理员", "Only administrators with full access can configure automatic access at startup."},
     {"读取条件已失效。请确认控制登录，重新勾选「登录后联接 8089」，再从统计页打开读取窗口。", "Query expired. Verify the control login, reselect “Connect 8089 after login”, then reopen the query from Statistics."},
     {"数据通道已连接。请从统计页重新打开读取窗口，核对设备和通道。", "Data is connected. Reopen the query from Statistics and check the device and channel."},
+    {"比例调速", "Proportional speed"},
+    {"与设备页的“按变倍降低速度”同步。仅扩展 Pelco-D 生效，变倍值过期时阻止运动。", "Syncs with the device page. Extended Pelco-D only. Stale zoom readings prevent movement."},
 };

@@ -1,4 +1,5 @@
 #include "DevicePage.h"
+#include <QSettings>
 #include "AccountDialog.h"
 #include <QCryptographicHash>
 #include "CameraTools.h"
@@ -133,6 +134,24 @@ bool maintenancePayload(int code, const QByteArray &payload, const QString &targ
 
 class DevicePanel : public QWidget {
   public:
+    bool proportional = QSettings().value("desktop/proportionalSpeed", true).toBool();
+    void setProportionalSpeed(bool enabled) {
+        if (proportional == enabled)
+            return;
+        // End the original motion with its own stop packets before changing the speed policy.
+        if (extended && moving)
+            stopMotion();
+        proportional = enabled;
+        QSettings().setValue("desktop/proportionalSpeed", enabled);
+        syncProportionalSpeed();
+        emit owner->proportionalSpeedChanged(enabled);
+    }
+    void syncProportionalSpeed() {
+        const QSignalBlocker guard(scale);
+        scale->setChecked(extended && proportional);
+        if (!scale->isChecked() && warningCode == 0x0C08)
+            warn(0, {});
+    }
     void setMaintenanceAdmin(bool enabled) {
         maintenanceAdmin = enabled;
         if (!enabled && maintenance->online())
@@ -1507,8 +1526,10 @@ class DevicePanel : public QWidget {
         options->addRow("速度步长", step);
         scale->setEnabled(false);
         connect(scale, &QCheckBox::toggled, this, [this](bool enabled) {
-            if (!enabled && warningCode == 0x0C08)
-                warn(0, {});
+            if (extended)
+                setProportionalSpeed(enabled);
+            else
+                syncProportionalSpeed();
         });
         options->addRow(scale);
         connect(readSerial, &QPushButton::clicked, this, [this] { fetch(0x0D08); });
@@ -1548,7 +1569,7 @@ class DevicePanel : public QWidget {
         const QSignalBlocker guard(format);
         format->setCurrentIndex(extended ? 2 : 0);
         scale->setEnabled(extended);
-        scale->setChecked(false);
+        syncProportionalSpeed();
         limit->setMaximum(extended ? 30000 : 63);
         limit->setValue(limit->maximum());
         updateVelocity();
@@ -1991,6 +2012,12 @@ DevicePage::DevicePage(QWidget *parent) : QWidget(parent), panel(new DevicePanel
 }
 DevicePage::~DevicePage() {
     panel->shutdown();
+}
+bool DevicePage::proportionalSpeed() const {
+    return panel->proportional;
+}
+void DevicePage::setProportionalSpeed(bool enabled) {
+    panel->setProportionalSpeed(enabled);
 }
 void DevicePage::setMaintenanceAdmin(bool enabled) {
     panel->setMaintenanceAdmin(enabled);

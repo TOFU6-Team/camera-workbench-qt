@@ -10,6 +10,8 @@ class DevicePage final : public QWidget {
   public:
     explicit DevicePage(QWidget *parent = nullptr);
     void setMaintenanceAdmin(bool enabled);
+    bool proportionalSpeed() const;
+    void setProportionalSpeed(bool enabled);
     ~DevicePage() override;
     static int cli(const QStringList &args);
     QWidget *createMonitorPanel(QWidget *parent);
@@ -29,6 +31,7 @@ class DevicePage final : public QWidget {
     void stopMotion();
     void stopAll();
   signals:
+    void proportionalSpeedChanged(bool enabled);
     void parametersRequested();
     void regionsRequested();
     void acquisitionRequested(const QString &host);

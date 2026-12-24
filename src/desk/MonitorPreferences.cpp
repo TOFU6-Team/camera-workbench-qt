@@ -1,6 +1,7 @@
 #include "Workbench.h"
 #include "ConsoleStyle.h"
 #include "video/VideoPage.h"
+#include "device/DevicePage.h"
 #include <QtWidgets>
 
 namespace {
@@ -189,6 +190,13 @@ void Workbench::monitorPreferences(QFormLayout *form) {
     auto *hide = time("desktop/hidePointer", "全屏空闲隐藏鼠标", 0, 3600, 0);
     hide->setSpecialValueText("关闭");
     new FullscreenPointer(this, hide);
+    auto *proportional = new QCheckBox("比例调速");
+    proportional->setObjectName("ck_lppSp");
+    proportional->setToolTip("与设备页的“按变倍降低速度”同步。仅扩展 Pelco-D 生效，变倍值过期时阻止运动。");
+    proportional->setChecked(device->proportionalSpeed());
+    form->addRow("云台控制", proportional);
+    connect(proportional, &QCheckBox::toggled, device, &DevicePage::setProportionalSpeed);
+    connect(device, &DevicePage::proportionalSpeedChanged, proportional, &QCheckBox::setChecked);
     auto *tip = levels("desktop/tipSeconds", "弹框时间", {0, 3, 5, 10, 20, 30, 60, 120, 10000}, 3, 120);
     tip->setToolTip("0 秒等待手动关闭。禁用只影响普通提示，操作确认和安全警告仍需处理。");
     const auto updateTip = [this, tip] {

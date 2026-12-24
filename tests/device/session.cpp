@@ -186,7 +186,7 @@ bool monitorChecks() {
         return false;
     const QString ip = "127.0.0.1";
     const QString account = "fixture", secret = QUuid::createUuid().toString();
-    QList<bool> ready, ended;
+    QList<bool> ready, ended, scalingChanges;
     QList<int> forwarded;
     DevicePage page;
     QWidget host;
@@ -768,16 +768,30 @@ bool monitorChecks() {
     auto *limit = page.findChild<QSpinBox *>("devicePtzLimit");
     auto *step = page.findChild<QSpinBox *>("devicePtzStep");
     auto *rate = page.findChild<QSpinBox *>("devicePtzSpeed");
+    QObject::connect(&page, &DevicePage::proportionalSpeedChanged, &page,
+                     [&](bool enabled) { scalingChanges << enabled; });
+    auto savedScale = [&](bool enabled) {
+        QSettings settings;
+        settings.sync();
+        const auto key = QStringLiteral("desktop/proportionalSpeed");
+        if (settings.status() != QSettings::NoError || !settings.contains(key) ||
+            settings.value(key).toBool() != enabled || page.proportionalSpeed() != enabled)
+            return false;
+        DevicePage reopened;
+        auto *box = reopened.findChild<QCheckBox *>("deviceScalePtz");
+        return reopened.proportionalSpeed() == enabled && box && !box->isEnabled() && !box->isChecked();
+    };
     if (!format || !scale || !limit || !step || !rate || !format->isEnabled() || format->currentIndex() ||
-        format->count() != 3 || scale->isEnabled() ||
+        format->count() != 3 || scale->isEnabled() || scale->isChecked() || !page.proportionalSpeed() ||
         (format->model()->flags(format->model()->index(1, 0)) & Qt::ItemIsEnabled))
         return false;
     format->setCurrentIndex(1);
     if (format->currentIndex() || commandBytes())
         return false;
     format->setCurrentIndex(2);
-    if (!scale->isEnabled() || speed->maximum() != 30000 || speed->singleStep() != 500 ||
-        speed->value() != 1000 || rate->value() != 1000 || button("monitorScan")->isEnabled())
+    if (!scale->isEnabled() || !scale->isChecked() || !scalingChanges.isEmpty() ||
+        speed->maximum() != 30000 || speed->singleStep() != 500 || speed->value() != 1000 ||
+        rate->value() != 1000 || button("monitorScan")->isEnabled())
         return false;
     auto *tabs = page.findChild<QTabWidget *>();
     tabs->setCurrentIndex(2);
@@ -789,6 +803,11 @@ bool monitorChecks() {
             return false;
     const auto destination = qEnvironmentVariable("CAMERA_UI_OUTPUT");
     if (!destination.isEmpty() && !page.grab().save(QDir(destination).filePath("extended-ptz.png")))
+        return false;
+    // The unscaled reference frames below require an explicit opt-out.
+    scale->click();
+    if (scale->isChecked() || scalingChanges != QList<bool>{false} || !savedScale(false) ||
+        waitFor([&] { return commandBytes(); }, 120))
         return false;
     auto ptz = [&](const char *hex) { return expect(0x0D0C, QByteArray::fromHex(hex)); };
     const char *north = "07ff0700a303e895", *south = "07ff0700a3fc18be", *stopV = "07ff0700a30000aa";
@@ -830,6 +849,9 @@ bool monitorChecks() {
     if (!ptz("07ff030020000023") || !ptz("07ff030060000063"))
         return false;
     scale->click();
+    if (!scale->isChecked() || scalingChanges != QList<bool>{false, true} || !savedScale(true) ||
+        waitFor([&] { return commandBytes(); }, 120))
+        return false;
     manualUp->click();
     if (!scale->isChecked() || !warning->text().contains("变倍值") || commandBytes())
         return false;
@@ -850,6 +872,8 @@ bool monitorChecks() {
     if (!warning->text().contains("变倍值") || commandBytes())
         return false;
     scale->click();
+    if (scale->isChecked() || page.proportionalSpeed() || scalingChanges != QList<bool>{false, true, false})
+        return false;
     QMetaObject::invokeMethod(button("motion12"), "pressed", Qt::DirectConnection);
     page.stopMotion();
     if (!ptz(north) || !ptz(stopV) || !ptz(stopH))
@@ -862,7 +886,36 @@ bool monitorChecks() {
     if (!ptz(stopV) || !ptz(stopH) || elapsed.elapsed() >= 1500 || !warning->text().contains("应答异常") ||
         !page.canDragVideo())
         return false;
+    // Changing the global setting during a diagonal must stop both axes and cancel the delayed start.
+    scalingChanges.clear();
+    QMetaObject::invokeMethod(button("motion12"), "pressed", Qt::DirectConnection);
+    page.setProportionalSpeed(true);
+    if (!ptz(north) || !ptz(stopV) || !ptz(stopH) || !scale->isChecked() || !page.canDragVideo() ||
+        scalingChanges != QList<bool>{true} || waitFor([&] { return commandBytes(); }, 180))
+        return false;
     format->setCurrentIndex(0);
+    if (scale->isEnabled() || scale->isChecked() || !savedScale(true))
+        return false;
+    format->setCurrentIndex(2);
+    if (!scale->isEnabled() || !scale->isChecked() || scalingChanges != QList<bool>{true})
+        return false;
+    format->setCurrentIndex(0);
+    page.setProportionalSpeed(false);
+    if (scale->isEnabled() || scale->isChecked() || !savedScale(false))
+        return false;
+    format->setCurrentIndex(2);
+    if (!scale->isEnabled() || scale->isChecked() || scalingChanges != QList<bool>{true, false})
+        return false;
+    format->setCurrentIndex(0);
+    QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
+    page.setProportionalSpeed(true);
+    if (!expect(0x0D0C, pelco(7, 8, 13)) || scale->isChecked() || page.canDragVideo() ||
+        scalingChanges != QList<bool>{true, false, true} || waitFor([&] { return commandBytes(); }, 120))
+        return false;
+    QMetaObject::invokeMethod(up, "released", Qt::DirectConnection);
+    if (!expect(0x0D0C, pelco(7, 0, 0)) || !page.canDragVideo() || !savedScale(true) ||
+        waitFor([&] { return commandBytes(); }, 120))
+        return false;
     page.hide();
     if (scale->isEnabled() || speed->maximum() != 63 || speed->singleStep() != 1 || speed->value() != 13 ||
         !button("monitorScan")->isEnabled())
@@ -2021,6 +2074,9 @@ int main(int argc, char **argv) {
     app.setApplicationName("camera");
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, preferences.filePath("system"));
+    if (QSettings().contains("desktop/proportionalSpeed"))
+        return 98;
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
     if (!panoramaPreferences())

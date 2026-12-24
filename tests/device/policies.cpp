@@ -151,6 +151,17 @@ int main(int argc, char **argv) {
     auto *primary = w.findChild<QWidget *>("primaryNavigation");
     auto *secondary = w.findChild<QToolButton *>("goto基本设置");
     REQUIRE(primary && secondary);
+    auto *globalSpeed = check("ck_lppSp");
+    auto *ptz = w.findChild<DevicePage *>();
+    auto *sessionSpeed = check("deviceScalePtz");
+    REQUIRE(ptz && globalSpeed && globalSpeed->isChecked() && sessionSpeed && !sessionSpeed->isEnabled() &&
+            !sessionSpeed->isChecked());
+    REQUIRE(press("ck_lppSp") && !globalSpeed->isChecked() && !ptz->proportionalSpeed() &&
+            !QSettings().value("desktop/proportionalSpeed", true).toBool());
+    ptz->setProportionalSpeed(true);
+    REQUIRE(globalSpeed->isChecked() && !sessionSpeed->isChecked() &&
+            QSettings().value("desktop/proportionalSpeed", false).toBool());
+    qInfo() << "PASS original proportional speed preference and reverse synchronization";
     auto *theme = combo("desktop/style");
     REQUIRE(theme && theme->count() == 18 && theme->currentIndex() == 2);
     const QList<QRgb> surfaces{0x1b3149, 0x444444, 0x44494f, 0x1f2026, 0x0e1a32, 0xebecf0,
