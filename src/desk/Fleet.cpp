@@ -1,5 +1,6 @@
 #include "Fleet.h"
 #include "Access.h"
+#include "Language.h"
 #include "Operators.h"
 #include "TableOutput.h"
 #include "WorldLayer.h"
@@ -8,6 +9,69 @@
 #include <cmath>
 
 namespace {
+bool reviewCameras(QWidget *parent, QJsonArray &batch, const QList<bool> &fromDevice) {
+    QDialog review(parent);
+    review.setObjectName("searchImportReview");
+    review.setWindowTitle(ui::text("核对摄像机档案"));
+    auto *layout = new QVBoxLayout(&review);
+    auto *note = new QLabel(ui::text("将添加 %1 条本机档案，跳过已有地址。设备类型可逐行修改。"
+                                     "原版模板未经验证，子码流始终使用模板。添加后不会自动连接。")
+                                .arg(batch.size()));
+    note->setWordWrap(true);
+    layout->addWidget(note);
+    auto *table = new QTableWidget(batch.size(), 6);
+    table->setObjectName("searchImportRows");
+    table->setHorizontalHeaderLabels({ui::text("设备地址"), ui::text("设备类型"), ui::text("产品代号"),
+                                      ui::text("主码流来源"), ui::text("主码流"), ui::text("子码流")});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    for (int i = 0; i < batch.size(); ++i) {
+        const auto profile = Profile::fromJson(batch.at(i).toObject());
+        auto *choice = new QComboBox;
+        choice->setObjectName("searchImportType");
+        choice->addItem("AI-Camera", "AI-Camera");
+        choice->addItem("Littro-IPC", "Littro-IPC");
+        choice->addItem(ui::text("未指定"), QString());
+        table->setCellWidget(i, 1, choice);
+        auto cell = [&](int column, const QString &value) {
+            auto *item = new QTableWidgetItem(value);
+            item->setToolTip(value.toHtmlEscaped());
+            table->setItem(i, column, item);
+        };
+        cell(0, profile.ip);
+        cell(2, profile.model);
+        cell(3, ui::text(fromDevice.at(i) ? "设备上报" : "原版模板"));
+        cell(4, profile.main);
+        cell(5, profile.sub);
+    }
+    table->resizeColumnsToContents();
+    for (int i = 0; i < table->columnCount(); ++i)
+        table->setColumnWidth(i, qBound(i == 1 ? 140 : 80, table->columnWidth(i) + 12, 365));
+    table->horizontalHeader()->setStretchLastSection(true);
+    layout->addWidget(table);
+    auto *confirm = new QDialogButtonBox(QDialogButtonBox::Yes | QDialogButtonBox::No);
+    auto *yes = confirm->button(QDialogButtonBox::Yes);
+    yes->setObjectName("searchImportConfirm");
+    yes->setText(ui::text("确认添加"));
+    yes->setAutoDefault(false);
+    auto *no = confirm->button(QDialogButtonBox::No);
+    no->setObjectName("searchImportCancel");
+    no->setText(ui::text("取消"));
+    no->setDefault(true);
+    QObject::connect(confirm, &QDialogButtonBox::accepted, &review, &QDialog::accept);
+    QObject::connect(confirm, &QDialogButtonBox::rejected, &review, &QDialog::reject);
+    layout->addWidget(confirm);
+    review.resize(qMin(1060, parent->width()), qBound(250, 168 + table->rowCount() * 38, 540));
+    if (review.exec() != QDialog::Accepted)
+        return false;
+    for (int i = 0; i < batch.size(); ++i) {
+        auto profile = Profile::fromJson(batch.at(i).toObject());
+        profile.ipcType = static_cast<QComboBox *>(table->cellWidget(i, 1))->currentData().toString();
+        batch.replace(i, profile.toJson());
+    }
+    return true;
+}
+
 // Cell edits belong to the current form. Only its Save button writes a profile.
 class ProfileDelegate final : public QStyledItemDelegate {
   public:
@@ -130,6 +194,7 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         for (const auto &p : store.profiles())
             seen << p.ip << p.name;
         QJsonArray batch;
+        QList<bool> fromDevice;
         QStringList hosts;
         for (const auto &url : entries) {
             if (seen.contains(url.host()))
@@ -146,6 +211,12 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             p.model = equipment.model;
             p.group = "ONVIF";
             p.onvifEndpoint = url.toString(QUrl::FullyEncoded);
+            if (p.kind == "IPC") {
+                const bool reported = !equipment.reportedMain.isEmpty();
+                p.main = reported ? equipment.reportedMain : discovery::templateStream(p.ip);
+                p.sub = discovery::templateStream(p.ip, true);
+                fromDevice << reported;
+            }
             batch << p.toJson();
             hosts << (p.model.isEmpty() ? p.ip : p.ip + " (" + p.model + ")");
             seen << p.ip;
@@ -161,7 +232,8 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
                            this);
         review.setTextFormat(Qt::PlainText);
         review.setDefaultButton(QMessageBox::No);
-        if (review.exec() != QMessageBox::Yes)
+        if (fromDevice.isEmpty() ? review.exec() != QMessageBox::Yes
+                                 : !reviewCameras(this, batch, fromDevice))
             return false;
         if (!store.importProfiles(batch)) {
             QMessageBox::warning(this, "添加失败", store.error);
@@ -190,14 +262,21 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         fill({});
         updateActions();
         host->setText(endpoint.host());
+        if (kind->currentText() == "IPC") {
+            ipcType->setCurrentIndex(ipcType->findData("AI-Camera"));
+            primary->setText(discovery::templateStream(endpoint.host()));
+            secondary->setText(discovery::templateStream(endpoint.host(), true));
+        }
         findChild<QLineEdit *>("fleetOnvifEndpoint")->setText(endpoint.toString(QUrl::FullyEncoded));
         name->setText(endpoint.host());
         name->setFocus();
-        hint->setText("已填入发现的地址。核对类型和端口后保存。");
+        hint->setText(kind->currentText() == "IPC"
+                          ? ui::text("已填入原版码流模板，未经设备验证。请核对设备类型和码流后保存。")
+                          : ui::text("已填入发现的地址。核对类型和端口后保存。"));
     });
     button("打印", "fleetPrint", [this] { report(0); });
     button("PDF", "fleetPdf", [this] { report(1); });
-    button("Excel", "fleetExcel", [this] { report(2); });
+    button("XLS", "fleetExcel", [this] { report(2); });
     v->addLayout(tools);
     v->addLayout(bulk);
     auto *split = new QSplitter;
@@ -528,20 +607,55 @@ void Fleet::resetEditor() {
     updateActions();
 }
 void Fleet::report(int mode) {
-    tableoutput::Rows rows;
-    for (const auto &p : visibleRecords()) {
-        QStringList details{p.group, p.vendor, p.model, p.enabled ? "启用" : "停用",
+    const auto type = filter->currentData().toString(), keyword = search->text();
+    const auto allowed = [=] {
+        return Operators::allowed(store.permissions, 3) && filter->currentData() == type &&
+               keyword == search->text();
+    };
+    if (!allowed())
+        return;
+    const bool recorder = type == "NVR";
+    const bool camera = type == "IPC";
+    tableoutput::Table original, extended;
+    extended.fields = {"设备档案",
+                       {"编号", "名称", "类型", "设备地址", "分组、厂家、型号、状态、端口及备注"}};
+    if (recorder) {
+        original.fields = {"录像机信息", {"编号", "设备名称", "设备类型", "设备地址", "启用", "备注"}};
+        original.fields.tableWidths = {50, 150, 120, 150, 60, 100};
+    } else if (camera) {
+        original.fields = {"摄像机信息", {"编号", "名称", "录像机", "厂家", "启用", "产品代号"}};
+        original.fields.tableWidths = {50, 120, 120, 150, 60, 150};
+    } else if (type == "GSS") {
+        original.fields = {"广域光电搜索器信息", {"编号", "名称", "产品代号", "IP地址", "启用"}};
+        original.fields.tableWidths = {50, 120, 180, 120, 60};
+    } else {
+        original.fields = extended.fields;
+        original.fields.tableWidths = {60, 150, 80, 150, 380};
+    }
+    auto profiles = visibleRecords();
+    std::sort(profiles.begin(), profiles.end(),
+              [](const Profile &a, const Profile &b) { return a.id < b.id; });
+    for (const auto &p : profiles) {
+        const auto number = QString::number(p.id);
+        const QString state = p.enabled ? "启用" : "停用";
+        QStringList details{p.group, p.vendor, p.model, state,
                             QString("端口 %1 / %2").arg(p.control).arg(p.data)};
         if (p.located)
             details << QString("%1, %2").arg(p.lon, 0, 'f', 6).arg(p.lat, 0, 'f', 6);
         details << p.note;
         details.removeAll(QString());
-        rows.append({QString::number(p.id), p.name, p.kind, p.ip, details.join("   ")});
+        extended.rows.append({number, p.name, p.kind, p.ip, details.join("   ")});
+        if (recorder)
+            original.rows.append({number, p.name, p.model, p.ip, state, p.note});
+        else if (camera)
+            // No explicit recorder relationship is stored. Do not infer it from a group name.
+            original.rows.append({number, p.name, QString(), p.vendor, state, p.model});
+        else if (type == "GSS")
+            original.rows.append({number, p.name, p.model, p.ip, state});
+        else
+            original.rows.append(extended.rows.last());
     }
-    if (!tableoutput::write(
-            this, store.accounts(),
-            {"设备档案", {"编号", "名称", "类型", "设备地址", "分组、厂家、型号、状态、端口及备注"}}, rows,
-            mode))
+    if (!tableoutput::write(this, store, original, extended, mode, allowed))
         QMessageBox::warning(this, "设备档案", "输出失败，请检查文件和打印设置。");
 }
 void Fleet::setKindFilter(const QString &type) {

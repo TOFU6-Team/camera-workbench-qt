@@ -37,8 +37,9 @@ bool LogReport::pdf(const QString &file, QSqlQuery query, const Columns &fields)
         writer.setPageOrientation(QPageLayout::Landscape);
         writer.setPageMargins(fields.originalLog ? QMarginsF(10, 12, 10, 12) : QMarginsF(13, 12, 13, 12),
                               QPageLayout::Millimeter);
-        writer.setTitle(fields.originalLog || fields.targetSheet ? fields.name
-                                                                 : "TOFU6指挥系统 · " + fields.name);
+        writer.setTitle(fields.originalLog || fields.targetSheet || !fields.tableWidths.isEmpty()
+                            ? fields.name
+                            : "TOFU6指挥系统 · " + fields.name);
         if (!render(writer, std::move(query), fields))
             return false;
     }
@@ -61,12 +62,27 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         return false;
     const auto &titles = fields.titles;
     const int n = titles.size();
-    if (n < 5 || n > 8 || (fields.originalLog && n != 7) ||
+    const bool deviceTable = !fields.tableWidths.isEmpty();
+    if (n < 5 || n > (deviceTable ? 16 : 8) || (deviceTable && fields.tableWidths.size() != n) ||
+        (fields.originalLog && n != 7) ||
         (!snapshot && query.record().count() < (fields.originalLog ? 8 : n)))
         return false;
     // The first five columns stay compatible with device and user exports.
-    std::array<int, 9> columns{0, 74, 279, 390, 543, 1100};
-    if (fields.targetSheet)
+    std::array<int, 17> columns{0, 74, 279, 390, 543, 1100};
+    if (deviceTable) {
+        int total = 0, used = 0;
+        for (const int width : fields.tableWidths) {
+            if (width < 1 || width > 1000)
+                return false;
+            total += width;
+        }
+        for (int i = 0; i < n; ++i) {
+            used += fields.tableWidths[i];
+            columns[i + 1] = used * 1100 / total;
+            if (columns[i + 1] - columns[i] < 20)
+                return false;
+        }
+    } else if (fields.targetSheet)
         columns = {0, 267, 434, 601, 767, 934, 1100};
     else if (fields.originalLog)
         columns = {0, 64, 235, 363, 470, 577, 1004, 1100};
@@ -90,12 +106,13 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         ++page;
         painter.resetTransform();
         painter.scale(scale, scale);
-        if (fields.originalLog || fields.targetSheet) {
+        if (fields.originalLog || fields.targetSheet || !fields.tableWidths.isEmpty()) {
             painter.setPen(Qt::black);
             font(18, true);
             painter.drawText(QRect(0, 0, 1100, 46), Qt::AlignCenter, fields.name);
             if (table)
-                painter.fillRect(0, 50, 1100, fields.targetSheet ? 44 : 32, QColor("#d3d3d3"));
+                painter.fillRect(0, 50, 1100, (fields.targetSheet || deviceTable) ? 44 : 32,
+                                 QColor("#d3d3d3"));
         } else {
             painter.setPen(QColor("#1e3749"));
             font(23, true);
@@ -109,19 +126,20 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         }
         font(14, true);
         for (int i = 0; table && i < n; ++i) {
-            const int flags = fields.targetSheet   ? int(Qt::AlignCenter) | int(Qt::TextWrapAnywhere)
+            const int flags = (fields.targetSheet || deviceTable)
+                                  ? int(Qt::AlignCenter) | int(Qt::TextWrapAnywhere)
                               : fields.originalLog ? Qt::AlignCenter
                                                    : Qt::AlignVCenter;
-            painter.drawText(
-                QRect(columns[i] + 7, 50, columns[i + 1] - columns[i] - 14, fields.targetSheet ? 44 : 32),
-                flags, titles[i]);
+            painter.drawText(QRect(columns[i] + 7, 50, columns[i + 1] - columns[i] - 14,
+                                   (fields.targetSheet || deviceTable) ? 44 : 32),
+                             flags, titles[i]);
         }
         painter.setPen(QColor("#466074"));
         font(13);
         painter.drawLine(0, height - 33, 1100, height - 33);
         painter.drawText(QRect(0, height - 30, 1100, 29), Qt::AlignRight | Qt::AlignVCenter,
                          QString("第 %1 页").arg(page));
-        y = fields.targetSheet ? 94 : 82;
+        y = fields.targetSheet || deviceTable ? 94 : 82;
         return true;
     };
     if (!header())
@@ -137,7 +155,7 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         font(14);
         const QFontMetricsF fm(painter.font(), &device);
         const int step = qMax(21, qCeil(fm.height()) + 2);
-        std::array<QStringList, 8> lines;
+        std::array<QStringList, 16> lines;
         int total = 1;
         for (int i = 0; i < n; i++) {
             for (auto paragraph : cell(i).split('\n')) {
@@ -171,7 +189,7 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
             if (take <= 0)
                 return false;
             const int rowHeight = take * step + 10;
-            if (fields.originalLog || fields.targetSheet) {
+            if (fields.originalLog || fields.targetSheet || !fields.tableWidths.isEmpty()) {
                 painter.setPen(QColor("#737373"));
                 for (int i = 0; i < n; ++i)
                     painter.drawRect(QRect(columns[i], y, columns[i + 1] - columns[i], rowHeight));
@@ -186,7 +204,9 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
                         text = QString("续 %1").arg(cell(0));
                     painter.drawText(
                         QRect(columns[i] + 7, y + 5 + j * step, columns[i + 1] - columns[i] - 14, step),
-                        (fields.originalLog || fields.targetSheet ? Qt::AlignCenter : Qt::AlignVCenter) |
+                        (fields.originalLog || fields.targetSheet || !fields.tableWidths.isEmpty()
+                             ? Qt::AlignCenter
+                             : Qt::AlignVCenter) |
                             Qt::TextSingleLine,
                         text);
                 }

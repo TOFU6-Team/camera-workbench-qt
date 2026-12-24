@@ -19,6 +19,7 @@ class MonitorPanel final : public QScrollArea {
     void present(const QString &address, bool matched, bool busy, bool loggedIn, int algorithm,
                  const QMap<int, QByteArray> &readings, int changed);
     void setIgnoreAccess(bool enabled, const QString &notice);
+    void setWiperDemoAvailable(bool enabled);
     void showStatus(const QString &text);
     void showWarning(const QString &text);
     QSpinBox *velocity, *addressId, *cameraId;
@@ -52,6 +53,8 @@ class MonitorPanel final : public QScrollArea {
     QComboBox *mode, *picture;
     QCheckBox *categories[4];
     QSpinBox *wiper;
+    QLabel *wiperLabel;
+    QPushButton *wiperDemo;
     QPushButton *wiperOn, *wiperOff, *drawIgnore, *clearIgnore;
     QButtonGroup *gate;
     QWidget *disc;

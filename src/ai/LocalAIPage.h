@@ -14,6 +14,7 @@ class LocalAIPage final : public QWidget {
     ~LocalAIPage() override;
     void stop();
     QJsonObject currentResult() const;
+    bool prepareChannel(int channel);
     bool analyzeChannel(int channel);
     int runningChannel() const;
   signals:

@@ -359,6 +359,17 @@ QMap<int, qint64> Store::counts(const QJsonObject &info, bool stats) {
     return result;
 }
 
+qint64 Store::insertId(QSqlQuery &query) const {
+    if (postgres())
+        return query.next() ? query.value(0).toLongLong() : 0;
+    if (db.driverName() != "QODBC")
+        return query.lastInsertId().toLongLong();
+    // The SQLite ODBC driver has no QSqlQuery::lastInsertId implementation.
+    query.finish();
+    QSqlQuery id(db);
+    return id.exec("SELECT last_insert_rowid()") && id.next() ? id.value(0).toLongLong() : 0;
+}
+
 bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *eventId, int channel) {
     if (eventId)
         *eventId = 0;
@@ -408,8 +419,7 @@ bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *event
     q.addBindValue(channel);
     if (!q.exec())
         return rollback(q);
-    const auto insertedId =
-        postgres() ? (q.next() ? q.value(0).toLongLong() : 0) : q.lastInsertId().toLongLong();
+    const auto insertedId = insertId(q);
     if (insertedId <= 0)
         return rollback(q);
     q.finish();

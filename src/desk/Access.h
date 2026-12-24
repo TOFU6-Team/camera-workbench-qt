@@ -22,10 +22,11 @@ struct Access {
     QString workspace;
 };
 namespace discovery {
+QString templateStream(const QString &ip, bool sub = false);
 QUrl address(const QByteArray &packet, const QString &sender, const QString &id);
 QUrl choose(QWidget *parent);
 struct Equipment {
-    QString vendor, model;
+    QString vendor, model, reportedMain;
     QString kind() const {
         return model.isEmpty() ? QString() : model.startsWith("48M-Tofu") ? "GSS" : "IPC";
     }

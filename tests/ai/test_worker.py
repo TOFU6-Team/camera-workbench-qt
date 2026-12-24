@@ -64,6 +64,14 @@ class WorkerTest(unittest.TestCase):
             self.assertTrue(replies[-1]["message"])
         return replies
 
+    def test_tensorrt_requires_cuda_and_engine(self):
+        engine = self.model.with_suffix(".engine")
+        engine.touch()
+        for path, device, marker in ((engine, "cpu", "CUDA"), (self.model, "cuda:0", ".engine")):
+            cfg = dict(self.config, model=str(path), device=device, backend="tensorrt")
+            result = self.exchange(cfg, failed=True)
+            self.assertIn(marker, result[-1]["message"])
+
     def test_invalid_init(self):
         for changes in ({"v": True}, {"backend": "unknown"}, {"model": "missing.pt"},
                         {"conf": float("nan")}, {"iou": True}, {"device": "auto"},

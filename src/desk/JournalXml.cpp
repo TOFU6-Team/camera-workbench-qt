@@ -23,8 +23,11 @@ QString xmlText(QString value) {
 // The original XLS writer produces Excel 2003 XML, not a BIFF compound document.
 bool journal::legacyExcel(const QString &path, QSqlQuery rows, const LogReport::Columns &columns) {
     QSaveFile output(path);
-    if (!columns.originalLog || columns.titles.size() != 7 || !rows.isActive() || !rows.isSelect() ||
-        rows.record().count() < 8 || rows.isValid() || !output.open(QIODevice::WriteOnly))
+    const auto widths =
+        columns.originalLog ? QList<int>{60, 160, 120, 100, 100, 400, 90} : columns.tableWidths;
+    if (widths.isEmpty() || columns.titles.size() != widths.size() || !rows.isActive() || !rows.isSelect() ||
+        rows.record().count() < (columns.originalLog ? 8 : widths.size()) || rows.isValid() ||
+        !output.open(QIODevice::WriteOnly))
         return false;
     QXmlStreamWriter xml(&output);
     xml.writeStartDocument();
@@ -57,7 +60,7 @@ bool journal::legacyExcel(const QString &path, QSqlQuery rows, const LogReport::
         if (!style.isEmpty())
             xml.writeAttribute("ss:StyleID", style);
         if (style == "s_title")
-            xml.writeAttribute("ss:MergeAcross", "6");
+            xml.writeAttribute("ss:MergeAcross", QString::number(widths.size() - 1));
         xml.writeStartElement("Data");
         // No user content is interpolated into XML markup or a Formula attribute.
         // Preserve oversized IDs as text instead of losing precision in Excel.
@@ -71,12 +74,12 @@ bool journal::legacyExcel(const QString &path, QSqlQuery rows, const LogReport::
         xml.writeStartElement("Worksheet");
         xml.writeAttribute("ss:Name", columns.name + (page > 1 ? " " + QString::number(page) : QString()));
         xml.writeStartElement("Table");
-        xml.writeAttribute("ss:ExpandedColumnCount", "7");
+        xml.writeAttribute("ss:ExpandedColumnCount", QString::number(widths.size()));
         xml.writeAttribute("ss:DefaultColumnWidth", "54");
         xml.writeAttribute("ss:DefaultRowHeight", "18");
         xml.writeAttribute("x:FullColumns", "1");
         xml.writeAttribute("x:FullRows", "1");
-        for (int width : {60, 160, 120, 100, 100, 400, 90}) {
+        for (int width : widths) {
             xml.writeEmptyElement("Column");
             xml.writeAttribute("ss:AutoFitWidth", "0");
             xml.writeAttribute("ss:Width", QString::number(width));
@@ -127,7 +130,7 @@ bool journal::legacyExcel(const QString &path, QSqlQuery rows, const LogReport::
             const auto value = columns.value(rows, i);
             if (value.size() > 32767)
                 return false;
-            cell(value, {}, i == 0 || i == 3);
+            cell(value, {}, columns.originalLog && (i == 0 || i == 3));
         }
         xml.writeEndElement();
         ++count;

@@ -2,7 +2,13 @@
 
 默认使用这台电脑上的 SQLite。打开「系统设置 → 基本设置 → 数据库设置」可查看本次工作库、测试连接和准备空库。启动前无需运行服务器。只有完整权限管理员能改动这些设置。
 
-## 接入步骤
+## 选择另一个本机文件
+
+完整权限管理员勾选「启动时选择工作库」。重启后选「Sqlite → SQLite · 其他文件」，选择已有工作库，或为新库填写尚不存在的绝对路径并点「初始化数据」。点「连接测试」检查，结构合格后点「使用此工作库」。能读到表名的第三方文件也可能无法使用。程序会再次核对可写性和工作表，文件丢失时不会在原路径悄悄创建空库。
+
+账号和登录验证仍使用本机默认库。直接选用另一个 SQLite 文件后，「备份当前库」会快照当前选中的文件。确认前请核查源和目标路径。选「使用本机库」可回到默认库。连接服务器或经 ODBC 选用数据源时，SQLite 备份仅覆盖本机默认库，需另行备份服务器或数据源。
+
+## 接入服务器或数据源
 
 1. 在数据库服务器上准备一个专用空库，或使用已由本版本初始化的工作库。PostgreSQL 使用 public，MySql 使用 InnoDB 和 utf8mb4。不要把原厂数据库或其他业务数据库当成空库。
 2. 在设置里选择类型，填主机、端口、库名和账号密码，点「连接测试」。空库会提示初始化。成功后本机记住地址、端口、库名和用户名，密码只供本次连接使用。
@@ -12,8 +18,8 @@
 
 | 原版下拉项 | 驱动和输入 | 可用范围 |
 | --- | --- | --- |
-| ODBC | QODBC，系统中预先配置的数据源名 | 连接后执行简单查询。Ubuntu 已用 SQLite3 临时数据源验证 |
-| Sqlite | QSQLITE，当前本机库或其他文件 | 默认工作库。支持只读检查、补建本机表、新建空文件和单独备份，详见[文件操作](navigation.md) |
+| ODBC | QODBC，系统中预先配置的数据源名 | 可识别 SQLite3 与 PostgreSQL 数据源并初始化和使用工作库。Ubuntu 已用两种临时数据源验证。其他类型仅测试连接 |
+| Sqlite | QSQLITE，当前本机库或其他文件 | 支持切换兼容文件、只读检查、补建本机表、新建空文件和单独备份，详见[文件操作](navigation.md) |
 | MySql | QMYSQL，默认 3306 | 测试、初始化、启动时使用。Ubuntu 以 MariaDB 10.6.23 验证，独立 MySQL 服务未测 |
 | PostgreSQL | QPSQL，默认 5432 | 测试、初始化、启动时使用。macOS PostgreSQL 18.7、Ubuntu PostgreSQL 14.25 已验证 |
 | SqlServer | QODBC，已配置的数据源名 | 仅测试连接，需对应 ODBC 驱动，未测真实服务 |
@@ -45,4 +51,4 @@ python3 scripts/test_postgres.py build/bin/sql_workspace build/pg-check
 
 脚本只在 127.0.0.1 和私有临时目录中启动新实例，用随机端口、临时账号和密码操作真实窗口。检查取消和确认、重连、档案去重、日志、累计统计、地图二进制和点位级联删除。脚本还在临时库内模拟只读会话、丢失地图状态和初始化中断，结束时关闭临时实例。导出和截图留在输出目录中。若使用带界面记录的测试构建，可把同一 `TOFU6_UI_TRACE` 变量传给脚本，再运行[操作记录汇总](simulation.md)，这样能把「使用此工作库」成功点击计入。
 
-Ubuntu 另装 Qt ODBC 和 unixODBC 的 SQLite3 驱动后，可运行 `QT_QPA_PLATFORM=offscreen build/bin/sql_workspace build/odbc-check ODBC`。只创建临时 SQLite 数据源，不改系统配置。
+Ubuntu 另装 Qt ODBC 和 unixODBC 的 SQLite3 驱动后，可运行 `QT_QPA_PLATFORM=offscreen build/bin/sql_workspace build/odbc-check ODBC`。只创建临时 SQLite 数据源，不改系统配置。ODBC 工作库使用本项目的服务器表结构。不要将使用 QSQLITE 的本机文件直接当作 ODBC 工作库。

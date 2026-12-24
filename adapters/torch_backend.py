@@ -1,4 +1,4 @@
-"""Ultralytics PyTorch checkpoints. Load only models from trusted training runs."""
+"""Ultralytics PyTorch checkpoints and compatible TensorRT exports. Load only models from trusted training runs."""
 import os
 from pathlib import Path
 import tempfile
@@ -6,7 +6,13 @@ import tempfile
 
 def create(config):
     path = Path(config["model"])
-    if path.suffix.lower() != ".pt" or not path.is_absolute() or not path.is_file():
+    engine = config["backend"] == "tensorrt"
+    if engine:
+        if not path.is_absolute() or not path.is_file() or path.suffix.lower() != ".engine":
+            raise ValueError("请选择本机 YOLO .engine 文件")
+        if config["device"] != "cuda:0":
+            raise ValueError("TensorRT 需要 NVIDIA CUDA 0")
+    elif path.suffix.lower() != ".pt" or not path.is_absolute() or not path.is_file():
         raise ValueError("选择本地 Ultralytics 训练生成的 .pt 文件")
     # Set these before the first import. Avoid writing to a user's training settings.
     scratch = tempfile.TemporaryDirectory(prefix="camera-yolo-")
@@ -14,6 +20,13 @@ def create(config):
                       YOLO_VERBOSE="false", WANDB_MODE="disabled", HF_HUB_OFFLINE="1")
     import numpy as np
     import torch
+    if engine:
+        if not torch.cuda.is_available():
+            raise ValueError("当前环境没有可用的 NVIDIA CUDA，无法运行 TensorRT 引擎")
+        try:
+            import tensorrt  # noqa: F401
+        except ImportError as exc:
+            raise ValueError("请在选定的 Python 环境中安装与显卡及引擎匹配的 TensorRT") from exc
     from ultralytics.utils import downloads
 
     # Some versions rewrite a filename and look on GitHub even in offline mode.
@@ -36,8 +49,14 @@ def create(config):
     if device == "cuda:0" and not torch.cuda.is_available():
         raise ValueError("当前 PyTorch 环境无法使用 CUDA，请尝试 CPU")
     try:
-        model = YOLO(str(path), verbose=False)
+        model = YOLO(str(path), task=task, verbose=False) if engine else YOLO(str(path), verbose=False)
+        if engine:
+            # Deserialization and shape checks happen lazily. Validate them before sending ready.
+            model.predict(source=np.zeros((config["size"], config["size"], 3), dtype=np.uint8),
+                          device=device, imgsz=config["size"], verbose=False, save=False, show=False)
     except (KeyError, AttributeError, TypeError) as exc:
+        if engine:
+            raise ValueError(f"TensorRT 引擎与当前环境或 YOLO 输出不匹配。{exc}") from exc
         raise ValueError(f"需要完整的 Ultralytics .pt 文件。单独的 state_dict 请选自定义后端。{exc}") from exc
     if model.task != task:
         raise ValueError(f"权重对应任务为 {model.task}，当前设置为 {task}")

@@ -8,6 +8,7 @@
 #include "desk/TableOutput.h"
 #include "desk/ConsoleStyle.h"
 #include "journal_actions.h"
+#include "journal_sync.h"
 #include "journal_exports.h"
 
 #define CHECK(e)                                                                                             \
@@ -50,6 +51,7 @@ int main(int argc, char **argv) {
     const auto resetFiles = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
     CHECK(checkStatisticsActions(temp.path()));
     CHECK(checkJournalChannels(temp.path(), out));
+    CHECK(checkDeviceDays(temp.path(), out));
     CHECK(checkLocalReports(temp.path(), out, reports.reports));
     Store store(temp.filePath("profiles.sqlite"));
     CHECK(store.error.isEmpty());
@@ -95,12 +97,19 @@ int main(int argc, char **argv) {
         });
     };
     auto file = [&](QString key, QString path) {
-        return modal(key, [&](QDialog *dialog) {
+        const bool table = key == "fleetExcel" || key == "fleetPdf" || key == "operatorExcel";
+        const auto before = reports.reports.size();
+        const bool accept = table && path.endsWith(".xls");
+        bool confirmed = false;
+        QObject pending;
+        const bool saved = modal(key, [&](QDialog *dialog) {
             auto *box = qobject_cast<QFileDialog *>(dialog);
             if (!box)
                 return false;
             if (path.isEmpty())
                 return true;
+            if (table && path.endsWith(".xlsx"))
+                box->selectNameFilter("Excel (*.xlsx)");
             box->setDirectory(QFileInfo(path).absolutePath());
             box->selectFile(path);
             if (auto *field = box->findChild<QLineEdit *>("fileNameEdit"))
@@ -112,8 +121,57 @@ int main(int argc, char **argv) {
             QMetaObject::invokeMethod(box, "accept", Qt::DirectConnection);
             if (key == "journalPdf" || key == "journalXlsx")
                 QTimer::singleShot(10, &app, cancelLogFileOpen);
+            if (table)
+                QTimer::singleShot(10, &pending, [&] {
+                    auto *prompt = qobject_cast<QMessageBox *>(app.activeModalWidget());
+                    if (!prompt)
+                        return;
+                    confirmed = prompt->objectName() == "tableOpenResult" &&
+                                prompt->defaultButton() == prompt->button(QMessageBox::Cancel) &&
+                                prompt->button(QMessageBox::Ok)->objectName() == "tableOpenFile" &&
+                                prompt->button(QMessageBox::Cancel)->objectName() == "tableKeepClosed";
+                    if (confirmed && path.endsWith("ipc.xls"))
+                        confirmed = prompt->grab().save(out.filePath("table-open.png"));
+                    if (confirmed)
+                        prompt->button(accept ? QMessageBox::Ok : QMessageBox::Cancel)->click();
+                    else
+                        prompt->reject();
+                });
             return box->result() == QDialog::Accepted;
         });
+        return saved && (!table || path.isEmpty() ||
+                         (confirmed && reports.reports.size() == before + int(accept) &&
+                          (!accept || reports.path.toLocalFile() == path)));
+    };
+    auto outputs = [&](const QString &note) {
+        QSqlQuery q(store.db);
+        q.prepare("SELECT count(*) FROM diary WHERE module='用户操作' AND note=?");
+        q.addBindValue(note);
+        return q.exec() && q.next() ? q.value(0).toInt() : -1;
+    };
+    auto readSheet = [&](const QString &name, const QList<int> &expected) {
+        QFile source(temp.filePath(name));
+        QSaveFile target(out.filePath(name));
+        if (!source.open(QIODevice::ReadOnly) || !target.open(QIODevice::WriteOnly))
+            return QStringList();
+        const auto bytes = source.readAll();
+        QXmlStreamReader xml(bytes);
+        QList<int> widths;
+        QStringList cells;
+        while (!xml.atEnd()) {
+            xml.readNext();
+            if (!xml.isStartElement())
+                continue;
+            if (xml.name() == QStringLiteral("Column"))
+                widths << xml.attributes().value("ss:Width").toInt();
+            if (xml.name() == QStringLiteral("Data"))
+                cells << xml.readElementText();
+        }
+        if (xml.hasError() || widths != expected || bytes.contains("ss:Formula") ||
+            bytes.contains("rtsp://") || bytes.contains("salt") || bytes.contains("verifier") ||
+            target.write(bytes) != bytes.size() || !target.commit())
+            return QStringList();
+        return cells;
     };
     auto shot = [&](QString tag) {
         app.processEvents();
@@ -178,6 +236,12 @@ int main(int argc, char **argv) {
         CHECK(file(name + "Browse", {}));
         CHECK(click(name + "Reset"));
     }
+    auto *useChannel = w.findChild<QCheckBox *>("useChannelModel");
+    CHECK(useChannel && useChannel->isChecked());
+    useChannel->click();
+    CHECK(!QSettings().value("localModel/useChannel").toBool());
+    useChannel->click();
+    CHECK(QSettings().value("localModel/useChannel").toBool());
     int channel = 0;
     for (auto key : QStringList{"localModel/channel1", "localModel/channel2"}) {
         ++channel;
@@ -192,7 +256,27 @@ int main(int argc, char **argv) {
         CHECK(open("基本设置"));
         CHECK(file(key + "Pick", {}));
         CHECK(click(key + "Clear") && !button(key + "Open")->isEnabled());
+        QFile engine(temp.filePath(QString("ch%1.engine").arg(channel)));
+        CHECK(engine.open(QIODevice::WriteOnly));
+        engine.close();
+        CHECK(file(key + "Pick", engine.fileName()) && click(key + "Open"));
+        CHECK(line("aiModel")->text() == engine.fileName() &&
+              combo("aiSource")->currentIndex() == 2 + channel &&
+              combo("aiBackend")->currentData() == "tensorrt" &&
+              combo("aiDevice")->currentData() == "cuda:0" && !combo("aiDevice")->isEnabled());
+#ifdef Q_OS_MACOS
+        CHECK(click("aiStart") && w.findChild<QLabel *>("aiStatus")->text().contains("NVIDIA CUDA"));
+#endif
+        CHECK(open("基本设置"));
+        CHECK(file(key + "Pick", {}) && line(key)->text() == engine.fileName());
     }
+    for (auto *area : w.findChildren<QScrollArea *>())
+        if (area->isAncestorOf(useChannel))
+            area->ensureWidgetVisible(useChannel, 30, 170);
+    CHECK(shot("model-paths"));
+    for (auto key : QStringList{"localModel/channel1", "localModel/channel2"})
+        CHECK(click(key + "Clear") && line(key)->text().isEmpty());
+    qInfo() << "PASS two original engine path pickers, cancellation and explicit CUDA routing";
     CHECK(open("其他设置") && click("serialRefresh"));
     combo("serialPortA")->setEditText("COM14");
     combo("serialPortB")->setEditText("COM14");
@@ -217,6 +301,25 @@ int main(int argc, char **argv) {
         CHECK(line("fleetName")->text() == "本机" + type && shot(type));
         CHECK(modal("fleetBatch", [](QDialog *d) { return d->objectName() == "discoveryDialog"; }));
         CHECK(modal("fleetDiscover", [](QDialog *d) { return d->objectName() == "discoveryDialog"; }));
+        const QString name = type.toLower() + ".xls";
+        CHECK(file("fleetExcel", temp.filePath(name)));
+        if (type == "GSS") {
+            const auto cells = readSheet(name, {50, 120, 180, 120, 60});
+            const QStringList titles{"广域光电搜索器信息", "编号", "名称", "产品代号", "IP地址", "启用"};
+            CHECK(cells.size() == 11 && cells.mid(0, 6) == titles && cells.at(7) == "本机GSS" &&
+                  cells.at(9) == "127.0.0.3" && cells.at(10) == "启用" &&
+                  outputs("导出广域光电搜索器信息") == 1);
+            continue;
+        }
+        const bool nvr = type == "NVR";
+        const auto cells = readSheet(name, nvr ? QList<int>{50, 150, 120, 150, 60, 100}
+                                               : QList<int>{50, 120, 120, 150, 60, 150});
+        const auto titles =
+            nvr ? QStringList{"录像机信息", "编号", "设备名称", "设备类型", "设备地址", "启用", "备注"}
+                : QStringList{"摄像机信息", "编号", "名称", "录像机", "厂家", "启用", "产品代号"};
+        CHECK(cells.size() == 13 && cells.mid(0, 7) == titles && cells.at(8) == "本机" + type &&
+              cells.at(11) == "启用" && (nvr ? cells.at(10) == "127.0.0.1" : cells.at(9).isEmpty()));
+        CHECK(outputs("导出" + titles.first()) == 1);
     }
     CHECK(click("fleetEnabled") && click("fleetSave"));
     CHECK(w.findChild<QTreeWidget *>("deviceTree")
@@ -231,14 +334,19 @@ int main(int argc, char **argv) {
             return d->objectName() == "tablePreview" && d->grab().save(out.filePath(key + ".png"));
         });
     };
-    CHECK(preview("fleetPrint"));
+    CHECK(preview("fleetPrint") && outputs("打印广域光电搜索器信息") == 1);
+    CHECK(file("fleetExcel", {}) && outputs("导出广域光电搜索器信息") == 1);
+    const int initialRights = store.permissions;
+    store.permissions = 1;
+    CHECK(click("fleetExcel") && outputs("导出广域光电搜索器信息") == 1);
+    store.permissions = initialRights;
     auto saved = temp.filePath("fleet.json");
     CHECK(file("fleetExport", saved));
     QFile data(saved);
     CHECK(data.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(data.readAll()).array().size() == 1);
     data.close();
     CHECK(file("fleetExcel", temp.filePath("devices.xlsx")));
-    CHECK(file("fleetPdf", temp.filePath("devices.pdf")));
+    CHECK(file("fleetPdf", temp.filePath("devices.pdf")) && outputs("导出广域光电搜索器信息") == 3);
     for (auto name : QStringList{"devices.xlsx", "devices.pdf"}) {
         CHECK(QFileInfo(temp.filePath(name)).size() > 1000);
         QFile src(temp.filePath(name));
@@ -418,7 +526,17 @@ int main(int argc, char **argv) {
     fillUser("回放员", secret);
     CHECK(click("right1") && click("right0"));
     CHECK(click("operatorSave") && users->rowCount() == 2 && shot("users"));
-    CHECK(preview("operatorPrint"));
+    CHECK(preview("operatorPrint") && outputs("打印用户信息") == 1);
+    CHECK(file("operatorExcel", temp.filePath("users.xls")));
+    const auto cells = readSheet("users.xls", {100, 120, 80, 80, 80, 80, 80, 80, 80, 80, 100});
+    const QStringList titles{"用户信息", "用户名称", "用户密码", "用户类型", "系统设置", "删除记录",
+                             "调整布局", "视频回放", "电子地图", "日志查询", "用户管理", "备注"};
+    CHECK(cells.size() == 34 && cells.mid(0, 12) == titles && cells.at(12) == "维护员" &&
+          cells.at(13).isEmpty() && cells.at(23) == "回放员" && cells.at(24).isEmpty() &&
+          cells.at(28) == "否" && cells.at(29) == "是" && !cells.join("").contains(secret));
+    store.permissions = 16;
+    CHECK(click("operatorExcel") && outputs("导出用户信息") == 1);
+    store.permissions = initialRights;
     auto json = temp.filePath("people.json");
     CHECK(file("operatorExport", json));
     QFile f(json);
@@ -427,7 +545,9 @@ int main(int argc, char **argv) {
     f.close();
     CHECK(!bytes.contains(secret.toUtf8()) && !bytes.contains("verifier") && !bytes.contains("salt"));
     CHECK(file("operatorExcel", temp.filePath("users.xlsx")) &&
-          QFileInfo(temp.filePath("users.xlsx")).size() > 1000);
+          QFileInfo(temp.filePath("users.xlsx")).size() > 1000 && outputs("导出用户信息") == 2);
+    qInfo()
+        << "PASS device and operator XLS headers, widths, public cells, print/PDF/XLSX, log, open and cancel";
     CHECK(answer("operatorClear", QMessageBox::Yes) && users->rowCount() == 1);
     CHECK(file("operatorImport", json) && users->rowCount() == 2);
     CHECK(!Operators::authenticate(store, "回放员", secret));

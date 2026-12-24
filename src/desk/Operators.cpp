@@ -78,7 +78,7 @@ Operators::Operators(Store &store) : s(store) {
     add("导入", "Import", [this] { importList(); });
     add("导出", "Export", [this] { output(3); });
     add("打印", "Print", [this] { output(0); });
-    add("Excel", "Excel", [this] { output(2); });
+    add("XLS", "Excel", [this] { output(2); });
     table = new QTableWidget(0, 5);
     table->setObjectName("operators");
     table->setHorizontalHeaderLabels({"用户名称", "用户类型", "状态", "模块权限", "备注"});
@@ -269,11 +269,29 @@ void Operators::erase(bool all) {
     reload();
 }
 void Operators::output(int mode) {
-    tableoutput::Rows rows;
+    const auto allowed = [this] { return s.permissions == owner; };
+    if (!allowed())
+        return;
+    tableoutput::Table original, extended;
+    original.fields = {"用户信息",
+                       {"用户名称", "用户密码", "用户类型", "系统设置", "删除记录", "调整布局", "视频回放",
+                        "电子地图", "日志查询", "用户管理", "备注"}};
+    original.fields.tableWidths = {100, 120, 80, 80, 80, 80, 80, 80, 80, 80, 100};
+    extended.fields = {"本机用户", {"序号", "用户名", "类型", "状态", "模块权限及备注"}};
     QJsonArray entries;
     for (int i = 0; i < table->rowCount(); ++i) {
         auto val = [this, i](int col) { return table->item(i, col)->text(); };
-        rows.append({QString::number(i + 1), val(0), val(1), val(2), val(3) + "  " + val(4)});
+        // The legacy password column is deliberately empty. Never read an editor
+        // or a login record to populate it.
+        QStringList cells{val(0), QString(), val(1)};
+        const auto mask = table->item(i, 3)->data(Qt::UserRole).toInt();
+        // The live monitor owns its layout selector. Record permission 6
+        // covers log deletion only, never administrative data deletion.
+        for (int bit : {4, 6, 0, 1, 2, 3, 5})
+            cells << (mask & (1 << bit) ? "是" : "否");
+        cells << val(4);
+        original.rows.append(cells);
+        extended.rows.append({QString::number(i + 1), val(0), val(1), val(2), val(3) + "  " + val(4)});
         entries << QJsonObject{
             {"name", val(0)}, {"rights", table->item(i, 3)->data(Qt::UserRole).toInt()}, {"note", val(4)}};
     }
@@ -288,9 +306,7 @@ void Operators::output(int mode) {
             status->setText("用户清单导出失败。");
         else
             status->setText("已导出不含密码的清单。");
-    } else if (!tableoutput::write(this, s.accounts(),
-                                   {"本机用户", {"序号", "用户名", "类型", "状态", "模块权限及备注"}}, rows,
-                                   mode))
+    } else if (!tableoutput::write(this, s, original, extended, mode, allowed))
         status->setText("输出失败。");
 }
 void Operators::importList() {

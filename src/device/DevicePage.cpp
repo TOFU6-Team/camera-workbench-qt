@@ -156,6 +156,8 @@ class DevicePanel : public QWidget {
     }
     void setMaintenanceAdmin(bool enabled) {
         maintenanceAdmin = enabled;
+        if (monitor)
+            monitor->setWiperDemoAvailable(enabled);
         if (!enabled && maintenance->online())
             maintenance->disconnected();
         maintenance->refresh();
@@ -457,6 +459,7 @@ class DevicePanel : public QWidget {
         if (monitor)
             return monitor;
         monitor = new MonitorPanel(parent);
+        monitor->setWiperDemoAvailable(maintenanceAdmin);
         updateVelocity();
         monitor->addressId->setValue(ptzId->value());
         monitor->velocity->setValue(speed->value());

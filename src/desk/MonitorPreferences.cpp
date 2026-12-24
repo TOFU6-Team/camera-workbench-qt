@@ -1,4 +1,5 @@
 #include "Workbench.h"
+#include "DeskPolicy.h"
 #include "ConsoleStyle.h"
 #include "video/VideoPage.h"
 #include "device/DevicePage.h"
@@ -7,7 +8,7 @@
 namespace {
 class FullscreenPointer final : public QObject {
     QMainWindow *window;
-    QSpinBox *seconds;
+    QComboBox *seconds;
     QTimer timer;
     bool hidden = false;
     void restore() {
@@ -20,8 +21,8 @@ class FullscreenPointer final : public QObject {
     void reset() {
         restore();
         timer.stop();
-        if (seconds->value() > 0)
-            timer.start(seconds->value() * 1000);
+        if (seconds->currentData().toInt() > 0)
+            timer.start(seconds->currentData().toInt() * 1000);
     }
     bool eventFilter(QObject *source, QEvent *e) override {
         switch (e->type()) {
@@ -43,10 +44,10 @@ class FullscreenPointer final : public QObject {
     }
 
   public:
-    FullscreenPointer(QMainWindow *host, QSpinBox *timeout)
+    FullscreenPointer(QMainWindow *host, QComboBox *timeout)
         : QObject(timeout), window(host), seconds(timeout) {
         timer.setSingleShot(true);
-        connect(seconds, &QSpinBox::valueChanged, this, [this] { reset(); });
+        connect(seconds, &QComboBox::currentIndexChanged, this, [this] { reset(); });
         connect(&timer, &QTimer::timeout, this, [this] {
             if (window->isActiveWindow() && window->isFullScreen() && !QApplication::activeModalWidget() &&
                 !QApplication::activePopupWidget() && !QApplication::overrideCursor() &&
@@ -178,18 +179,8 @@ void Workbench::monitorPreferences(QFormLayout *form) {
         QSettings().remove("desktop/logo");
         applyLogo({});
     });
-    auto time = [&](const QString &key, const QString &name, int min, int max, int initial) {
-        auto *field = new QSpinBox;
-        field->setObjectName(key);
-        field->setRange(min, max);
-        field->setValue(settings.value(key, initial).toInt());
-        field->setSuffix(" 秒");
-        form->addRow(name, field);
-        connect(field, &QSpinBox::valueChanged, this, [key](int n) { QSettings().setValue(key, n); });
-        return field;
-    };
-    auto *hide = time("desktop/hidePointer", "全屏空闲隐藏鼠标", 0, 3600, 0);
-    hide->setSpecialValueText("关闭");
+    auto *hide = desk::idleChoices("desktop/hidePointer", 3600);
+    form->addRow("全屏空闲隐藏鼠标", hide);
     new FullscreenPointer(this, hide);
     auto *proportional = new QCheckBox("比例调速");
     proportional->setObjectName("ck_lppSp");

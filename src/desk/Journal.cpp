@@ -6,11 +6,13 @@
 #include "Operators.h"
 #include "TargetDashboard.h"
 #include "TargetSheet.h"
+#include "TargetLedger.h"
 #include "tofu/TargetHistory.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
 #include <QPrintPreviewDialog>
 #include <QPrinter>
+#include <QHostAddress>
 #include <algorithm>
 
 namespace {
@@ -46,6 +48,20 @@ QString channelColumn(const Store &store) {
                             : "CASE channel WHEN 0 THEN '未绑定' ELSE channel END";
 }
 
+QString sourceFilter(const QString &input) {
+    const auto trimmed = input.trimmed();
+    // Never widen a whitespace-only filter to all sources, including on deletion.
+    return trimmed.isEmpty() ? input : trimmed;
+}
+QString sourceClause(bool dashboard, const QString &source) {
+    // Qt also accepts abbreviated IPv4 (e.g. 127.0). Preserve fragment searches,
+    // but don't pick up .10 when searching for a complete .1 device address.
+    const QHostAddress address(source);
+    const bool complete =
+        address.protocol() == QAbstractSocket::IPv6Protocol ||
+        (address.protocol() == QAbstractSocket::IPv4Protocol && address.toString() == source);
+    return dashboard && complete ? " AND source=?" : " AND instr(source,?)>0";
+}
 QString channelLabel(int n) {
     if (n < 0)
         return ui::text("全部通道");
@@ -633,7 +649,7 @@ void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, i
                 return false;
             QSqlQuery q(store.db);
             bool ok =
-                (store.remote() ||
+                (store.serverSchema() ||
                  q.exec(
                      "CREATE TABLE IF NOT EXISTS device_hourly("
                      "source TEXT NOT NULL,port INTEGER NOT NULL,channel INTEGER NOT NULL,"
@@ -667,8 +683,37 @@ void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, i
             summary->setText("请连接已绑定的设备，并选择对应通道和完整 IP，或清除筛选。");
             return;
         }
+        tofu::TargetHistory::Apply submit;
+        if (chart->original && store.permissions == 127) {
+            const auto dbName = store.db.connectionName();
+            submit = [this, valid, device, ip, port, ch, dbName](const tofu::TargetHistory::Days &days,
+                                                                 const std::function<bool()> &current) {
+                const auto allowed = [=] {
+                    return current() && valid() && store.permissions == 127 && chart->original &&
+                           desk::TargetDashboard::enabled() && store.db.connectionName() == dbName;
+                };
+                if (!allowed())
+                    return ui::text("条件、权限或报表已变化。未修改报表，请重新确认。");
+                bool applied = false;
+                const auto result = desk::targets::synchronize(device->targetHistory(), store, ip, port, ch,
+                                                               days, allowed, applied);
+                if (allowed()) {
+                    if (applied) {
+                        const QSignalBlocker a(from), b(until), c(compare), d(channel), e(source);
+                        from->setDate(days.firstKey());
+                        until->setDate(days.lastKey());
+                        compare->setChecked(days.size() == 2);
+                        channel->setCurrentIndex(channel->findData(ch));
+                        source->setText(ip);
+                        page = 0;
+                    }
+                    refresh();
+                }
+                return result;
+            };
+        }
         if (!device->targetHistory()->openChannel(ip, port, ch, qMin(from->date(), until->date()),
-                                                  qMax(from->date(), until->date()), valid, persist))
+                                                  qMax(from->date(), until->date()), valid, persist, submit))
             summary->setText("请确认同一设备已登录并接通数据通道。查询进行中请稍候，中断后请重连。");
     });
 }
@@ -823,6 +868,7 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
     QSqlQuery q(store.db);
     const auto bound = selectedChannel();
     const bool byType = logs && useType->isChecked();
+    const auto term = !logs && chart->original ? sourceFilter(source->text()) : source->text();
     QString sql = countOnly ? "SELECT COUNT(*)"
                   : logs ? "SELECT id,stamp,module,source,note," + channelColumn(store) + "," + logTypeSql +
                                ",operator_name"
@@ -843,9 +889,9 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
         sql += " AND channel=?";
     if (byType)
         sql += " AND " + logTypeSql + "=?";
-    if (!source->text().isEmpty())
+    if (!term.isEmpty())
         sql += logs ? " AND (instr(source,?)>0 OR instr(note,?)>0 OR instr(operator_name,?)>0)"
-                    : " AND instr(source,?)>0";
+                    : sourceClause(chart->original, term);
     if (!countOnly)
         sql += " ORDER BY id DESC";
     if (!all)
@@ -869,11 +915,11 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
         q.addBindValue(bound);
     if (byType)
         q.addBindValue(logType->currentData());
-    if (!source->text().isEmpty()) {
-        q.addBindValue(source->text());
+    if (!term.isEmpty()) {
+        q.addBindValue(term);
         if (logs) {
-            q.addBindValue(source->text());
-            q.addBindValue(source->text());
+            q.addBindValue(term);
+            q.addBindValue(term);
         }
     }
     q.exec();
@@ -897,9 +943,15 @@ QSqlQuery Journal::hourly(bool report) {
             sql += QString(",SUM(CASE WHEN class_id=%1 THEN amount ELSE 0 END)").arg(id);
     } else if (store.mysql())
         sql.replace("hour || ':00'", "CONCAT(hour,':00')");
-    sql += " FROM hourly WHERE kind=?" + dateClause("hour", comparing());
-    if (!source->text().isEmpty())
-        sql += " AND instr(source,?)>0";
+    // Only the dashboard uses device days. Detail rows, CSV and their hourly
+    // exports are always computed from the local receiver's records.
+    const bool dashboard = chart->original && category->currentData() == "统计";
+    const auto term = dashboard ? sourceFilter(source->text()) : source->text();
+    sql += dashboard ? " FROM " + desk::targets::reportSource() + " WHERE 1=1"
+                     : QStringLiteral(" FROM hourly WHERE kind=?");
+    sql += dateClause("hour", comparing());
+    if (!term.isEmpty())
+        sql += sourceClause(dashboard, term);
     if (bound >= 0)
         sql += " AND channel=?";
     sql += sheet    ? " AND class_id BETWEEN 161 AND 164 GROUP BY hour,channel ORDER BY hour DESC,channel"
@@ -913,10 +965,11 @@ QSqlQuery Journal::hourly(bool report) {
     if (report && !sheet)
         for (int id = 161; id <= 164; ++id)
             q.addBindValue(desk::classLabel(id));
-    q.addBindValue(category->currentData().toString());
+    if (!dashboard)
+        q.addBindValue(category->currentData().toString());
     bindDates(q, from->date(), until->date(), comparing());
-    if (!source->text().isEmpty())
-        q.addBindValue(source->text());
+    if (!term.isEmpty())
+        q.addBindValue(term);
     if (bound >= 0)
         q.addBindValue(bound);
     q.exec();
@@ -977,9 +1030,22 @@ void Journal::deleteStatistics(bool all) {
     const QString address = source->text(), user = store.operatorName;
     const int bound = selectedChannel();
     const bool split = comparing();
+    if (chart->original) {
+        const auto valid = [=] {
+            return allowed() && chart->original && desk::TargetDashboard::enabled() &&
+                   begin == from->date() && end == until->date() && bound == selectedChannel() &&
+                   user == store.operatorName && split == comparing() && address == source->text();
+        };
+        const auto result = desk::targets::erase(this, store, all, end, sourceFilter(address), bound, valid);
+        refresh();
+        if (!result.isEmpty())
+            summary->setText(result);
+        return;
+    }
     // Search accepts partial addresses, destructive actions require an exact match.
     auto run = [&](QString sql, QString timeColumn) {
-        sql += " WHERE kind='统计'";
+        // Reset any dashboard baseline when its underlying local total is deleted.
+        sql += timeColumn == "hour" ? " WHERE kind IN ('统计','报表已清')" : " WHERE kind='统计'";
         if (!all) {
             sql += dateClause(timeColumn, split);
             if (!address.isEmpty())
@@ -1058,6 +1124,17 @@ void Journal::refresh() {
     const bool dashboard = configured && !chart->details->isChecked();
     if (!logs) {
         chart->arrange(dashboard);
+        readDevice->setText(
+            ui::text(dashboard && store.permissions == 127 ? "上载 AI 数据" : "读取设备记录…"));
+        readDevice->setToolTip(ui::text(dashboard && store.permissions == 127
+                                            ? "读取当前已登录通道的设备记录，确认后按日应用到仪表盘。"
+                                            : "按设备日期读取小时计数，单独保存。"));
+        deleteStats->setToolTip(
+            ui::text(dashboard ? "另选一天，移除匹配通道和完整来源的报表计数。报文明细保留。"
+                               : "按日期、通道及完整来源删除本机统计。来源留空时包含全部来源。"));
+        clearStats->setToolTip(ui::text(dashboard
+                                            ? "清空所有日期、通道和来源的报表计数。报文明细保留。"
+                                            : "清空所有日期、通道和来源的本机统计，忽略当前筛选条件。"));
         chart->details->setVisible(configured);
         chart->untilLabel->setText(ui::text(comparing() ? "与" : "至"));
         if (!dashboard || !validRange())
@@ -1243,8 +1320,9 @@ void Journal::refresh() {
     else if (alarm)
         summary->setText(QString("本页 %1 条设备告警  ·  确认状态仅保存在本机").arg(rows->rowCount()));
     else if (dashboard)
-        summary->setText(ui::text(comparing() ? "合计、小时分布和类别占比只显示查询日。小时趋势对比两天。"
-                                              : "按所选日期的本机接收小时汇总，重复上报会重复计入。"));
+        summary->setText(ui::text(comparing()
+                                      ? "合计、小时分布和类别占比只显示查询日。小时趋势对比两天。"
+                                      : "按所选日期汇总。已应用的设备日统计优先，报文明细单独保留。"));
     else
         summary->setText(QString("本页 %1 条报文    筛选合计 %2 %3    ·    %4")
                              .arg(rows->rowCount())

@@ -278,7 +278,24 @@ QString classLabel(int id) {
     auto text = QSettings().value("stats/label" + QString::number(id)).toString().trimmed();
     return text.isEmpty() ? QString::number(id) : QString::number(id) + " " + text;
 }
-IdleMonitor::IdleMonitor(QWidget *window, QSpinBox *seconds, std::function<void()> enter)
+QComboBox *idleChoices(const QString &key, int maximum) {
+    auto *field = new QComboBox;
+    field->setObjectName(key);
+    const int saved = QSettings().value(key, 0).toInt();
+    QList<int> levels{0, 10, 20, 30, 60, 120, 300};
+    if (saved > 0 && saved <= maximum && !levels.contains(saved))
+        levels.append(saved);
+    for (int n : levels)
+        field->addItem(
+            n > 0 && n % 60 == 0 ? QObject::tr("%1 分钟").arg(n / 60) : QObject::tr("%1 秒钟").arg(n), n);
+    field->setCurrentIndex(qMax(0, field->findData(saved)));
+    QObject::connect(field, &QComboBox::currentIndexChanged, field, [field, key] {
+        if (field->currentIndex() >= 0)
+            QSettings().setValue(key, field->currentData());
+    });
+    return field;
+}
+IdleMonitor::IdleMonitor(QWidget *window, QComboBox *seconds, std::function<void()> enter)
     : QObject(seconds), root(window), limit(seconds) {
     deadline.setSingleShot(true);
     connect(&deadline, &QTimer::timeout, this, [this, enter] {
@@ -287,13 +304,13 @@ IdleMonitor::IdleMonitor(QWidget *window, QSpinBox *seconds, std::function<void(
             enter();
         reset();
     });
-    connect(limit, &QSpinBox::valueChanged, this, [this] { reset(); });
+    connect(limit, &QComboBox::currentIndexChanged, this, [this] { reset(); });
     qApp->installEventFilter(this);
     reset();
 }
 void IdleMonitor::reset() {
-    if (limit->value() > 0)
-        deadline.start(limit->value() * 1000);
+    if (limit->currentData().toInt() > 0)
+        deadline.start(limit->currentData().toInt() * 1000);
     else
         deadline.stop();
 }

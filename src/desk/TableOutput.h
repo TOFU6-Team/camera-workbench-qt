@@ -1,9 +1,14 @@
 #pragma once
 #include "LogReport.h"
 #include <QtWidgets>
-#include <QtSql>
+class Store;
+
 namespace tableoutput {
 using Rows = QList<QStringList>;
-bool write(QWidget *parent, QSqlDatabase db, const LogReport::Columns &fields, const Rows &rows, int mode,
-           const QString &destination = {});
+struct Table {
+    LogReport::Columns fields;
+    Rows rows;
+};
+bool write(QWidget *parent, Store &store, const Table &original, const Table &extended, int mode,
+           const std::function<bool()> &permitted);
 } // namespace tableoutput

@@ -279,6 +279,9 @@ bool discoveryOptions(Simulator &s) {
         // Only the known-URL path is exercised in this settings round-trip. No UDP button is activated.
         QScopedPointer<QWidget> panel(discovery::embedded(accept));
         panel->show();
+        auto *advanced = panel->findChild<QCheckBox *>("searchAdvanced");
+        ASSERT_OK(advanced && advanced->isVisible() && !advanced->isChecked());
+        advanced->click();
         auto *recent = panel->findChild<QComboBox *>("searchDeviceHistory");
         auto *add = panel->findChild<QPushButton *>("searchOne");
         auto *rows = panel->findChild<QTableWidget *>("searchResults");
@@ -311,6 +314,7 @@ bool discoveryOptions(Simulator &s) {
     auto *local = combo("LocalIP");
     auto *rows = panel->findChild<QTableWidget *>("searchResults");
     auto *original = panel->findChild<QCheckBox *>("searchOriginal");
+    ASSERT_OK(recent->isVisible() && panel->findChild<QCheckBox *>("searchAdvanced")->isChecked());
     ASSERT_OK(recent->count() == 16 && recent->itemText(0) == "127.0.0.1" &&
               recent->itemText(1) == "127.0.0.3");
     for (int i = 0; i < 16; ++i)
@@ -425,7 +429,21 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
         auto *type = fleet.findChild<QComboBox *>("fleetIpcType");
         auto btn = [&](const QString &name) { return pane->findChild<QPushButton *>("search" + name); };
         ASSERT_OK(type && ip && toggle && results && toggle->isChecked() && pane->isVisible());
-        ASSERT_OK(!btn("AddCurrent")->isEnabled() && !btn("AddChecked")->isEnabled());
+        auto *advanced = pane->findChild<QCheckBox *>("searchAdvanced");
+        ASSERT_OK(advanced && advanced->isVisible() && !advanced->isChecked() && !ip->isVisible() &&
+                  !btn("One")->isVisible() && results->isColumnHidden(2) && results->isColumnHidden(3) &&
+                  !results->isColumnHidden(6) && btn("ReadStream")->isVisible());
+        ASSERT_OK(btn("AddCurrent")->isEnabled() && !btn("AddChecked")->isEnabled());
+        btn("AddCurrent")->click();
+        spin(60);
+        auto *tip = fleet.findChild<QWidget *>("infoMessage");
+        ASSERT_OK(tip && tip->isVisible() &&
+                  pane->findChild<QLabel *>("searchStatus")->text().contains("请先选中要添加的设备"));
+        ASSERT_OK(fleet.grab().save(out + "/empty-current.png") &&
+                  tip->grab().save(out + "/empty-popup.png"));
+        tip->findChild<QToolButton *>("infoClose")->click();
+        advanced->click();
+        ASSERT_OK(ip->isVisible() && !results->isColumnHidden(2) && !results->isColumnHidden(3));
         QTimer::singleShot(50, &fleet, [] {
             auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
             if (!dialog)
@@ -439,7 +457,8 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
         });
         fleet.findChild<QPushButton *>("fleetDiscover")->click();
         auto *service = fleet.findChild<QLineEdit *>("fleetOnvifEndpoint");
-        ASSERT_OK(service && service->text() == "http://127.0.0.1:8000/onvif/device_service");
+        ASSERT_OK(service && service->text() == "http://127.0.0.1:8000/onvif/device_service" &&
+                  type->currentText() == "AI-Camera");
         ASSERT_OK(store.profiles().isEmpty());
         fleet.findChild<QPushButton *>("fleetUndo")->click();
         ASSERT_OK(service->text().isEmpty());
@@ -460,11 +479,24 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
             QTimer timer;
             timer.setSingleShot(true);
             QObject::connect(&timer, &QTimer::timeout, [&] {
-                auto *message = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                auto *message = qobject_cast<QDialog *>(QApplication::activeModalWidget());
                 if (!message)
                     return;
-                asked = message->defaultButton() == message->button(QMessageBox::No);
-                message->button(yes ? QMessageBox::Yes : QMessageBox::No)->click();
+                auto *choice = message->findChild<QComboBox *>("searchImportType");
+                auto *cancel = message->findChild<QPushButton *>("searchImportCancel");
+                auto *go = message->findChild<QPushButton *>("searchImportConfirm");
+                auto *table = message->findChild<QTableWidget *>("searchImportRows");
+                if (!choice || !cancel || !go || !table)
+                    return message->reject();
+                asked = cancel->isDefault() && choice->currentData() == "AI-Camera" &&
+                        table->item(0, 3)->text() == "原版模板" &&
+                        table->item(0, 4)->text() == "rtsp://" + table->item(0, 0)->text() + ":554/live/1" &&
+                        table->item(0, 5)->text().endsWith(":554/live/2");
+                if (id == "AddChecked")
+                    choice->setCurrentIndex(1);
+                else if (yes)
+                    asked &= message->grab().save(out + "/template-confirm.png");
+                (yes ? go : cancel)->click();
             });
             timer.start(50);
             btn(id)->click();
@@ -484,29 +516,41 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
         auto *first = tree->topLevelItem(0)->child(0);
         tree->setCurrentItem(first);
         spin(50);
-        ASSERT_OK(type->isEnabled() && type->currentIndex() == 0);
-        type->setCurrentIndex(1);
+        ASSERT_OK(type->isEnabled() && type->currentIndex() == 1);
+        ASSERT_OK(store.profiles().first().main == "rtsp://127.0.0.1:554/live/1" &&
+                  store.profiles().first().sub == "rtsp://127.0.0.1:554/live/2" &&
+                  store.profiles().last().ipcType == "Littro-IPC");
+        type->setCurrentIndex(0);
         auto *save = fleet.findChild<QPushButton *>("fleetSave");
         ASSERT_OK(save && save->isEnabled());
         save->click();
         spin(50);
-        ASSERT_OK(store.profiles().first().ipcType == "AI-Camera");
+        ASSERT_OK(store.profiles().first().ipcType.isEmpty());
         const auto endpoint = store.profiles().first().onvifEndpoint;
         ASSERT_OK(endpoint == "http://127.0.0.1:8000/onvif/device_service");
         ASSERT_OK(fleet.findChild<QLineEdit *>("fleetOnvifEndpoint")->text() == endpoint);
         ASSERT_OK(store.profiles().last().onvifEndpoint == "http://127.0.0.2/onvif/device_service");
-        ASSERT_OK(fleet.grab().save(out + "/inline-ipc.png"));
+        ASSERT_OK(fleet.grab().save(out + "/inline-ipc-advanced.png"));
+        advanced->click();
+        ASSERT_OK(!ip->isVisible() && fleet.grab().save(out + "/inline-ipc.png"));
         toggle->click();
         ASSERT_OK(pane->isHidden() && !QSettings().value("discovery/showIPC").toBool());
         fleet.setKindFilter("GSS");
-        ASSERT_OK(pane->isVisible() && toggle->isChecked());
+        ASSERT_OK(pane->isVisible() && toggle->isChecked() && results->isColumnHidden(6) &&
+                  !btn("ReadStream")->isVisible());
         toggle->click();
         ASSERT_OK(pane->isHidden() && !toggle->isChecked());
         toggle->click();
         ASSERT_OK(pane->isVisible() && !results->rowCount());
         btn("All")->click();
+        auto *count = pane->findChild<QLabel *>("searchCount");
+        ASSERT_OK(count && count->text().contains("2 秒"));
         ASSERT_OK(waitUntil([&] { return results->rowCount() == 1; }));
         ASSERT_OK(fleet.grab().save(out + "/inline-gss.png"));
+        btn("Stop")->click();
+        ASSERT_OK(count->text().contains("1 个设备"));
+        btn("All")->click();
+        ASSERT_OK(waitUntil([&] { return results->rowCount() == 1; }));
         fleet.setKindFilter("NVR");
         ASSERT_OK(toggle->isHidden() && pane->isHidden() && !results->rowCount());
         const auto seen = s.ids.size();

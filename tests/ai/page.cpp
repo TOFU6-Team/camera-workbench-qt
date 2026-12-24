@@ -202,7 +202,21 @@ int main(int argc, char **argv) {
         auto *mode = video.findChild<QComboBox *>("videoMode");
         mode->setCurrentIndex(3);
         video.findChild<QPushButton *>("videoStart")->click();
-        source->setCurrentIndex(3);
+        QSettings cfg;
+        const auto modelA = input.filePath("矩形.onnx");
+        const auto modelB = input.filePath("第二通道.onnx");
+        if (!QFile::copy(modelA, modelB))
+            return error(34);
+        cfg.setValue("localModel/channel1", modelA);
+        cfg.setValue("localModel/channel2", modelB);
+        auto *file = page.findChild<QLineEdit *>("aiModel");
+        auto *version = page.findChild<QLineEdit *>("aiVersion");
+        auto *size = page.findChild<QSpinBox *>("aiSize");
+        if (page.analyzeChannel(1) || file->text() != modelA || source->currentIndex() != 3 ||
+            !version->text().isEmpty())
+            return error(35);
+        size->setValue(32);
+        version->setText("Channel A");
         start->click();
         if (!until([&] { return page.currentResult().value("id").toInt() >= 3 || start->isEnabled(); }) ||
             page.currentResult().value("width").toInt() != 640)
@@ -227,6 +241,51 @@ int main(int argc, char **argv) {
             }, 4000))
             return error(33);
         halt->click();
+        if (page.analyzeChannel(2) || file->text() != modelB || !version->text().isEmpty() ||
+            source->currentIndex() != 4 || size->value() != 640)
+            return error(36);
+        size->setValue(32);
+        version->setText("Channel B");
+        start->click();
+        if (!until([&] { return pause->isEnabled() || start->isEnabled(); }) || !pause->isEnabled() ||
+            page.runningChannel() != 2)
+            return error(37);
+        halt->click();
+        if (!page.analyzeChannel(1) ||
+            !until([&] { return !page.currentResult().isEmpty() || start->isEnabled(); }) ||
+            page.currentResult()["version"].toString() != "Channel A" ||
+            page.currentResult()["model"].toString() != "矩形.onnx" || page.runningChannel() != 1 ||
+            size->value() != 32 || backend->currentData() != "onnx")
+            return error(38);
+        if (!page.grab().save(output.filePath("channel-profile.png")))
+            return error(39);
+        halt->click();
+        if (!page.prepareChannel(2) || version->text() != "Channel B" || file->text() != modelB)
+            return error(40);
+        if (!QFile::remove(modelB) || page.analyzeChannel(2) || file->text() != modelB ||
+            !status->text().contains("不可读"))
+            return error(41);
+        const auto engine = input.filePath("fixture.engine");
+        QFile placeholder(engine);
+        if (!placeholder.open(QIODevice::WriteOnly))
+            return error(42);
+        placeholder.close();
+        cfg.setValue("localModel/channel2", engine);
+        if (page.analyzeChannel(2) || backend->currentData() != "tensorrt" ||
+            page.findChild<QComboBox *>("aiDevice")->currentData() != "cuda:0")
+            return error(43);
+#ifdef Q_OS_MACOS
+        start->click();
+        if (!status->text().contains("NVIDIA CUDA") || page.runningChannel())
+            return error(44);
+#endif
+        // A wrapped status label is laid out on the next UI cycle.
+        QApplication::processEvents();
+        if (status->height() < status->heightForWidth(status->width()) ||
+            !page.grab().save(output.filePath("engine.png")))
+            return error(45);
+        qInfo() << "PASS channel-specific ONNX monitor selection, independent settings, missing files and "
+                   "TensorRT route";
         video.stopAll();
         if (!start->isEnabled())
             return 9;

@@ -6,7 +6,9 @@
 namespace {
 // Use a different connection for the test even when checking the running database.
 // Never create a missing database as a side effect of testing its name.
-QString checkFile(const QString &path) {
+QString checkFile(const QString &path, bool *usable = nullptr) {
+    if (usable)
+        *usable = false;
     const QFileInfo file(path);
     if (!file.isAbsolute() || !file.isFile() || file.isSymLink() || !file.size())
         return ui::text("请选择现有的非空 SQLite 文件。");
@@ -22,15 +24,22 @@ QString checkFile(const QString &path) {
             QSqlQuery query(db);
             if (!query.exec("SELECT COUNT(*) FROM sqlite_master WHERE type='table'") || !query.next())
                 result = query.lastError().text();
-            else
+            else {
                 result = ui::text("连接成功，读到 %1 张表。").arg(query.value(0).toInt());
+                query.finish();
+                if (usable) {
+                    *usable = workspace::compatibleFile(db);
+                    result += ui::text(*usable ? "已核对工作库字段，可在启动时选择。"
+                                               : "此文件不符合本版工作库结构，仅供检查。");
+                }
+            }
         }
     }
     QSqlDatabase::removeDatabase(id);
     return result;
 }
 
-QString createFile(const QString &path, Store &store, bool backup) {
+QString createFile(const QString &path, QSqlDatabase source, bool backup) {
     const QFileInfo target(path);
     if (!target.isAbsolute() || !target.dir().exists() || target.exists() || target.isSymLink())
         return ui::text("请输入不存在的绝对路径，已有文件不会被覆盖。");
@@ -43,7 +52,7 @@ QString createFile(const QString &path, Store &store, bool backup) {
         return staging.errorString();
     QFile tmp(staging.filePath("new.sqlite"));
     if (backup) {
-        QSqlQuery q(store.accounts());
+        QSqlQuery q(source);
         q.prepare("VACUUM INTO ?");
         q.addBindValue(tmp.fileName());
         if (!q.exec())
@@ -99,9 +108,8 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     dialog.setWindowTitle(ui::text(startup ? "选择本次工作库" : "数据库设置"));
     dialog.resize(615, 350);
     auto *layout = new QVBoxLayout(&dialog);
-    auto *selection = new QLabel(
-        store.remote() ? ui::text("本次工作库　%1 / %2").arg(store.db.hostName(), store.db.databaseName())
-                       : ui::text("本次工作库　本机 SQLite"));
+    auto *selection = new QLabel(displayName(store));
+    selection->setWordWrap(true);
     selection->setTextFormat(Qt::PlainText);
     layout->addWidget(selection);
     auto *form = new QFormLayout;
@@ -120,9 +128,15 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     layout->addWidget(stack);
     auto *fileForm = new QFormLayout(filePane);
     fileForm->setContentsMargins(0, 0, 0, 0);
+    // A second SQLite file is an active workspace in its own right.
+    const auto fileDb = store.serverSchema() ? store.accounts() : store.db;
+    const auto currentPath = store.remote() && !store.serverSchema()
+                                 ? QUrl(fileDb.databaseName()).toLocalFile()
+                                 : fileDb.databaseName();
     auto *fileMode = new QComboBox;
     fileMode->setObjectName("databaseFileMode");
-    fileMode->addItems({"SQLite · 当前数据库", "SQLite · 其他文件"});
+    fileMode->addItems({ui::text(store.serverSchema() ? "SQLite · 本机默认库" : "SQLite · 当前数据库"),
+                        ui::text("SQLite · 其他文件")});
     fileForm->addRow("本机数据库", fileMode);
     auto *server = new QFormLayout(network);
     server->setContentsMargins(0, 0, 0, 0);
@@ -186,7 +200,7 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     };
     auto *test = add("databaseTest", "连接测试");
     auto *init = add("databaseInitialize", "初始化数据");
-    auto *backup = add("databaseBackup", store.remote() ? "备份本机 SQLite" : "备份当前库");
+    auto *backup = add("databaseBackup", store.serverSchema() ? "备份本机 SQLite" : "备份当前库");
     buttons->addStretch();
     QPushButton *use = nullptr;
     auto *local = add("databaseLocal", "使用本机库");
@@ -215,8 +229,10 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     };
     auto fileChange = [&] {
         path->setReadOnly(activeFile());
-        path->setText(activeFile() ? store.accounts().databaseName() : QString());
+        path->setText(activeFile() ? currentPath : QString());
         path->setPlaceholderText(ui::text("输入 SQLite 文件的完整路径"));
+        if (use)
+            use->setVisible(startup && isFile() && !activeFile());
         backup->setVisible(isFile() && !activeFile());
         browse->setVisible(!activeFile());
         note->setText(activeFile()
@@ -231,9 +247,9 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         stack->setCurrentWidget(isFile() ? filePane : network);
         stack->setFixedHeight(stack->currentWidget()->sizeHint().height() + 10);
         backup->hide();
-        init->setVisible(isFile() || b.native());
+        init->setVisible(isFile() || b.workspaceCapable());
         if (use)
-            use->setVisible(startup && b.native());
+            use->setVisible(startup && (b.workspaceCapable() || (isFile() && !activeFile())));
         if (isFile()) {
             fileChange();
             return;
@@ -251,10 +267,12 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         driverInfo->setText(installed ? b.driver + "  " + ui::text("已安装")
                                       : ui::text("未安装数据库驱动 %1。").arg(b.driver));
         stack->setFixedHeight(network->sizeHint().height() + 10);
-        note->setText(ui::text(b.native()
-                                   ? "只初始化已创建的空数据库。连接成功后记住地址和用户名，不保存密码。"
-                               : b.dsn() ? "请先在系统中配置 ODBC 数据源。仅测试连接，不切换工作库。"
-                                         : "请安装厂商提供的 Qt 驱动。此类型仅测试连接。"));
+        note->setText(
+            ui::text(b.label == "ODBC"
+                         ? "选择已配置的数据源。SQLite 和 PostgreSQL 支持初始化及使用，其他类型仅测试连接。"
+                     : b.native() ? "只初始化已创建的空数据库。连接成功后记住地址和用户名，不保存密码。"
+                     : b.dsn()    ? "请先在系统中配置 ODBC 数据源。仅测试连接，不切换工作库。"
+                                  : "请安装厂商提供的 Qt 驱动。此类型仅测试连接。"));
     };
     for (auto *field : {name, host, user, password})
         QObject::connect(field, &QLineEdit::textChanged, &dialog, clear);
@@ -262,6 +280,32 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     QObject::connect(type, &QComboBox::currentIndexChanged, &dialog, change);
     QObject::connect(fileMode, &QComboBox::currentIndexChanged, &dialog, fileChange);
     change();
+    auto allowUse = [&](bool ready) {
+        if (ready && startup && !use) {
+            use = new QPushButton(ui::text("使用此工作库"));
+            use->setObjectName("databaseUse");
+            use->setAutoDefault(false);
+            buttons->insertWidget(buttons->indexOf(local), use);
+            QObject::connect(use, &QPushButton::clicked, &dialog, [&] {
+                if (!startup || store.permissions != 127 || !use->isEnabled())
+                    return;
+                busy(true);
+                const auto issue = isFile() ? attachFile(store, QDir::fromNativeSeparators(path->text()))
+                                            : attach(store, config());
+                busy(false);
+                password->clear();
+                if (issue.isEmpty())
+                    dialog.accept();
+                else
+                    status->setText(issue);
+            });
+        }
+        if (use) {
+            use->setEnabled(ready);
+            if (ready)
+                use->show();
+        }
+    };
     auto start = [&](bool create) {
         if (store.permissions != 127 || dialog.busy)
             return;
@@ -272,14 +316,16 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
             return;
         }
         if (create) {
-            if (!request.backend.native())
+            if (!request.backend.workspaceCapable())
                 return;
             QMessageBox question(QMessageBox::Question, dialog.windowTitle(),
                                  ui::text("确认在指定空库中创建工作表和索引？"),
                                  QMessageBox::Yes | QMessageBox::No, &dialog);
             question.setTextFormat(Qt::PlainText);
-            question.setInformativeText(request.backend.label + "   " + request.host + ":" +
-                                        QString::number(request.port) + " / " + request.name);
+            question.setInformativeText(request.backend.dsn()
+                                            ? "ODBC / " + request.name
+                                            : request.backend.label + "   " + request.host + ":" +
+                                                  QString::number(request.port) + " / " + request.name);
             question.setDefaultButton(QMessageBox::No);
             if (question.exec() != QMessageBox::Yes || store.permissions != 127 || !dialog.isVisible())
                 return;
@@ -301,29 +347,10 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         if (!result.connected)
             password->clear();
         status->setText(result.message);
-        if (result.ready && startup && !use) {
-            use = new QPushButton(ui::text("使用此工作库"));
-            use->setObjectName("databaseUse");
-            use->setAutoDefault(false);
-            buttons->insertWidget(buttons->indexOf(local), use);
-            QObject::connect(use, &QPushButton::clicked, &dialog, [&] {
-                if (!startup || store.permissions != 127 || !use->isEnabled())
-                    return;
-                busy(true);
-                const auto issue = attach(store, config());
-                busy(false);
-                password->clear();
-                if (issue.isEmpty())
-                    dialog.accept();
-                else
-                    status->setText(issue);
-            });
-        }
-        if (use)
-            use->setEnabled(result.ready);
+        allowUse(result.ready);
     });
     QObject::connect(local, &QPushButton::clicked, &dialog, &QDialog::accept);
-    QObject::connect(path, &QLineEdit::textChanged, status, &QLabel::clear);
+    QObject::connect(path, &QLineEdit::textChanged, &dialog, clear);
     QObject::connect(close, &QPushButton::clicked, &dialog, &QDialog::reject);
     QObject::connect(browse, &QPushButton::clicked, &dialog, [&] {
         QFileDialog chooser(&dialog, ui::text("选择数据库文件"), path->text());
@@ -335,7 +362,11 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     QObject::connect(test, &QPushButton::clicked, &dialog, [&] {
         if (!isFile())
             return start(false);
-        status->setText(checkFile(QDir::fromNativeSeparators(path->text())));
+        const auto selected = QDir::fromNativeSeparators(path->text());
+        bool usable = false;
+        const bool other = !activeFile() && QFileInfo(selected) != QFileInfo(store.accounts().databaseName());
+        status->setText(checkFile(selected, other ? &usable : nullptr));
+        allowUse(other && usable);
     });
     auto write = [&](bool copy) {
         if (!isFile()) {
@@ -344,15 +375,15 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
             return;
         }
         const bool active = activeFile();
-        const auto file = active ? store.accounts().databaseName() : QDir::fromNativeSeparators(path->text());
-        if (store.permissions != 127 || (active && copy))
+        const auto file = active ? currentPath : QDir::fromNativeSeparators(path->text());
+        if (store.permissions != 127 || (active && copy) || dialog.busy)
             return;
         if (!active && (!QFileInfo(file).isAbsolute() || QFileInfo::exists(file))) {
             status->setText(ui::text("请输入不存在的绝对路径，已有文件不会被覆盖。"));
             return;
         }
         auto prompt =
-            copy && store.remote()
+            copy && store.serverSchema()
                 ? ui::text("仅备份本机 SQLite，不含服务器数据。备份含操作员验证信息。确认继续？")
             : copy   ? ui::text(
                            "备份包含本机操作员验证信息、设备档案、日志与告警。请妥善保管。确认备份到以下路径？")
@@ -361,18 +392,22 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         QMessageBox question(QMessageBox::Question, dialog.windowTitle(), prompt,
                              QMessageBox::Yes | QMessageBox::No, &dialog);
         question.setTextFormat(Qt::PlainText);
-        question.setInformativeText(QDir::toNativeSeparators(file));
+        question.setInformativeText(copy ? QDir::toNativeSeparators(currentPath) + "  →  " +
+                                               QDir::toNativeSeparators(file)
+                                         : QDir::toNativeSeparators(file));
         question.setDefaultButton(QMessageBox::No);
         if (question.exec() != QMessageBox::Yes || store.permissions != 127)
             return;
-        const QString error =
-            active ? Store::initializeSchema(store.accounts()) : createFile(file, store, copy);
+        const QString error = active ? Store::initializeSchema(fileDb) : createFile(file, fileDb, copy);
         if (!error.isEmpty()) {
             status->setText(error);
             return;
         }
         store.log("系统", copy ? "备份本机数据库" : active ? "检查并补建本机表和索引" : "新建空数据库");
-        status->setText((copy ? ui::text("备份完成。") : ui::text("初始化完成。")) + checkFile(file));
+        bool usable = false;
+        status->setText((copy ? ui::text("备份完成。") : ui::text("初始化完成。")) +
+                        checkFile(file, active ? nullptr : &usable));
+        allowUse(!active && usable);
     };
     QObject::connect(init, &QPushButton::clicked, &dialog, [&] { write(false); });
     QObject::connect(backup, &QPushButton::clicked, &dialog, [&] { write(true); });

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QByteArray>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QJsonObject>
 #include <QMap>
@@ -24,6 +25,7 @@ struct Frame {
     QList<Target> targets;
     bool hasInfo = false;
     quint64 sequence = 0;
+    QElapsedTimer receivedAt; // Live frames only. Decoding a cached frame must not renew its age.
 };
 
 QByteArray request(int type, const QJsonObject &json = {});

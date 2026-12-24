@@ -290,15 +290,9 @@ QWidget *Workbench::buildPreferences() {
     };
     merge(common, clockFlag, fullFlag);
     desk::loginPreference(common, checking, QFileInfo(store.accounts().databaseName()).absolutePath());
-    auto *idle = new QSpinBox;
+    auto *idle = desk::idleChoices("desktop/idle", 86400);
     idle->setObjectName("idleFull");
-    idle->setRange(0, 86400);
-    idle->setSpecialValueText("关闭");
-    idle->setSuffix(" 秒");
-    idle->setValue(cfg.value("desktop/idle", 0).toInt());
     common->addRow("监控空闲全屏", idle);
-    connect(idle, &QSpinBox::valueChanged, w,
-            [](int seconds) { QSettings().setValue("desktop/idle", seconds); });
     new desk::IdleMonitor(this, idle, [this] {
         if (page == 0 && !immersive)
             setImmersive(true);
@@ -632,23 +626,33 @@ QWidget *Workbench::buildPreferences() {
         feedback->setText("已恢复地图默认中心。");
     });
     auto *ai = panel(right, "本地识别");
+    auto *assigned = new QCheckBox("监控页优先使用通道模型");
+    assigned->setObjectName("useChannelModel");
+    assigned->setChecked(cfg.value("localModel/useChannel", true).toBool());
+    ai->addRow(assigned);
+    connect(assigned, &QCheckBox::toggled, w,
+            [](bool on) { QSettings().setValue("localModel/useChannel", on); });
     for (int i : {1, 2}) {
         QString key = "localModel/channel" + QString::number(i);
         auto *path = new QLineEdit(cfg.value(key).toString());
         path->setReadOnly(true);
-        path->setPlaceholderText("选择 .onnx 或 .pt");
+        path->setPlaceholderText("选择 .engine、.onnx 或 .pt");
         path->setObjectName(key);
+        path->setToolTip(path->text().toHtmlEscaped());
         auto *pick = cmd("…", key + "Pick"), *use = cmd("打开", key + "Open"),
              *clear = cmd("清除", key + "Clear");
         ai->addRow(QString("通道 %1").arg(i), bar({path, pick, use, clear}));
         use->setEnabled(!path->text().isEmpty());
         connect(pick, &QPushButton::clicked, w, [=] {
-            const auto file =
-                QFileDialog::getOpenFileName(this, "选择本地模型", {}, "模型文件 (*.onnx *.pt)");
+            const auto file = QFileDialog::getOpenFileName(
+                this, "选择本地模型", {},
+                "模型文件 (*.engine *.onnx *.pt);;TensorRT (*.engine);;ONNX (*.onnx);;PyTorch (*.pt)");
             if (file.isEmpty())
                 return;
             path->setText(file);
             path->setToolTip(file.toHtmlEscaped());
+            if (file != QSettings().value(key).toString())
+                QSettings().remove(key + "/profile");
             QSettings().setValue(key, file);
             use->setEnabled(true);
         });
@@ -664,16 +668,12 @@ QWidget *Workbench::buildPreferences() {
                 return;
             }
             localAI->stop();
-            auto *backend = localAI->findChild<QComboBox *>("aiBackend");
-            backend->setCurrentIndex(backend->findData(
-                path->text().endsWith(".pt", Qt::CaseInsensitive) ? "ultralytics" : "onnx"));
-            localAI->findChild<QLineEdit *>("aiModel")->setText(path->text());
-            localAI->findChild<QComboBox *>("aiSource")->setCurrentIndex(2 + i);
+            localAI->prepareChannel(i);
             setPage(8);
         });
     }
     auto *tip = new QLabel(
-        "打开后核对通道、模型和输入尺寸，点“加载并运行”开始本地推理。厂商 .engine 文件需对应运行环境。");
+        "首次使用通道模型时请确认参数并加载。未指定模型时使用三类模型。TensorRT 需要 NVIDIA CUDA。");
     tip->setWordWrap(true);
     ai->addRow(tip);
     auto *runtime = panel(right, "软件信息");

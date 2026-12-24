@@ -1331,22 +1331,25 @@ int main(int argc, char **argv) {
                                         {"PTZInfoHTofu6", 6},
                                         {"PTZInfoVTofu6", -2}});
     stream->write(optics + pose);
-    const int count = (nativeJpeg.size() + 4095) / 4096;
-    for (int n = 0; n < count; ++n) {
-        const auto part = nativeJpeg.mid(n * 4096, 4096);
-        QByteArray h(25, 0);
-        h.replace(0, 3, QByteArray::fromHex("eb900d"));
-        qToLittleEndian<quint64>(171, h.data() + 3);
-        qToLittleEndian<quint32>(nativeJpeg.size(), h.data() + 11);
-        qToLittleEndian<quint16>(count, h.data() + 15);
-        qToLittleEndian<quint16>(part.size(), h.data() + 17);
-        qToLittleEndian<quint16>(n, h.data() + 19);
-        qToLittleEndian<quint32>(n * 4096, h.data() + 21);
-        quint8 check = 0;
-        for (int j = 3; j < 13; ++j)
-            check += quint8(h[j]);
-        stream->write(h + part + char(check) + QByteArray::fromHex("eb900a"));
-    }
+    auto sendNative = [&](int index) {
+        const int count = (nativeJpeg.size() + 4095) / 4096;
+        for (int n = 0; n < count; ++n) {
+            const auto part = nativeJpeg.mid(n * 4096, 4096);
+            QByteArray h(25, 0);
+            h.replace(0, 3, QByteArray::fromHex("eb900d"));
+            qToLittleEndian<quint64>(index, h.data() + 3);
+            qToLittleEndian<quint32>(nativeJpeg.size(), h.data() + 11);
+            qToLittleEndian<quint16>(count, h.data() + 15);
+            qToLittleEndian<quint16>(part.size(), h.data() + 17);
+            qToLittleEndian<quint16>(n, h.data() + 19);
+            qToLittleEndian<quint32>(n * 4096, h.data() + 21);
+            quint8 check = 0;
+            for (int j = 3; j < 13; ++j)
+                check += quint8(h[j]);
+            stream->write(h + part + char(check) + QByteArray::fromHex("eb900a"));
+        }
+    };
+    sendNative(171);
     VERIFY(until([&] { return service.hasPreview(); }));
     const auto center = nativeView->mapFromScene(QPointF(4000, 3000));
     auto align = [&](int index, bool accept) {
@@ -1415,8 +1418,64 @@ int main(int argc, char **argv) {
     VERIFY(take(stream, motion("FF01004B01F441")));
     wait(170);
     VERIFY(!stream->bytesAvailable());
-    serviceTabs->setCurrentIndex(1);
     qInfo() << "PASS four native 48M calibration menu commands, manual position, cancel and disarm";
+
+    // Filtering while following can re-decode a cached frame. It must remain viewable,
+    // without becoming a fresh reference for either calibration or positioning.
+    arm->click();
+    auto *categories = serviceTabs->widget(2)->findChild<QComboBox *>();
+    auto shows = [&](int id) {
+        QString origin;
+        service.previewFrame(&origin);
+        return origin.startsWith(QString::number(id) + " ·");
+    };
+    auto chooseCategory = [&](int index, int expected) {
+        serviceTabs->setCurrentIndex(2);
+        categories->setCurrentIndex(index);
+        serviceTabs->setCurrentIndex(0);
+        return until([&] { return shows(expected); });
+    };
+    auto blocked = [&] {
+        bool opened = false;
+        QTimer guard;
+        QObject::connect(&guard, &QTimer::timeout, [&] {
+            if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                opened = true;
+                menu->close();
+            }
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                opened = true;
+                box->reject();
+            }
+        });
+        guard.start(15);
+        QContextMenuEvent ev(QContextMenuEvent::Mouse, center, nativeView->viewport()->mapToGlobal(center));
+        QApplication::sendEvent(nativeView->viewport(), &ev);
+        selectCenter();
+        go->click();
+        wait(45);
+        return !opened && !stream->bytesAvailable() && arm->isChecked() && go->isEnabled();
+    };
+    info["Index"] = 171;
+    stream->write(tofu::request(5, info) + pose);
+    sendNative(172);
+    VERIFY(categories && until([&] { return shows(172); }) && categories->findData(7) > 0);
+    QElapsedTimer received;
+    received.start();
+    VERIFY(chooseCategory(categories->findData(7), 171) && blocked());
+    VERIFY(chooseCategory(0, 172) && align(0, false));
+    VERIFY(chooseCategory(categories->findData(7), 171));
+    while (received.elapsed() < 5050)
+        wait(40);
+    // A fresh pose and a late annotation cannot renew the last received JPEG either.
+    info["Index"] = 172;
+    stream->write(pose + tofu::request(5, info));
+    VERIFY(until([&] { return shows(172); }) && blocked());
+    sendNative(173);
+    VERIFY(chooseCategory(0, 173) && align(0, false) && !stream->bytesAvailable());
+    arm->click();
+    serviceTabs->setCurrentIndex(1);
+    qInfo() << "PASS 48M filtered history and expired late annotations block both actions until a new frame";
     QTimer::singleShot(10, &service, [&] { service.setBandSession(ip, false); });
     confirm(true);
     VERIFY(press("Restart") && !ctrl->bytesAvailable() && state->text().contains("未执行"));

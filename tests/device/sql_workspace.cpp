@@ -57,8 +57,12 @@ struct Form {
             if (!box)
                 qFatal("no initialization confirmation");
             confirmed = box->defaultButton() == box->button(QMessageBox::No) &&
-                        box->informativeText().contains("127.0.0.1") &&
-                        !box->informativeText().contains(edit("Password")->text());
+                        box->informativeText().contains(type->currentText() == "Sqlite"
+                                                            ? QDir::toNativeSeparators(edit("Path")->text())
+                                                        : type->currentText() == "ODBC" ? edit("Name")->text()
+                                                                                        : "127.0.0.1") &&
+                        (edit("Password")->text().isEmpty() ||
+                         !box->informativeText().contains(edit("Password")->text()));
             box->button(submit ? QMessageBox::Yes : QMessageBox::No)->click();
         });
         VERIFY(click("Initialize") && confirmed && done());
@@ -97,7 +101,7 @@ bool local(Store &s, const QDir &out) {
                 if (f.type->currentText() == "Sqlite")
                     continue;
                 const auto b = workspace::backends()[f.type->currentIndex()];
-                VERIFY(f.button("Initialize")->isVisible() == b.native());
+                VERIFY(f.button("Initialize")->isVisible() == b.workspaceCapable());
                 VERIFY(f.edit("Host")->isVisible() == !b.dsn());
                 VERIFY(b.dsn() || f.port->value() == b.port);
                 VERIFY(f.edit("Password")->echoMode() == QLineEdit::Password &&
@@ -138,51 +142,149 @@ bool local(Store &s, const QDir &out) {
     return true;
 }
 
-bool odbc(Store &s, const QDir &out) {
+bool fileWorkspace(Store &s, const QDir &out) {
     QTemporaryDir temp;
     VERIFY(temp.isValid());
-    QFile dsn(temp.filePath("odbc.ini"));
-    VERIFY(dsn.open(QIODevice::WriteOnly));
-    const auto data =
-        "[TofuLocalTest]\nDriver=SQLite3\nDatabase=" + s.db.databaseName().toUtf8() + "\nReadOnly=1\n";
-    VERIFY(dsn.write(data) == data.size());
-    dsn.close();
-    VERIFY(qputenv("ODBCINI", dsn.fileName().toUtf8()));
+    const auto file = temp.filePath("样本 # 100%.sqlite");
+    const auto original = s.db.databaseName();
     QSettings().setValue("workspace/ask", true);
     VERIFY(startup(
         s,
         [&](Form &f) {
+            f.type->setCurrentIndex(1);
+            f.d.findChild<QComboBox *>("databaseFileMode")->setCurrentIndex(1);
+            auto *path = f.edit("Path");
+            path->setText(original);
+            VERIFY(f.click("Test") && !f.canUse());
+            path->setText(file);
+            VERIFY(f.click("Test") && !f.canUse() && !QFileInfo::exists(file));
+            VERIFY(f.confirm(false) && !QFileInfo::exists(file));
+            VERIFY(f.confirm(true) && f.canUse() && QFileInfo::exists(file));
+            VERIFY(f.d.grab().save(out.filePath("database-file.png")));
+            path->setText(file + ".other");
+            VERIFY(!f.canUse());
+            path->setText(file);
+            VERIFY(f.click("Test") && f.canUse());
+            VERIFY(QFile::rename(file, file + ".old") && f.click("Use") && !s.remote() &&
+                   !QFileInfo::exists(file));
+            VERIFY(QFile::rename(file + ".old", file));
+            VERIFY(f.click("Test") && f.canUse());
             f.type->setCurrentIndex(0);
-            f.edit("Name")->setText("TofuLocalTest");
-            VERIFY(!f.edit("Host")->isVisible() && !f.button("Initialize")->isVisible());
-            VERIFY(f.click("Test") && f.done() && f.status->text().contains("连接成功") && !f.canUse());
-            VERIFY(f.d.grab().save(out.filePath("database-ODBC.png")));
+            VERIFY(!f.canUse());
             return f.click("Local");
         },
         true));
-    VERIFY(!s.remote());
-    qInfo() << "PASS unixODBC SQLite3 DSN probe, no schema initialization or workspace switching";
+    s.permissions = 1;
+    VERIFY(!workspace::attachFile(s, file).isEmpty() && !s.remote());
+    s.permissions = 127;
+    VERIFY(startup(
+        s,
+        [&](Form &f) {
+            f.type->setCurrentIndex(1);
+            f.d.findChild<QComboBox *>("databaseFileMode")->setCurrentIndex(1);
+            f.edit("Path")->setText(file);
+            return f.click("Test") && f.canUse() && f.click("Use");
+        },
+        true));
+    VERIFY(s.remote() && !s.serverSchema() && s.accounts().databaseName() == original &&
+           workspace::displayName(s).contains("样本 # 100%.sqlite"));
+    Profile p;
+    p.name = "File camera";
+    p.kind = "IPC";
+    p.ip = "127.0.0.1";
+    VERIFY(s.save(p) && s.profiles().size() == 1 && s.alarm(p.ip, 2) > 0);
+    QSqlQuery old(s.accounts());
+    VERIFY(old.exec("SELECT count(*) FROM device") && old.next() && old.value(0).toInt() == 0);
+    old.finish();
+    {
+        Workbench window(s, 10, true);
+        window.show();
+        qApp->processEvents();
+        const auto copy = temp.filePath("work-copy.sqlite");
+        bool confirmed = false;
+        QTimer::singleShot(40, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                qFatal("Expected database options");
+            Form f{*dialog};
+            f.type->setCurrentIndex(1);
+            if (QFileInfo(f.edit("Path")->text()) != QFileInfo(file))
+                return dialog->reject();
+            dialog->findChild<QComboBox *>("databaseFileMode")->setCurrentIndex(1);
+            f.edit("Path")->setText(copy);
+            QTimer::singleShot(40, dialog, [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box)
+                    qFatal("Expected backup confirmation");
+                confirmed = box->informativeText().contains(QFileInfo(file).fileName()) &&
+                            box->informativeText().contains("work-copy.sqlite") &&
+                            box->defaultButton() == box->button(QMessageBox::No);
+                box->button(confirmed ? QMessageBox::Yes : QMessageBox::No)->click();
+            });
+            if (!f.click("Backup"))
+                confirmed = false;
+            dialog->reject();
+        });
+        window.findChild<QAbstractButton *>("databaseSettings")->click();
+        VERIFY(confirmed && QFileInfo::exists(copy));
+        Store backedUp(copy);
+        VERIFY(backedUp.error.isEmpty() && backedUp.profiles().size() == 1 &&
+               backedUp.profiles().first().name == "File camera");
+        qInfo() << "PASS SQLite backup follows active second file and contains its own profile";
+    }
+    s.db.close();
+    VERIFY(s.db.open() && s.profiles().size() == 1 && s.profiles().first().name == p.name);
+    s.db.close();
+    qInfo() << "PASS SQLite workspace file: create, cancel, missing file, changed selection, permissions, "
+               "reopen and isolation";
     return true;
 }
 bool external(Store &s, const QDir &out, QString kind) {
-    const auto secret = qEnvironmentVariable("TOFU6_SQL_SECRET");
-    const auto dbname = qEnvironmentVariable("TOFU6_SQL_DB");
-    const int port = qEnvironmentVariableIntValue("TOFU6_SQL_PORT");
-    VERIFY(!secret.isEmpty() && port > 1024 && port < 65536);
-    VERIFY(QRegularExpression("^tofu_qa_[a-f0-9]{12,24}$").match(dbname).hasMatch());
-    VERIFY(kind == "PostgreSQL" || kind == "MySql");
+    const bool byDsn = kind.startsWith("ODBC");
+    const bool sqlite = kind == "ODBC", pg = kind == "ODBCpg" || kind == "PostgreSQL";
+    const auto secret = sqlite ? QString{} : qEnvironmentVariable("TOFU6_SQL_SECRET");
+    const auto dbname = sqlite ? QString("tofu_qa_sqlite") : qEnvironmentVariable("TOFU6_SQL_DB");
+    const int port = sqlite ? 0 : qEnvironmentVariableIntValue("TOFU6_SQL_PORT");
+    VERIFY(sqlite || (!secret.isEmpty() && port > 1024 && port < 65536));
+    VERIFY(sqlite || QRegularExpression("^tofu_qa_[a-f0-9]{12,24}$").match(dbname).hasMatch());
+    VERIFY(pg || kind == "MySql" || sqlite);
+    const auto name = byDsn ? QString("TofuLocalTest") : dbname;
+    const auto backend = byDsn ? QString("ODBC") : kind;
+    QTemporaryDir temp;
+    VERIFY(temp.isValid());
+    if (byDsn) {
+        QFile ini(temp.filePath("odbc.ini"));
+        VERIFY(ini.open(QIODevice::WriteOnly));
+        const auto target = temp.filePath("work.sqlite");
+        const QByteArray data =
+            QByteArray("[OtherData]\nDriver=SQLite3\nDatabase=") + s.db.databaseName().toUtf8() +
+            "\n[TofuLocalTest]\n" +
+            (sqlite ? "Driver=SQLite3\nDatabase=" + target.toUtf8() + "\nFKSupport=1\n"
+                    : "Driver=PostgreSQL Unicode\nServername=127.0.0.1\nPort=" + QByteArray::number(port) +
+                          "\nDatabase=" + dbname.toUtf8() + "\nByteaAsLongVarBinary=1\nCommLog=0\n");
+        VERIFY(ini.write(data) == data.size());
+        ini.close();
+        VERIFY(qputenv("ODBCINI", ini.fileName().toUtf8()));
+    }
     QSettings().setValue("workspace/ask", true);
     QString file = s.db.databaseName();
     const auto connections = QSqlDatabase::connectionNames().size();
     VERIFY(startup(
         s,
         [&](Form &f) {
-            f.type->setCurrentText(kind);
-            VERIFY(f.type->currentText() == kind);
+            f.type->setCurrentText(backend);
+            VERIFY(f.type->currentText() == backend);
+            if (sqlite) {
+                VERIFY(!f.edit("Host")->isVisible() && f.button("Initialize")->isVisible());
+                f.edit("Name")->setText("OtherData");
+                VERIFY(f.click("Test") && f.done() && f.status->text().contains("未执行初始化") &&
+                       !f.canUse());
+                VERIFY(f.confirm(true) && !f.canUse() && !s.db.tables().contains("tofu_workspace"));
+            }
             f.edit("Host")->setText("127.0.0.1");
             f.edit("User")->setText("tofu_fixture");
             f.port->setValue(port);
-            f.edit("Name")->setText(dbname);
+            f.edit("Name")->setText(name);
             f.edit("Password")->setText(secret);
             VERIFY(f.click("Test") && f.done() && f.status->text().contains("数据库为空"));
             VERIFY(!f.canUse() && f.confirm(false));
@@ -190,7 +292,10 @@ bool external(Store &s, const QDir &out, QString kind) {
             VERIFY(f.confirm(true) && f.status->text().contains("初始化完成") && f.canUse());
             VERIFY(f.click("Test") && f.done() && f.status->text().contains("结构完整"));
             VERIFY(f.d.grab().save(out.filePath("database-" + kind + ".png")));
-            f.port->setValue(port + 1);
+            if (byDsn)
+                f.edit("Name")->setText(name + "Other");
+            else
+                f.port->setValue(port + 1);
             VERIFY(!f.canUse());
             VERIFY(f.click("Local"));
             return true;
@@ -198,19 +303,19 @@ bool external(Store &s, const QDir &out, QString kind) {
         true));
     QSettings().sync();
     QFile pref(QSettings().fileName());
-    VERIFY(pref.open(QIODevice::ReadOnly) && !pref.readAll().contains(secret.toUtf8()));
+    VERIFY(pref.open(QIODevice::ReadOnly) && (secret.isEmpty() || !pref.readAll().contains(secret.toUtf8())));
     VERIFY(!s.remote() && QSqlDatabase::connectionNames().size() == connections);
     VERIFY(startup(
         s,
         [&](Form &f) {
-            VERIFY(f.type->currentText() == kind && f.port->value() == port &&
-                   f.edit("Password")->text().isEmpty());
+            VERIFY(f.type->currentText() == backend && f.edit("Name")->text() == name &&
+                   (byDsn || f.port->value() == port) && f.edit("Password")->text().isEmpty());
             f.edit("Password")->setText(secret);
             VERIFY(f.click("Test") && f.done() && f.click("Use"));
             return true;
         },
         true));
-    VERIFY(s.remote() && s.db.databaseName() == dbname && s.accounts().databaseName() == file);
+    VERIFY(s.remote() && s.db.databaseName() == name && s.accounts().databaseName() == file);
     VERIFY(!s.db.tables().contains("local_operator") && s.accounts().tables().contains("local_operator"));
     Profile p;
     p.name = "回环设备 · A";
@@ -248,8 +353,12 @@ bool external(Store &s, const QDir &out, QString kind) {
     }
     QSqlQuery local(s.accounts());
     VERIFY(local.exec("SELECT count(*) FROM event") && local.next() && !local.value(0).toInt());
-    workspace::Connection cfg{
-        workspace::backends()[kind == "MySql" ? 2 : 3], dbname, "127.0.0.1", "tofu_fixture", secret, port};
+    workspace::Connection cfg{workspace::backends()[byDsn ? 0 : kind == "MySql" ? 2 : 3],
+                              name,
+                              "127.0.0.1",
+                              "tofu_fixture",
+                              secret,
+                              port};
     VERIFY(workspace::inspect(cfg, true).ready);
     VERIFY(q.exec("SELECT count(*) FROM event") && q.next() && q.value(0).toInt() == 3);
     const QByteArray bytes = QByteArray::fromHex("00ff0141fe00");
@@ -266,7 +375,7 @@ bool external(Store &s, const QDir &out, QString kind) {
     VERIFY(q.exec());
     VERIFY(s.removeBatch({fromDb}) && s.profiles().isEmpty());
     VERIFY(q.exec("SELECT COUNT(*) FROM image_pin") && q.next() && q.value(0).toInt() == 0);
-    if (kind == "PostgreSQL") {
+    if (pg) {
         VERIFY(q.exec("ALTER ROLE tofu_fixture IN DATABASE " + dbname +
                       " SET default_transaction_read_only=on"));
         const auto denied = workspace::inspect(cfg, false);
@@ -307,9 +416,7 @@ int main(int argc, char **argv) {
     Store store(dir.filePath("local.sqlite"));
     if (!store.error.isEmpty())
         return 3;
-    if (argc == 3 && app.arguments()[2] == "ODBC")
-        return odbc(store, out) ? 0 : 1;
     if (argc == 3)
         return external(store, out, app.arguments()[2]) ? 0 : 1;
-    return local(store, out) ? 0 : 1;
+    return local(store, out) && fileWorkspace(store, out) ? 0 : 1;
 }

@@ -199,6 +199,7 @@ struct LocalAIPage::Impl {
         backend->addItem("Ultralytics  ·  PyTorch (.pt)", "ultralytics");
         backend->addItem("ONNX Runtime (.onnx)", "onnx");
         backend->addItem("自定义 PyTorch / Python", "custom");
+        backend->addItem("NVIDIA TensorRT · YOLO (.engine)", "tensorrt");
         form->addRow("推理后端", backend);
         auto field = [this, form](QString title, QString id, QString hint, QString filter) {
             auto *line = new QLineEdit;
@@ -220,7 +221,7 @@ struct LocalAIPage::Impl {
             return line;
         };
         model = field("模型文件", "aiModel", "仅加载可信的本地文件",
-                      "模型 (*.pt *.onnx *.pth *.ckpt *.safetensors);;全部文件 (*)");
+                      "模型 (*.pt *.onnx *.engine *.pth *.ckpt *.safetensors);;全部文件 (*)");
         plugin = field("适配脚本", "aiPlugin", "仅自定义后端需要", "Python (*.py)");
         labels =
             field("类别表", "aiLabels", "可选，UTF-8 每行一个类别", "类别表 (*.txt *.names);;全部文件 (*)");
@@ -232,6 +233,7 @@ struct LocalAIPage::Impl {
         task->addItem("目标检测  ·  矩形框", "detect");
         task->addItem("旋转检测  ·  OBB", "obb");
         form->addRow("任务", task);
+        device->setObjectName("aiDevice");
         device->addItem("CPU", "cpu");
         device->addItem("Apple MPS", "mps");
         device->addItem("NVIDIA CUDA 0", "cuda:0");
@@ -256,7 +258,9 @@ struct LocalAIPage::Impl {
             plugin->parentWidget()->setEnabled(backend->currentData() == "custom");
             if (backend->currentData() == "onnx")
                 device->setCurrentIndex(0);
-            device->setEnabled(backend->currentData() != "onnx");
+            if (backend->currentData() == "tensorrt")
+                device->setCurrentIndex(device->findData("cuda:0"));
+            device->setEnabled(backend->currentData() != "onnx" && backend->currentData() != "tensorrt");
         };
         QObject::connect(backend, &QComboBox::currentIndexChanged, q, adjust);
         QSettings saved;
@@ -403,6 +407,7 @@ struct LocalAIPage::Impl {
                     out.setValue(k, config[k].toVariant());
             out.setValue("labels", absolute(labels));
             out.setValue("python", python->text().trimmed());
+            rememberChannel();
             status->setText("模型已加载，等待画面");
             if (source->currentIndex() >= 3)
                 emit q->streamAnalysis(source->currentIndex() - 2, "本地识别运行中");
@@ -471,10 +476,83 @@ struct LocalAIPage::Impl {
         }
     }
 
+    QString channelKey() const {
+        const int ch = source->currentIndex() - 2;
+        return ch == 1 || ch == 2 ? QStringLiteral("localModel/channel") + QString::number(ch) : QString();
+    }
+    void rememberChannel() const {
+        const auto key = channelKey();
+        QSettings settings;
+        const QFileInfo chosen(absolute(model));
+        if (key.isEmpty() || settings.value(key).toString().isEmpty() ||
+            chosen != QFileInfo(settings.value(key).toString()) || backend->currentData() == "custom")
+            return;
+        settings.beginGroup(key + "/profile");
+        for (auto k : {"task", "backend", "device", "size", "conf", "iou", "version"})
+            settings.setValue(k, config[k].toVariant());
+        settings.setValue("model", chosen.canonicalFilePath());
+        settings.setValue("bytes", chosen.size());
+        settings.setValue("mtime", chosen.lastModified().toMSecsSinceEpoch());
+        settings.setValue("python", python->text().trimmed());
+        settings.setValue("labels", absolute(labels));
+    }
+    bool prepareChannel(int channel) {
+        if ((channel != 1 && channel != 2) || worker.running())
+            return false;
+        QSettings saved;
+        const auto key = QStringLiteral("localModel/channel") + QString::number(channel);
+        const auto path = saved.value(key).toString();
+        if (path.isEmpty())
+            return false;
+        const QFileInfo file(path);
+        const QString format = file.suffix().toLower();
+        const QString type = format == "engine" ? "tensorrt" : format == "pt" ? "ultralytics" : "onnx";
+        source->setCurrentIndex(channel + 2);
+        backend->setCurrentIndex(backend->findData(type));
+        model->setText(path);
+        plugin->clear();
+        saved.beginGroup(key + "/profile");
+        const bool known = file.isFile() && file.isReadable() && saved.value("backend").toString() == type &&
+                           saved.value("model").toString() == file.canonicalFilePath() &&
+                           saved.value("bytes").toLongLong() == file.size() &&
+                           saved.value("mtime").toLongLong() == file.lastModified().toMSecsSinceEpoch();
+        auto value = [&](const QString &k, QVariant fallback) {
+            return known ? saved.value(k, fallback) : fallback;
+        };
+        const bool packaged = file.fileName() == "three-1280.onnx";
+        labels->setText(value("labels", QString()).toString());
+        version->setText(value("version", QString()).toString());
+        task->setCurrentIndex(qMax(0, task->findData(value("task", "detect"))));
+        device->setCurrentIndex(type == "tensorrt" ? device->findData("cuda:0")
+                                : type == "onnx"   ? 0
+                                                   : qMax(0, device->findData(value("device", "cpu"))));
+        size->setValue(value("size", packaged ? 1280 : 640).toInt());
+        confidence->setValue(value("conf", 0.25).toDouble());
+        iou->setValue(value("iou", 0.45).toDouble());
+        if (known)
+            python->setText(value("python", defaultPython()).toString());
+        reset();
+        if (!file.isFile() || !file.isReadable()) {
+            status->setText("通道模型不可读，请重新选择模型文件。");
+            return false;
+        }
+        status->setText(type == "tensorrt"
+                            ? "仅支持兼容的 YOLO TensorRT 引擎。请核对 NVIDIA 环境、任务和输入尺寸。"
+                            : "请核对该通道的模型、输入尺寸和类别，再点击加载并运行。");
+        return known;
+    }
     void begin() {
         reset();
         if (!QFileInfo(absolute(model)).isFile())
             return status->setText("请选择本机模型文件");
+        if (backend->currentData() == "tensorrt") {
+#ifdef Q_OS_MACOS
+            return status->setText("TensorRT 需要 NVIDIA CUDA，当前 Mac 无法运行。请改用 ONNX 模型。");
+#else
+            if (QFileInfo(absolute(model)).suffix().toLower() != "engine")
+                return status->setText("请选择本机 YOLO .engine 文件。");
+#endif
+        }
         if (backend->currentData() == "custom" && !QFileInfo(absolute(plugin)).isFile())
             return status->setText("自定义后端需要选择包含 load(config) 的 Python 适配脚本");
         if (size->value() % 32)
@@ -637,9 +715,21 @@ LocalAIPage::LocalAIPage(VideoPage *video, TofuPage *tofu, QWidget *parent)
 LocalAIPage::~LocalAIPage() {
     stop();
 }
+bool LocalAIPage::prepareChannel(int channel) {
+    return d->prepareChannel(channel);
+}
 bool LocalAIPage::analyzeChannel(int channel) {
     if (channel < 1 || channel > VideoPage::ChannelCount || d->worker.running())
         return false;
+    QSettings settings;
+    if (channel <= 2 && settings.value("localModel/useChannel", true).toBool() &&
+        !settings.value("localModel/channel" + QString::number(channel)).toString().isEmpty()) {
+        // Never substitute the demo detector for an assigned but missing or unverified file.
+        if (!d->prepareChannel(channel))
+            return false;
+        d->begin();
+        return d->worker.running();
+    }
     d->three->click();
     if (d->backend->currentData() != "onnx" || !QFileInfo(absolute(d->model)).isFile() ||
         QFileInfo(absolute(d->model)).fileName() != "three-1280.onnx")

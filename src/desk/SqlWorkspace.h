@@ -8,6 +8,7 @@ struct Backend {
     QString label, driver;
     int port;
     bool native() const { return driver == "QPSQL" || driver == "QMYSQL"; }
+    bool workspaceCapable() const { return native() || label == "ODBC"; }
     bool dsn() const { return driver == "QODBC"; }
 };
 const QList<Backend> &backends();
@@ -23,6 +24,9 @@ struct Result {
     bool connected = false;
     bool ready = false;
 };
+bool compatibleFile(QSqlDatabase db);
+QString attachFile(Store &store, const QString &file);
+QString displayName(const Store &store);
 Result inspect(const Connection &server, bool create);
 QString attach(Store &store, const Connection &server);
 bool chooseOnStartup(Store &store);

@@ -103,7 +103,7 @@ void Inference::start(const QString &python, const QString &worker, const QJsonO
     task = config.value("task").toString();
     if (python.trimmed().isEmpty() || !QFileInfo(worker).isFile())
         return fail("请检查 Python 解释器和推理脚本路径");
-    if ((backend != "ultralytics" && backend != "onnx" && backend != "custom") ||
+    if ((backend != "ultralytics" && backend != "onnx" && backend != "tensorrt" && backend != "custom") ||
         (task != "detect" && task != "obb"))
         return fail("不支持的推理后端或检测任务");
     auto init = config;

@@ -50,11 +50,13 @@ QByteArray digest(const QString &path) {
     return hash.result();
 }
 
-bool logAction(Store &store, bool print, Report report) {
+bool logAction(Store &store, bool print, Report report, const QString &name) {
     bool failed = false;
     QObject guard;
     QObject::connect(&store, &Store::errorOccurred, &guard, [&] { failed = true; });
-    if (report == Report::Targets)
+    if (report == Report::Table)
+        store.log("用户操作", (print ? QStringLiteral("打印") : QStringLiteral("导出")) + name);
+    else if (report == Report::Targets)
         store.log("用户操作", print ? "打印Target statistics" : "导出Target statistics");
     else
         store.log("用户操作", print ? "打印本地日志" : "导出本地日志");
@@ -62,6 +64,11 @@ bool logAction(Store &store, bool print, Report report) {
 }
 
 void permissionChanged(QWidget *owner, Report report = Report::LocalLog) {
+    if (report == Report::Table) {
+        QMessageBox::warning(owner, ui::text("权限变化"),
+                             ui::text("操作员、权限或筛选条件已变化，已停止后续操作。"));
+        return;
+    }
     QMessageBox::warning(owner, ui::text("权限变化"),
                          ui::text(report == Report::Targets
                                       ? "操作员、统计权限或查询条件已变化，已停止后续操作。"
@@ -69,17 +76,25 @@ void permissionChanged(QWidget *owner, Report report = Report::LocalLog) {
 }
 
 void askOpen(QWidget *owner, Report report, const QString &path, const QByteArray &expected,
-             const std::function<bool()> &allowed) {
+             const std::function<bool()> &allowed, const QString &tableName) {
     const auto unavailable = [&] {
         QMessageBox::warning(owner, ui::text("打开失败"), ui::text("导出文件已改变或无法读取，请重新导出。"));
     };
     if (expected.isEmpty())
         return unavailable();
     QMessageBox prompt(QMessageBox::Question, ui::text("询问"),
-                       ui::text(report == Report::Targets ? "导出Target statistics成功, 确定现在就打开吗?"
-                                                          : "导出本地日志成功, 确定现在就打开吗?"),
+                       report == Report::Table ? ui::text("已导出%1，是否现在打开？").arg(ui::text(tableName))
+                                               : ui::text(report == Report::Targets
+                                                              ? "导出Target statistics成功, 确定现在就打开吗?"
+                                                              : "导出本地日志成功, 确定现在就打开吗?"),
                        QMessageBox::Ok | QMessageBox::Cancel, owner);
-    prompt.setObjectName(report == Report::Targets ? "statisticsOpenResult" : "journalOpenResult");
+    prompt.setObjectName(report == Report::Table     ? "tableOpenResult"
+                         : report == Report::Targets ? "statisticsOpenResult"
+                                                     : "journalOpenResult");
+    if (report == Report::Table) {
+        prompt.button(QMessageBox::Ok)->setObjectName("tableOpenFile");
+        prompt.button(QMessageBox::Cancel)->setObjectName("tableKeepClosed");
+    }
     prompt.setTextFormat(Qt::PlainText);
     prompt.button(QMessageBox::Ok)->setText(ui::text("确定"));
     prompt.button(QMessageBox::Cancel)->setText(ui::text("取消"));
@@ -98,14 +113,14 @@ void askOpen(QWidget *owner, Report report, const QString &path, const QByteArra
 } // namespace
 
 void completed(QWidget *owner, Store &store, Report report, const QString &path,
-               const std::function<bool()> &allowed) {
+               const std::function<bool()> &allowed, const QString &tableName) {
     if (!allowed())
         return;
     // Log the completed output, after the SQL cursor used for the file is closed.
     // The row belongs to the next report, never to the one just written.
     const bool print = path.isEmpty();
     const auto expected = print ? QByteArray() : digest(path);
-    if (!logAction(store, print, report)) {
+    if (!logAction(store, print, report, tableName)) {
         if (allowed())
             QMessageBox::warning(owner, ui::text("操作记录失败"),
                                  ui::text(print ? "已生成打印预览，但未能写入操作记录。"
@@ -113,7 +128,7 @@ void completed(QWidget *owner, Store &store, Report report, const QString &path,
         return;
     }
     if (!print && allowed())
-        askOpen(owner, report, path, expected, allowed);
+        askOpen(owner, report, path, expected, allowed, tableName);
 }
 
 bool allowCount(QWidget *owner, Output mode, qint64 count) {

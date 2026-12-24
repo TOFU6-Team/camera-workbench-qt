@@ -11,6 +11,7 @@ class TargetHistory final : public QDialog {
   public:
     using Row = std::array<int, 4>;
     using Days = QMap<QDate, QList<Row>>;
+    using Apply = std::function<QString(const Days &, const std::function<bool()> &)>;
 
   private:
     QString routeIp;
@@ -23,6 +24,10 @@ class TargetHistory final : public QDialog {
     QLabel *context = new QLabel;
     QDateEdit *first = new QDateEdit(QDate::currentDate()), *last = new QDateEdit(QDate::currentDate());
     QPushButton *fetch = new QPushButton("读取设备记录"), *save = new QPushButton("导出 CSV…");
+    QPushButton *apply = new QPushButton("应用到仪表盘…");
+    Apply updateReport;
+    Days available;
+    quint64 revision = 0;
     QTableWidget *table = new QTableWidget(0, 6);
     QLabel *note = new QLabel;
     QTimer timeout{this};
@@ -32,6 +37,9 @@ class TargetHistory final : public QDialog {
 
     bool bound() const { return !routeChannel || (host == routeIp && valid && valid()); }
     void clearResult(const QString &text) {
+        ++revision;
+        available.clear();
+        apply->setEnabled(false);
         table->setRowCount(0);
         csv.clear();
         save->setEnabled(false);
@@ -44,6 +52,8 @@ class TargetHistory final : public QDialog {
         if (routeChannel && (expired || !bound())) {
             valid = {};
             store = {};
+            updateReport = {};
+            apply->hide();
             routeIp.clear();
             routePort = 0;
             context->clear();
@@ -147,6 +157,25 @@ class TargetHistory final : public QDialog {
         line->addStretch();
         line->addWidget(fetch);
         line->addWidget(save);
+        line->addWidget(apply);
+        apply->setObjectName("statisticsApplyDevice");
+        apply->hide();
+        connect(apply, &QPushButton::clicked, this, [this] {
+            if (!isVisible() || !updateReport || available.isEmpty() || !bound())
+                return;
+            // A session change can discard both the data and callback while the
+            // confirmation box runs its nested event loop. Use stable copies.
+            const auto original = revision;
+            const auto days = available;
+            const auto submit = updateReport;
+            apply->setEnabled(false);
+            auto current = [this, original] { return isVisible() && original == revision && bound(); };
+            const auto message = submit(days, current);
+            if (current()) {
+                note->setText(message);
+                apply->setEnabled(true);
+            }
+        });
         body->addLayout(line);
         table->setHorizontalHeaderLabels({"日期", "小时", "Class1", "Class2", "Class3", "Class4"});
         table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
@@ -196,6 +225,8 @@ class TargetHistory final : public QDialog {
     void openStandalone() {
         if (routeChannel && !timeout.isActive()) {
             routeChannel = routePort = 0;
+            updateReport = {};
+            apply->hide();
             valid = {};
             store = {};
             context->hide();
@@ -213,7 +244,8 @@ class TargetHistory final : public QDialog {
         raise();
     }
     bool openChannel(const QString &ip, int port, int channel, QDate from, QDate until,
-                     std::function<bool()> guard, std::function<bool(const Days &)> saveDays) {
+                     std::function<bool()> guard, std::function<bool(const Days &)> saveDays,
+                     Apply submit = {}) {
         if (timeout.isActive() || expired || ip.isEmpty() || ip != host || channel < 1 || !guard())
             return false;
         routeIp = ip;
@@ -221,6 +253,8 @@ class TargetHistory final : public QDialog {
         routeChannel = channel;
         valid = std::move(guard);
         store = std::move(saveDays);
+        updateReport = std::move(submit);
+        apply->setVisible(bool(updateReport));
         // The QDate/QDate/channel overload of showDateSelect uses one day for both bounds.
         presetFrom = from;
         presetUntil = until;
@@ -252,6 +286,8 @@ class TargetHistory final : public QDialog {
     void detach(bool newSocket = false) {
         valid = {};
         store = {};
+        updateReport = {};
+        apply->hide();
         expired = !newSocket && (expired || timeout.isActive());
         host.clear();
         clearResult({});
@@ -298,6 +334,10 @@ class TargetHistory final : public QDialog {
             }
         }
         save->setEnabled(true);
+        if (updateReport) {
+            available = days;
+            apply->setEnabled(true);
+        }
         if (routeChannel)
             return finish(QString("已单独保存 %1 行设备记录，未累加本机统计。").arg(index));
         finish(

@@ -391,7 +391,7 @@ void ImageMap::message(const QString &text) {
 
 bool ImageMap::initialize() {
     // Server tables and cascading keys are installed at workspace creation.
-    if (store.remote())
+    if (store.serverSchema())
         return store.db.isOpen();
     const QStringList schema{
         "CREATE TABLE IF NOT EXISTS image_map(id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -468,12 +468,15 @@ void ImageMap::importFiles(const QStringList &paths) {
         query.addBindValue(QFileInfo(path).fileName());
         query.addBindValue(data);
         query.addBindValue(thumb.data());
-        if (!query.exec() || (store.postgres() ? !query.next() : query.numRowsAffected() != 1))
+        if (!query.exec() || (!store.postgres() && query.numRowsAffected() != 1))
+            continue;
+        const auto inserted = store.insertId(query);
+        query.finish();
+        if (inserted <= 0)
             continue;
         ++added;
         if (!first)
-            first = store.postgres() ? query.value(0).toInt() : query.lastInsertId().toInt();
-        query.finish();
+            first = int(inserted);
     }
     if (first)
         loadList(first);

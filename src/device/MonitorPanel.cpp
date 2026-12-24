@@ -3,6 +3,7 @@
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
 #include "WiperMode.h"
+#include "WiperSimulator.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/Language.h"
 #include <QtWidgets>
@@ -373,7 +374,19 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     ids->addWidget(cameraId);
     bottom->addLayout(ids);
     auto *rain = new QHBoxLayout;
-    rain->addWidget(new QLabel("雨刷"));
+    rain->addWidget(wiperLabel = new QLabel("雨刷"));
+    rain->addWidget(wiperDemo = action("雨刷…", "monitorWiperDemo"));
+    wiperDemo->setToolTip(ui::text("专用雨刷模拟（仅本机，不连接设备）"));
+    wiperDemo->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    wiperDemo->setEnabled(false);
+    wiperDemo->hide();
+    connect(wiperDemo, &QPushButton::clicked, this, [this] {
+        if (!wiperDemo->isEnabled() || !wiperDemo->isVisible() || findChild<WiperSimulator *>())
+            return;
+        auto *dialog = new WiperSimulator(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->open();
+    });
     rain->addWidget(wiperOn = action("+", "monitorWiperOn"));
     rain->addWidget(wiperOff = action("−", "monitorWiperOff"));
     for (auto *key : {wiperOn, wiperOff}) {
@@ -504,7 +517,19 @@ void MonitorPanel::resizeEvent(QResizeEvent *event) {
     }
 }
 
+void MonitorPanel::setWiperDemoAvailable(bool enabled) {
+    wiperLabel->setVisible(!enabled);
+    wiperDemo->setEnabled(enabled);
+    wiperDemo->setVisible(enabled);
+    if (!enabled) {
+        if (auto *dialog = findChild<WiperSimulator *>())
+            dialog->reject();
+    }
+}
+
 void MonitorPanel::hideEvent(QHideEvent *event) {
+    if (auto *dialog = findChild<WiperSimulator *>())
+        dialog->reject();
     emit releaseLens();
     QScrollArea::hideEvent(event);
 }

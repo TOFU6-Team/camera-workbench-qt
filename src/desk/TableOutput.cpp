@@ -1,48 +1,116 @@
 #include "TableOutput.h"
+#include "JournalOutput.h"
+#include "Language.h"
+#include "Store.h"
 #include <QPrintPreviewDialog>
 #include <QPrinter>
-bool tableoutput::write(QWidget *parent, QSqlDatabase db, const LogReport::Columns &fields, const Rows &rows,
-                        int mode, const QString &destination) {
-    QString path = destination;
-    QPrinter printer(QPrinter::HighResolution);
-    if (mode == 0) {
-        printer.setPageOrientation(QPageLayout::Landscape);
-        printer.setDocName(fields.name);
 
-    } else if (path.isEmpty()) {
-        path = QFileDialog::getSaveFileName(parent, "导出" + fields.name,
-                                            fields.name + (mode == 1 ? ".pdf" : ".xlsx"),
-                                            mode == 1 ? "PDF (*.pdf)" : "Excel (*.xlsx)");
-        if (path.isEmpty())
-            return true;
-    }
-    // A short-lived SQLite view of the selected rows, never containing account secrets.
-    QSqlQuery q(db);
-    if (!q.exec("CREATE TEMP TABLE IF NOT EXISTS printSelection(a TEXT,b TEXT,c TEXT,d TEXT,e TEXT)") ||
-        !q.exec("DELETE FROM printSelection") || !q.prepare("INSERT INTO printSelection VALUES(?,?,?,?,?)"))
+namespace {
+QString destination(QWidget *parent, const QString &title, bool pdf) {
+    QFileDialog picker(parent, ui::text("导出%1").arg(ui::text(title)));
+    picker.setFileMode(QFileDialog::AnyFile);
+    picker.setAcceptMode(QFileDialog::AcceptSave);
+    picker.setNameFilters(pdf ? QStringList{"PDF (*.pdf)"}
+                              : QStringList{"Excel XML (*.xls)", "Excel (*.xlsx)"});
+    picker.setDefaultSuffix(pdf ? "pdf" : "xls");
+    if (!pdf)
+        QObject::connect(&picker, &QFileDialog::filterSelected, &picker, [&](const QString &filter) {
+            picker.setDefaultSuffix(filter.contains("*.xlsx)") ? "xlsx" : "xls");
+        });
+    picker.selectFile(title + "_" + QDateTime::currentDateTime().toString("yyyy-MM-dd-HH-mm-ss"));
+    return picker.exec() == QDialog::Accepted ? picker.selectedFiles().value(0) : QString();
+}
+
+// The existing file writers take a QSqlQuery. Use a fresh memory-only connection
+// for the selected public columns. Neither the accounts nor the work DB is staged.
+bool save(const tableoutput::Table &table, const QString &path, const QString &suffix) {
+    const auto connection = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto cleanup = qScopeGuard([&] { QSqlDatabase::removeDatabase(connection); });
+    auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
+    db.setDatabaseName(":memory:");
+    if (!db.open())
         return false;
-    for (const auto &entry : rows) {
-        for (int col = 0; col < 5; ++col)
-            q.bindValue(col, entry.value(col));
+    QStringList fields, values;
+    for (int n = 0; n < table.fields.titles.size(); ++n) {
+        fields << QString("c%1 TEXT").arg(n);
+        values << "?";
+    }
+    QSqlQuery q(db);
+    if (!q.exec("CREATE TABLE output_rows(" + fields.join(",") + ")") ||
+        !q.prepare("INSERT INTO output_rows VALUES(" + values.join(",") + ")"))
+        return false;
+    for (const auto &row : table.rows) {
+        if (row.size() != fields.size())
+            return false;
+        for (int col = 0; col < row.size(); ++col)
+            q.bindValue(col, row[col]);
         if (!q.exec())
             return false;
     }
-    bool ok = true;
-    const QString sql = "SELECT * FROM printSelection ORDER BY rowid";
-    q.finish();
-    if (mode == 0) {
+    if (!q.exec("SELECT * FROM output_rows ORDER BY rowid"))
+        return false;
+    if (suffix == "xls")
+        return journal::legacyExcel(path, std::move(q), table.fields);
+    if (suffix == "xlsx")
+        return LogReport::excel(path, std::move(q), table.fields);
+    return LogReport::pdf(path, std::move(q), table.fields);
+}
+} // namespace
+
+bool tableoutput::write(QWidget *parent, Store &store, const Table &original, const Table &extended, int mode,
+                        const std::function<bool()> &permitted) {
+    const auto user = store.operatorName, connection = store.db.connectionName();
+    auto allowed = [&] {
+        return permitted() && user == store.operatorName && connection == store.db.connectionName();
+    };
+    auto denied = [&] {
+        QMessageBox::warning(parent, ui::text("权限变化"),
+                             ui::text("操作员、权限或筛选条件已变化，已停止后续操作。"));
+    };
+    if (!allowed() || mode < 0 || mode > 2)
+        return true;
+    const auto &title = original.fields.name;
+    if (original.rows.isEmpty()) {
+        QMessageBox::information(parent, ui::text(title), ui::text("没有可输出的记录。"));
+        return true;
+    }
+    QString path;
+    if (!mode) {
+        QPrinter printer(QPrinter::HighResolution);
+        printer.setPageOrientation(QPageLayout::Landscape);
+        printer.setDocName(title);
         QPrintPreviewDialog dialog(&printer, parent);
         dialog.setObjectName("tablePreview");
-        dialog.setWindowTitle("打印预览 · " + fields.name);
+        dialog.setWindowTitle(ui::text("打印预览") + " · " + ui::text(title));
+        bool ok = false;
         QObject::connect(&dialog, &QPrintPreviewDialog::paintRequested, &dialog, [&](QPrinter *target) {
-            ok = LogReport::render(*target, QSqlQuery(sql, db), fields);
+            ok = allowed() &&
+                 LogReport::render(*target, QSqlQuery(store.accounts()), original.fields, &original.rows);
         });
         dialog.exec();
-    } else
-        ok = mode == 1 ? LogReport::pdf(path, QSqlQuery(sql, db), fields)
-                       : LogReport::excel(path, QSqlQuery(sql, db), fields);
-
-    QSqlQuery clear(db);
-    clear.exec("DROP TABLE temp.printSelection");
-    return ok;
+        if (!allowed()) {
+            denied();
+            return true;
+        }
+        if (!ok)
+            return false;
+    } else {
+        path = destination(parent, title, mode == 1);
+        if (path.isEmpty())
+            return true;
+        if (!allowed()) {
+            denied();
+            return true;
+        }
+        const QFileInfo file(path);
+        const QString suffix = file.suffix().toLower();
+        if (file.isSymLink() || file.isDir() ||
+            (mode == 1 ? suffix != "pdf" : (suffix != "xls" && suffix != "xlsx")))
+            return false;
+        const auto &table = suffix == "xlsx" ? extended : original;
+        if (!save(table, path, suffix))
+            return false;
+    }
+    journal::completed(parent, store, journal::Report::Table, path, allowed, title);
+    return true;
 }

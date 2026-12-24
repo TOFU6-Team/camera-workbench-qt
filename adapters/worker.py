@@ -52,7 +52,7 @@ def local_file(value, field):
 
 
 def detector(config):
-    if config.get("type") != "init" or config.get("backend") not in ("custom", "ultralytics", "onnx"):
+    if config.get("type") != "init" or config.get("backend") not in ("custom", "ultralytics", "onnx", "tensorrt"):
         raise ValueError("请先发送支持的推理后端配置")
     if config.get("task") not in ("detect", "obb"):
         raise ValueError("仅支持 detect 和 obb 两种任务")
@@ -78,7 +78,7 @@ def detector(config):
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         create = module.load
-    elif config["backend"] == "ultralytics":
+    elif config["backend"] in ("ultralytics", "tensorrt"):
         from torch_backend import create
     else:
         from onnx_backend import create

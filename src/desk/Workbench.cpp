@@ -1,3 +1,4 @@
+#include "SqlWorkspace.h"
 #include "Operators.h"
 #include "Language.h"
 #include "Workbench.h"
@@ -400,10 +401,11 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     statusBar()->setSizeGripEnabled(false);
     statusBar()->addWidget(session);
     if (store.remote()) {
-        auto *workspace = new QLabel(ui::text("服务器库"));
+        auto *workspace = new QLabel(ui::text(!store.serverSchema()              ? "文件工作库"
+                                              : store.db.driverName() == "QODBC" ? "ODBC"
+                                                                                 : "服务器库"));
         workspace->setObjectName("activeServer");
-        workspace->setToolTip(ui::text("本次工作库　%1 / %2")
-                                  .arg(store.db.hostName(), store.db.databaseName().toHtmlEscaped()));
+        workspace->setToolTip(::workspace::displayName(store).toHtmlEscaped());
         statusBar()->addWidget(workspace);
     }
     link = new QCheckBox("登录后联接 8089");
@@ -752,7 +754,10 @@ QWidget *Workbench::buildDevices() {
         }
         if (!localAI->analyzeChannel(channel)) {
             analyze->setChecked(false);
-            setPage(8);
+            if (Operators::allowed(store.permissions, 8))
+                setPage(8);
+            else
+                report("未能启动本地识别，请管理员核对通道模型和运行环境。");
         }
     });
     auto *caption = heading("窗口信息");

@@ -2,6 +2,8 @@
 
 使用与日常应用分开的构建目录。图形测试由 Qt 离屏插件执行，配置和数据库写到测试目录或临时目录。测试使用合成图片、回环 TCP/UDP、模拟 RTSP 和临时文件。macOS、Ubuntu 上的串口测试使用伪终端。测试不需要相机地址。请保持本机回环端口 5555 和 8888 可用，别同时运行两套使用相同端口的测试。
 
+[统计回环对照](target-statistics.md)默认使用合成记录。若有授权参考库，设置 `TOFU6_STATS_REFERENCE` 为原包的 `db/video_system.db` 后运行 `admin_review`，仅以只读方式载入两天参考数据。另用 `wiper` 测试[专用雨刷](wiper.md)虚拟机构，验证按钮、动作、回执与复位。该测试无需连接设备。
+
 ## 重跑
 
 先按 [README](../README.md) 安装 Qt 及 FFmpeg。完整配置还需按 [本地推理指南](local-ai.md) 安装 Python 测试依赖。以下命令适用于 macOS 和 Ubuntu，从工程根目录运行。
@@ -21,7 +23,7 @@ Windows 下使用对应的 Qt SDK 和编译器，把 Python 路径替换为 `.ve
 
 只运行基础功能时可以关闭三个扩展测试选项。此时不宜使用 `--strict` 判断整体操作覆盖。单独复查某项时用 `ctest --test-dir build-sim -V -R '^admin_review$'`，将测试名替换为下表中的名称。实际启用的测试清单以 `ctest --test-dir build-sim -N` 为准。
 
-v0.14.0 的 Mac 完整配置列出 40 项，Ubuntu 基础配置列出 27 项。测试总数随平台和构建选项变化。通过数、失败数与跳过项请查看当次 CTest 结果。
+v0.16.0 的 Mac 完整配置列出 40 项，Ubuntu 基础配置列出 27 项。测试总数随平台和构建选项变化。通过数、失败数与跳过项请查看当次 CTest 结果。
 
 ## 核对什么
 
@@ -66,7 +68,7 @@ ctest --test-dir build-sim -C Release --output-on-failure \
 | `tips` | 查看 `checks/tips`。核对提示替换、倒计时、禁用后仍要求确认，以及 IO 采集部分保存失败。装有 FFmpeg 时还检查合成画面抓图和回环重复开流。详见[普通提示](tips.md) |
 | `entry_points`、`sql_workspace` | 检查本机 SQLite 只读测试、初始化、备份、启动库选择及错误处理。数据库选择界面截图在 `checks/workspace`。默认运行不会连接 PostgreSQL、MySQL 或 ODBC 服务 |
 
-服务器实测独立于上述 CTest。Mac 的 PostgreSQL 18.7、Ubuntu 的 PostgreSQL 14 和 MariaDB 10.6.23 已在回环临时实例上核对初始化、重连、数据写入和查询、账号隔离以及不完整表结构保护。测试会主动修改库结构，只能使用专用可丢弃的空库。四类仅测试连接的入口与驱动要求见[数据库说明](database.md)。
+服务器实测独立于上述 CTest。Mac 的 PostgreSQL 18.7、Ubuntu 的 PostgreSQL 14 和 MariaDB 10.6.23 已在回环临时实例上核对初始化、重连、数据写入和查询、账号隔离以及不完整表结构保护。测试会主动修改库结构，只能使用专用可丢弃的空库。Ubuntu 上还可通过 unixODBC 使用独立的 SQLite3 和 PostgreSQL 数据源验证工作库。三类仅测试连接的入口与驱动要求见[数据库说明](database.md)。
 
 ## 0.8 版新增前台复测
 

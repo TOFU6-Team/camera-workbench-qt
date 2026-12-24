@@ -15,6 +15,7 @@ struct Columns {
     // Optional chart page accumulated from exactly the rows being printed.
     std::function<void(const QSqlQuery &)> collect = {};
     std::function<QImage()> appendix = {};
+    QList<int> tableWidths = {}; // Original column proportions for device and operator output.
     QString value(const QSqlQuery &query, int column) const;
 };
 bool excel(const QString &file, QSqlQuery query, const Columns &columns = {});

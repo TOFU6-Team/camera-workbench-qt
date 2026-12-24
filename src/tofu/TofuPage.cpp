@@ -472,8 +472,6 @@ class TofuPage::Impl : public QObject {
                     pending = false;
                 canvas->setImage(image, job.size);
                 canvas->pressImage->updateFrame(displayed, image);
-                if (onlineView && !image.isNull())
-                    frameAt.start();
                 refreshDetails();
                 if (image.isNull())
                     detail->setText("无法解码图像");
@@ -550,7 +548,7 @@ class TofuPage::Impl : public QObject {
     QTimer clock, retry, hold;
     QTimer alarmSubscription{this};
     bool alarmUpload = false, uploadStopped = false;
-    QElapsedTimer lastRx, lastPulse, poseAt, peerPoseAt, frameAt, selectedAt;
+    QElapsedTimer lastRx, lastPulse, poseAt, peerPoseAt, selectedAt;
     QTimer delayedTilt;
     int motionRevision = 0;
     QPointF selectedPose;
@@ -1609,13 +1607,18 @@ class TofuPage::Impl : public QObject {
     }
 
     bool pointReady(bool calibrate) const {
+        // Following a category may show its last match long after another frame arrived.
+        // Use the local arrival sequence: camera frame IDs can be reused.
+        if (!displayed.sequence || displayed.sequence != shots || !displayed.receivedAt.isValid() ||
+            displayed.receivedAt.elapsed() > 5000)
+            return false;
         if (!requested || !onlineView || hostName.isEmpty() || hostName != bandHost || moving ||
             maintenance->busy() || schedule.active() || schedule.pending() ||
             socket.state() != QAbstractSocket::ConnectedState ||
             socket.peerAddress() != QHostAddress(hostName) || !arm->isChecked() || canvas->drawMode ||
             !canvas->drawing.isEmpty() || !canvas->localFence.isEmpty() || !follow->isChecked() ||
             canvas->previewImage.isNull() || canvas->sourceSize != Alignment::sensor || !poseAt.isValid() ||
-            poseAt.elapsed() > 5000 || !frameAt.isValid() || frameAt.elapsed() > 5000)
+            poseAt.elapsed() > 5000)
             return false;
         if (calibrate && (!peerPoseAt.isValid() || peerPoseAt.elapsed() > 5000))
             return false;
@@ -1896,7 +1899,6 @@ class TofuPage::Impl : public QObject {
         requested = false;
         poseAt.invalidate();
         peerPoseAt.invalidate();
-        frameAt.invalidate();
         delayedTilt.stop();
         dual = false;
         resetBand();
@@ -2089,6 +2091,7 @@ class TofuPage::Impl : public QObject {
     }
     void receivePicture(const QString &id, const QByteArray &jpeg) {
         Frame f;
+        f.receivedAt.start();
         f.sequence = shots + 1;
         f.name = id + ".jpg";
         f.id = id;

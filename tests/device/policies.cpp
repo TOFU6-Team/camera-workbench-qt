@@ -647,6 +647,11 @@ int main(int argc, char **argv) {
     REQUIRE(checkStitching(folder.filePath("scan.sqlite"), QDir(app.arguments().at(1))) == 0);
     Store store(folder.filePath("settings.db"));
     REQUIRE(checkInputs(store, folder.path(), app.arguments()[1]) == 0);
+    for (const auto &key : QStringList{"desktop/hidePointer", "desktop/idle"}) {
+        QScopedPointer<QComboBox> initial(desk::idleChoices(key, 3600));
+        REQUIRE(initial->count() == 7 && initial->currentData().toInt() == 0);
+        QSettings().setValue(key, 1); // Existing sub-ten-second values remain usable.
+    }
     QSettings().setValue("video/folder", folder.path());
     Workbench w(store, 10, true);
     w.resize(1250, 860);
@@ -699,11 +704,18 @@ int main(int argc, char **argv) {
         for (int i = 0; i < c->count(); ++i) {
             c->setCurrentIndex(i);
             if (c->currentData().toInt() != expected[i] ||
-                QSettings().value(key, expected[i]).toInt() != expected[i])
+                QSettings().value(key == "idleFull" ? "desktop/idle" : key, expected[i]).toInt() !=
+                    expected[i])
                 return false;
         }
         return true;
     };
+    for (const auto &name : QStringList{"desktop/hidePointer", "idleFull"}) {
+        REQUIRE(combo(name) && combo(name)->currentData().toInt() == 1);
+        REQUIRE(verifyLevels(name, {0, 10, 20, 30, 60, 120, 300, 1}));
+        combo(name)->setCurrentIndex(0);
+    }
+    qInfo() << "PASS 7 original idle timers for cursor and full screen, including restored custom values";
     REQUIRE(verifyLevels("desktop/tipSeconds", {0, 3, 5, 10, 20, 30, 60, 120, 10000}));
     REQUIRE(verifyLevels("desktop/alarmRepeats", {0, 1, 3, 5, 10, 20, 50, 100}));
     REQUIRE(verifyLevels("desktop/alarmDisplay", {0, 1, 5, 10, 30, 60, 300, -1}));
@@ -868,8 +880,8 @@ int main(int argc, char **argv) {
     QSqlQuery query(store.db);
     REQUIRE(query.exec("SELECT COUNT(*) FROM event WHERE source='127.0.0.1'") && query.next() &&
             query.value(0).toInt() == 4);
-    number("desktop/hidePointer")->setValue(1);
-    number("idleFull")->setValue(1);
+    for (const auto &name : QStringList{"desktop/hidePointer", "idleFull"})
+        combo(name)->setCurrentIndex(combo(name)->findData(1));
     REQUIRE(press("goto视频监控"));
     w.activateWindow();
     REQUIRE(waitUntil([&] { return w.findChild<QToolButton *>("videoFull")->isChecked(); }, 3300));

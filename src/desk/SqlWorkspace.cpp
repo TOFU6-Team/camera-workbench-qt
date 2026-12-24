@@ -42,6 +42,12 @@ QString Connection::validate() const {
     return {};
 }
 namespace {
+bool isPg(const QSqlDatabase &db) {
+    return db.driverName() == "QPSQL" || db.driver()->property("workspacePostgreSQL").toBool();
+}
+bool isSqliteDsn(const QSqlDatabase &db) {
+    return db.driverName() == "QODBC" && db.driver()->property("workspaceSQLite").toBool();
+}
 QString connectTo(QSqlDatabase &db, const Connection &server) {
     db.setDatabaseName(server.name);
     if (!server.backend.dsn()) {
@@ -58,18 +64,32 @@ QString connectTo(QSqlDatabase &db, const Connection &server) {
     if (!db.open(server.user, server.password))
         return ui::text("连接失败，请核对驱动、地址、数据库名和登录信息。");
     QSqlQuery q(db);
-    if (server.backend.driver == "QPSQL" &&
-        (!q.exec("SET search_path TO public") || !q.exec("SET statement_timeout TO 12000")))
+    if (server.backend.label == "ODBC") {
+        if (q.exec("SELECT sqlite_version()") && q.next() && !q.value(0).toString().isEmpty()) {
+            q.finish();
+            if (!q.exec("PRAGMA foreign_keys=ON") || !q.exec("PRAGMA foreign_keys") || !q.next() ||
+                q.value(0).toInt() != 1)
+                return ui::text("无法启用 SQLite 外键约束，未使用该数据源。");
+            db.driver()->setProperty("workspaceSQLite", true);
+        } else if (q.exec("SELECT version()") && q.next() &&
+                   q.value(0).toString().startsWith("PostgreSQL ")) {
+            db.driver()->setProperty("workspacePostgreSQL", true);
+        }
+        q.finish();
+    }
+    if (isPg(db) && (!q.exec("SET search_path TO public") || !q.exec("SET statement_timeout TO 12000")))
         return ui::text("数据库会话设置失败。");
     if (server.backend.driver == "QMYSQL" && !q.exec("SET NAMES utf8mb4"))
         return ui::text("数据库会话设置失败。");
     return {};
 }
 
-QStringList schema(bool pg) {
-    const QString id = pg ? "BIGSERIAL PRIMARY KEY" : "BIGINT PRIMARY KEY AUTO_INCREMENT";
-    const QString blob = pg ? "BYTEA" : "LONGBLOB";
-    const QString text = pg ? "TEXT" : "LONGTEXT";
+QStringList schema(bool pg, bool sqlite) {
+    const QString id = sqlite ? "INTEGER PRIMARY KEY"
+                       : pg   ? "BIGSERIAL PRIMARY KEY"
+                              : "BIGINT PRIMARY KEY AUTO_INCREMENT";
+    const QString blob = sqlite ? "BLOB" : pg ? "BYTEA" : "LONGBLOB";
+    const QString text = pg || sqlite ? "TEXT" : "LONGTEXT";
     QStringList tables{
         "CREATE TABLE device(id " + id + ",name VARCHAR(255) NOT NULL UNIQUE,profile " + text + " NOT NULL)",
         "CREATE TABLE diary(id " + id + ",stamp VARCHAR(32),module VARCHAR(160),source VARCHAR(255),note " +
@@ -92,7 +112,7 @@ QStringList schema(bool pg) {
         "FOREIGN KEY(image) REFERENCES image_map(id) ON DELETE CASCADE)",
         "CREATE TABLE image_map_state(id INTEGER PRIMARY KEY,chosen BIGINT,meters REAL)",
         "CREATE TABLE tofu_workspace(revision INTEGER NOT NULL PRIMARY KEY)"};
-    if (!pg)
+    if (!pg && !sqlite)
         for (QString &s : tables)
             s += " ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin";
     tables << "CREATE INDEX event_idx ON event(stamp,source)"
@@ -123,8 +143,17 @@ bool compatible(QSqlDatabase &db) {
 }
 QString accessProblem(QSqlDatabase &db) {
     const auto message = ui::text("无法确认工作库写入权限，请检查账号、表和序列权限或只读设置。");
-    const bool pg = db.driverName() == "QPSQL";
+    const bool pg = isPg(db);
     QSqlQuery q(db);
+    if (isSqliteDsn(db)) {
+        if (!db.transaction())
+            return message;
+        const bool writable = q.exec("UPDATE tofu_workspace SET revision=revision WHERE 1=0");
+        q.finish();
+        if (!db.rollback() || !writable)
+            return message;
+        return {};
+    }
     if (!q.exec(pg ? "SELECT current_setting('transaction_read_only')='off'"
                    : "SELECT @@global.read_only=0") ||
         !q.next() || !q.value(0).toBool())
@@ -172,17 +201,20 @@ Result check(QSqlDatabase &db, const Connection &s, bool create) {
     const auto issue = connectTo(db, s);
     if (!issue.isEmpty())
         return {issue};
-    if (!s.backend.native()) {
+    const bool pg = isPg(db), sqlite = isSqliteDsn(db);
+    if (!s.backend.native() && !pg && !sqlite) {
         QSqlQuery q(db);
         if (!q.exec(s.backend.label == "Oracle" ? "SELECT 1 FROM dual" : "SELECT 1") || !q.next() ||
             q.value(0).toInt() != 1)
             return {ui::text("已连接，但测试查询失败。")};
         return {ui::text("连接成功。此驱动只支持连接测试。"), true};
     }
-    const bool pg = s.backend.driver == "QPSQL";
     QSqlQuery query(db);
-    if (!query.exec(pg ? "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
-                       : "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()"))
+    if (!query.exec(
+            sqlite
+                ? "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'"
+            : pg ? "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
+                 : "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()"))
         return {ui::text("已连接，但测试查询失败。")};
     QStringList tables;
     while (query.next())
@@ -202,16 +234,16 @@ Result check(QSqlDatabase &db, const Connection &s, bool create) {
     if (!create)
         return {ui::text("连接成功，数据库为空。请确认后初始化。"), true};
     // PostgreSQL supports transactional DDL. A MySQL DDL failure may leave a partial, unusable schema.
-    if (pg && !db.transaction())
+    if ((pg || sqlite) && !db.transaction())
         return {ui::text("无法开始初始化事务。"), true};
-    for (const auto &statement : schema(pg)) {
+    for (const auto &statement : schema(pg, sqlite)) {
         if (!query.exec(statement)) {
-            if (pg)
+            if (pg || sqlite)
                 db.rollback();
             return {ui::text("初始化失败，请检查建表权限和剩余表。未删除已有数据。"), true};
         }
     }
-    if ((pg && !db.commit()) || !compatible(db))
+    if (((pg || sqlite) && !db.commit()) || !compatible(db))
         return {ui::text("初始化结果未确认，请重新测试连接。"), true};
     const auto denied = accessProblem(db);
     if (!denied.isEmpty())
@@ -236,7 +268,7 @@ Result inspect(const Connection &server, bool create) {
 }
 
 QString attach(Store &store, const Connection &server) {
-    if (!server.backend.native() || store.permissions != 127 || store.remote())
+    if (!server.backend.workspaceCapable() || store.permissions != 127 || store.remote())
         return ui::text("当前会话不能切换工作库。");
     auto error = server.validate();
     if (!error.isEmpty())
@@ -245,7 +277,8 @@ QString attach(Store &store, const Connection &server) {
     {
         auto db = QSqlDatabase::addDatabase(server.backend.driver, id);
         error = connectTo(db, server);
-        if (error.isEmpty() && !compatible(db))
+        if (error.isEmpty() &&
+            ((!server.backend.native() && !isPg(db) && !isSqliteDsn(db)) || !compatible(db)))
             error = ui::text("工作库结构不兼容，请先测试连接并检查表结构。");
         if (error.isEmpty())
             error = accessProblem(db);

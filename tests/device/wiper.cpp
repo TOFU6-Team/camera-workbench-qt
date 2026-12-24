@@ -1,5 +1,4 @@
-// The dedicated wiper demo is compiled only into this test executable. Fixed
-// inner frames end at the on-screen log. There is no device or socket target.
+#include "device/WiperSimulator.h"
 #include "desk/ConsoleStyle.h"
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
@@ -28,20 +27,6 @@ template <class F> bool waitFor(F ready, int ms = 2500) {
     return ready();
 }
 
-enum Step {
-    Start,
-    Stop,
-    Home,
-    Left,
-    Right,
-    Zero,
-    AutoSettings,
-    AutoHigh,
-    AutoLow,
-    ManualSettings,
-    AdjustEnd,
-    Adjust
-};
 const char *const samples[] = {"01060037001039C8",
                                "010600380001C9C7",
                                "01060037000439C7",
@@ -64,177 +49,63 @@ quint16 crc(const QByteArray &bytes) {
     return value;
 }
 
-class Demo final : public QWidget {
-    QTimer timer;
-    struct Event {
-        Step step;
-        int milliamps;
-        Event(Step action, int value = 0) : step(action), milliamps(value) {}
-    };
-    QQueue<Event> queue;
-    QElapsedTimer clock;
-    QPlainTextEdit *log;
-    QPushButton *held = nullptr;
-    bool automatic = false;
-
-    void showStep(Event action) {
-        const auto step = action.step;
-        QByteArray frame;
-        if (step == Adjust) {
-            frame = QByteArray::fromHex("0106001e");
-            frame.append(char(action.milliamps >> 8));
-            frame.append(char(action.milliamps & 255));
-            const quint16 checksum = crc(frame);
-            frame.append(char(checksum & 255));
-            frame.append(char(checksum >> 8));
-        } else {
-            frame = QByteArray::fromHex(samples[step]);
-        }
-        const auto when = clock.elapsed();
-        if (times.size() >= 100)
-            times.removeFirst();
-        if (frames.size() >= 100)
-            frames.removeFirst();
-        times << when;
-        frames << frame;
-        const QStringList names{"启动",     "停止",       "回零",       "左转",     "右转",       "置零",
-                                "自动参数", "自动第二步", "自动第三步", "手动参数", "微调第二步", "微调电流"};
-        log->appendPlainText(QString("%1 ms    %2    %3    %4")
-                                 .arg(when, 6)
-                                 .arg(names.at(step), QString::fromLatin1(frame.toHex(' ').toUpper()),
-                                      crc(frame) == 0 ? "CRC ✓" : "CRC ×"));
-    }
-
-    void tick() {
-        showStep(queue.dequeue());
-        if (!queue.isEmpty())
-            timer.start();
-    }
-
-    void enqueue(const QList<Event> &steps) {
-        for (auto step : steps)
-            queue.enqueue(step);
-        if (!timer.isActive())
-            tick();
-    }
-
-    void release() {
-        if (held) {
-            held->setDown(false);
-            held = nullptr;
-            showStep(Stop);
-        }
-    }
-
-    bool event(QEvent *e) override {
-        if (e->type() == QEvent::WindowDeactivate || e->type() == QEvent::Hide) {
-            release();
-            timer.stop();
-            queue.clear();
-        }
-        return QWidget::event(e);
-    }
-
-  public:
+bool demoCheck(QDir output) {
+    DevicePage page;
+    QWidget host;
+    host.resize(300, 650);
+    auto *panel = qobject_cast<MonitorPanel *>(page.createMonitorPanel(&host));
+    CHECK(panel);
+    panel->resize(host.size());
+    host.show();
+    QApplication::processEvents();
+    auto *open = panel->findChild<QPushButton *>("monitorWiperDemo");
+    CHECK(open && open->isHidden() && !open->isEnabled());
+    open->click();
+    CHECK(!panel->findChild<WiperSimulator *>());
+    page.setMaintenanceAdmin(true);
+    CHECK(open->isVisible() && open->isEnabled());
+    panel->ensureWidgetVisible(open, 0, 32);
+    CHECK(host.grab().save(output.filePath("wiper-entry.png")));
+    open->click();
+    QApplication::processEvents();
+    auto *visible = panel->findChild<WiperSimulator *>();
+    CHECK(visible && visible->isVisible());
+    auto &demo = *visible;
+    auto *rig = demo.findChild<QWidget *>("virtualWiper");
+    auto *client = demo.findChild<QTcpSocket *>("wiperClient");
+    auto *peer = demo.findChild<QTcpSocket *>("wiperPeer");
+    CHECK(rig && peer && client && client->peerAddress().isLoopback() && peer->peerAddress().isLoopback());
+    CHECK(client->peerPort() == peer->localPort() && peer->peerPort() == client->localPort());
     QList<QByteArray> frames;
     QList<qint64> times;
-    Demo() {
-        setWindowTitle("专用雨刷 · 仅模拟");
-        resize(790, 580);
-        clock.start();
-        auto *layout = new QVBoxLayout(this);
-        layout->setContentsMargins(18, 16, 18, 16);
-        auto *title = new QLabel("专用雨刷    /    离线模拟");
-        title->setStyleSheet("font-size:20px; font-weight:600;");
-        layout->addWidget(title);
-        layout->addWidget(
-            new QLabel("仅记录模拟序列，不连接设备。按住左转或右转，松开停止。停止键会再执行回零。"));
-        auto *buttons = new QHBoxLayout;
-        layout->addLayout(buttons);
-        auto key = [buttons](const QString &name, const QString &text) {
-            auto *button = new QPushButton(text);
-            button->setObjectName(name);
-            button->setMinimumHeight(32);
-            buttons->addWidget(button);
-            return button;
-        };
-        auto *start = key("ptnStart", "启动");
-        auto *stop = key("ptnStop", "停止");
-        auto *home = key("ptnZero", "回零");
-        auto *mode = key("ptnAutoMan", "手动");
-        auto *zero = key("ptnClear", "置零");
-        auto *left = key("ptnLeft", "左转");
-        auto *right = key("ptnRight", "右转");
-        connect(start, &QPushButton::clicked, this, [this] { showStep(Start); });
-        connect(home, &QPushButton::clicked, this, [this] { showStep(Home); });
-        connect(zero, &QPushButton::clicked, this, [this] { showStep(Zero); });
-        connect(stop, &QPushButton::clicked, this, [this] { enqueue({Stop, Home}); });
-        connect(mode, &QPushButton::clicked, this, [this, mode] {
-            automatic = !automatic;
-            mode->setText(automatic ? "自动" : "手动");
-            if (automatic)
-                enqueue({AutoSettings, AutoHigh, AutoLow});
-            else
-                enqueue({ManualSettings, Stop, Home});
-        });
-        for (auto *button : {left, right}) {
-            connect(button, &QPushButton::pressed, this, [this, button, left] {
-                release();
-                held = button;
-                showStep(button == left ? Left : Right);
-            });
-            connect(button, &QPushButton::released, this, [this, button] {
-                if (held == button)
-                    release();
-            });
-        }
-        auto *adjust = new QHBoxLayout;
-        layout->addLayout(adjust);
-        auto *current = new QLineEdit;
-        current->setObjectName("lineEdit_adjust");
-        current->setMaximumWidth(110);
-        current->setPlaceholderText("0 – 2000");
-        auto *hint = new QLabel("输入整数后按回车或移开焦点");
-        adjust->addWidget(new QLabel("微调"));
-        adjust->addWidget(current);
-        adjust->addWidget(new QLabel("mA"));
-        adjust->addSpacing(12);
-        adjust->addWidget(hint);
-        adjust->addStretch();
-        connect(current, &QLineEdit::editingFinished, this, [this, current, hint] {
-            bool ok = false;
-            const int value = current->text().trimmed().toUShort(&ok);
-            if (!ok || value > 2000) {
-                hint->setText("电流须为 0 至 2000 mA 的整数");
-                return;
-            }
-            hint->setText(QString("模拟微调 %1 mA").arg(value));
-            enqueue({Event(Adjust, value), AdjustEnd});
-        });
-        timer.setSingleShot(true);
-        timer.setTimerType(Qt::PreciseTimer);
-        timer.setInterval(50);
-        connect(&timer, &QTimer::timeout, this, &Demo::tick);
-        layout->addWidget(new QLabel("本次运行记录    ·    内层数据    ·    队列间隔 50 ms"));
-        layout->addWidget(log = new QPlainTextEdit, 1);
-        log->setReadOnly(true);
-        log->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-        log->setMaximumBlockCount(100);
-    }
-};
-
-bool demoCheck(QDir output) {
-    Demo demo;
-    demo.show();
-    QApplication::processEvents();
+    int receipts = 0;
+    bool sawAutomatic = false;
+    QObject::connect(&demo, &WiperSimulator::exchanged, &demo,
+                     [&](const QByteArray &request, const QByteArray &reply, qint64 when) {
+                         const auto inside = request.mid(10, request.size() - 13);
+                         if (request != CameraWire::encode(0x0D0C, QByteArray(1, 7) + inside) ||
+                             reply != CameraWire::encode(0x0D0C, QByteArray(1, 0)) || crc(inside))
+                             qFatal("Incorrect wiper packet or response");
+                         frames << inside;
+                         times << when;
+                         ++receipts;
+                         sawAutomatic |= rig->property("automatic").toBool();
+                     });
+    auto angle = [rig] { return rig->property("angle").toDouble(); };
+    auto moving = [rig] { return rig->property("moving").toBool(); };
+    auto home = [rig] { return rig->property("zero").toDouble(); };
     auto key = [&](const char *name) { return demo.findChild<QPushButton *>(name); };
     for (auto *name : {"ptnStart", "ptnStop", "ptnZero", "ptnClear", "ptnAutoMan", "ptnLeft", "ptnRight"})
         CHECK(key(name) && key(name)->isVisible());
     auto check = [&](const char *hex) {
-        return !demo.frames.isEmpty() && demo.frames.takeFirst() == QByteArray::fromHex(hex);
+        return !frames.isEmpty() && frames.takeFirst() == QByteArray::fromHex(hex);
     };
     key("ptnStart")->click();
+    CHECK(moving() && waitFor([&] { return angle() > 28; }));
+    CHECK(demo.grab().save(output.filePath("wiper-moving.png")));
+    CHECK(waitFor([&] { return angle() < -10; }));
     key("ptnZero")->click();
+    CHECK(waitFor([&] { return !moving() && angle() == 0; }));
     key("ptnClear")->click();
     CHECK(check("01060037001039C8") && check("01060037000439C7") && check("0106003A00016807"));
     for (auto *name : {"ptnLeft", "ptnRight"}) {
@@ -246,22 +117,28 @@ bool demoCheck(QDir output) {
                           Qt::NoModifier);
             QApplication::sendEvent(button, &e);
         };
+        const auto before = angle();
         mouse(true);
+        CHECK(moving() &&
+              waitFor([&] { return (angle() - before) * (button == key("ptnLeft") ? -1 : 1) > 7; }));
         CHECK(button->isDown() && check(button == key("ptnLeft") ? "01060037008039A4" : "01060037004039F4"));
         mouse(false);
-        CHECK(check("010600380001C9C7") && demo.frames.isEmpty());
+        CHECK(!moving());
+        CHECK(check("010600380001C9C7") && frames.isEmpty());
     }
-    demo.times.clear();
+    times.clear();
     auto *mode = key("ptnAutoMan");
     CHECK(mode->text() == "手动");
     mode->click();
-    CHECK(mode->text() == "自动" && demo.frames.size() == 1);
+    CHECK(mode->text() == "自动" && frames.size() == 1);
     mode->click();
     key("ptnStop")->click();
-    CHECK(mode->text() == "手动" && waitFor([&] { return demo.frames.size() == 8; }));
-    for (int i = 1; i < demo.times.size(); ++i)
-        CHECK(demo.times[i] - demo.times[i - 1] >= 48);
-    for (const auto &bytes : demo.frames)
+    CHECK(mode->text() == "手动" && waitFor([&] { return frames.size() == 8; }));
+    CHECK(sawAutomatic && !rig->property("automatic").toBool());
+    CHECK(waitFor([&] { return !moving() && angle() == 0; }));
+    for (int i = 1; i < times.size(); ++i)
+        CHECK(times[i] - times[i - 1] >= 48);
+    for (const auto &bytes : frames)
         CHECK(crc(bytes) == 0);
     CHECK(check("011001B100030600140009000AD4A8") && check("010601B000014811") && check("010601B0000089D1"));
     CHECK(check("011001B1000306000000000000B4AE") && check("010600380001C9C7") && check("01060037000439C7"));
@@ -270,7 +147,8 @@ bool demoCheck(QDir output) {
         CHECK(crc(QByteArray::fromHex(value)) == 0);
     CHECK(crc(QByteArray::fromHex("010600380001C9C6")) != 0);
     auto *adjust = demo.findChild<QLineEdit *>("lineEdit_adjust");
-    CHECK(adjust && adjust->isVisible());
+    auto *hint = demo.findChild<QLabel *>("virtualWiperAdjustHint");
+    CHECK(adjust && adjust->isVisible() && hint && hint->isVisible());
     auto edit = [adjust](const QString &text) {
         adjust->setText(text);
         QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
@@ -278,20 +156,87 @@ bool demoCheck(QDir output) {
     };
     for (auto *bad : {"-1", "2001", "1.1", "not-a-number"}) {
         edit(bad);
-        CHECK(demo.frames.isEmpty());
+        CHECK(frames.isEmpty() && hint->text().contains("整数"));
     }
     for (auto pair : {qMakePair("0", "0106001E0000E9CC"), qMakePair("2000", "0106001E07D0EA60")}) {
         edit(pair.first);
-        CHECK(waitFor([&] { return demo.frames.size() == 2; }) && check(pair.second) &&
-              check("010600178000580E"));
+        CHECK(frames.size() == 1 && hint->text() == "…");
+        CHECK(waitFor([&] { return frames.size() == 2; }) && check(pair.second) && check("010600178000580E"));
+        CHECK(rig->property("current").toInt() == QString(pair.first).toInt());
+        CHECK(hint->text() == QString("模拟微调 %1 mA").arg(pair.first));
     }
+    edit("741");
+    CHECK(frames.size() == 1 && hint->text() == "…");
+    QEvent interrupted(QEvent::WindowDeactivate);
+    QApplication::sendEvent(&demo, &interrupted);
+    CHECK(!waitFor([&] { return frames.size() > 1; }, 130) && rig->property("current").toInt() == 2000 &&
+          hint->text().contains("回车") && !hint->text().contains("741"));
+    frames.clear();
+    auto *right = key("ptnRight");
+    right->pressed();
+    CHECK(waitFor([&] { return angle() > 14; }));
+    QFocusEvent focus(QEvent::FocusOut);
+    QApplication::sendEvent(right, &focus);
+    CHECK(!moving() && check("01060037004039F4") && check("010600380001C9C7") && frames.isEmpty());
+    key("ptnClear")->click();
+    CHECK(check("0106003A00016807") && home() == angle() && home() > 14);
+    auto *left = key("ptnLeft");
+    left->pressed();
+    CHECK(waitFor([&] { return angle() < home() - 12; }));
+    left->released();
+    CHECK(check("01060037008039A4") && check("010600380001C9C7"));
+    times.clear();
+    key("ptnStart")->click();
+    CHECK(moving() && waitFor([&] { return qAbs(angle() - home()) > 8; }));
+    key("ptnStop")->click();
+    CHECK(!moving() && waitFor([&] { return times.size() == 3 && !moving() && angle() == home(); }));
+    CHECK(times.at(2) - times.at(1) >= 48 && check("01060037001039C8") && check("010600380001C9C7") &&
+          check("01060037000439C7"));
     CHECK(demo.grab().save(output.filePath("wiper-demo.png")));
     mode->click();
     QEvent deactivate(QEvent::WindowDeactivate);
     QApplication::sendEvent(&demo, &deactivate);
-    CHECK(!waitFor([&] { return demo.frames.size() > 1; }, 130));
-    qInfo() << "PASS isolated wiper demo, 7 buttons, direction release, 50 ms FIFO, 0-2000 mA, CRC and "
-               "cancellation";
+    CHECK(!waitFor([&] { return frames.size() > 1; }, 130));
+    CHECK(check("011001B100030600140009000AD4A8") && !rig->property("automatic").toBool() &&
+          mode->text() == "手动");
+    key("ptnStart")->click();
+    QApplication::sendEvent(&demo, &deactivate);
+    CHECK(!moving() && check("01060037001039C8") && check("010600380001C9C7"));
+    key("ptnStart")->click();
+    CHECK(moving());
+    peer->abort();
+    CHECK(waitFor([&] { return !moving() && !key("ptnStart")->isEnabled(); }));
+    CHECK(demo.findChild<QPlainTextEdit *>("virtualWiperLog")->toPlainText().contains("模拟连接已中断"));
+    demo.close();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    CHECK(!panel->findChild<WiperSimulator *>());
+    open->click();
+    auto *second = panel->findChild<WiperSimulator *>();
+    CHECK(second && second->isVisible());
+    auto *otherRig = second->findChild<QWidget *>("virtualWiper");
+    CHECK(otherRig && otherRig->property("zero").toDouble() == 0 && !otherRig->property("moving").toBool());
+    second->findChild<QPushButton *>("ptnStart")->click();
+    CHECK(otherRig->property("moving").toBool());
+    page.setMaintenanceAdmin(false);
+    CHECK(!otherRig->property("moving").toBool() && !second->isVisible() && !open->isEnabled() &&
+          open->isHidden());
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    page.setMaintenanceAdmin(true);
+    open->click();
+    auto *third = panel->findChild<WiperSimulator *>();
+    CHECK(third && third->isVisible());
+    auto *serverSide = third->findChild<QTcpSocket *>("wiperPeer");
+    auto *thirdRig = third->findChild<QWidget *>("virtualWiper");
+    auto *button = third->findChild<QPushButton *>("ptnStart");
+    CHECK(serverSide && thirdRig && button);
+    CHECK(serverSide->write(CameraWire::encode(0x0D0C, QByteArray(1, 1))) > 0);
+    serverSide->flush();
+    button->click();
+    CHECK(!button->isEnabled() && !thirdRig->property("moving").toBool());
+    third->close();
+    qInfo() << "PASS monitor wiper simulator, admin entry, 7 buttons, motion, new origin, return, focus, 50 "
+               "ms FIFO, 0-2000 mA, CRC, disconnect, revoked access, loopback acknowledgements"
+            << receipts;
     return true;
 }
 
@@ -350,6 +295,16 @@ bool ordinaryCheck(QDir output) {
     CHECK(mode->isVisible() && mode->currentData().toInt() == 1 && raw->value() == 1);
     panel->ensureWidgetVisible(mode, 0, 0);
     CHECK(host.grab().save(output.filePath("wiper-mode.png")));
+    // A selected and logged-in device must not receive the simulator's frames.
+    page.setMaintenanceAdmin(true);
+    panel->findChild<QPushButton *>("monitorWiperDemo")->click();
+    auto *dialog = panel->findChild<WiperSimulator *>();
+    CHECK(dialog && dialog->isVisible());
+    dialog->findChild<QPushButton *>("ptnStart")->click();
+    CHECK(dialog->findChild<QWidget *>("virtualWiper")->property("moving").toBool());
+    dialog->close();
+    page.setMaintenanceAdmin(false);
+    CHECK(!waitFor([&] { return peer->bytesAvailable() != 0; }, 100));
     auto press = [mode](int code) {
         QKeyEvent down(QEvent::KeyPress, code, Qt::NoModifier), up(QEvent::KeyRelease, code, Qt::NoModifier);
         QApplication::sendEvent(mode, &down);
@@ -419,7 +374,7 @@ int main(int argc, char **argv) {
     app.setStyle("Fusion");
     console::theme();
     if (app.arguments().value(1) == "--demo") {
-        Demo demo;
+        WiperSimulator demo;
         demo.show();
         return app.exec();
     }

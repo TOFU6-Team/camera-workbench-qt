@@ -1,4 +1,5 @@
 #include "Access.h"
+#include "ConsoleStyle.h"
 #include "onvif/ModelProbe.h"
 #include "Language.h"
 #include "device/DeviceWire.h"
@@ -6,12 +7,16 @@
 #include <QtNetwork>
 #include "CredentialStore.h"
 
+QString discovery::templateStream(const QString &ip, bool sub) {
+    return QString("rtsp://%1:554/live/%2").arg(ip).arg(sub ? 2 : 1);
+}
+
 namespace {
 QString pathFor(const Profile &p, bool sub) {
     const QString address = sub ? p.sub : p.main;
     if (!address.isEmpty())
         return address;
-    return QString("rtsp://%1:554/live/%2").arg(p.ip).arg(sub ? 2 : 1);
+    return discovery::templateStream(p.ip, sub);
 }
 
 using vault::Action;
@@ -463,7 +468,8 @@ class SearchPane final : public QWidget {
     QCheckBox originalOnly{"仅 Littro / LSP"};
     QPushButton scan{"搜索全部"}, one{"搜索单个"}, cancel{"停止搜索"};
     QTableWidget matches;
-    QLabel note;
+    QLabel note, counter;
+    QTimer countdown;
     QPushButton *pick = nullptr, *marked = nullptr;
     QUdpSocket socket;
     QTimer timer, period;
@@ -476,7 +482,44 @@ class SearchPane final : public QWidget {
     discovery::Import add;
     onvif::ModelProbe probe;
     QCheckBox classify{"按型号分组"};
-    QPushButton *identify = nullptr;
+    QPushButton *identify = nullptr, *stream = nullptr;
+    QCheckBox advanced{"高级搜索"};
+    QList<QWidget *> optional;
+    bool ipc() const { return property("deviceKind").toString() == "IPC"; }
+    void showCount() {
+        if (!inlineMode)
+            return;
+        if (timer.isActive()) {
+            const int left = qMax(1, timer.remainingTime() / 1000);
+            counter.setText(ui::text("正在搜索，请稍等 %1 秒…").arg(left));
+        } else
+            counter.setText(ui::text("共搜索到 %1 个设备").arg(matches.rowCount()));
+    }
+    void updateColumns() {
+        if (!inlineMode)
+            return;
+        for (auto *widget : optional)
+            widget->setVisible(advanced.isChecked());
+        matches.setColumnHidden(2, !advanced.isChecked());
+        matches.setColumnHidden(3, !advanced.isChecked());
+        matches.setColumnHidden(6, !ipc());
+        stream->setVisible(ipc());
+    }
+    void showEvent(QShowEvent *event) override {
+        updateColumns();
+        QWidget::showEvent(event);
+    }
+    void showStream(int row, const QString &reported = {}) {
+        auto *cell = matches.item(row, 6);
+        if (!cell || !ipc())
+            return;
+        const auto address =
+            reported.isEmpty() ? discovery::templateStream(matches.item(row, 1)->text()) : reported;
+        const auto label = ui::text(reported.isEmpty() ? "原版模板" : "设备上报");
+        cell->setData(Qt::UserRole, reported);
+        cell->setText(label + "  " + address);
+        cell->setToolTip(cell->text().toHtmlEscaped());
+    }
     void reloadInterfaces(bool initial) {
         const auto before =
             initial ? prefs.value("discovery/local").toString() : adapters.currentText().trimmed();
@@ -518,6 +561,7 @@ class SearchPane final : public QWidget {
         if (!inlineMode)
             return;
         identify->setEnabled(completeRow(matches.currentRow()) && !timer.isActive() && !probe.busy());
+        stream->setEnabled(ipc() && identify->isEnabled());
         cancel.setEnabled(timer.isActive() || probe.busy());
         scan.setEnabled(!probe.busy() && adapters.count());
         one.setEnabled(!probe.busy() && (adapters.count() || target.currentText().trimmed().startsWith(
@@ -538,7 +582,9 @@ class SearchPane final : public QWidget {
         }
         modelControls();
     }
-    void readModel() {
+    void readModel(bool withStream) {
+        if (withStream && !ipc())
+            return;
         if (probe.busy() || timer.isActive() || !completeRow(matches.currentRow()))
             return;
         const int row = matches.currentRow();
@@ -550,7 +596,7 @@ class SearchPane final : public QWidget {
         QDialog dialog(this);
         dialog.setObjectName("searchModelDialog");
         dialog.setMinimumWidth(460);
-        dialog.setWindowTitle(ui::text("读取当前设备型号"));
+        dialog.setWindowTitle(ui::text(withStream ? "查询当前设备主码流" : "读取当前设备型号"));
         auto *form = new QFormLayout(&dialog);
         auto *service = new QLabel(url.toString(QUrl::FullyEncoded));
         service->setTextFormat(Qt::PlainText);
@@ -564,12 +610,15 @@ class SearchPane final : public QWidget {
         password->setEchoMode(QLineEdit::Password);
         form->addRow("账号", user);
         form->addRow("密码", password);
-        auto *hint = new QLabel(ui::text("可留空匿名读取。请核对服务地址，账号仅用于此次请求。"));
+        auto *hint = new QLabel(ui::text(
+            withStream
+                ? "可匿名查询。账号仅用于本次同一设备的型号、媒体服务、配置和主码流查询。不会播放或保存账号。"
+                : "可留空匿名读取。请核对服务地址，账号仅用于此次请求。"));
         hint->setWordWrap(true);
         form->addRow(hint);
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         buttons->button(QDialogButtonBox::Ok)->setObjectName("searchModelConfirm");
-        buttons->button(QDialogButtonBox::Ok)->setText(ui::text("读取型号"));
+        buttons->button(QDialogButtonBox::Ok)->setText(ui::text(withStream ? "查询主码流" : "读取型号"));
         buttons->button(QDialogButtonBox::Cancel)->setObjectName("searchModelCancel");
         buttons->button(QDialogButtonBox::Cancel)->setText(ui::text("取消"));
         form->addRow(buttons);
@@ -585,7 +634,7 @@ class SearchPane final : public QWidget {
             !completeRow(selected.row()) || matches.currentRow() != selected.row() ||
             QUrl(selected.data().toString()) != url || timer.isActive())
             return;
-        const bool started = probe.single(url, user->text().trimmed(), password->text());
+        const bool started = probe.single(url, user->text().trimmed(), password->text(), withStream);
         password->clear();
         if (!started)
             return;
@@ -594,16 +643,21 @@ class SearchPane final : public QWidget {
         state->setData(Qt::UserRole, QString());
         state->setText(ui::text("读取中…"));
         matches.item(selected.row(), 4)->setText({});
+        showStream(selected.row());
         modelControls();
     }
-    void identified(const QUrl &url, const QString &vendor, const QString &model, const QString &issue) {
+    void identified(const onvif::DiscoveryInfo &info) {
+        const auto &url = info.device;
+        const auto &vendor = info.vendor;
+        const auto &model = info.model;
+        const auto &issue = info.issue;
         for (int row = 0; row < matches.rowCount(); ++row) {
             if (!completeRow(row) || QUrl(matches.item(row, 2)->text()) != url)
                 continue;
             auto *state = matches.item(row, 5);
             state->setData(Qt::UserRole + 1, false);
             state->setData(Qt::UserRole, model);
-            state->setText(issue.isEmpty() ? model : issue);
+            state->setText(model.isEmpty() ? issue : model);
             matches.item(row, 4)->setText(vendor);
             const auto kind = discovery::Equipment{vendor, model}.kind();
             const auto page = property("deviceKind").toString();
@@ -613,7 +667,11 @@ class SearchPane final : public QWidget {
                 note.setText(ui::text("设备 %1 属于另一类别，已从当前列表移除。").arg(url.host()));
             } else if (!issue.isEmpty()) {
                 matches.item(row, 0)->setCheckState(Qt::Unchecked);
-                note.setText(ui::text("未确认型号的设备已取消勾选，请核对后添加。"));
+                note.setText(info.withStream ? ui::text("%1 本次未取得主码流，仍显示原版模板。").arg(issue)
+                                             : ui::text("未确认型号的设备已取消勾选，请核对后添加。"));
+            } else if (info.withStream) {
+                showStream(row, info.stream);
+                note.setText(ui::text("已读取第一条视频配置的地址，未播放。请核对主码流后添加。"));
             } else if (!timer.isActive())
                 note.setText(ui::text("已读取厂商和型号，请核对后添加。"));
             break;
@@ -654,7 +712,13 @@ class SearchPane final : public QWidget {
         if (ips.contains(ip) || ips.size() >= 256)
             return;
         ips.insert(ip);
-        const int row = matches.rowCount();
+        int row = matches.rowCount();
+        if (inlineMode) {
+            const auto numeric = QHostAddress(ip).toIPv4Address();
+            while (row > 0 && matches.item(row - 1, 1) &&
+                   QHostAddress(matches.item(row - 1, 1)->text()).toIPv4Address() > numeric)
+                --row;
+        }
         matches.insertRow(row);
         if (inlineMode) {
             auto *check = new QTableWidgetItem;
@@ -672,21 +736,24 @@ class SearchPane final : public QWidget {
             matches.setItem(row, 4, new QTableWidgetItem);
             auto *state = new QTableWidgetItem;
             matches.setItem(row, 5, state);
+            matches.setItem(row, 6, new QTableWidgetItem);
+            showStream(row);
             if (discovered && classify.isChecked() && (!fixturePort || QHostAddress(ip).isLoopback())) {
                 state->setData(Qt::UserRole + 1, true);
                 state->setText(ui::text("读取中…"));
                 probe.enqueue(url);
             }
         }
-        if (!row)
+        if (matches.rowCount() == 1)
             matches.setCurrentCell(0, 0);
+        showCount();
         modelControls();
     }
     void resetList() {
         stopModels();
         matches.setRowCount(0);
         ips.clear();
-        pick->setEnabled(false);
+        pick->setEnabled(inlineMode);
         if (marked)
             marked->setEnabled(false);
     }
@@ -704,15 +771,21 @@ class SearchPane final : public QWidget {
             return;
         }
         QList<QUrl> selected;
-        const int focus = matches.currentRow();
+        const QPersistentModelIndex focus(matches.model()->index(matches.currentRow(), 0));
         for (int row = 0; row < matches.rowCount(); ++row) {
             const auto *item = matches.item(row, 0);
-            if (inlineMode ? (checked ? item->checkState() == Qt::Checked : row == focus)
+            if (inlineMode ? (checked ? item->checkState() == Qt::Checked : row == focus.row())
                            : item->isSelected())
                 selected << QUrl(matches.item(row, inlineMode ? 2 : 1)->text());
         }
-        if (!selected.isEmpty() && add(selected) && inlineMode && !checked && focus + 1 < matches.rowCount())
-            matches.setCurrentCell(focus + 1, 1);
+        if (inlineMode && !checked && selected.isEmpty()) {
+            note.setText(ui::text("请先选中要添加的设备！"));
+            console::information(this, "提示", "请先选中要添加的设备！");
+            return;
+        }
+        if (!selected.isEmpty() && add(selected) && inlineMode && !checked && focus.isValid() &&
+            focus.row() + 1 < matches.rowCount())
+            matches.setCurrentCell(focus.row() + 1, 1);
     }
     void hideEvent(QHideEvent *event) override {
         if (timer.isActive() || probe.busy())
@@ -722,6 +795,8 @@ class SearchPane final : public QWidget {
     void finish(const QString &why) {
         period.stop();
         timer.stop();
+        countdown.stop();
+        showCount();
         socket.close();
         ids.clear();
         settings->setEnabled(true);
@@ -732,7 +807,7 @@ class SearchPane final : public QWidget {
         note.setText(why.isEmpty()
                          ? (matches.rowCount() == 0
                                 ? "没有收到匹配的设备应答。可修改过滤条件或网卡。"
-                                : QString("列表中共 %1 台设备，选择后核对地址。").arg(matches.rowCount()))
+                                : ui::text("列表中共 %1 台设备，选择后核对地址。").arg(matches.rowCount()))
                          : why);
     }
     void send() {
@@ -749,7 +824,8 @@ class SearchPane final : public QWidget {
         ++sent;
         if (sent == 4)
             period.stop();
-        note.setText(single ? "等待指定设备应答…" : QString("已发送 %1 / 4 次发现请求，等待应答…").arg(sent));
+        note.setText(single ? "等待指定设备应答…"
+                            : ui::text("已发送 %1 / 4 次发现请求，等待应答…").arg(sent));
     }
     void start(bool justOne) {
         if (timer.isActive() || probe.busy())
@@ -842,6 +918,10 @@ class SearchPane final : public QWidget {
         settings->setEnabled(false);
         cancel.setEnabled(true);
         timer.start(single ? 1000 : qMax(2000, delay * 4 + 500));
+        if (inlineMode) {
+            showCount();
+            countdown.start(250);
+        }
         modelControls();
         if (!single)
             period.start(delay);
@@ -850,7 +930,7 @@ class SearchPane final : public QWidget {
 
   public:
     SearchPane(QDialog *dialog, bool multiple, quint16 port, discovery::Import onAdd)
-        : matches(0, dialog ? 3 : 6), inlineMode(!dialog), fixturePort(port), add(std::move(onAdd)) {
+        : matches(0, dialog ? 3 : 7), inlineMode(!dialog), fixturePort(port), add(std::move(onAdd)) {
         layout.setContentsMargins(0, 0, 0, 0);
         layout.setSpacing(4);
         socket.setProxy(QNetworkProxy::NoProxy);
@@ -918,17 +998,29 @@ class SearchPane final : public QWidget {
         one.setAutoDefault(false);
         cancel.setAutoDefault(false);
         if (inlineMode) {
-            head->setVerticalSpacing(4);
+            head->setVerticalSpacing(3);
+            head->setRowStretch(6, 1);
+            matches.setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+            scan.setText("广播搜索");
+            advanced.setObjectName("searchAdvanced");
+            advanced.setChecked(prefs.value("discovery/advanced", false).toBool());
             head->addWidget(&adapters, 0, 0, 1, 2);
             head->addWidget(&scan, 0, 2);
             head->addWidget(&target, 1, 0, 1, 2);
             head->addWidget(&one, 1, 2);
-            head->addWidget(new QLabel("地址过滤"), 2, 0);
+            auto *filterLabel = new QLabel("地址过滤");
+            auto *delayLabel = new QLabel("间隔 (ms)");
+            head->addWidget(filterLabel, 2, 0);
             head->addWidget(&filter, 2, 1);
             head->addWidget(&originalOnly, 2, 2);
-            head->addWidget(new QLabel("间隔 (ms)"), 3, 0);
+            head->addWidget(delayLabel, 3, 0);
             head->addWidget(&interval, 3, 1);
             head->addWidget(&clean, 3, 2);
+            optional = {&target, &one, filterLabel, &filter, &originalOnly, delayLabel, &interval, &clean};
+            connect(&advanced, &QCheckBox::toggled, this, [this](bool on) {
+                prefs.setValue("discovery/advanced", on);
+                updateColumns();
+            });
         } else {
             head->addWidget(new QLabel("本地网卡"), 0, 0);
             head->addWidget(&adapters, 0, 1, 1, 2);
@@ -945,9 +1037,9 @@ class SearchPane final : public QWidget {
         }
         scan.setEnabled(adapters.count() > 0);
         matches.setObjectName("searchResults");
-        matches.setHorizontalHeaderLabels(
-            inlineMode ? QStringList{"选择", "设备地址", "ONVIF 服务", "发现名称", "厂家", "产品代号"}
-                       : QStringList{"设备 IP", "ONVIF 服务", "发现名称"});
+        matches.setHorizontalHeaderLabels(inlineMode ? QStringList{"选择", "设备地址", "ONVIF 服务",
+                                                                   "发现名称", "厂家", "产品代号", "主码流"}
+                                                     : QStringList{"设备 IP", "ONVIF 服务", "发现名称"});
         matches.horizontalHeader()->setStretchLastSection(true);
         matches.setColumnWidth(0, inlineMode ? 60 : 150);
         matches.setColumnWidth(inlineMode ? 2 : 1, 320);
@@ -955,6 +1047,8 @@ class SearchPane final : public QWidget {
             auto *header = matches.horizontalHeader();
             header->moveSection(header->visualIndex(4), 1);
             header->moveSection(header->visualIndex(5), 2);
+            header->moveSection(header->visualIndex(6), 4);
+            matches.setColumnWidth(6, 295);
             matches.setColumnWidth(1, 128);
             matches.setColumnWidth(2, 210);
             matches.setColumnWidth(4, 104);
@@ -985,7 +1079,15 @@ class SearchPane final : public QWidget {
                          : "没有可用网卡。可手工录入 HTTP 或 HTTPS 服务地址。");
         note.setWordWrap(true);
         note.setObjectName("searchStatus");
-        layout.addWidget(&note);
+        auto *feedback = new QHBoxLayout;
+        feedback->addWidget(&note, 1);
+        if (inlineMode) {
+            counter.setObjectName("searchCount");
+            feedback->addWidget(&counter);
+            showCount();
+            connect(&countdown, &QTimer::timeout, this, &SearchPane::showCount);
+        }
+        layout.addLayout(feedback);
         buttons.button(QDialogButtonBox::Cancel)->setText("取消");
         buttons.button(QDialogButtonBox::Cancel)->setObjectName("searchCancel");
         buttons.addButton(&cancel, QDialogButtonBox::ActionRole);
@@ -1001,9 +1103,15 @@ class SearchPane final : public QWidget {
             identify->setObjectName("searchReadModel");
             identify->setEnabled(false);
             head->addWidget(identify, 4, 2);
-            connect(identify, &QPushButton::clicked, this, &SearchPane::readModel);
-            probe.completed = [this](const QUrl &url, const QString &vendor, const QString &model,
-                                     const QString &error) { identified(url, vendor, model, error); };
+            head->addWidget(&advanced, 5, 0, 1, 2);
+            stream = new QPushButton("查询主码流");
+            stream->setObjectName("searchReadStream");
+            stream->setEnabled(false);
+            head->addWidget(stream, 5, 2);
+            connect(identify, &QPushButton::clicked, this, [this] { readModel(false); });
+            connect(stream, &QPushButton::clicked, this, [this] { readModel(true); });
+            probe.completed = [this](const onvif::DiscoveryInfo &info) { identified(info); };
+            updateColumns();
             pick->setText("添加当前");
             pick->setObjectName("searchAddCurrent");
             auto *mark = buttons.addButton("全选", QDialogButtonBox::ActionRole);
@@ -1025,16 +1133,13 @@ class SearchPane final : public QWidget {
                     updateMarked();
             });
             connect(marked, &QPushButton::clicked, this, [this] { choose(true); });
-            connect(&matches, &QTableWidget::currentCellChanged, this, [this] {
-                pick->setEnabled(matches.currentRow() >= 0);
-                modelControls();
-            });
+            connect(&matches, &QTableWidget::currentCellChanged, this, [this] { modelControls(); });
         } else if (multiple) {
             auto *all = buttons.addButton("全选", QDialogButtonBox::ActionRole);
             all->setObjectName("searchSelectAll");
             QObject::connect(all, &QPushButton::clicked, &matches, &QTableWidget::selectAll);
         }
-        pick->setEnabled(false);
+        pick->setEnabled(inlineMode);
         layout.addWidget(&buttons);
         QObject::connect(&one, &QPushButton::clicked, this, [this] { start(true); });
         QObject::connect(&scan, &QPushButton::clicked, this, [this] { start(false); });
@@ -1042,9 +1147,8 @@ class SearchPane final : public QWidget {
         QObject::connect(&period, &QTimer::timeout, this, [this] { send(); });
         QObject::connect(&cancel, &QPushButton::clicked, this,
                          [this] { finish("已停止搜索，保留本次结果。"); });
-        QObject::connect(&matches, &QTableWidget::itemSelectionChanged, this, [this] {
-            pick->setEnabled(inlineMode ? matches.currentRow() >= 0 : !matches.selectedItems().isEmpty());
-        });
+        QObject::connect(&matches, &QTableWidget::itemSelectionChanged, this,
+                         [this] { pick->setEnabled(inlineMode || !matches.selectedItems().isEmpty()); });
         QObject::connect(&socket, &QUdpSocket::readyRead, this, [this] {
             while (socket.hasPendingDatagrams()) {
                 const auto datagram = socket.receiveDatagram(65535);
@@ -1060,10 +1164,12 @@ class SearchPane final : public QWidget {
         });
 
         connect(matches.model(), &QAbstractItemModel::rowsRemoved, this, [this] {
+            showCount();
             if (!matches.rowCount()) {
                 if (!timer.isActive())
                     ips.clear();
-                pick->setEnabled(false);
+                pick->setEnabled(inlineMode);
+                modelControls();
                 if (marked)
                     marked->setEnabled(false);
             }
@@ -1084,11 +1190,16 @@ class SearchPane final : public QWidget {
 } // namespace
 discovery::Equipment discovery::reported(QWidget *pane, const QUrl &url) {
     auto *rows = pane ? pane->findChild<QTableWidget *>("searchResults") : nullptr;
-    if (!rows || rows->columnCount() != 6)
+    if (!rows || rows->columnCount() != 7)
         return {};
     for (int i = 0; i < rows->rowCount(); ++i)
-        if (rows->item(i, 2) && rows->item(i, 4) && rows->item(i, 5) && QUrl(rows->item(i, 2)->text()) == url)
-            return {rows->item(i, 4)->text(), rows->item(i, 5)->data(Qt::UserRole).toString()};
+        if (rows->item(i, 2) && rows->item(i, 4) && rows->item(i, 5) &&
+            QUrl(rows->item(i, 2)->text()) == url) {
+            const auto stream =
+                rows->item(i, 6) ? rows->item(i, 6)->data(Qt::UserRole).toString() : QString();
+            return {rows->item(i, 4)->text(), rows->item(i, 5)->data(Qt::UserRole).toString(),
+                    onvif::validMainStream(url, stream) ? stream : QString()};
+        }
     return {};
 }
 QWidget *discovery::embedded(Import add, quint16 loopbackPort) {
