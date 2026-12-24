@@ -62,6 +62,7 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
             return;
         }
         const bool save = video->findChild<QCheckBox *>("videoAlarmPhoto")->isChecked();
+        // Uploaded JPEGs have no minimum interval. Only grabbing from live video has a 200 ms floor.
         const auto gap = 1000 * qBound(0, QSettings().value("desktop/alarmPhotoGap", 2).toInt(), 3600);
         const auto source = ip + "/" + QString::number(dataPort);
         QJsonObject info{{"ControlType", "Alarm8089"},
@@ -71,7 +72,8 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
                          {"Height", frame.size.height()}};
         if (channel)
             info.insert("Channel", channel);
-        if (save && (source != lastUploadSource || !lastUpload.isValid() || lastUpload.elapsed() >= gap)) {
+        if (save && (gap == 0 || source != lastUploadSource || !lastUpload.isValid() ||
+                     lastUpload.elapsed() >= gap)) {
             const auto file = video->saveAlarmUpload(channel, jpeg);
             if (file.isEmpty()) {
                 report("设备告警图保存失败，请检查告警图片目录");

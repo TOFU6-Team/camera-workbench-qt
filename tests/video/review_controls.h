@@ -35,7 +35,7 @@ static int checkReviewControls() {
     for (int i = 1; i <= 3; ++i) {
         QImage image(260, 120, QImage::Format_RGB32);
         image.fill(QColor::fromHsv(i * 70, 220, 180));
-        REQUIRE(image.save(base.filePath(tree + QString("Ch1_demo%1.jpg").arg(i))));
+        REQUIRE(image.save(base.filePath(tree + QString("Ch1_2026-12-24-10-01-0%1.jpg").arg(i))));
     }
     VideoPage page;
     page.resize(1024, 565);
@@ -281,7 +281,7 @@ static int checkReviewControls() {
     REQUIRE(table->rowCount() == 3);
     REQUIRE(QFileInfo(table->item(0, 0)->data(Qt::UserRole).toString()).absoluteDir() ==
             QDir(root.filePath(tree)));
-    const auto localImage = root.filePath("download/Ch1_demo2.jpg");
+    const auto localImage = root.filePath("download/Ch1_2026-12-24-10-01-02.jpg");
     selectPath(localImage);
     button("playbackBrowse")->click();
     REQUIRE(!page.previewFrame(0).isNull() && page.previewFrame(0) == QImage(localImage));

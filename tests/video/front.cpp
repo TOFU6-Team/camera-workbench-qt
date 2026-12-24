@@ -17,12 +17,12 @@ bool waitFor(const std::function<bool()> &done, int timeout = 8000) {
     return done();
 }
 
-#define REQUIRE(condition)                                                                                  \
-    do {                                                                                                    \
-        if (!(condition)) {                                                                                 \
-            qCritical() << "Video front-end check failed at" << __LINE__ << #condition;                     \
-            return 1;                                                                                       \
-        }                                                                                                   \
+#define REQUIRE(condition)                                                                                   \
+    do {                                                                                                     \
+        if (!(condition)) {                                                                                  \
+            qCritical() << "Video front-end check failed at" << __LINE__ << #condition;                      \
+            return 1;                                                                                        \
+        }                                                                                                    \
     } while (false)
 } // namespace
 
@@ -45,6 +45,143 @@ class AlarmEvents final : public QObject {
 #include "drag_controls.h"
 #include "extensions.h"
 #include "sampling.h"
+
+static int checkMediaSeparation() {
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const QDir root(temp.path());
+    const QString bucket = "/2026-12-24/Ch7/";
+    const QString oldName = "Ch7_2026-12-24-12-13-14";
+    const QString flat = "CH07-20261224-121314-123-12abcdef.jpg";
+    const QString alarmFlat = "ALARM-" + flat;
+    const QString regularImage = "image_normal" + bucket + "click/" + oldName + ".jpg";
+    const QString regularMovie = "video_normal" + bucket + oldName + ".mp4";
+    const QString alarmImage = "image_alarm" + bucket + oldName + "-501.jpg";
+    const QString alarmMovie = "video_alarm" + bucket + oldName + ".mp4";
+    const QString snapshot = "manual" + bucket + "collect/" + oldName + ".jpg";
+    const QString unknown = "manual" + bucket + "collect/Ch7_personal.jpg";
+    const QString customImage = "incident" + bucket + oldName + "-502.jpg";
+    const QString customMovie = "incident-clips" + bucket + oldName + ".mp4";
+    const QString movie = "clips" + bucket + oldName + ".mp4";
+    QImage sample(90, 60, QImage::Format_RGB32);
+    sample.fill(QColor("#5f86a3"));
+    const QSet<QString> photos{flat, regularImage, snapshot, unknown, "holiday.jpg"};
+    const QSet<QString> videos{regularMovie, movie, "family.mp4"};
+    const QSet<QString> alerts{alarmFlat, alarmImage, customImage, "incident/private.jpg"};
+    const QSet<QString> recordings{alarmMovie, customMovie};
+    const auto everything = photos + videos + alerts + recordings;
+    for (const auto &path : everything) {
+        const auto file = root.filePath(path);
+        REQUIRE(root.mkpath(QFileInfo(file).absolutePath()));
+        if (path.endsWith(".jpg"))
+            REQUIRE(sample.save(file));
+        else {
+            QFile clip(file);
+            REQUIRE(clip.open(QIODevice::WriteOnly) && clip.write("video placeholder") > 0);
+        }
+    }
+#ifndef Q_OS_WIN
+    REQUIRE(QFile::link(root.filePath(flat), root.filePath("CH07-20261224-121315-000-abcdef12.jpg")));
+    REQUIRE(QFile::link(root.filePath("incident"), root.filePath("linked")));
+#endif
+    QSettings settings;
+    settings.setValue("media/photo", root.filePath("manual"));
+    settings.setValue("media/video", root.filePath("clips"));
+    settings.setValue("media/alarmPhoto", root.filePath("incident"));
+    settings.setValue("media/alarmVideo", root.filePath("incident-clips"));
+    media::Review view;
+    view.resize(1040, 620);
+    view.setFolder(root.path(), true);
+    view.show();
+    auto *kind = view.findChild<QComboBox *>("playbackKind");
+    auto *ch = view.findChild<QComboBox *>("playbackChannel");
+    auto *table = view.findChild<QTableWidget *>();
+    auto *query = view.findChild<QPushButton *>("playbackSearch");
+    auto *clear = view.findChild<QPushButton *>("playbackClear");
+    auto list = [&](int type) {
+        kind->setCurrentIndex(kind->findData(type));
+        query->click();
+        QSet<QString> seen;
+        for (int row = 0; row < table->rowCount(); ++row)
+            seen.insert(root.relativeFilePath(table->item(row, 0)->data(Qt::UserRole).toString()));
+        if (seen.size() != table->rowCount())
+            seen.insert("unexpected duplicate");
+        return seen;
+    };
+    auto remove = [&](int normal, int alarm, int skipped, std::function<void()> change = {}) {
+        if (!clear->isEnabled())
+            return false;
+        bool confirmed = false;
+        QTimer::singleShot(35, &view, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                confirmed =
+                    box->text().contains(QString("存储文件 %1 个，报警文件 %2 个，跳过未识别的文件 %3 个。")
+                                             .arg(normal)
+                                             .arg(alarm)
+                                             .arg(skipped));
+                if (change)
+                    change();
+                box->button(confirmed ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            }
+        });
+        clear->click();
+        return confirmed;
+    };
+    auto present = [&](const QSet<QString> &paths) {
+        for (const auto &path : paths)
+            if (!QFileInfo::exists(root.filePath(path)))
+                return false;
+        return true;
+    };
+    REQUIRE(list(0) == everything && list(1) == videos && list(2) == photos && list(3) == recordings &&
+            list(4) == alerts);
+    ch->setCurrentIndex(7);
+    REQUIRE(list(4) == (alerts - QSet<QString>{"incident/private.jpg"}));
+    ch->setCurrentIndex(0);
+    REQUIRE(list(2) == photos && remove(3, 0, 2));
+    REQUIRE(present(everything - QSet<QString>({regularImage, flat, snapshot})));
+    REQUIRE(list(2) == QSet<QString>({"holiday.jpg", unknown}));
+    REQUIRE(!clear->isEnabled() && !clear->toolTip().isEmpty());
+    REQUIRE(context(table->viewport(), "撤销上次移入回收站") && present(everything));
+    REQUIRE(list(3) == recordings && remove(0, 2, 0));
+    REQUIRE(present(everything - recordings) && list(3).isEmpty());
+    REQUIRE(context(table->viewport(), "撤销上次移入回收站") && present(everything));
+    REQUIRE(list(4) == alerts && remove(0, 3, 1));
+    REQUIRE(present(videos + photos + recordings) && list(4) == QSet<QString>{"incident/private.jpg"});
+    REQUIRE(context(table->viewport(), "撤销上次移入回收站") && present(everything));
+    bool changed = false;
+    REQUIRE(list(1) == videos && remove(2, 0, 1, [&] {
+                QFile clip(root.filePath(movie));
+                changed = clip.open(QIODevice::Append) && clip.write("still recording") > 0;
+            }));
+    REQUIRE(changed && present(everything - QSet<QString>{regularMovie}));
+    REQUIRE(!QFileInfo::exists(root.filePath(regularMovie)));
+    REQUIRE(context(table->viewport(), "撤销上次移入回收站") && present(everything));
+    REQUIRE(list(0) == everything && remove(5, 5, 4));
+    REQUIRE(list(0) == QSet<QString>({"holiday.jpg", "family.mp4", unknown, "incident/private.jpg"}));
+    REQUIRE(!clear->isEnabled());
+    REQUIRE(context(table->viewport(), "撤销上次移入回收站") && present(everything));
+    view.setFolder(root.filePath("incident"));
+    REQUIRE(list(2).isEmpty() && list(4) == QSet<QString>({customImage, "incident/private.jpg"}));
+    view.setFolder(root.filePath("image_alarm"));
+    REQUIRE(list(2).isEmpty() && list(4) == QSet<QString>{alarmImage});
+#ifndef Q_OS_WIN
+    view.setFolder(root.filePath("linked"));
+    REQUIRE(list(0).isEmpty());
+#endif
+    for (auto key : {"photo", "video", "alarmPhoto", "alarmVideo"})
+        settings.remove("media/" + QString(key));
+    settings.setValue("media/photo", root.path());
+    settings.setValue("media/alarmPhoto", root.path());
+    view.setFolder(root.path(), true);
+    REQUIRE(list(2) == QSet<QString>({flat, regularImage, "holiday.jpg"}));
+    REQUIRE(list(4) == QSet<QString>({alarmImage, alarmFlat}));
+    settings.remove("media/photo");
+    settings.remove("media/alarmPhoto");
+    settings.remove("playback/view");
+    qInfo() << "PASS isolated regular and alarm media, custom and shared folders, safe clear and undo";
+    return 0;
+}
 
 static int checkAlarmIndicator(VideoPage &page) {
     // The original hides btnAlarm, even while its two dedicated events change its colour.
@@ -97,6 +234,9 @@ int main(int argc, char **argv) {
         return checkDragControls();
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--sampling")
         return checkSamplingControls();
+    REQUIRE(checkMediaSeparation() == 0);
+    if (argc == 2 && QString::fromLatin1(argv[1]) == "--catalog")
+        return 0;
     REQUIRE(checkReviewControls() == 0);
     REQUIRE(checkDragControls() == 0);
     REQUIRE(checkSamplingControls() == 0);
@@ -184,13 +324,13 @@ int main(int argc, char **argv) {
 
     // Notifications are synchronous. A stop in a listener must supersede a pending start.
     bool pending = true;
-    const auto interrupt = QObject::connect(&page, &VideoPage::selectedSourceChanged,
-                                           [&](int, const QString &) {
-                                               if (pending) {
-                                                   pending = false;
-                                                   page.stopCurrent();
-                                               }
-                                           });
+    const auto interrupt =
+        QObject::connect(&page, &VideoPage::selectedSourceChanged, [&](int, const QString &) {
+            if (pending) {
+                pending = false;
+                page.stopCurrent();
+            }
+        });
     REQUIRE(!page.playStream(url.arg(port), user, password, true));
     QObject::disconnect(interrupt);
     REQUIRE(!pending && page.channelIdle(4));
@@ -209,9 +349,13 @@ int main(int argc, char **argv) {
     REQUIRE(page.selectedHost().isEmpty() && button("videoSnapshot")->isEnabled());
     const auto frame = page.previewFrame(4);
     const auto before = tile->grab().toImage();
-    const QJsonArray points{QJsonArray{30, 100}, QJsonArray{200, 100}, QJsonArray{200, 200}, QJsonArray{30, 200}};
-    QJsonObject result{{"origin", "local"}, {"width", frame.width()}, {"height", frame.height() + 1},
-                       {"detections", QJsonArray{QJsonObject{{"label", "test"}, {"score", .95}, {"points", points}}}}};
+    const QJsonArray points{QJsonArray{30, 100}, QJsonArray{200, 100}, QJsonArray{200, 200},
+                            QJsonArray{30, 200}};
+    QJsonObject result{
+        {"origin", "local"},
+        {"width", frame.width()},
+        {"height", frame.height() + 1},
+        {"detections", QJsonArray{QJsonObject{{"label", "test"}, {"score", .95}, {"points", points}}}}};
     page.setDetections(4, result);
     REQUIRE(tile->grab().toImage() == before);
     result["height"] = frame.height();
@@ -303,21 +447,25 @@ int main(int argc, char **argv) {
     REQUIRE(image("ALARM-CH01-after.JPG", QDateTime(today, QTime(0, 0, 3))));
     REQUIRE(image("CH10-other.png", QDateTime(today, QTime(0, 0, 5))));
     channel->setCurrentIndex(1);
-    REQUIRE(table->rowCount() == 2);
+    REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "Ch1_before.jpg");
     auto *first = page.findChild<QDateEdit *>("playbackStartDate");
     auto *last = page.findChild<QDateEdit *>("playbackEndDate");
     first->setDate(today.addDays(-1));
     last->setDate(today.addDays(-1));
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "Ch1_before.jpg");
     last->setDate(today);
-    REQUIRE(table->rowCount() == 2);
+    REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "Ch1_before.jpg");
     type->setCurrentIndex(4);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "ALARM-CH01-after.JPG");
     table->setCurrentCell(0, 0);
     auto *save = page.findChild<QPushButton *>("playbackExport");
     auto *toggle = page.findChild<QPushButton *>("playbackToggle");
     auto *rate = page.findChild<QComboBox *>("playbackRate");
-    REQUIRE(!page.previewFrame(0).isNull() && save->isEnabled() && !toggle->isEnabled());
+    REQUIRE(!page.previewFrame(0).isNull() && save->isEnabled() && toggle->isEnabled());
+    toggle->click();
+    REQUIRE(toggle->text() == "暂停");
+    REQUIRE(waitFor([&] { return toggle->text() == "播放"; }, 1600));
+    REQUIRE(!page.previewFrame(0).isNull() && table->currentRow() == 0);
     for (int width : {660, 860, 1200}) {
         page.resize(width, 550);
         spin(50);

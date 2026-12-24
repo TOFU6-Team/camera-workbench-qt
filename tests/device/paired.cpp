@@ -416,9 +416,10 @@ int main(int argc, char **argv) {
         auto *alerts = window.findChild<QTableWidget *>("monitorAlarms");
         const QString folder = scratch.filePath("alarms");
         QSettings().setValue("media/alarmPhoto", folder);
-        QSettings().setValue("desktop/alarmPhotoGap", 5);
-        if (!style || !save || !alerts || style->currentIndex() != 0 || save->isChecked())
+        auto *photoGap = window.findChild<QSpinBox *>("desktop/alarmPhotoGap");
+        if (!style || !save || !alerts || !photoGap || style->currentIndex() != 0 || save->isChecked())
             return fail("alarm defaults");
+        photoGap->setValue(5);
         int count = alerts->rowCount();
         auto *controller = window.findChild<DevicePage *>();
         controller->alarm(profile.ip);
@@ -557,6 +558,33 @@ int main(int argc, char **argv) {
         if (stored() != before + 11 || id(0) != newest + 9)
             return fail("unbound upload at current channel only");
         qInfo() << "PASS alarm source guard, queue overflow, independent storage and display throttling";
+        // One TCP write with two complete uploads. Neither the current-channel display filter nor
+        // the 200 ms preview threshold should suppress an incoming image when the save gap is zero.
+        const auto previousFiles = QDir(folder).entryList({"*.jpg"}, QDir::Files);
+        const auto redJpeg = red.mid(25, red.size() - 29);
+        photoGap->setValue(0);
+        const auto burst = packet(redJpeg) + alarm;
+        if (QSettings().value("desktop/alarmPhotoGap").toInt() != 0 || redJpeg == jpg ||
+            aux->write(burst) != burst.size() || !until([&] { return stored() == before + 13; }))
+            return fail("two zero-gap alarm uploads");
+        auto newFiles = QDir(folder).entryList({"*.jpg"}, QDir::Files);
+        for (const auto &name : previousFiles)
+            if (!newFiles.removeOne(name))
+                return fail("an earlier alarm image disappeared");
+        if (newFiles.size() != 2 || id(0) != newest + 9)
+            return fail("zero gap lost an upload or bypassed the display filter");
+        QList<QByteArray> expectedImages{redJpeg, jpg};
+        for (const auto &name : newFiles) {
+            QFile saved(QDir(folder).filePath(name));
+            if (!saved.open(QIODevice::ReadOnly) || !expectedImages.removeOne(saved.readAll()))
+                return fail("zero-gap alarm JPEG mismatch");
+        }
+        photoGap->setValue(5);
+        tofuPage->alarmImage(profile.ip, profile.data, jpg);
+        if (stored() != before + 14 ||
+            QDir(folder).entryList({"*.jpg"}, QDir::Files).size() != previousFiles.size() + 2)
+            return fail("restored alarm interval should only suppress file writes");
+        qInfo() << "PASS zero-gap EB9204 saved both original JPEGs, restored five seconds, retained events";
         style->setCurrentIndex(0);
         save->click();
         display->setCurrentIndex(display->findData(0));

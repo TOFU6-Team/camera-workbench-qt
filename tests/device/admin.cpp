@@ -3,6 +3,7 @@
 #include <QScrollArea>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <algorithm>
 #include "desk/Operators.h"
 #include "desk/Fleet.h"
 #include "desk/TableOutput.h"
@@ -96,7 +97,7 @@ int main(int argc, char **argv) {
             return true;
         });
     };
-    auto file = [&](QString key, QString path) {
+    auto file = [&](QString key, QString path, const std::function<void()> &beforeAccept = {}) {
         const bool table = key == "fleetExcel" || key == "fleetPdf" || key == "operatorExcel";
         const auto before = reports.reports.size();
         const bool accept = table && path.endsWith(".xls");
@@ -118,6 +119,8 @@ int main(int argc, char **argv) {
                 qWarning() << "Unexpected destination" << box->selectedFiles() << path;
                 return false;
             }
+            if (beforeAccept)
+                beforeAccept();
             QMetaObject::invokeMethod(box, "accept", Qt::DirectConnection);
             if (key == "journalPdf" || key == "journalXlsx")
                 QTimer::singleShot(10, &app, cancelLogFileOpen);
@@ -339,6 +342,8 @@ int main(int argc, char **argv) {
     const int initialRights = store.permissions;
     store.permissions = 1;
     CHECK(click("fleetExcel") && outputs("导出广域光电搜索器信息") == 1);
+    CHECK(click("fleetImport") && click("fleetExport") && click("fleetClear") &&
+          store.profiles().size() == 3);
     store.permissions = initialRights;
     auto saved = temp.filePath("fleet.json");
     CHECK(file("fleetExport", saved));
@@ -357,9 +362,77 @@ int main(int argc, char **argv) {
     CHECK(answer("fleetClear", QMessageBox::No) && store.profiles().size() == 3);
     CHECK(answer("fleetClear", QMessageBox::Yes) && store.profiles().size() == 2);
     CHECK(file("fleetImport", saved) && store.profiles().size() == 3);
-    CHECK(open("摄像机管理"));
+    CHECK(combo("fleetFilter")->currentData() == "GSS");
     auto *fleet = w.findChild<Fleet *>();
     auto *tree = fleet->findChild<QTreeWidget *>("fleetTree");
+    auto *keyword = line("fleetSearch");
+    const auto baseline = store.profiles();
+    const QString tag = "范围测试";
+    for (const QString &type : QStringList{"GSS", "NVR", "IPC"}) {
+        // Stay on the import page until both export and clear have been exercised.
+        if (type != "GSS")
+            CHECK(open(type == "IPC" ? "摄像机管理" : "录像机管理"));
+        keyword->setText(tag);
+        const QString other = type == "IPC" ? "NVR" : "IPC";
+        QJsonArray mixed;
+        for (const QString &kind : {type, other}) {
+            Profile p;
+            p.name = tag + kind;
+            p.kind = kind;
+            p.ip = "127.0.0." + QString::number(51 + mixed.size());
+            mixed.append(p.toJson());
+        }
+        QFile input(temp.filePath("mixed.json"));
+        CHECK(input.open(QIODevice::WriteOnly) && input.write(QJsonDocument(mixed).toJson()) > 0);
+        input.close();
+        CHECK(file("fleetImport", input.fileName(), [&] { keyword->clear(); }) &&
+              store.profiles().size() == 3);
+        keyword->setText(tag);
+        CHECK(file("fleetImport", input.fileName()) && store.profiles().size() == 5);
+        CHECK(combo("fleetFilter")->currentData() == type && keyword->text() == tag &&
+              fleet->findChild<QWidget *>("fleetSearchPane")->property("deviceKind") == type);
+        CHECK(tree->topLevelItemCount() == 1 && tree->topLevelItem(0)->childCount() == 1 &&
+              tree->topLevelItem(0)->child(0)->text(0) == tag + type && shot("scope-" + type));
+        const auto stale = temp.filePath("stale.json");
+        CHECK(file("fleetExport", stale, [&] { keyword->clear(); }) && !QFileInfo::exists(stale));
+        keyword->setText(tag);
+        QFile filtered(temp.filePath(type + "-filtered.json"));
+        CHECK(file("fleetExport", filtered.fileName()) && filtered.open(QIODevice::ReadOnly));
+        const auto rows = QJsonDocument::fromJson(filtered.readAll()).array();
+        CHECK(rows.size() == 1 && rows.first().toObject() == mixed.first().toObject());
+        const auto sheet = type + "-filtered.xls";
+        const QList<int> widths = type == "GSS"   ? QList<int>{50, 120, 180, 120, 60}
+                                  : type == "NVR" ? QList<int>{50, 150, 120, 150, 60, 100}
+                                                  : QList<int>{50, 120, 120, 150, 60, 150};
+        CHECK(file("fleetExcel", temp.filePath(sheet)));
+        const auto cells = readSheet(sheet, widths);
+        CHECK(cells.size() == 1 + 2 * widths.size() && cells.at(widths.size() + 2) == tag + type);
+        CHECK(answer("fleetClear", QMessageBox::No) && store.profiles().size() == 5);
+        CHECK(modal("fleetClear", [&](QDialog *d) {
+            auto *box = qobject_cast<QMessageBox *>(d);
+            if (!box || box->defaultButton() != box->button(QMessageBox::No) ||
+                !box->text().contains("1 条") || !box->text().contains(combo("fleetFilter")->currentText()))
+                return false;
+            keyword->clear();
+            box->button(QMessageBox::Yes)->click();
+            return true;
+        }));
+        CHECK(store.profiles().size() == 5);
+        keyword->setText(tag);
+        CHECK(answer("fleetClear", QMessageBox::Yes) && tree->topLevelItemCount() == 0);
+        const auto remaining = store.profiles();
+        CHECK(remaining.size() == 4);
+        for (const auto &p : baseline)
+            CHECK(std::any_of(remaining.cbegin(), remaining.cend(),
+                              [&](const Profile &r) { return r.id == p.id && r.toJson() == p.toJson(); }));
+        for (const auto &p : remaining)
+            if (p.name == tag + other)
+                CHECK(p.toJson() == mixed.last().toObject() && store.remove(p.id));
+        CHECK(store.profiles().size() == 3);
+        keyword->clear();
+        qInfo() << "PASS mixed JSON import, scoped JSON/XLS, stale dialogs and confirmed clear" << type;
+    }
+    CHECK(open("摄像机管理"));
     auto nodes = tree->findItems("本机IPC", Qt::MatchExactly | Qt::MatchRecursive);
     CHECK(nodes.size() == 1);
     tree->setCurrentItem(nodes.first());

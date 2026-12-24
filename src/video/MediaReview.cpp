@@ -16,7 +16,6 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
-#include <QDirIterator>
 #include <algorithm>
 #include <QPushButton>
 #include <QSlider>
@@ -293,10 +292,10 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     kind = new QComboBox;
     kind->setObjectName("playbackKind");
     kind->addItem("全部媒体", 0);
-    kind->addItem("录像", 1);
-    kind->addItem("图片", 2);
-    kind->addItem("告警录像", 3);
-    kind->addItem("告警图片", 4);
+    kind->addItem("存储视频", 1);
+    kind->addItem("存储图片", 2);
+    kind->addItem("报警视频", 3);
+    kind->addItem("报警图片", 4);
     const auto today = QDate::currentDate();
     day = new QDateEdit(today.addDays(-20));
     until = new QDateEdit(today.addDays(1));
@@ -346,6 +345,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     remove->setObjectName("playbackDelete");
     clearList = new QPushButton("清空…");
     clearList->setObjectName("playbackClear");
+    clearList->setToolTip("清空仅处理可识别的存储和报警文件。其他文件请单独选择后删除。");
     pdf = new QPushButton("报告…");
     pdf->setObjectName("playbackPdf");
     print = new QPushButton("打印…");
@@ -598,8 +598,8 @@ void Review::setImagesEnabled(bool on) {
         QSignalBlocker block(kind);
         if (on) {
             kind->insertItem(0, ui::text("全部媒体"), 0);
-            kind->insertItem(2, ui::text("图片"), 2);
-            kind->addItem(ui::text("告警图片"), 4);
+            kind->insertItem(2, ui::text("存储图片"), 2);
+            kind->addItem(ui::text("报警图片"), 4);
         } else {
             for (int value : {4, 2, 0})
                 kind->removeItem(kind->findData(value));
@@ -627,6 +627,7 @@ void Review::setFolder(const QString &directory, bool configured) {
 void Review::refresh() {
     slides.stop();
     QSignalBlocker block(files);
+    listedFiles.clear();
     files->setRowCount(0);
     total->setText("共找到 0 个");
     if (folder.isEmpty()) {
@@ -635,64 +636,123 @@ void Review::refresh() {
     }
     const QStringList patterns{"*.mp4",  "*.mov", "*.mkv",  "*.avi", "*.flv",  "*.ts",  "*.h264",
                                "*.h265", "*.m4v", "*.webm", "*.jpg", "*.jpeg", "*.png", "*.bmp"};
-    QStringList roots{folder};
-    if (configuredFolders) {
-        QSettings settings;
-        for (const auto &key : {"media/photo", "media/video", "media/alarmPhoto", "media/alarmVideo"}) {
-            const auto custom = settings.value(key).toString().trimmed();
+    const QSettings settings;
+    const auto source = [&](const QString &key) {
+        const QString value = settings.value("media/" + key).toString().trimmed();
+        return value.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(value).absoluteFilePath());
+    };
+    const QString photo = source("photo"), movie = source("video"), alarmPhoto = source("alarmPhoto"),
+                  alarmMovie = source("alarmVideo");
+    QStringList roots{QDir::cleanPath(QFileInfo(folder).absoluteFilePath())};
+    if (configuredFolders)
+        for (const auto &custom : {photo, movie, alarmPhoto, alarmMovie})
             if (!custom.isEmpty() && !roots.contains(custom))
                 roots.append(custom);
-        }
-    }
     path->setToolTip(roots.join("\n").toHtmlEscaped());
-    QFileInfoList listing;
-    for (const auto &root : roots) {
-        const QDir base(root);
-        const QFileInfo baseInfo(base.absolutePath());
-        if (baseInfo.isSymLink() || baseInfo.isJunction())
-            continue;
-        listing.append(base.entryInfoList(patterns, QDir::Files | QDir::NoSymLinks, QDir::Time));
-        // Only the click and collect leaves are valid under a custom photo root.
-        const auto subdirs = QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks;
+    struct Candidate {
+        QFileInfo file;
+        bool alarm, bulk;
+    };
+    QList<Candidate> listing;
+    const auto subdirs = QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks;
+    const auto regular = QDir::Files | QDir::NoSymLinks;
+    static const QRegularExpression generated(
+        R"(^(?:ALARM-)?CH(0[0-9]|[1-5][0-9]|6[0-4])-(\d{8}-\d{6}-\d{3})-[0-9a-f]{8}\.(?:jpg|mp4)\z)",
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression legacy(
+        R"(^(?:.*_)?Ch(\d{1,2})_(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})(?:-\d{3}|_[0-9a-f]{32})?\.[a-z0-9]+\z)",
+        QRegularExpression::CaseInsensitiveOption);
+    auto usable = [](const QFileInfo &dir) {
+        return dir.isDir() && !dir.isSymLink() && !dir.isJunction() &&
+               !dir.canonicalFilePath().split('/').contains(".tofu6-trash", Qt::CaseInsensitive);
+    };
+    // A directory may be both the common output folder and an alarm destination.
+    // Never infer alarm ownership from a folder alone when the two roles overlap.
+    auto scan = [&](const QFileInfo &root) {
+        if (!usable(root))
+            return;
+        const auto base = QDir(root.absoluteFilePath());
+        const auto path = base.absolutePath();
+        const auto components = path.split('/');
+        const bool alarmTree = components.contains("image_alarm", Qt::CaseInsensitive) ||
+                               components.contains("video_alarm", Qt::CaseInsensitive);
+        const bool normalTree = components.contains("image_normal", Qt::CaseInsensitive) ||
+                                components.contains("video_normal", Qt::CaseInsensitive);
+        const auto common = defaultFolder.isEmpty() ? QString() : QDir(defaultFolder).absolutePath();
+        const auto separate = [&](const QString &alarm, const QString &normal) {
+            return path == alarm && path != (normal.isEmpty() ? common : normal);
+        };
+        const bool alarmImages = separate(alarmPhoto, photo);
+        const bool alarmVideos = separate(alarmMovie, movie);
+        auto add = [&](const QFileInfo &file, int number, bool capture) {
+            if (file.isSymLink() || file.isJunction())
+                return;
+            const auto name = file.fileName();
+            const bool image = isPicture(name);
+            const auto stamp = generated.match(name);
+            const bool alarmPrefix = name.startsWith("ALARM-", Qt::CaseInsensitive);
+            const bool local = stamp.hasMatch() && (stamp.captured(1) != "00" || (alarmPrefix && image)) &&
+                               QDateTime::fromString(stamp.captured(2), "yyyyMMdd-HHmmss-zzz").isValid();
+            const auto old = legacy.match(name);
+            const bool dated = number && old.hasMatch() && old.captured(1).toInt() == number &&
+                               QDateTime::fromString(old.captured(2), "yyyy-MM-dd-HH-mm-ss").isValid();
+            // Legacy normal photos are in click/collect, whereas alarm photos
+            // sit directly in yyyy-MM-dd/ChN. New files identify alarms by name.
+            const bool inAlarmFolder = alarmTree || (image ? alarmImages : alarmVideos);
+            const bool legacyAlarm = image && dated && !normalTree && (path != photo || path == alarmPhoto);
+            const bool alarm = alarmPrefix || (!capture && !local && (inAlarmFolder || legacyAlarm));
+            const bool conflictingLocation = !alarm && inAlarmFolder;
+            listing.append({file, alarm, (local || dated) && !conflictingLocation});
+        };
+        for (const auto &file : base.entryInfoList(patterns, regular))
+            add(file, 0, false);
         for (const auto &date : base.entryInfoList({"*-*-*"}, subdirs)) {
-            if (date.isJunction() || !QDate::fromString(date.fileName(), "yyyy-MM-dd").isValid())
+            if (!usable(date) || !QDate::fromString(date.fileName(), "yyyy-MM-dd").isValid())
                 continue;
             for (const auto &ch : QDir(date.absoluteFilePath()).entryInfoList({"Ch?", "Ch??"}, subdirs)) {
                 const int n = ch.fileName().mid(2).toInt();
-                if (n < 1 || n > VideoPage::ChannelCount || ch.isJunction())
+                if (n < 1 || n > VideoPage::ChannelCount || !usable(ch))
                     continue;
-                const auto name = QString("Ch%1_*.jpg").arg(n);
+                const QDir channelDir(ch.absoluteFilePath());
+                const auto prefix = QString("Ch%1_").arg(n);
+                for (const auto &file : channelDir.entryInfoList(patterns, regular))
+                    if (file.fileName().startsWith(prefix, Qt::CaseInsensitive) ||
+                        file.fileName().startsWith("ALARM-", Qt::CaseInsensitive))
+                        add(file, n, false);
                 for (const auto &leaf : {"click", "collect"}) {
-                    const QFileInfo capture(QDir(ch.absoluteFilePath()).filePath(leaf));
-                    if (!capture.isDir() || capture.isSymLink() || capture.isJunction())
+                    const QFileInfo capture(channelDir.filePath(leaf));
+                    if (!usable(capture))
                         continue;
-                    listing.append(QDir(capture.absoluteFilePath())
-                                       .entryInfoList({name, "*_" + name}, QDir::Files | QDir::NoSymLinks));
+                    const auto pattern = prefix + "*.jpg";
+                    for (const auto &file :
+                         QDir(capture.absoluteFilePath()).entryInfoList({pattern, "*_" + pattern}, regular))
+                        add(file, n, true);
                 }
             }
         }
-        // Original installations store media in dedicated date/channel trees.
-        for (const auto &name : {"image_normal", "image_alarm", "video_normal", "video_alarm"}) {
-            const QFileInfo tree(base.filePath(name));
-            if (!tree.isDir() || tree.isSymLink())
-                continue;
-            QDirIterator it(tree.absoluteFilePath(), patterns, QDir::Files | QDir::NoSymLinks,
-                            QDirIterator::Subdirectories);
-            while (it.hasNext()) {
-                it.next();
-                listing.append(it.fileInfo());
+    };
+    QSet<QString> scanned;
+    for (const auto &root : roots) {
+        if (!usable(QFileInfo(root)))
+            continue;
+        for (const auto &name : {"", "image_normal", "image_alarm", "video_normal", "video_alarm"}) {
+            const auto entry = QDir::cleanPath(QDir(root).absoluteFilePath(name));
+            if (!scanned.contains(entry)) {
+                scanned.insert(entry);
+                scan(QFileInfo(entry));
             }
         }
     }
-    std::stable_sort(listing.begin(), listing.end(), [](const QFileInfo &a, const QFileInfo &b) {
-        return a.lastModified() > b.lastModified();
+    std::stable_sort(listing.begin(), listing.end(), [](const Candidate &a, const Candidate &b) {
+        return a.file.lastModified() > b.file.lastModified();
     });
     // The original software used Ch1_... and local recordings use [ALARM-]CH01-....
     const QRegularExpression prefix(QString("^(?:ALARM-|.*_)?CH0?%1[-_]").arg(channelNumber->currentIndex()),
                                     QRegularExpression::CaseInsensitiveOption);
     const int filter = kind->currentData().toInt();
     QSet<QString> seen;
-    for (const auto &info : listing) {
+    for (const auto &candidate : listing) {
+        const auto &info = candidate.file;
         const auto canonical = info.canonicalFilePath();
         if (canonical.isEmpty() || canonical.contains("/.tofu6-trash/") || seen.contains(canonical))
             continue;
@@ -704,13 +764,14 @@ void Review::refresh() {
             continue;
         if (filter && ((filter % 2 == 0) != isPicture(info.fileName())))
             continue;
-        const auto relative = info.absoluteFilePath();
-        if (filter >= 3 && !info.fileName().startsWith("ALARM-", Qt::CaseInsensitive) &&
-            !relative.contains("/image_alarm/") && !relative.contains("/video_alarm/"))
+        if (filter && candidate.alarm != (filter >= 3))
             continue;
         int row = files->rowCount();
         if (row >= 5000)
             break;
+        listedFiles.insert(info.absoluteFilePath(),
+                           {canonical, info.size(), info.lastModified().toMSecsSinceEpoch(), candidate.alarm,
+                            candidate.bulk});
         files->insertRow(row);
         auto *cell = new QTableWidgetItem(info.fileName());
         cell->setData(Qt::UserRole, info.absoluteFilePath());

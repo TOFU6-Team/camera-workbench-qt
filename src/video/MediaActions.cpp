@@ -3,6 +3,7 @@
 #include <QtWidgets>
 #include <QPrintPreviewDialog>
 #include <QPrinter>
+#include <algorithm>
 
 namespace media {
 namespace {
@@ -70,7 +71,8 @@ void Review::syncMediaActions() {
     const bool listed = files->currentRow() >= 0;
     save->setEnabled(selected && !exporting);
     remove->setEnabled(selected && !exporting && (listed || location.isEmpty()));
-    clearList->setEnabled(files->rowCount() && !exporting);
+    clearList->setEnabled(!exporting && std::any_of(listedFiles.cbegin(), listedFiles.cend(),
+                                                    [](const ListedFile &entry) { return entry.bulk; }));
     pdf->setVisible(images);
     print->setVisible(images);
     pdf->setEnabled(selected);
@@ -87,7 +89,7 @@ void Review::syncMediaActions() {
     next->setAccessibleName(next->toolTip());
     progress->setRange(0, images ? qMax(0, files->rowCount() - 1) : 10000);
     progress->setEnabled(images ? files->rowCount() > 1 : duration > 0);
-    toggle->setEnabled(images ? files->rowCount() > 1 : video);
+    toggle->setEnabled(images ? files->rowCount() > 0 : video);
     toggle->setText((slides.isActive() || channel.active()) ? "暂停" : "播放");
     updateTime();
 }
@@ -110,7 +112,8 @@ void Review::report(bool toPrinter) {
         preview.exec();
         return;
     }
-    auto destination = QFileDialog::getSaveFileName(this, "保存图片报告", "TOFU6-图片报告.pdf", "PDF (*.pdf)");
+    auto destination =
+        QFileDialog::getSaveFileName(this, "保存图片报告", "TOFU6-图片报告.pdf", "PDF (*.pdf)");
     if (destination.isEmpty())
         return;
     if (!destination.endsWith(".pdf", Qt::CaseInsensitive))
@@ -128,45 +131,71 @@ void Review::report(bool toPrinter) {
 }
 
 void Review::moveToBin(bool all) {
-    const auto items = checkedFiles(all);
-    if (items.isEmpty() || exporting)
+    if (exporting)
         return;
+    const auto candidates = checkedFiles(all);
+    QHash<QString, ListedFile> items;
+    int alarms = 0;
+    for (const auto &path : candidates) {
+        const auto file = listedFiles.constFind(path);
+        if (file == listedFiles.cend() || (all && !file->bulk))
+            continue;
+        items.insert(path, *file);
+        alarms += file->alarm;
+    }
+    if (items.isEmpty()) {
+        notice->setText(ui::text("没有可批量移除的文件。其他文件请单独选择后删除。"));
+        return;
+    }
     slides.stop();
     syncMediaActions();
+    const auto details = ui::text("存储文件 %1 个，报警文件 %2 个，跳过未识别的文件 %3 个。")
+                             .arg(items.size() - alarms)
+                             .arg(alarms)
+                             .arg(candidates.size() - items.size());
     QMessageBox prompt(QMessageBox::Question, all ? "清空当前查询" : "删除所选文件",
-                       QString("将%1的 %2 个本地文件移入各自目录下的 .tofu6-trash 文件夹？\n"
-                               "右键列表可撤销本次操作。正在录像的文件会跳过。")
-                           .arg(all ? "当前查询结果" : "所选").arg(items.size()),
+                       details + "\n" +
+                           ui::text("移入各自目录下的 .tofu6-trash "
+                                    "文件夹？正在录像或已变化的文件会跳过。右键列表可撤销本次操作。"),
                        QMessageBox::Yes | QMessageBox::Cancel, this);
     prompt.button(QMessageBox::Yes)->setText("移入回收站");
     prompt.button(QMessageBox::Cancel)->setText("取消");
     prompt.setDefaultButton(QMessageBox::Cancel);
     if (prompt.exec() != QMessageBox::Yes)
         return;
-    if (items.contains(location))
-        clearMedia();
-    moved.clear();
-    for (const auto &item : items) {
+    QList<QPair<QString, QString>> currentBatch;
+    for (auto it = items.cbegin(); it != items.cend(); ++it) {
+        const auto &item = it.key();
+        const auto &entry = it.value();
         const QFileInfo file(item);
-        if (!file.isFile() || file.isSymLink() || (recording && recording(item)))
+        if (!file.isFile() || file.isSymLink() || file.isJunction() ||
+            file.canonicalFilePath() != entry.canonical || file.size() != entry.size ||
+            file.lastModified().toMSecsSinceEpoch() != entry.modified || (recording && recording(item)))
             continue;
-        const auto bin = file.dir().filePath(".tofu6-trash");
-        if (QFileInfo(bin).isSymLink() || !QDir().mkpath(bin))
+        const auto bin = QFileInfo(entry.canonical).dir().filePath(".tofu6-trash");
+        if (QFileInfo(bin).isSymLink() || QFileInfo(bin).isJunction() || !QDir().mkpath(bin))
             continue;
-        const auto destination = QDir(bin).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces)
-                                                    + "-" + file.fileName());
-        if (QFile::rename(item, destination))
-            moved.append(qMakePair(destination, item));
+        if (item == location)
+            clearMedia();
+        const auto destination =
+            QDir(bin).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces) + "-" + file.fileName());
+        if (QFile::rename(entry.canonical, destination))
+            currentBatch.append(qMakePair(destination, entry.canonical));
     }
     refresh();
-    notice->setText(QString("移入回收站 %1 / %2 个").arg(moved.size()).arg(items.size()));
+    notice->setText(ui::text("移入回收站 %1 / %2 个").arg(currentBatch.size()).arg(items.size()));
+    if (!currentBatch.isEmpty())
+        moved = std::move(currentBatch);
 }
 
 void Review::restore() {
     int restored = 0;
     for (int i = int(moved.size()) - 1; i >= 0; --i) {
         const auto &pair = moved.at(i);
-        if (!QFileInfo(pair.first).isSymLink() && QFile::rename(pair.first, pair.second)) {
+        const QFileInfo source(pair.first), destination(pair.second);
+        if (source.isFile() && !source.isSymLink() && !source.isJunction() &&
+            source.canonicalFilePath() == pair.first && !destination.exists() && !destination.isSymLink() &&
+            !destination.isJunction() && QFile::rename(pair.first, pair.second)) {
             moved.removeAt(i);
             ++restored;
         }

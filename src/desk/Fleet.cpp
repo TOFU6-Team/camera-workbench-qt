@@ -166,20 +166,34 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         connect(b, &QPushButton::clicked, this, fn);
     };
     button("撤销编辑", "fleetUndo", [this] { resetEditor(); });
-    button("清空筛选结果", "fleetClear", [this] {
+    // A modal file picker or confirmation runs a nested event loop. Never carry the
+    // decision over to a different filter, account or database.
+    const auto captureScope = [this] {
+        return [this, type = filter->currentData(), keyword = search->text(), account = store.operatorName,
+                connection = store.db.connectionName()] {
+            return Operators::allowed(store.permissions, 3) && store.operatorName == account &&
+                   store.db.connectionName() == connection && filter->currentData() == type &&
+                   search->text() == keyword;
+        };
+    };
+    button("清空筛选结果", "fleetClear", [this, captureScope] {
+        const auto inScope = captureScope();
+        if (!inScope())
+            return;
         const auto entries = visibleRecords();
         if (entries.isEmpty()) {
             hint->setText("当前筛选没有设备。");
             return;
         }
-        if (!canDiscard())
+        if (!canDiscard() || !inScope())
             return;
         if (QMessageBox::question(
                 this, "移除本机设备",
                 QString("移除当前筛选下的 %1 条「%2」档案和对应启动配置？历史告警和媒体保留。")
                     .arg(entries.size())
                     .arg(filter->currentText()),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes ||
+            !inScope())
             return;
         if (!store.removeBatch(entries))
             QMessageBox::warning(this, "移除失败", store.error);
@@ -519,9 +533,12 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             updateActions();
         }
     });
-    connect(importer, &QPushButton::clicked, this, [this] {
+    connect(importer, &QPushButton::clicked, this, [this, captureScope] {
+        const auto inScope = captureScope();
+        if (!inScope())
+            return;
         QFile f(QFileDialog::getOpenFileName(this, "导入档案", {}, "JSON (*.json)"));
-        if (f.fileName().isEmpty())
+        if (f.fileName().isEmpty() || !inScope())
             return;
         if (!f.open(QIODevice::ReadOnly) || f.size() > 8 * 1024 * 1024) {
             QMessageBox::warning(this, "读取失败", "请使用小于 8 MiB 的 JSON 文件。");
@@ -530,19 +547,22 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         const auto batch = QJsonDocument::fromJson(f.readAll()).array();
         if (!store.importProfiles(batch))
             QMessageBox::warning(this, "未导入任何条目", store.error);
-        else {
-            filter->setCurrentIndex(0);
-            search->clear();
-            hint->setText(QString("已导入 %1 条档案。").arg(batch.size()));
-        }
+        else
+            hint->setText(ui::text("已导入 %1 条档案，当前筛选显示 %2 条。")
+                              .arg(batch.size())
+                              .arg(visibleRecords().size()));
     });
-    connect(exporter, &QPushButton::clicked, this, [this] {
+    connect(exporter, &QPushButton::clicked, this, [this, captureScope] {
+        const auto inScope = captureScope();
+        if (!inScope())
+            return;
+        const auto entries = visibleRecords();
         auto path =
             QFileDialog::getSaveFileName(this, "导出当前筛选的设备档案", "devices.json", "JSON (*.json)");
-        if (path.isEmpty())
+        if (path.isEmpty() || !inScope())
             return;
         QJsonArray rows;
-        for (const auto &p : visibleRecords())
+        for (const auto &p : entries)
             rows.append(p.toJson());
         QSaveFile file(path);
         auto bytes = QJsonDocument(rows).toJson();
@@ -787,14 +807,9 @@ void Fleet::refresh() {
     QSignalBlocker guard(tree);
     const auto previous = tablePolicy == 2 ? selectedIds() : QSet<int>{};
     const bool keep = dirty();
-    const auto type = filter->currentData().toString();
-    const auto query = search->text().trimmed();
     tree->clear();
     QMap<QString, QTreeWidgetItem *> groups;
-    for (const auto &p : store.profiles()) {
-        if ((!type.isEmpty() && p.kind != type) ||
-            !(p.group + " " + p.name + " " + p.ip).contains(query, Qt::CaseInsensitive))
-            continue;
+    for (const auto &p : visibleRecords()) {
         QString key = p.group.isEmpty() ? "未分组" : p.group;
         if (!groups.contains(key)) {
             auto *top = new QTreeWidgetItem(tree, QStringList{key});

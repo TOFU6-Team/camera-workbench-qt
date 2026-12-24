@@ -2,6 +2,7 @@
 #include "desk/Journal.h"
 #include "desk/Language.h"
 #include "desk/Workbench.h"
+#include "restart.h"
 
 #define EXPECT(x)                                                                                            \
     do {                                                                                                     \
@@ -14,7 +15,6 @@
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QTemporaryDir temp;
-    EXPECT(argc == 2 && temp.isValid() && QDir().mkpath(app.arguments()[1]));
     QStandardPaths::setTestModeEnabled(true);
     app.setApplicationName("English");
     app.setOrganizationName("TOFU6Tests");
@@ -22,7 +22,11 @@ int main(int argc, char **argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temp.path());
     app.setStyle(QStyleFactory::create("Fusion"));
+    if (argc == 1)
+        return restart_test::reopened();
+    EXPECT(argc == 2 && temp.isValid() && QDir().mkpath(app.arguments()[1]));
     console::theme();
+    EXPECT(restart_test::verify(temp.path()));
     Store store(temp.filePath("english.db"));
     Profile profile;
     profile.kind = "IPC";

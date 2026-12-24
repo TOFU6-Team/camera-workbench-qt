@@ -185,16 +185,20 @@ bool verify(Store &store, QDir out) {
         QImage photo(16, 16, QImage::Format_RGB32);
         photo.fill(Qt::blue);
         CHECK(photo.save(root.filePath("ALARM-CH01-demo.png")));
+        QFile normal(root.filePath("CH01-demo.mp4"));
+        CHECK(normal.open(QIODevice::WriteOnly));
+        normal.close();
         QFile blank(root.filePath("ALARM-CH01-demo.mp4"));
         CHECK(blank.open(QIODevice::WriteOnly));
         blank.close();
         review->setFolder(root.path());
         review->refresh();
         auto *table = review->findChild<QTableWidget *>();
-        CHECK(table && table->rowCount() == 1);
+        CHECK(table && table->rowCount() == 1 && table->item(0, 0)->text() == "CH01-demo.mp4");
         kind->setCurrentIndex(1);
-        CHECK(table->rowCount() == 1 && table->item(0, 0)->text().contains(".mp4"));
-        CHECK(click(w, "playbackReset") && kind->currentData() == 1);
+        CHECK(table->rowCount() == 1 && table->item(0, 0)->text() == "ALARM-CH01-demo.mp4");
+        CHECK(click(w, "playbackReset") && kind->currentData() == 1 && table->rowCount() == 1 &&
+              table->item(0, 0)->text() == "CH01-demo.mp4");
         CHECK(click(w, "goto系统设置"));
         for (int n : {1, 4, 6, 8, 9, 13}) {
             choice->setCurrentIndex(choice->findData(n));

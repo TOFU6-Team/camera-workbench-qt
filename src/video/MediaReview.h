@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VideoChannel.h"
+#include <QHash>
 #include <QWidget>
 #include <functional>
 
@@ -54,6 +55,12 @@ class Review final : public QWidget {
     SoundButton *sound;
     QProcess probe;
     QTimer slides;
+    struct ListedFile {
+        QString canonical;
+        qint64 size, modified;
+        bool alarm, bulk;
+    };
+    QHash<QString, ListedFile> listedFiles;
     QList<QPair<QString, QString>> moved;
     QString folder, preferred, location;
     QImage current;

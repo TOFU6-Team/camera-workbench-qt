@@ -484,7 +484,11 @@ QWidget *Workbench::buildPreferences() {
         const bool image = key.endsWith("PhotoGap");
         gap->setObjectName(key);
         gap->setRange(0, 3600);
-        gap->setSpecialValueText(image ? "200 毫秒" : "不限制");
+        gap->setSpecialValueText(image ? ui::text("预览 200 毫秒 · 上传不限") : ui::text("不限制"));
+        if (image)
+            gap->setToolTip(
+                ui::text("设为 0 时，视频预览抓图至少间隔 200 毫秒，设备上传的有效告警图逐张保存。"
+                         "设为正数时，两种来源都按所选秒数保存。此设置不影响警情列表的显示间隔。"));
         gap->setSuffix(" 秒");
         gap->setValue(cfg.value(key, image ? 2 : 3).toInt());
         vid->addRow(image ? "告警抓图间隔" : "告警短录间隔", gap);

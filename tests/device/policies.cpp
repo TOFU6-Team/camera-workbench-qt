@@ -840,9 +840,30 @@ int main(int argc, char **argv) {
     REQUIRE(press("desktop/videoAutoRecord") && !check("videoAutoRecord")->isChecked());
     number("desktop/videoPatrolSeconds")->setValue(17);
     REQUIRE(number("videoPatrolSeconds")->value() == 17);
+    {
+        auto *photo = number("desktop/alarmPhotoGap");
+        auto *movie = number("desktop/alarmMovieGap");
+        auto *style = combo("desktop/imageAlarmStyle");
+        REQUIRE(photo && movie && style && photo->isVisible() && photo->isEnabled());
+        const auto initial = style->currentIndex();
+        photo->setValue(0);
+        movie->setValue(0);
+        for (int mode : {0, 1, initial}) {
+            style->setCurrentIndex(mode);
+            REQUIRE(photo->value() == 0 && QSettings().value("desktop/alarmPhotoGap", -1).toInt() == 0);
+            REQUIRE(photo->text() == "预览 200 毫秒 · 上传不限" && movie->text() == "不限制");
+            REQUIRE(photo->toolTip().contains("逐张保存") && photo->toolTip().contains("显示间隔"));
+        }
+        for (auto *parent = photo->parentWidget(); parent; parent = parent->parentWidget())
+            if (auto *scroll = qobject_cast<QScrollArea *>(parent))
+                scroll->ensureWidgetVisible(photo, 24, 100);
+        spin(40);
+        REQUIRE(w.grab().save(app.arguments()[1] + "/alarm-photo-gap.png"));
+        qInfo() << "PASS zero interval identifies both upload and preview rules across source changes";
+    }
     for (auto id : QStringList{"desktop/alarmPhotoGap", "desktop/alarmMovieGap"}) {
         number(id)->setValue(18);
-        REQUIRE(QSettings().value(id).toInt() == 18);
+        REQUIRE(QSettings().value(id).toInt() == 18 && number(id)->text() == "18 秒");
     }
     for (int id = 161; id <= 164; ++id) {
         const auto key = "stats/label" + QString::number(id);
