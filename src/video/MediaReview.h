@@ -18,6 +18,7 @@ class Review final : public QWidget {
     explicit Review(QWidget *parent = nullptr);
     void setFolder(const QString &directory);
     void setTool(const QString &path) { preferred = path; }
+    QImage previewFrame() const { return current; }
     void refresh();
     void stop();
 

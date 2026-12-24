@@ -11,6 +11,7 @@ class VideoPage final : public QWidget {
     void stopAll();
     void alarm(const QString &ip);
     void openSource(const QString &url);
+    QImage previewFrame(int channel) const;
     static int selfTest(const QString &directory, bool allChannels = false);
     static int rtspTest(const QString &directory, quint16 port);
 

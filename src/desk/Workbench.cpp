@@ -1,4 +1,5 @@
 #include "Workbench.h"
+#include "ai/LocalAIPage.h"
 #include "Fleet.h"
 #include "Journal.h"
 #include "device/DevicePage.h"
@@ -8,12 +9,12 @@
 #include <QtWidgets>
 
 namespace {
-const QStringList pages = {"视频监看", "设备控制",   "48M 管理", "设备档案",
-                           "ONVIF",    "目标与告警", "电子地图", "操作日志"};
+const QStringList pages = {"视频监看",   "设备控制", "48M 管理", "设备档案", "ONVIF",
+                           "目标与告警", "电子地图", "操作日志", "本地推理"};
 const QStringList titles = {"实时监看与媒体回放", "模型、版本与设备参数", "48M 图像与目标管理",
                             "摄像机与录像机",     "ONVIF 设备与码流",     "目标统计与告警",
-                            "设备位置",           "本机操作日志"};
-const QStringList keys = {"video", "device", "tofu", "fleet", "onvif", "events", "map", "logs"};
+                            "设备位置",           "本机操作日志",         "本地模型与检测结果"};
+const QStringList keys = {"video", "device", "tofu", "fleet", "onvif", "events", "map", "logs", "local-ai"};
 QPixmap brand() {
     QPixmap pix(36, 36);
     pix.fill(Qt::transparent);
@@ -89,7 +90,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     top->addWidget(stopButton);
     connect(stopButton, &QPushButton::clicked, this, [this] {
         stop();
-        statusBar()->showMessage("已停止设备控制、48M 和视频通道", 4000);
+        statusBar()->showMessage("已停止设备控制、48M、视频和本地推理", 4000);
     });
     body->addLayout(top);
     stack = new QStackedWidget;
@@ -97,11 +98,12 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     tofu = new TofuPage;
     video = new VideoPage;
     onvif = new OnvifPage;
+    localAI = new LocalAIPage(video, tofu);
     fleet = new Fleet(s);
     atlas = new Atlas(s);
     events = new Journal(s, false);
     logs = new Journal(s, true);
-    const QList<QWidget *> widgets = {video, device, tofu, fleet, onvif, events, atlas, logs};
+    const QList<QWidget *> widgets = {video, device, tofu, fleet, onvif, events, atlas, logs, localAI};
     for (auto *w : widgets) {
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
@@ -188,7 +190,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     });
     connect(&store, &Store::errorOccurred, this,
             [this](const QString &error) { statusBar()->showMessage(error, 8000); });
-    statusBar()->showMessage("本机工作区    ·    使用 Ctrl / ⌘ + 1 至 8 切换功能");
+    statusBar()->showMessage("本机工作区    ·    使用 Ctrl / ⌘ + 1 至 9 切换功能");
     setPage(initial);
     if (test)
         resize(1380, 880);
@@ -243,6 +245,7 @@ void Workbench::setPage(int i) {
     navigation->setCurrentRow(i);
 }
 void Workbench::stop() {
+    localAI->stop();
     tofu->setBandSession(current.ip, false);
     tofu->stopAll();
     device->stopAll();
@@ -326,6 +329,6 @@ bool Workbench::check(const QString &dir) {
     }
     events->showAlarm();
     close();
-    qInfo() << "PASS 8 pages, SQLite rollback, classification, alarm, map, CSV escaping";
+    qInfo() << "PASS 9 pages, SQLite rollback, classification, alarm, map, CSV escaping";
     return true;
 }

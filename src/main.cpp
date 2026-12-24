@@ -20,7 +20,7 @@ int main(int argc, char **argv) {
         QCoreApplication app(argc, argv);
         if (verb == "--help" || verb == "-h") {
             print("Camera Workbench " WORKBENCH_VERSION "\n"
-                  "camera [--video | --device | --tofu]\n"
+                  "camera [--video | --device | --tofu | --ai]\n"
                   "camera query IP [--user NAME --password-stdin] [--json]\n"
                   "camera demo [--json]\ncamera inspect [HEX] [--json]\n"
                   "camera unpack STREAM NEW_DIRECTORY [--json]");
@@ -96,6 +96,8 @@ int main(int argc, char **argv) {
         initial = 0;
     else if (mode == "--tofu")
         initial = 2;
+    else if (mode == "--ai")
+        initial = 8;
     else if (mode == "--device")
         initial = 1;
     else if (!args.isEmpty() && !(mode == "--check-ui" && args.size() == 2)) {

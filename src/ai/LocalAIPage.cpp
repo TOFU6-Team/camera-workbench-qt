@@ -1,0 +1,525 @@
+#include "LocalAIPage.h"
+#include "Inference.h"
+#include "tofu/TofuPage.h"
+#include "video/VideoPage.h"
+#include <QtWidgets>
+
+namespace {
+class Preview final : public QWidget {
+  public:
+    ai::Result frame;
+    Preview() {
+        setMinimumSize(310, 180);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    }
+
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor("#101f2b"));
+        p.setRenderHint(QPainter::Antialiasing);
+        if (frame.image.isNull()) {
+            p.setPen(QColor("#b1c9d6"));
+            p.drawText(rect(), Qt::AlignCenter, "本地推理预览\n加载模型后，在这里查看送检画面与检测框");
+            return;
+        }
+        QRectF target(QPointF(), frame.image.size().scaled(size(), Qt::KeepAspectRatio));
+        target.moveCenter(QRectF(rect()).center());
+        p.drawImage(target, frame.image);
+        p.setClipRect(target);
+        QTransform t;
+        t.translate(target.left(), target.top());
+        t.scale(target.width() / frame.image.width(), target.height() / frame.image.height());
+        for (const auto &d : frame.detections) {
+            auto polygon = t.map(d.points);
+            QColor color = QColor::fromHsv((quint64(d.classId) * 47 + 164) % 360, 165, 246);
+            p.setPen(QPen(color, 2));
+            p.drawPolygon(polygon);
+            auto label =
+                p.fontMetrics().elidedText(QString("%1  %2%").arg(d.label).arg(qRound(d.score * 100)),
+                                           Qt::ElideRight, qMin(260, qMax(1, int(target.width()) - 12)));
+            QRectF badge(0, 0, p.fontMetrics().horizontalAdvance(label) + 12, p.fontMetrics().height() + 6);
+            const auto corner = polygon.boundingRect().topLeft();
+            badge.moveTo(
+                qMax(target.x(), qMin(corner.x(), target.right() - badge.width())),
+                qMax(target.y(), qMin(corner.y() - badge.height(), target.bottom() - badge.height())));
+            p.fillRect(badge, QColor(8, 23, 32, 225));
+            p.setPen(color);
+            p.drawText(badge, Qt::AlignCenter, label);
+        }
+    }
+};
+
+QString defaultPython() {
+#ifdef Q_OS_WIN
+    const QString relative = ".venv/Scripts/python.exe";
+    const QString command = "python";
+#else
+    const QString relative = ".venv/bin/python";
+    const QString command = "python3";
+#endif
+    const QDir bin(QCoreApplication::applicationDirPath());
+    const auto path = QDir::cleanPath(bin.filePath("../../" + relative));
+    if (QFileInfo(path).isExecutable())
+        return path; // Preserve the virtual environment symlink.
+    const auto found = QStandardPaths::findExecutable(command);
+    return found.isEmpty() ? command : found;
+}
+QString absolute(const QLineEdit *edit) {
+    const QString path = edit->text().trimmed();
+    return path.isEmpty() ? QString() : QFileInfo(path).absoluteFilePath();
+}
+} // namespace
+
+struct LocalAIPage::Impl {
+    LocalAIPage *q;
+    VideoPage *video;
+    TofuPage *tofu;
+    ai::Inference worker;
+    QTimer sampling;
+    Preview *preview = new Preview;
+    QWidget *settings = new QWidget;
+    QComboBox *source = new QComboBox, *backend = new QComboBox, *task = new QComboBox,
+              *device = new QComboBox;
+    QSpinBox *size = new QSpinBox, *fps = new QSpinBox;
+    QDoubleSpinBox *confidence = new QDoubleSpinBox, *iou = new QDoubleSpinBox;
+    QLineEdit *model, *plugin, *labels, *python, *picture, *version = new QLineEdit;
+    QTableWidget *table = new QTableWidget(0, 3);
+    QLabel *status = new QLabel, *summary = new QLabel;
+    QPushButton *start = new QPushButton("加载并运行"), *halt = new QPushButton("停止并卸载"),
+                *pause = new QPushButton("暂停取帧"), *save = new QPushButton("导出结果 JSON…");
+    QJsonObject config, result;
+    QImage still;
+    qint64 previous = 0;
+    QString pendingSource, timestamp;
+    bool paused = false;
+    QPushButton *demo;
+    int accepted = 0;
+    QElapsedTimer elapsed;
+
+    Impl(LocalAIPage *page, VideoPage *v, TofuPage *t) : q(page), video(v), tofu(t) {
+        auto *root = new QHBoxLayout(page);
+        root->setContentsMargins(0, 0, 0, 0);
+        root->setSpacing(16);
+        auto *left = new QVBoxLayout;
+        auto *right = new QVBoxLayout;
+        root->addLayout(left, 5);
+        root->addLayout(right, 3);
+        auto *bar = new QHBoxLayout;
+        bar->addWidget(new QLabel("画面来源"));
+        source->setObjectName("aiSource");
+        source->addItems({"本地图片", "48M 当前预览", "本地回放画面"});
+        for (int i = 1; i <= 16; ++i)
+            source->addItem(QString("视频监看  ·  CH %1").arg(i, 2, 10, QChar('0')));
+        source->setCurrentIndex(1);
+        bar->addWidget(source, 1);
+        fps->setRange(1, 30);
+        fps->setValue(5);
+        fps->setSuffix(" 帧/秒");
+        fps->setToolTip("最高取样频率。模型忙时不排队，空闲后取最新预览帧。");
+        bar->addWidget(new QLabel("上限"));
+        bar->addWidget(fps);
+        bar->addWidget(pause);
+        left->addLayout(bar);
+        auto *fileRow = new QWidget;
+        auto *fileLayout = new QHBoxLayout(fileRow);
+        fileLayout->setContentsMargins(0, 0, 0, 0);
+        picture = new QLineEdit;
+        picture->setObjectName("aiPicture");
+        picture->setPlaceholderText("图片路径");
+        auto *choose = new QPushButton("选择图片…");
+        fileLayout->addWidget(picture, 1);
+        fileLayout->addWidget(choose);
+        left->addWidget(fileRow);
+        QObject::connect(choose, &QPushButton::clicked, q, [this] {
+            const auto path =
+                QFileDialog::getOpenFileName(q, "选择图片", {}, "图片 (*.jpg *.jpeg *.png *.bmp)");
+            if (!path.isEmpty())
+                picture->setText(path);
+        });
+        QObject::connect(source, &QComboBox::currentIndexChanged, q, [this, fileRow](int i) {
+            fileRow->setVisible(i == 0);
+            fps->setEnabled(i != 0);
+            pause->setVisible(i != 0);
+            reset();
+        });
+        fileRow->hide();
+        left->addWidget(preview, 4);
+        summary->setTextFormat(Qt::PlainText);
+        summary->setWordWrap(true);
+        left->addWidget(summary);
+        table->setHorizontalHeaderLabels({"类别 ID", "本地类别", "置信度"});
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        table->verticalHeader()->hide();
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setAlternatingRowColors(true);
+        table->setMinimumHeight(108);
+        left->addWidget(table, 1);
+        auto *foot = new QHBoxLayout;
+        foot->addWidget(new QLabel("只显示本机预测，不触发设备告警"));
+        foot->addStretch();
+        foot->addWidget(save);
+        left->addLayout(foot);
+        settings->setMinimumWidth(330);
+        auto *form = new QFormLayout(settings);
+        form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        form->setContentsMargins(0, 0, 0, 0);
+        form->setVerticalSpacing(10);
+        right->addWidget(settings);
+        backend->setObjectName("aiBackend");
+        backend->addItem("Ultralytics  ·  PyTorch (.pt)", "ultralytics");
+        backend->addItem("ONNX Runtime (.onnx)", "onnx");
+        backend->addItem("自定义 PyTorch / Python", "custom");
+        form->addRow("推理后端", backend);
+        auto field = [this, form](QString title, QString id, QString hint, QString filter) {
+            auto *line = new QLineEdit;
+            line->setObjectName(id);
+            line->setPlaceholderText(hint);
+            auto *button = new QPushButton("选择…");
+            auto *wrapper = new QWidget;
+            auto *row = new QHBoxLayout(wrapper);
+            row->setContentsMargins(0, 0, 0, 0);
+            row->addWidget(line, 1);
+            row->addWidget(button);
+            form->addRow(title, wrapper);
+            QObject::connect(button, &QPushButton::clicked, q, [this, line, filter, title] {
+                auto path = QFileDialog::getOpenFileName(q, "选择" + title, {}, filter, nullptr,
+                                                         QFileDialog::DontResolveSymlinks);
+                if (!path.isEmpty())
+                    line->setText(QDir::toNativeSeparators(path));
+            });
+            return line;
+        };
+        model = field("模型文件", "aiModel", "仅加载可信的本地文件",
+                      "模型 (*.pt *.onnx *.pth *.ckpt *.safetensors);;全部文件 (*)");
+        plugin = field("适配脚本", "aiPlugin", "仅自定义后端需要", "Python (*.py)");
+        labels =
+            field("类别表", "aiLabels", "可选，UTF-8 每行一个类别", "类别表 (*.txt *.names);;全部文件 (*)");
+        version->setObjectName("aiVersion");
+        version->setPlaceholderText("可选，例如训练批次或版本号");
+        version->setMaxLength(100);
+        form->addRow("版本备注", version);
+        task->setObjectName("aiTask");
+        task->addItem("目标检测  ·  矩形框", "detect");
+        task->addItem("旋转检测  ·  OBB", "obb");
+        form->addRow("任务", task);
+        device->addItem("CPU", "cpu");
+        device->addItem("Apple MPS", "mps");
+        device->addItem("NVIDIA CUDA 0", "cuda:0");
+        form->addRow("计算设备", device);
+        size->setObjectName("aiSize");
+        size->setRange(32, 4096);
+        size->setSingleStep(32);
+        size->setValue(640);
+        size->setSuffix(" px");
+        form->addRow("输入边长", size);
+        for (auto *ctrl : {confidence, iou}) {
+            ctrl->setRange(0.0, 1.0);
+            ctrl->setSingleStep(0.05);
+        }
+        confidence->setValue(0.25);
+        iou->setValue(0.45);
+        confidence->setObjectName("aiConfidence");
+        form->addRow("置信度", confidence);
+        form->addRow("NMS IoU", iou);
+        python = field("Python", "aiPython", "虚拟环境中的解释器", "全部文件 (*)");
+        auto adjust = [this] {
+            plugin->parentWidget()->setEnabled(backend->currentData() == "custom");
+            if (backend->currentData() == "onnx")
+                device->setCurrentIndex(0);
+            device->setEnabled(backend->currentData() != "onnx");
+        };
+        QObject::connect(backend, &QComboBox::currentIndexChanged, q, adjust);
+        QSettings saved;
+        saved.beginGroup("localAI");
+        python->setText(saved.value("python", defaultPython()).toString());
+        model->setText(saved.value("model").toString());
+        plugin->setText(saved.value("plugin").toString());
+        labels->setText(saved.value("labels").toString());
+        version->setText(saved.value("version").toString());
+        backend->setCurrentIndex(qMax(0, backend->findData(saved.value("backend", "ultralytics"))));
+        task->setCurrentIndex(qMax(0, task->findData(saved.value("task", "detect"))));
+        device->setCurrentIndex(qMax(0, device->findData(saved.value("device", "cpu"))));
+        size->setValue(saved.value("size", 640).toInt());
+        confidence->setValue(saved.value("conf", 0.25).toDouble());
+        iou->setValue(saved.value("iou", 0.45).toDouble());
+        adjust();
+        auto *warning =
+            new QLabel("权重和脚本可能执行代码。仅使用可信文件，程序只在点击加载后启动本机 Python。");
+        warning->setWordWrap(true);
+        warning->setStyleSheet("color:#775027;background:#fff3d8;padding:9px;border-radius:5px");
+        right->addWidget(warning);
+        auto *buttons = new QHBoxLayout;
+        start->setObjectName("aiStart");
+        start->setProperty("primary", true);
+        halt->setObjectName("aiStop");
+        demo = new QPushButton("填入示例");
+        demo->setObjectName("aiDemo");
+        QObject::connect(demo, &QPushButton::clicked, q, [this] {
+            QDir dir(QDir::current().filePath("local/ai-demo"));
+            if (!dir.exists("demo.pth") || !dir.exists("input.png"))
+                dir = QDir(QCoreApplication::applicationDirPath() + "/../../local/ai-demo");
+            if (!dir.exists("demo.pth") || !dir.exists("input.png"))
+                return status->setText(
+                    "先在项目目录使用推理环境运行 python adapters/example_custom.py --demo");
+            reset();
+            source->setCurrentIndex(0);
+            picture->setText(dir.absoluteFilePath("input.png"));
+            backend->setCurrentIndex(backend->findData("custom"));
+            model->setText(dir.absoluteFilePath("demo.pth"));
+            plugin->setText(QCoreApplication::applicationDirPath() + "/adapters/example_custom.py");
+            labels->clear();
+            task->setCurrentIndex(0);
+            device->setCurrentIndex(0);
+            version->setText("红色区域样例");
+            confidence->setValue(0.25);
+            iou->setValue(0.45);
+            size->setValue(640);
+            status->setText("已填入固定卷积示例。点击加载并运行，检查是否框出红色区域。");
+        });
+        buttons->addWidget(demo);
+        buttons->addWidget(start, 1);
+        buttons->addWidget(halt);
+        right->addLayout(buttons);
+        status->setObjectName("aiStatus");
+        status->setWordWrap(true);
+        status->setTextFormat(Qt::PlainText);
+        status->setText("等待加载。视频源需先在“视频监看”开始预览。");
+        right->addWidget(status);
+        right->addStretch();
+        QObject::connect(start, &QPushButton::clicked, q, [this] { begin(); });
+        QObject::connect(halt, &QPushButton::clicked, q, [this] { q->stop(); });
+        QObject::connect(save, &QPushButton::clicked, q, [this] { writeResult(); });
+        QObject::connect(pause, &QPushButton::clicked, q, [this] {
+            paused = !paused;
+            pause->setText(paused ? "继续取帧" : "暂停取帧");
+            status->setText(paused ? "已暂停取帧，已提交的帧将处理完毕" : "取帧已恢复");
+        });
+        QObject::connect(&sampling, &QTimer::timeout, q, [this] { sample(); });
+        QObject::connect(&worker, &ai::Inference::failed, q, [this](const QString &message) {
+            enable(false);
+            status->setText("推理已停止  ·  " + message);
+        });
+        QObject::connect(&worker, &ai::Inference::started, q, [this] {
+            QSettings out;
+            out.beginGroup("localAI");
+            for (const auto &k : config.keys())
+                if (k != "labels")
+                    out.setValue(k, config[k].toVariant());
+            out.setValue("labels", absolute(labels));
+            out.setValue("python", python->text().trimmed());
+            status->setText("模型已加载，等待画面");
+            pause->setEnabled(true);
+            sampling.start(qCeil(1000.0 / fps->value()));
+            sample();
+        });
+        QObject::connect(&worker, &ai::Inference::result, q, [this](const ai::Result &r) { showResult(r); });
+        QObject::connect(fps, &QSpinBox::valueChanged, q, [this] {
+            if (sampling.isActive())
+                sampling.setInterval(qCeil(1000.0 / fps->value()));
+        });
+        for (auto *edit : {model, plugin, labels, picture, python, version})
+            QObject::connect(edit, &QLineEdit::textChanged, q, [this] { reset(); });
+        for (auto *combo : {task, backend, device})
+            QObject::connect(combo, &QComboBox::currentIndexChanged, q, [this] { reset(); });
+        QObject::connect(size, &QSpinBox::valueChanged, q, [this] { reset(); });
+        for (auto *spin : {confidence, iou})
+            QObject::connect(spin, &QDoubleSpinBox::valueChanged, q, [this] { reset(); });
+        enable(false);
+        reset();
+    }
+
+    void enable(bool running) {
+        settings->setEnabled(!running);
+        start->setEnabled(!running);
+        demo->setEnabled(!running);
+        source->setEnabled(!running);
+        picture->parentWidget()->setEnabled(!running);
+        halt->setEnabled(running);
+        pause->setEnabled(false);
+        pause->setText("暂停取帧");
+        paused = false;
+        if (!running) {
+            sampling.stop();
+            still = {};
+        }
+    }
+
+    void reset() {
+        previous = 0;
+        accepted = 0;
+        preview->frame = {};
+        preview->update();
+        table->setRowCount(0);
+        summary->setText("未收到本地检测结果");
+        result = {};
+        save->setEnabled(false);
+    }
+
+    void begin() {
+        reset();
+        if (!QFileInfo(absolute(model)).isFile())
+            return status->setText("请选择本机模型文件");
+        if (backend->currentData() == "custom" && !QFileInfo(absolute(plugin)).isFile())
+            return status->setText("自定义后端需要选择包含 load(config) 的 Python 适配脚本");
+        if (size->value() % 32)
+            return status->setText("输入边长需要是 32 的倍数");
+        QJsonArray names;
+        if (!absolute(labels).isEmpty()) {
+            QFile f(absolute(labels));
+            if (!f.open(QIODevice::ReadOnly) || f.size() > 256 * 1024)
+                return status->setText("无法打开类别表，文件应小于 256 KiB");
+            auto lines = QString::fromUtf8(f.readAll()).split('\n');
+            if (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+                lines.removeLast();
+            if (lines.isEmpty())
+                return status->setText("类别表为空");
+            for (const auto &line : lines) {
+                auto name = line.trimmed();
+                if (name.isEmpty() || name.contains(QChar::ReplacementCharacter))
+                    return status->setText("类别表须为 UTF-8，不能有空白行，以免类别编号错位");
+                names.append(name);
+            }
+        }
+        if (source->currentIndex() == 0) {
+            QImageReader reader(absolute(picture));
+            reader.setAutoTransform(true);
+            const auto dim = reader.size();
+            if (dim.isEmpty() || qint64(dim.width()) * dim.height() > 200000000)
+                return status->setText("请选择可读取的常规图片");
+            if (dim.width() > 3100 || dim.height() > 3100)
+                reader.setScaledSize(dim.scaled(3100, 3100, Qt::KeepAspectRatio));
+            still = reader.read();
+            if (still.isNull())
+                return status->setText("读取图像失败，请确认格式和分辨率");
+        }
+        config = {{"backend", backend->currentData().toString()},
+                  {"task", task->currentData().toString()},
+                  {"model", absolute(model)},
+                  {"plugin", backend->currentData() == "custom" ? absolute(plugin) : QString()},
+                  {"device", device->currentData().toString()},
+                  {"size", size->value()},
+                  {"conf", confidence->value()},
+                  {"iou", iou->value()},
+                  {"labels", names},
+                  {"version", version->text().trimmed()}};
+        enable(true);
+        status->setText("正在启动本地进程并加载模型…");
+        worker.start(python->text().trimmed(), QCoreApplication::applicationDirPath() + "/adapters/worker.py",
+                     config);
+    }
+
+    void sample() {
+        if (paused || !worker.ready())
+            return;
+        int idx = source->currentIndex();
+        QImage image;
+        QString id;
+        if (idx == 0)
+            image = still;
+        else if (idx == 1)
+            image = tofu->previewFrame(&id);
+        else
+            image = video->previewFrame(idx - 2);
+        if (image.isNull()) {
+            status->setText("等待来源画面。若预览已停止，左侧保留最后一次结果。");
+            return;
+        }
+        if (image.cacheKey() == previous)
+            return;
+        const auto key = image.cacheKey();
+        if (qint64(image.width()) * image.height() > 10000000 || image.width() > 4096 ||
+            image.height() > 4096)
+            image = image.scaled(3100, 3100, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        if (!worker.submit(image))
+            return;
+        previous = key;
+        pendingSource = source->currentText();
+        if (!id.isEmpty())
+            pendingSource += "  ·  帧 " + id;
+        timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+        elapsed.restart();
+        if (!accepted)
+            status->setText("已提交首帧，等待推理结果…");
+    }
+
+    void showResult(const ai::Result &r) {
+        ++accepted;
+        preview->frame = r;
+        preview->update();
+        QJsonArray detections;
+        table->setRowCount(r.detections.size());
+        int i = 0;
+        for (const auto &item : r.detections) {
+            table->setItem(i, 0, new QTableWidgetItem(QString::number(item.classId)));
+            table->setItem(i, 1, new QTableWidgetItem(item.label));
+            table->setItem(i, 2, new QTableWidgetItem(QString::number(item.score * 100, 'f', 1) + "%"));
+            ++i;
+            QJsonArray points;
+            for (const auto &p : item.points)
+                points.append(QJsonArray{p.x(), p.y()});
+            detections.append(QJsonObject{{"class_id", item.classId},
+                                          {"label", item.label},
+                                          {"score", item.score},
+                                          {"points", points}});
+        }
+        result = {{"v", 1},
+                  {"origin", "local"},
+                  {"source", pendingSource},
+                  {"sampled_at", timestamp},
+                  {"id", r.id},
+                  {"width", r.image.width()},
+                  {"height", r.image.height()},
+                  {"ms", r.ms},
+                  {"elapsed_ms", int(elapsed.elapsed())},
+                  {"detections", detections},
+                  {"model", QFileInfo(config["model"].toString()).fileName()}};
+        for (auto key : {"task", "version", "backend", "device", "conf", "iou", "size"})
+            result[key] = config[key];
+        save->setEnabled(true);
+        summary->setText(QString("%1    %2 × %3    %4 个目标    推理 %5 ms    总耗时 %6 ms")
+                             .arg(pendingSource)
+                             .arg(r.image.width())
+                             .arg(r.image.height())
+                             .arg(i)
+                             .arg(r.ms, 0, 'f', 1)
+                             .arg(result["elapsed_ms"].toInt()));
+        if (!paused)
+            status->setText(QString("本地结果  ·  %1  ·  已处理 %2 帧  ·  %3")
+                                .arg(result["model"].toString())
+                                .arg(accepted)
+                                .arg(QDateTime::currentDateTime().toString("hh:mm:ss")));
+        if (source->currentIndex() == 0) {
+            worker.stop();
+            enable(false);
+            status->setText("单图检测完成，模型已卸载。可选择下一张图片。");
+        }
+    }
+
+    void writeResult() {
+        // Pin the record before opening the modal file dialog. Sampling may continue meanwhile.
+        const auto snapshot = QJsonDocument(result).toJson();
+        auto file = QFileDialog::getSaveFileName(q, "导出当前帧的本地检测结果", "local-detection.json",
+                                                 "JSON (*.json)");
+        if (file.isEmpty())
+            return;
+        QSaveFile out(file);
+        if (!out.open(QIODevice::WriteOnly) || out.write(snapshot) != snapshot.size() || !out.commit())
+            QMessageBox::warning(q, "导出失败", "无法保存本地检测结果");
+    }
+};
+
+LocalAIPage::LocalAIPage(VideoPage *video, TofuPage *tofu, QWidget *parent)
+    : QWidget(parent), d(std::make_unique<Impl>(this, video, tofu)) {
+}
+LocalAIPage::~LocalAIPage() {
+    stop();
+}
+void LocalAIPage::stop() {
+    d->worker.stop();
+    d->enable(false);
+    d->status->setText("本地推理已停止");
+}
+QJsonObject LocalAIPage::currentResult() const {
+    return d->result;
+}

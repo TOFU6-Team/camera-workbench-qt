@@ -1,6 +1,6 @@
 # Camera Workbench Qt
 
-面向 Windows、Ubuntu 和 macOS 的相机客户端，使用 C++17、Qt 6 和 CMake。三种入口共用同一套源码、设备档案和通信实现。应用只依赖 Qt 和系统库，视频功能另调用本机 FFmpeg。Python 只用于部分自动化测试。
+面向 Windows、Ubuntu 和 macOS 的相机客户端，使用 C++17、Qt 6 和 CMake。三种入口共用同一套源码、设备档案和通信实现。基础客户端使用 Qt 和系统库，视频功能另调用本机 FFmpeg。可选的本地推理和部分测试使用 Python。
 
 | 启动目标 | 默认页面 | 主要用途 |
 | --- | --- | --- |
@@ -63,6 +63,21 @@ run.cmd
 
 Windows 把 `./run.sh` 换为 `run.cmd`。启动脚本调用本地 CMake，支持增量编译，不修改系统设置。
 
+## 可选的本地模型
+
+打开「09 本地推理」可以选用 Ultralytics 训练得到的 `best.pt`、原始输出的 YOLOv8/11 ONNX 或自己编写的 PyTorch 适配器。支持普通矩形和 OBB 旋转框。与设备的 8888、8089 查询及告警相互独立。仅使用设备功能可跳过本节。
+
+已有可用的 Python 环境时，在页面上选择对应解释器。新环境推荐用 64 位 Python 3.12。以下命令在项目根目录执行，使用固定卷积和合成图片试运行，不下载模型。
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r adapters/requirements-pytorch.txt
+.venv/bin/python adapters/example_custom.py --demo
+./run.sh --ai
+```
+
+点击「填入示例」后点「加载并运行」，检查红色区域的检测框。首次生成后只需最后一行。Windows 命令、ONNX 依赖、训练输出格式和调试方法见[本地推理接入指南](docs/local-ai.md)。
+
 ## 使用标准 CMake 构建
 
 ```sh
@@ -99,4 +114,4 @@ build/bin/camera unpack ./local/session.bin ./local/frames --json
 - [视频、告警录像及回放](docs/video.md) · [ONVIF](docs/onvif.md)
 - [功能差异与实测范围](docs/coverage.md) · [编译复测与团队协作](CONTRIBUTING.md)
 
-本仓库的原创代码按 [MIT](LICENSE) 许可发布。Qt、FFmpeg 和其他依赖各自使用自身许可。仓库未包含厂商代码、安装包、地图瓦片、模型权重或用户数据。
+本仓库的原创代码按 [MIT](LICENSE) 许可发布。Qt、FFmpeg、Ultralytics、PyTorch、ONNX Runtime 和其他依赖各自使用自身许可。仓库未包含厂商代码、安装包、地图瓦片、模型权重或用户数据。

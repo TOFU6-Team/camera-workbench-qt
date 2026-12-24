@@ -53,6 +53,7 @@ class Tile final : public QWidget {
         });
     }
 
+    QImage previewFrame() const { return picture; }
     Channel channel;
     Source::Mode input = Source::Tcp;
     bool selected = false;
@@ -166,12 +167,14 @@ struct VideoPage::Impl {
         for (int i = 1; i <= 16; ++i)
             selector->addItem(QString("CH %1").arg(i, 2, 10, QChar('0')));
         mode = new QComboBox;
+        mode->setObjectName("videoMode");
         mode->addItems({"RTSP / TCP", "RTSP / UDP", "HTTP(S)", "合成源"});
         location = new QLineEdit;
         location->setPlaceholderText("输入完整视频地址，连接后清空");
         location->setEchoMode(QLineEdit::Password);
         location->setClearButtonEnabled(true);
         start = new QPushButton("预览");
+        start->setObjectName("videoStart");
         stop = new QPushButton("停止");
         for (auto *combo : {split, selector, mode})
             bar->addWidget(combo);
@@ -396,6 +399,15 @@ VideoPage::VideoPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl
 }
 VideoPage::~VideoPage() {
     stopAll();
+}
+
+QImage VideoPage::previewFrame(int channel) const {
+    if (channel == 0)
+        return d->review->previewFrame();
+    if (channel < 1 || channel > d->tiles.size())
+        return {};
+    const auto *tile = d->tiles.at(channel - 1);
+    return tile->channel.ready() ? tile->previewFrame() : QImage();
 }
 
 void VideoPage::openSource(const QString &url) {

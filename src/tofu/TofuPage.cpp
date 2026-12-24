@@ -32,6 +32,7 @@ class Canvas : public QGraphicsView {
   public:
     QGraphicsScene sceneData;
     QSize sourceSize;
+    QImage previewImage;
     QList<Target> targets;
     QList<QPolygonF> zones;
     QPolygonF drawing;
@@ -50,6 +51,7 @@ class Canvas : public QGraphicsView {
         setMinimumSize(180, 140);
     }
     void setImage(const QImage &image, const QSize &size) {
+        previewImage = image;
         sceneData.clear();
         targets.clear();
         if (sourceSize != size) {
@@ -1239,6 +1241,11 @@ void TofuPage::bandResult(const QString &ip, int band, bool ok) {
 }
 void TofuPage::stopAll() {
     d->shutdown();
+}
+QImage TofuPage::previewFrame(QString *frameId) const {
+    if (frameId)
+        *frameId = d->displayed.id;
+    return d->canvas->previewImage;
 }
 bool TofuPage::hasPreview() const {
     return !d->canvas->sourceSize.isEmpty() && !d->canvas->sceneData.items().isEmpty();

@@ -16,7 +16,7 @@ allowed = {".gitignore", ".clang-format", ".gitattributes", "CMakeLists.txt", "r
            "CHANGELOG.md", "SECURITY.md"}
 rules = {
     "src": {".cpp", ".h", ".hpp"}, "tests": {".cpp", ".h", ".py"}, "scripts": {".py", ".sh"},
-    "docs": {".md"}, ".github": {".md", ".yml", ".yaml"}
+    "adapters": {".py", ".txt"}, "docs": {".md"}, ".github": {".md", ".yml", ".yaml"}
 }
 patterns = [
     (re.compile(r"/(?:Users|home)/[^/\s]+/"), "本机用户目录"),

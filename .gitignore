@@ -38,3 +38,11 @@ __pycache__/
 *.onnx
 *.pt
 *.engine
+*.pth
+*.ckpt
+*.ptl
+*.torchscript
+*.safetensors
+*.weights
+*.onnx.data
+/adapters/models/

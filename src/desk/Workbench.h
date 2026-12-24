@@ -16,6 +16,7 @@ class Workbench final : public QMainWindow {
     class TofuPage *tofu;
     class VideoPage *video;
     class OnvifPage *onvif;
+    class LocalAIPage *localAI;
     class Fleet *fleet;
     class Atlas *atlas;
     class Journal *events, *logs;

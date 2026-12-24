@@ -9,7 +9,7 @@
 ```sh
 git remote add team "<团队空仓库地址>"
 git push -u team main
-git push team v0.2.0 v0.2.1 v0.2.2
+git push team v0.2.0 v0.2.1 v0.2.2 v0.3.0
 ```
 
 已从快照克隆的成员，在团队 main 发布之后切换远端。
@@ -49,10 +49,12 @@ git push -u origin HEAD
 | device、demo | 帧检查、组合字节、参数编解码、离线演示 |
 | device_session | 图形会话、参数读写、告警、云台释放、波段回读及注销 |
 | verify、check_cli | 20 个本机模拟场景、JSON、标准输入和错误码 |
-| desktop | 八个工作页离屏绘制、档案导入回滚、统计与地图、CSV 转义 |
+| desktop | 九个工作页离屏绘制、档案导入回滚、统计与地图、CSV 转义 |
 | tofu | JPEG 拆分与还原、图号匹配、屏蔽、双机调度、TCP 和停止指令 |
 | onvif | 四个本机 SOAP 操作以及地址限制 |
 | video、rtsp | 四路合成源、告警短录、媒体回放与单路 RTSP 预览/录制 |
+| ai_bridge | 进程启动、RGB 行对齐、分片返回、旋转框、异常和取消重启。只需 Python 标准库 |
+| test_worker、test_models、test_onnx、ai_page、ai_export（可选） | 本机 PyTorch、ONNX、Qt 取帧和模型导出，详见[测试步骤](docs/local-ai.md) |
 | video16（可选） | 同时启动 16 路合成源，逐路检查 JPEG 和 MP4 全片解码 |
 
 单独启用 16 路短测时，配置 CMake 加上 `-DCAMERA_VIDEO16_TEST=ON`。编译后运行 `ctest --test-dir build -C Release -R '^video16$' --output-on-failure`。也可用[视频页面的测试命令](docs/video.md)直接运行。
@@ -63,6 +65,7 @@ git push -u origin HEAD
 
 - [桌面与数据](src/desk) 连接各模块，维护 SQLite、地图、档案、日志和事件。
 - [8888](src/device) 负责设备会话、参数和命令行。[8089](src/tofu) 负责消息流、图像和控制。
+- [本地模型](src/ai) 管理取帧、进程与结果预览。[适配器](adapters) 负责模型加载和解码。新模型的私有代码、数据集和权重放在本地忽略目录 `local/` 内。
 - [视频](src/video) 管理预览、录像、告警及本地文件。[ONVIF](src/onvif) 只处理指定设备的查询。
 - [入口](src/main.cpp) 根据 CMake 目标选择默认页面和测试入口。
 - [工作流](.github/workflows/build.yml) 配置三系统编译及回归测试。托管服务上的执行结果以实际日志为准。

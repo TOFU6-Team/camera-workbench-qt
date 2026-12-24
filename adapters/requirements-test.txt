@@ -1,0 +1,3 @@
+-r requirements-pytorch.txt
+-r requirements-onnx.txt
+onnx>=1.16,<2
