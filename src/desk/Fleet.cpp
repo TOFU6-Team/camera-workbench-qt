@@ -123,7 +123,7 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             resetEditor();
     });
     bulk->addStretch();
-    auto importResults = [this](const QList<QUrl> &entries) {
+    auto importResults = [this](const QList<QUrl> &entries, QWidget *source = nullptr) {
         if (entries.isEmpty())
             return false;
         QSet<QString> seen;
@@ -139,10 +139,15 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             p.kind = filter->currentData().toString();
             if (p.kind.isEmpty())
                 p.kind = "IPC";
+            const auto equipment = discovery::reported(source, url);
+            if (!equipment.kind().isEmpty() && equipment.kind() != p.kind)
+                continue;
+            p.vendor = equipment.vendor;
+            p.model = equipment.model;
             p.group = "ONVIF";
             p.onvifEndpoint = url.toString(QUrl::FullyEncoded);
             batch << p.toJson();
-            hosts << p.ip;
+            hosts << (p.model.isEmpty() ? p.ip : p.ip + " (" + p.model + ")");
             seen << p.ip;
         }
         if (batch.isEmpty()) {
@@ -152,8 +157,11 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         auto message = QString("将添加 %1 条本机档案，跳过已有地址。请在接入前核对端口和码流。\n%2")
                            .arg(batch.size())
                            .arg(hosts.mid(0, 10).join("  "));
-        if (QMessageBox::question(this, "批量添加", message, QMessageBox::Yes | QMessageBox::No,
-                                  QMessageBox::No) != QMessageBox::Yes)
+        QMessageBox review(QMessageBox::Question, "批量添加", message, QMessageBox::Yes | QMessageBox::No,
+                           this);
+        review.setTextFormat(Qt::PlainText);
+        review.setDefaultButton(QMessageBox::No);
+        if (review.exec() != QMessageBox::Yes)
             return false;
         if (!store.importProfiles(batch)) {
             QMessageBox::warning(this, "添加失败", store.error);
@@ -462,7 +470,11 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
             QMessageBox::warning(this, "导出失败", file.errorString());
     });
-    auto *pane = discovery::embedded(importResults, discoveryFixture);
+    auto *pane = discovery::embedded(
+        [this, importResults](const QList<QUrl> &entries) {
+            return importResults(entries, findChild<QWidget *>("fleetSearchPane"));
+        },
+        discoveryFixture);
     pane->setObjectName("fleetSearchPane");
     pane->setMinimumHeight(196);
     pane->setMaximumHeight(252);
@@ -470,6 +482,7 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
     auto selectPane = [this, pane, showSearch] {
         const auto type = filter->currentData().toString();
         const bool available = type == "IPC" || type == "GSS";
+        pane->setProperty("deviceKind", type);
         showSearch->setVisible(available);
         const QSignalBlocker block(showSearch);
         const bool visible = available && QSettings().value("discovery/show" + type, true).toBool();

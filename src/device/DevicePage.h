@@ -19,6 +19,7 @@ class DevicePage final : public QWidget {
     void setMonitorTarget(const QString &ip);
     void setMonitorDeviceType(const QString &ip, const QString &type, int channel, int direction = -1);
     void setMonitorFrameProvider(std::function<QImage(const QString &)> provider);
+    std::function<bool()> captureSetup(int channel, std::function<bool()> validPreview);
     bool canDragVideo() const;
     bool showThresholdDetails(const QString &ip);
   public slots:

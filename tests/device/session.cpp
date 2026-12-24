@@ -24,6 +24,7 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QRadioButton>
+#include <QScrollArea>
 #include <QSlider>
 #include <QSettings>
 #include <QDoubleSpinBox>
@@ -178,6 +179,8 @@ bool connectionChecks() {
     return true;
 }
 
+#include "acquisition.h"
+
 // Exercise the monitor widget on its own, before integrating the rest of the shell.
 bool monitorChecks() {
     QTcpServer server;
@@ -279,8 +282,7 @@ bool monitorChecks() {
         !overview->isEnabled() || !manualUp->isEnabled() || id->value() != 7 || commandBytes())
         return false;
 
-    // Compare the original collection preamble in memory only. Those five frames
-    // would erase existing zones and change the camera. Never attach them to Session.
+    // The default selection alone must never send the five device changes.
     QString acquisitionHost;
     QByteArray preamble;
     int modeChanges = 0;
@@ -309,6 +311,8 @@ bool monitorChecks() {
         preamble != reference)
         return false;
     qInfo() << "PASS acquisition entry: in-memory five-frame original preamble, zero writes to camera";
+    if (!setupChecks(page, peer, reference) || commandBytes() || modeChanges)
+        return false;
     for (int n : {16, 32, 64, 128}) {
         auto *gate = panel->findChild<QRadioButton *>("monitorGate" + QString::number(n));
         gate->click();
@@ -649,6 +653,10 @@ bool monitorChecks() {
         }                                                                                                    \
     } while (false)
         auto *add = button("btnIgnoreArea"), *clear = button("btnClearIgnoreArea");
+        auto *notice = panel->findChild<QLabel *>("ignoreStatus");
+        auto *scroll = qobject_cast<QScrollArea *>(panel);
+        const auto dir = qEnvironmentVariable("CAMERA_UI_OUTPUT");
+        CHECK_IGNORE(scroll && notice && !notice->isVisible());
         CHECK_IGNORE(add && clear && !add->isEnabled() && !clear->isEnabled());
         page.setMonitorDeviceType(ip, "IPC", 1);
         CHECK_IGNORE(!add->isEnabled() && !clear->isEnabled());
@@ -663,10 +671,11 @@ bool monitorChecks() {
         clear->click();
         CHECK_IGNORE(warning->text().contains("视频") && !commandBytes());
         snapshot = saved;
-        for (int test = 0; test < 8; ++test) {
-            const bool drawing = test < 3;
+        for (int test = 0; test < 13; ++test) {
+            const bool roll = test == 9 || test == 10;
+            const bool drawing = test < 3 || roll;
             bool visited = false, confirmed = false;
-            QByteArray body = QByteArray::fromHex(drawing ? (test == 1 ? "0a0008" : "0a0003") : "0dff00");
+            QByteArray body = QByteArray::fromHex(drawing ? (test == 2 ? "0a0003" : "0a0008") : "0dff00");
             QTimer answer;
             QObject::connect(&answer, &QTimer::timeout, &host, [&] {
                 auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -676,10 +685,15 @@ bool monitorChecks() {
                     qFatal("Dragging was enabled during ignore-area confirmation");
                 if (auto *box = qobject_cast<QMessageBox *>(dialog)) {
                     confirmed = box->text().contains(ip) && box->text().contains("屏蔽区") &&
-                                box->text().contains("无法自动读回");
+                                box->text().contains("无法自动读回") &&
+                                box->text().contains(test >= 5 && test <= 8 ? "通道 2" : "通道 1") &&
+                                box->text().contains("仅发送最近 8 点") == roll &&
+                                box->defaultButton() == box->button(QMessageBox::Cancel);
                     if (test == 4)
                         page.setMonitorDeviceType(ip, "Littro-IPC", 2);
-                    box->button(test == 3 ? QMessageBox::Cancel : QMessageBox::Yes)->click();
+                    if (test == 11)
+                        snapshot = saved.scaled(320, 180);
+                    box->button(test == 3 || test == 10 ? QMessageBox::Cancel : QMessageBox::Yes)->click();
                     return;
                 }
                 if (dialog->objectName() != "ignoreEditor" || visited)
@@ -691,6 +705,9 @@ bool monitorChecks() {
                 dialog->findChild<QSpinBox *>("fenceWidth")->setValue(1920);
                 dialog->findChild<QSpinBox *>("fenceHeight")->setValue(1080);
                 auto *canvas = dialog->findChild<QWidget *>("fenceCanvas");
+                auto *draft = dialog->findChild<QLabel *>("ignoreDraft");
+                if (!draft || !canvas->hasMouseTracking())
+                    qFatal("No exclusion draft preview");
                 const QSize fitted = snapshot.size().scaled(canvas->size(), Qt::KeepAspectRatio);
                 const QPoint origin((canvas->width() - fitted.width()) / 2,
                                     (canvas->height() - fitted.height()) / 2);
@@ -702,6 +719,18 @@ bool monitorChecks() {
                     QApplication::sendEvent(canvas, &event);
                 };
                 click({30, 30});
+                click({30, 30}, true);
+                if (key("fenceUndo")->isEnabled())
+                    qFatal("Opening double click left a vertex in the draft");
+                click({30, 30});
+                const auto pos = origin + QPoint(130, 30);
+                QMouseEvent move(QEvent::MouseMove, pos, canvas->mapToGlobal(pos), Qt::NoButton, Qt::NoButton,
+                                 Qt::NoModifier);
+                QApplication::sendEvent(canvas, &move);
+                const auto preview = canvas->grab().toImage();
+                const auto red = preview.pixelColor((origin + QPoint(80, 30)) * preview.devicePixelRatio());
+                if (red.red() < 160 || red.blue() > 100 || key("fenceSave")->isEnabled())
+                    qFatal("Invalid mouse preview of exclusion area");
                 key("fenceUndo")->click();
                 click({40, 30});
                 key("fenceReset")->click();
@@ -718,21 +747,37 @@ bool monitorChecks() {
                 key("fenceReset")->click();
                 const QList<QPoint> points{{60, 100},  {80, 50},   {160, 40},  {210, 75},
                                            {220, 130}, {190, 170}, {100, 180}, {70, 165}};
-                for (const auto &p : points.first(test == 1 ? 8 : 3)) {
-                    click(p);
+                auto append = [&](QPoint p) {
                     const int x = p.x() * 1920 / fitted.width(), y = p.y() * 1080 / fitted.height();
                     body += char(x / 256);
                     body += char(x % 256);
                     body += char(y / 256);
                     body += char(y % 256);
+                };
+                for (const auto &p : points.first(test == 2 ? 3 : 8)) {
+                    click(p);
+                    append(p);
                 }
                 if (test == 2) {
                     click(points[2], true);
                     return;
                 }
-                click({140, 160}); // Ninth point must never silently displace the first.
-                const auto dir = qEnvironmentVariable("CAMERA_UI_OUTPUT");
-                if (!dir.isEmpty() && !dialog->grab().save(QDir(dir).filePath("ignore-editor.png")))
+                const auto original = draft->text();
+                const QPoint last(47, 128);
+                click(last);
+                click(last, true);
+                if (!dialog->isVisible() || !draft->text().contains("已移除 1 点"))
+                    qFatal("Rollover must require an explicit review");
+                if (roll) {
+                    body.remove(3, 4);
+                    append(last);
+                } else {
+                    key("fenceUndo")->click();
+                    if (draft->text() != original)
+                        qFatal("Undo lost the displaced exclusion vertex");
+                }
+                const auto file = roll ? "ignore-preview.png" : "ignore-editor.png";
+                if (!dir.isEmpty() && !dialog->grab().save(QDir(dir).filePath(file)))
                     qFatal("Unable to capture ignore editor");
                 if (!key("fenceSave")->isEnabled())
                     qFatal("Did not accept a valid eight-point polygon");
@@ -742,22 +787,50 @@ bool monitorChecks() {
             (drawing ? add : clear)->click();
             answer.stop();
             CHECK_IGNORE(visited == drawing && confirmed == (test != 0));
-            if (test == 0 || test == 3 || test == 4) {
+            if (test == 11)
+                snapshot = saved;
+            if (test == 0 || test == 3 || test == 4 || test == 10 || test == 11) {
                 CHECK_IGNORE(!commandBytes());
+                if (test == 4)
+                    CHECK_IGNORE(notice->isHidden() && notice->text().isEmpty());
                 continue;
             }
             CHECK_IGNORE(expect(0x0B33, body) && !add->isEnabled() && !clear->isEnabled());
+            CHECK_IGNORE(notice->isVisible() && notice->text().contains("等待设备应答"));
             if (test == 1) {
                 peer->write(encode(0x0B17, QByteArray(229, 0)) + encode(0x0C08, QByteArray(14, 0)));
                 CHECK_IGNORE(!waitFor([&] { return clear->isEnabled(); }, 75));
             }
-            peer->write(encode(0x0B33, test == 5 ? QByteArray(1, 3) : QByteArray(test == 6 ? 2 : 1, 0)));
+            if (test == 8) {
+                page.setMonitorDeviceType(ip, "AI-Camera", 1);
+                CHECK_IGNORE(notice->isHidden());
+            }
+            const auto payload = test == 5 ? QByteArray(1, 3)
+                                           : QByteArray(test == 6    ? 2
+                                                        : test == 12 ? 0
+                                                                     : 1,
+                                                        0);
+            peer->write(encode(0x0B33, payload));
             CHECK_IGNORE(waitFor([&] { return clear->isEnabled(); }) && !commandBytes());
-            CHECK_IGNORE((test == 5 || test == 6) ? warning->text().contains("未确认")
-                                                  : !warning->isVisible());
+            const bool bad = test == 5 || test == 6 || test == 12;
+            CHECK_IGNORE(bad ? warning->text().contains("未确认") : !warning->isVisible());
+            if (test == 8) {
+                CHECK_IGNORE(notice->isHidden() && notice->text().isEmpty());
+                continue;
+            }
+            CHECK_IGNORE(notice->text().contains(bad ? "未确认" : "已应答，未读回"));
+            CHECK_IGNORE(notice->text().contains(drawing ? "写入屏蔽区" : "清空全部屏蔽区"));
+            if (test == 1) {
+                scroll->ensureWidgetVisible(notice);
+                if (!dir.isEmpty())
+                    CHECK_IGNORE(panel->grab().save(QDir(dir).filePath("ignore-status.png")));
+            }
         }
         page.setMonitorDeviceType({}, {}, -1);
-        CHECK_IGNORE(!add->isEnabled() && !clear->isEnabled());
+        CHECK_IGNORE(!add->isEnabled() && !clear->isEnabled() && notice->isHidden());
+        CHECK_IGNORE(!waitFor([&] { return commandBytes() != 0; }, 80));
+        qInfo() << "PASS exclusion status scope, preview, eight-point rollover, undo, confirmation and empty "
+                   "reply";
         qInfo() << "PASS 0B33: both styles, stale channel, cancellation, 3/8 vertices, clear, errors and no "
                    "readback";
 #undef CHECK_IGNORE
@@ -2151,6 +2224,8 @@ int main(int argc, char **argv) {
         return 98;
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
+    if (app.arguments().contains("--monitor-only"))
+        return monitorChecks() ? 0 : 15;
     if (!panoramaPreferences())
         return 19;
     if (!networkEditorChecks())

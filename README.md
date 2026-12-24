@@ -10,7 +10,11 @@
 
 [原版逐页核验、已恢复功能与限制](docs/review.md)
 
+[数据采集](docs/acquisition.md)默认只在本机按间隔保存视频帧。**可选的设备同步会删除电子围栏和全部屏蔽区，向镜头发送指令并关闭 AI 叠加和 AI 模式。** 需单独确认，停止或失败后不能自动恢复。
+
 顶部可切换视频监控、视频回放、电子地图、日志查询和系统设置。首次启动不会扫描或自动连接局域网，不需要厂商二进制、Swift、虚拟机、Docker 或在线账号。三者同名入口均为独立开发的兼容实现。[功能覆盖与差异](docs/coverage.md)列出了支持范围和未完成部分。
+
+0.15.0 版补充[搜索时按设备型号分组](docs/onvif.md)、[屏蔽区绘制与回执](docs/ignore-area.md)、[目标统计六列报表](docs/target-statistics.md)及[日志导出后打开文件](docs/local-log-reports.md)。
 
 0.14.0 版增加[工作库连接与启动选择](docs/database.md)、[目标统计仪表盘](docs/operating-options.md)、[日志筛选和报表](docs/local-log-reports.md)、[抓图和采集提示](docs/tips.md)。默认沿用本机 SQLite。使用服务器库时，设备接入设置按工作库隔离。
 

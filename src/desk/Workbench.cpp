@@ -302,7 +302,16 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         }
     });
     connect(device, &DevicePage::acquisitionRequested, this, [this](const QString &ip) {
-        if (page != 0 || video->selectedHost() != ip || !video->toggleAcquisition())
+        const int channel = video->selectedChannel();
+        const auto generation = video->selectedGeneration();
+        const auto user = store.operatorName;
+        const auto current = [this, channel, generation, user, ip] {
+            return store.permissions == 127 && store.operatorName == user && page == 0 &&
+                   video->selectedChannel() == channel && video->selectedHost() == ip &&
+                   video->selectedGeneration() == generation && !video->previewFrame(channel).isNull();
+        };
+        if (page != 0 || video->selectedHost() != ip ||
+            !video->toggleAcquisition(device->captureSetup(channel, current)))
             report("请先打开该设备的视频，等待画面显示后再采集。");
     });
     connect(device, &DevicePage::modeConfirmed, this, [this](const QString &ip) {

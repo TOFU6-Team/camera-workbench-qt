@@ -153,7 +153,10 @@ bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &field
 <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>
 <selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>
 <sheetFormatPr defaultRowHeight="18"/><cols>)";
-    if (fields.originalLog) {
+    if (fields.targetSheet) {
+        data += R"(<col min="1" max="1" width="25" customWidth="1"/>
+<col min="2" max="6" width="18" customWidth="1"/>)";
+    } else if (fields.originalLog) {
         int at = 0;
         for (int width : {10, 24, 18, 12, 16, 68, 14}) {
             const auto id = QByteArray::number(++at);
@@ -192,5 +195,6 @@ bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &field
     } while (query.next());
     data += QByteArray("</sheetData><autoFilter ref=\"A1:") + char('A' + n - 1) + QByteArray::number(row) +
             "\"/></worksheet>";
-    return !query.lastError().isValid() && zip.write(data) && zip.finish() && zip.commit();
+    return (fields.expectedRows < 0 || row == fields.expectedRows + 1) && !query.lastError().isValid() &&
+           zip.write(data) && zip.finish() && zip.commit();
 }

@@ -3,7 +3,9 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 
-static bool chooseAcquisition(QWidget *source, bool accept, VideoPage *monitor = nullptr) {
+static bool chooseAcquisition(QWidget *source, bool accept, VideoPage *monitor = nullptr,
+                              std::function<bool()> prepare = {}) {
+    const bool linked = bool(prepare);
     bool shown = false;
     QTimer response;
     response.setSingleShot(true);
@@ -14,6 +16,13 @@ static bool chooseAcquisition(QWidget *source, bool accept, VideoPage *monitor =
         auto *interval = dialog->findChild<QSpinBox *>("videoAcquisitionSeconds");
         if (!interval)
             return dialog->reject();
+        auto *setup = dialog->findChild<QCheckBox *>("videoAcquisitionPrepare");
+        if (linked) {
+            if (!setup || setup->isChecked())
+                return dialog->reject();
+            setup->click();
+        } else if (setup)
+            return dialog->reject();
         interval->setValue(0);
         shown = interval->value() == 1;
         interval->setValue(accept ? 1 : 6);
@@ -21,7 +30,7 @@ static bool chooseAcquisition(QWidget *source, bool accept, VideoPage *monitor =
             ->click();
     });
     response.start(100);
-    return (monitor ? monitor->toggleAcquisition() : context(source, "videoAcquisition")) && shown;
+    return (monitor ? monitor->toggleAcquisition(prepare) : context(source, "videoAcquisition")) && shown;
 }
 
 static QStringList collectedImages(const QString &directory) {
@@ -275,6 +284,15 @@ static int checkSamplingControls() {
     combo("videoMode")->setCurrentIndex(3);
     button("videoStart")->click();
     REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull(); }));
+    int calls = 0;
+    auto denied = [&] {
+        ++calls;
+        return false;
+    };
+    REQUIRE(chooseAcquisition(tile(1), false, &page, denied));
+    REQUIRE(calls == 0);
+    REQUIRE(chooseAcquisition(tile(1), true, &page, denied));
+    REQUIRE(calls == 1 && !QSettings().contains("video/acquisitionInterval"));
     REQUIRE(chooseAcquisition(tile(1), false, &page));
     REQUIRE(chooseAcquisition(tile(1), false));
     REQUIRE(!QSettings().contains("video/acquisitionInterval") && files().isEmpty());
@@ -296,7 +314,12 @@ static int checkSamplingControls() {
         REQUIRE(QImage(tmp.filePath(path)).size() == QSize(640, 360));
     spin(1150);
     REQUIRE(files().size() == 2);
-    REQUIRE(chooseAcquisition(tile(4), true, &page));
+    REQUIRE(chooseAcquisition(tile(4), true, &page, [&] {
+        ++calls;
+        return true;
+    }));
+    REQUIRE(calls == 2);
+    qInfo() << "PASS capture preparation checkbox: off by default, cancellation, denial, confirmed start";
     page.stopAcquisition();
     spin(1100);
     REQUIRE(files().size() == 2);

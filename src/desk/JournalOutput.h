@@ -5,6 +5,9 @@ class QWidget;
 class Store;
 
 namespace journal {
+enum class Report { LocalLog, Targets };
+void completed(QWidget *owner, Store &store, Report report, const QString &path,
+               const std::function<bool()> &allowed);
 enum class Output { Print, Pdf, Excel };
 void output(QWidget *owner, Store &store, Output mode, bool original,
             const std::function<QSqlQuery(bool count)> &select);

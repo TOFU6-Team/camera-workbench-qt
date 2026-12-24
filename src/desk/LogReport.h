@@ -10,6 +10,8 @@ struct Columns {
     QString name = "操作日志";
     QStringList titles = {"ID", "本机时间", "模块", "来源", "日志内容"};
     bool originalLog = false;
+    bool targetSheet = false;
+    int expectedRows = -1;
     // Optional chart page accumulated from exactly the rows being printed.
     std::function<void(const QSqlQuery &)> collect = {};
     std::function<QImage()> appendix = {};

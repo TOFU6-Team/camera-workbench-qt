@@ -13,6 +13,14 @@
 #include <QPrintPreviewDialog>
 #include <QPrintPreviewWidget>
 
+class StatisticsFileProbe final : public QObject {
+    Q_OBJECT
+  public:
+    QList<QUrl> opened;
+  public slots:
+    void capture(const QUrl &url) { opened.append(url); }
+};
+
 namespace {
 void spin(int ms) {
     QEventLoop loop;
@@ -110,8 +118,163 @@ int checkDashboard(const QString &database, const QDir &output) {
             break;
         }
         REQUIRE(window.grab().save(output.filePath("dashboard.png")));
+        auto *sidebar = journal->findChild<QWidget *>("statisticsSide");
+        auto *xls = journal->findChild<QPushButton *>("statisticsXlsx");
+        REQUIRE(sidebar && sidebar->isVisible() && sidebar->isAncestorOf(channel) &&
+                sidebar->isAncestorOf(xls) && xls->text() == "XLS" && channel->y() < end->y() &&
+                end->y() < begin->y());
+        window.resize(1024, 680);
+        spin(25);
+        REQUIRE(window.grab().save(output.filePath("dashboard-small.png")));
+        window.resize(1280, 800);
+        auto checkSheet = [&](int expectedRows, const QString &top, int ch, int amount) {
+            bool ok = false;
+            QObject owner;
+            QTimer::singleShot(60, &owner, [&] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                auto *table = dialog->findChild<QTableView *>("statisticsHourlyRows");
+                auto *close = dialog->findChild<QPushButton *>("statisticsHourlyClose");
+                if (!table || !close)
+                    return dialog->reject();
+                auto *model = table->model();
+                const QStringList titles{"SaveTime", "VideoCh", "Person", "Car", "Ship", "UAV"};
+                QStringList labels;
+                for (int col = 0; col < model->columnCount(); ++col)
+                    labels << model->headerData(col, Qt::Horizontal).toString();
+                ok = model->rowCount() == expectedRows && titles == labels &&
+                     model->index(0, 0).data().toString() == top && model->index(0, 1).data().toInt() == ch &&
+                     model->index(0, 2).data().toInt() == amount && table->columnWidth(0) == 160 &&
+                     table->columnWidth(5) == 100;
+                if (expectedRows == 48)
+                    ok = ok && dialog->grab().save(output.filePath("hourly.png"));
+                close->click();
+            });
+            return click("statisticsHourly") && ok;
+        };
+        const auto topHour = today.toString(Qt::ISODate) + " 23:00:00";
+        REQUIRE(checkSheet(48, topHour, 2, 27));
+        // Same hour, two different channels. Two origins on channel 1 should
+        // add up within that channel while the existing channel 2 stays separate.
+        QSqlQuery extra(store.db);
+        for (int amount : {40, 50}) {
+            extra.prepare("INSERT INTO hourly(hour,kind,channel,source,class_id,amount) "
+                          "VALUES(?,'统计',1,?,161,?)");
+            extra.addBindValue(topHour.left(13));
+            extra.addBindValue(QString("127.1.0.%1").arg(amount));
+            extra.addBindValue(amount);
+            REQUIRE(extra.exec());
+        }
+        REQUIRE(click("eventQuery") && data.query.hours[23] == 204 && checkSheet(49, topHour, 1, 90));
+        source->setText("127.1.0.40");
+        REQUIRE(click("eventQuery") && data.query.hours[23] == 40 && checkSheet(1, topHour, 1, 40));
+        source->clear();
+        REQUIRE(extra.exec("DELETE FROM hourly WHERE source LIKE '127.1.0.%'") &&
+                extra.numRowsAffected() == 2);
+        REQUIRE(click("eventQuery") && data.query.hours[23] == 114);
+        StatisticsFileProbe probe;
+        QDesktopServices::setUrlHandler("file", &probe, "capture");
+        const auto resetFiles = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+        store.operatorName = "统计值班员";
+        auto audits = [&](const QString &note) {
+            QSqlQuery query(store.db);
+            query.prepare("SELECT COUNT(*) FROM diary WHERE module='用户操作' AND channel=0 "
+                          "AND operator_name='统计值班员' AND note=?");
+            query.addBindValue(note);
+            return query.exec() && query.next() ? query.value(0).toInt() : -1;
+        };
+        int requests = 0;
+        bool permissionWarning = false;
+        auto answer = [&](QMessageBox::StandardButton choice, bool revoke = false) {
+            auto *prompt = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!prompt || prompt->objectName() != "statisticsOpenResult" ||
+                prompt->text() != "导出Target statistics成功, 确定现在就打开吗?" || !prompt->button(choice) ||
+                !prompt->button(choice)->isVisible() || audits("导出Target statistics") != ++requests)
+                qFatal("Expected an audited statistics export");
+            if (requests == 1 && !prompt->grab().save(output.filePath("statistics-open.png")))
+                qFatal("Cannot save the statistics confirmation screenshot");
+            if (revoke) {
+                store.permissions = 2;
+                QTimer::singleShot(15, &probe, [&] {
+                    auto *warning = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    if (warning) {
+                        permissionWarning = warning->text().contains("统计权限");
+                        warning->accept();
+                    }
+                });
+            }
+            prompt->button(choice)->click();
+        };
+        auto exportExcel = [&](QString file, bool cancel = false, bool revoke = false,
+                               bool revokeOpen = false) {
+            const auto path = output.absoluteFilePath(file);
+            if (QFileInfo::exists(path) && !QFile::remove(path))
+                return QByteArray{};
+            QObject owner;
+            bool visited = false;
+            QTimer::singleShot(80, &owner, [&] {
+                auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                visited = true;
+                if (cancel)
+                    return dialog->reject();
+                if (revoke)
+                    store.permissions = 2;
+                if (file.endsWith(".xlsx"))
+                    dialog->selectNameFilter("Excel (*.xlsx)");
+                dialog->setDirectory(output);
+                dialog->selectFile(path);
+                if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                    edit->setText(file);
+                if (dialog->selectedFiles().value(0) == path)
+                    static_cast<QDialog *>(dialog)->accept();
+                if (dialog->isVisible())
+                    dialog->reject();
+                if (!revoke && sidebar->isVisible())
+                    QTimer::singleShot(15, &owner, [&] {
+                        answer(file.endsWith(".xlsx") ? QMessageBox::Cancel : QMessageBox::Ok, revokeOpen);
+                    });
+            });
+            const bool clicked = click("statisticsXlsx");
+            store.permissions = 127;
+            if (!visited || !clicked)
+                return QByteArray{};
+            QFile f(path);
+            if (cancel || revoke)
+                return !f.exists() ? QByteArray("skipped") : QByteArray{};
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+        };
+        const auto xml = exportExcel("target.xls");
+        REQUIRE(xml.contains("urn:schemas-microsoft-com:office:spreadsheet") && xml.count("<Row>") == 50 &&
+                xml.contains(topHour.toUtf8()) && xml.contains(">VideoCh</Data>") &&
+                xml.contains(">UAV</Data>") && !xml.contains("127.0.0."));
+        const auto compact = exportExcel("target.xlsx");
+        REQUIRE(compact.startsWith("PK") && compact.contains("A1:F49") && compact.contains(">SaveTime</t>"));
+        REQUIRE(exportExcel("cancelled.xls", true) == "skipped" &&
+                exportExcel("revoked.xls", false, true) == "skipped");
+        REQUIRE(requests == 2 && probe.opened.size() == 1 &&
+                probe.opened.first() == QUrl::fromLocalFile(output.absoluteFilePath("target.xls")));
+        REQUIRE(!exportExcel("open-denied.xls", false, false, true).isEmpty() && permissionWarning &&
+                requests == 3 && probe.opened.size() == 1);
+        store.permissions = 16;
+        journal->refresh();
+        REQUIRE(!sidebar->findChild<QPushButton *>("statisticsDelete")->isVisible() &&
+                !sidebar->findChild<QPushButton *>("statisticsClear")->isVisible() && xls->isEnabled());
+        store.permissions = 2;
+        journal->refresh();
+        REQUIRE(!xls->isEnabled() && !journal->findChild<QPushButton *>("eventCsv")->isEnabled() &&
+                !journal->saveCsv(output.filePath("unauthorized.csv")));
+        store.permissions = 127;
+        journal->refresh();
         REQUIRE(click("statisticsDetails") && !view->isVisible() && table->isVisible() &&
                 table->rowCount() == 28 && click("eventNext") && table->rowCount() == 20);
+        REQUIRE(!sidebar->isVisible() && xls->text() == "导出 Excel");
+        const auto detailed = exportExcel("details.xlsx");
+        REQUIRE(detailed.contains("设备通道") && detailed.contains("127.0.0.24") &&
+                detailed.contains("A1:F193"));
+        REQUIRE(requests == 3 && audits("导出Target statistics") == 3);
         REQUIRE(click("statisticsDetails") && view->isVisible() && !table->isVisible());
         begin->setDate(today.addDays(-2));
         REQUIRE(data.classes[0] == 336 && data.comparison.hours[0] == 4006);
@@ -120,12 +283,14 @@ int checkDashboard(const QString &database, const QDir &output) {
         begin->setDate(today);
         REQUIRE(click("statisticsCompare") && data.comparison.label.isEmpty() && data.classes[0] == 336);
         end->setDate(yesterday);
-        REQUIRE(!view->isVisible());
+        REQUIRE(view->isVisible() && data.query.hours[0] == 102 && data.comparison.hours[0] == 10);
+        REQUIRE(click("statisticsCompare") && !view->isVisible() && !xls->isEnabled());
         end->setDate(today);
         channel->setCurrentIndex(channel->findData(2));
         REQUIRE(view->isVisible() && data.query.hours[0] == 0 && data.query.hours[23] == 114);
         source->setText("127.0.0.24");
         REQUIRE(click("eventQuery") && data.classes[0] == 27 && data.classes[3] == 30);
+        REQUIRE(checkSheet(1, topHour, 2, 27));
         // The report must not copy the stale screen if a new count arrives before the file is written.
         QSqlQuery update(store.db);
         REQUIRE(update.exec("UPDATE hourly SET amount=48 WHERE source='127.0.0.24' AND class_id=161") &&
@@ -143,6 +308,7 @@ int checkDashboard(const QString &database, const QDir &output) {
                     static_cast<QDialog *>(dialog)->accept();
                 if (dialog->isVisible())
                     dialog->reject();
+                QTimer::singleShot(15, &owner, [&] { answer(QMessageBox::Ok); });
             }
         });
         QFile pdf(path);
@@ -158,6 +324,11 @@ int checkDashboard(const QString &database, const QDir &output) {
             }
         });
         REQUIRE(click("statisticsPrint") && previewPages == 2);
+        REQUIRE(probe.opened.size() == 2 && probe.opened.last() == QUrl::fromLocalFile(path) &&
+                requests == 4 && audits("导出Target statistics") == 4 &&
+                audits("打印Target statistics") == 1);
+        qInfo()
+            << "PASS statistics export prompts, file URLs, cancellation, revocation and operation records";
         REQUIRE(update.exec("UPDATE hourly SET amount=27 WHERE source='127.0.0.24' AND class_id=161") &&
                 update.numRowsAffected() == 1);
         source->setText("missing");
@@ -717,3 +888,5 @@ int main(int argc, char **argv) {
                "capture and reconnect";
     return 0;
 }
+
+#include "policies.moc"

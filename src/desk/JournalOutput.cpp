@@ -1,4 +1,5 @@
 #include "JournalOutput.h"
+#include "Journal.h"
 #include "Language.h"
 #include "Operators.h"
 #include "Store.h"
@@ -37,7 +38,83 @@ QString destination(QWidget *owner, Output mode, bool local) {
         return {};
     return picker.selectedFiles().value(0);
 }
+
+QByteArray digest(const QString &path) {
+    const QFileInfo info(path);
+    QFile file(path);
+    if (!info.isFile() || info.isSymLink() || info.size() <= 0 || !file.open(QIODevice::ReadOnly))
+        return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!hash.addData(&file) || file.error() != QFile::NoError)
+        return {};
+    return hash.result();
+}
+
+bool logAction(Store &store, bool print, Report report) {
+    bool failed = false;
+    QObject guard;
+    QObject::connect(&store, &Store::errorOccurred, &guard, [&] { failed = true; });
+    if (report == Report::Targets)
+        store.log("用户操作", print ? "打印Target statistics" : "导出Target statistics");
+    else
+        store.log("用户操作", print ? "打印本地日志" : "导出本地日志");
+    return !failed;
+}
+
+void permissionChanged(QWidget *owner, Report report = Report::LocalLog) {
+    QMessageBox::warning(owner, ui::text("权限变化"),
+                         ui::text(report == Report::Targets
+                                      ? "操作员、统计权限或查询条件已变化，已停止后续操作。"
+                                      : "操作员或日志权限已变化，已停止后续操作。"));
+}
+
+void askOpen(QWidget *owner, Report report, const QString &path, const QByteArray &expected,
+             const std::function<bool()> &allowed) {
+    const auto unavailable = [&] {
+        QMessageBox::warning(owner, ui::text("打开失败"), ui::text("导出文件已改变或无法读取，请重新导出。"));
+    };
+    if (expected.isEmpty())
+        return unavailable();
+    QMessageBox prompt(QMessageBox::Question, ui::text("询问"),
+                       ui::text(report == Report::Targets ? "导出Target statistics成功, 确定现在就打开吗?"
+                                                          : "导出本地日志成功, 确定现在就打开吗?"),
+                       QMessageBox::Ok | QMessageBox::Cancel, owner);
+    prompt.setObjectName(report == Report::Targets ? "statisticsOpenResult" : "journalOpenResult");
+    prompt.setTextFormat(Qt::PlainText);
+    prompt.button(QMessageBox::Ok)->setText(ui::text("确定"));
+    prompt.button(QMessageBox::Cancel)->setText(ui::text("取消"));
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    prompt.setEscapeButton(QMessageBox::Cancel);
+    if (prompt.exec() != QMessageBox::Ok)
+        return;
+    if (!allowed())
+        return permissionChanged(owner, report);
+    if (digest(path) != expected)
+        return unavailable();
+    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path)))
+        QMessageBox::warning(owner, ui::text("打开失败"),
+                             ui::text("文件已保存，系统无法打开。请检查默认应用。"));
+}
 } // namespace
+
+void completed(QWidget *owner, Store &store, Report report, const QString &path,
+               const std::function<bool()> &allowed) {
+    if (!allowed())
+        return;
+    // Log the completed output, after the SQL cursor used for the file is closed.
+    // The row belongs to the next report, never to the one just written.
+    const bool print = path.isEmpty();
+    const auto expected = print ? QByteArray() : digest(path);
+    if (!logAction(store, print, report)) {
+        if (allowed())
+            QMessageBox::warning(owner, ui::text("操作记录失败"),
+                                 ui::text(print ? "已生成打印预览，但未能写入操作记录。"
+                                                : "文件已保存，但未能写入操作记录。请检查工作库。"));
+        return;
+    }
+    if (!print && allowed())
+        askOpen(owner, report, path, expected, allowed);
+}
 
 bool allowCount(QWidget *owner, Output mode, qint64 count) {
     const int max = mode == Output::Excel ? 100000 : 5000;
@@ -71,15 +148,19 @@ void output(QWidget *owner, Store &store, Output mode, bool original,
     const auto sql = counter.lastQuery();
     const auto filters = counter.boundValues();
     counter.finish();
-    if (!allowCount(owner, mode, total) || !allowed())
+    if (!allowCount(owner, mode, total))
         return;
+    if (!allowed())
+        return permissionChanged(owner);
 
     const auto &fields = original ? localFields : fullFields;
     QString path;
     if (mode != Output::Print) {
         path = destination(owner, mode, original);
-        if (path.isEmpty() || !allowed())
+        if (path.isEmpty())
             return;
+        if (!allowed())
+            return permissionChanged(owner);
         const QFileInfo file(path);
         const auto ext = file.suffix().toLower();
         if (file.isSymLink() || file.isDir() ||
@@ -99,6 +180,7 @@ void output(QWidget *owner, Store &store, Output mode, bool original,
     current.finish();
     auto query = select(false);
     bool ok = query.isActive() && query.isSelect();
+    bool previewed = false;
     if (ok && mode == Output::Print) {
         // QPrintPreviewDialog can ask for the same pages repeatedly. Keep the exact rows
         // for this one preview, including when the live table receives more events.
@@ -127,8 +209,10 @@ void output(QWidget *owner, Store &store, Output mode, bool original,
             dialog.setWindowTitle(ui::text("打印预览") + " · " + ui::text(fields.name));
             QObject::connect(&dialog, &QPrintPreviewDialog::paintRequested, &dialog, [&](QPrinter *target) {
                 ok = allowed() && LogReport::render(*target, QSqlQuery(store.db), fields, &snapshot);
+                previewed |= ok;
             });
             dialog.exec();
+            ok = ok && previewed;
         }
     } else if (ok && mode == Output::Pdf) {
         ok = LogReport::pdf(path, std::move(query), fields);
@@ -137,7 +221,18 @@ void output(QWidget *owner, Store &store, Output mode, bool original,
     } else if (ok) {
         ok = LogReport::excel(path, std::move(query), fields);
     }
-    if (!ok && allowed())
+    if (!allowed())
+        return;
+    if (!ok) {
         QMessageBox::warning(owner, ui::text("输出失败"), ui::text("请检查日志、文件路径或打印机状态。"));
+        return;
+    }
+    completed(owner, store, Report::LocalLog, path, allowed);
+    // A modal prompt may have occupied the entire automatic refresh interval.
+    auto *page = qobject_cast<Journal *>(owner);
+    auto *live = owner->findChild<QCheckBox *>("journalLive");
+    auto *number = owner->findChild<QSpinBox *>("journalDestination");
+    if (allowed() && page && live && live->isChecked() && number && number->value() == 1)
+        page->refresh();
 }
 } // namespace journal

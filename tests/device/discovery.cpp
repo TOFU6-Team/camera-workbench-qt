@@ -160,11 +160,13 @@ struct Simulator {
     QStringList variants;
     bool silent = false;
     QString scope = "onvif://www.onvif.org/name/Littro%20Camera";
-    QString extraAddress;
+    QString extraAddress, service;
+    QStringList senders;
     QStringList probeBodies;
     void read() {
         while (server.hasPendingDatagrams()) {
             const auto p = server.receiveDatagram();
+            senders << p.senderAddress().toString();
             const auto xml = p.data();
             if (!p.senderAddress().isLoopback() || xml.contains("Password") || xml.contains("Username"))
                 continue;
@@ -198,6 +200,8 @@ struct Simulator {
                 server.writeDatagram(packet, p.senderAddress(), p.senderPort());
             };
             QString addr = "http://127.0.0.1:8000/onvif/device_service";
+            if (!service.isEmpty())
+                addr = service;
             reply(id + "-stale", addr);
             reply(id, "http://127.0.0.2:8000/other");
             reply(id, addr + extraAddress);
@@ -520,6 +524,7 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
     return true;
 }
 
+#include "discovery_model.h"
 } // namespace
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
@@ -599,6 +604,8 @@ int main(int argc, char **argv) {
     spin(100);
     if (!discoveryOptions(s) || !embeddedSearch(s, tmp.filePath("inline.sqlite"), app.arguments()[1]))
         return 6;
+    if (!modelChecks(s, tmp.filePath("models.sqlite"), app.arguments()[1]))
+        return 7;
     qInfo() << "Discovery passed: four templates, one address, invalid, filter, deduplication, select, "
                "cancel, stop";
     return 0;

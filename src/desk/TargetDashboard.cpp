@@ -1,5 +1,5 @@
 #include "TargetDashboard.h"
-#include "DeskPolicy.h"
+#include "TargetSheet.h"
 #include "Language.h"
 #include <QHelpEvent>
 #include <QPainter>
@@ -49,7 +49,7 @@ void TargetDashboard::display(const Data &data) {
     stats = data;
     QStringList totals;
     for (int i = 0; i < 4; ++i) {
-        names[i] = classLabel(i + 161);
+        names[i] = QString::number(i + 161) + " " + targetName(i);
         totals << names[i] + " × " + QString::number(stats.classes[i]);
     }
     setAccessibleDescription(stats.query.label + "  " + totals.join("  "));

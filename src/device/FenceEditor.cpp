@@ -1,4 +1,5 @@
 #include "FenceEditor.h"
+#include "desk/Language.h"
 #include <QtWidgets>
 #include <QtEndian>
 #include <functional>
@@ -58,6 +59,10 @@ class Canvas final : public QWidget {
     std::function<void()> changed;
     int selectionSize = -1, maxPoints = 6;
     std::function<void()> complete;
+    // Exclusion zones use the last eight original-image vertices. Keep displaced
+    // points only for local undo and never include them in the wire payload.
+    QList<QPoint> displaced;
+    QPoint hover{-1, -1};
     QPoint anchor{-1, -1}, reference{-1, -1};
     QRect selection;
 
@@ -101,7 +106,10 @@ class Canvas final : public QWidget {
             if (!QRect(QPoint(), source).contains(selection))
                 selection = {};
             changed();
-        } else if (draft.size() < maxPoints && !draft.contains(point)) {
+        } else if ((draft.size() < maxPoints || complete) && !draft.contains(point)) {
+            hover = {-1, -1};
+            if (draft.size() == maxPoints)
+                displaced << draft.takeFirst();
             draft << point;
             changed();
         }
@@ -110,8 +118,17 @@ class Canvas final : public QWidget {
     void mouseDoubleClickEvent(QMouseEvent *event) override {
         if (!complete || event->button() != Qt::LeftButton || mapPoint(event).x() < 0)
             return QWidget::mouseDoubleClickEvent(event);
+        const auto point = mapPoint(event);
+        // A native double click starts with MouseButtonPress. Opening the
+        // original drawing mode must not leave a first, unintended vertex.
+        if (draft.isEmpty() || (draft.size() == 1 && draft.first() == point)) {
+            draft.clear();
+            changed();
+            return;
+        }
         mousePressEvent(event);
-        if (valid(draft, maxPoints))
+        // After any rollover require explicit Apply and review of all coordinates.
+        if (displaced.isEmpty() && draft.last() == point && valid(draft, maxPoints))
             complete();
     }
 
@@ -133,8 +150,17 @@ class Canvas final : public QWidget {
     }
 
     void mouseMoveEvent(QMouseEvent *event) override {
+        if (complete) {
+            hover = mapPoint(event);
+            update();
+        }
         if (selectionSize == 0 && (event->buttons() & Qt::LeftButton))
             resizeBox(mapPoint(event));
+    }
+    void leaveEvent(QEvent *event) override {
+        hover = {-1, -1};
+        update();
+        QWidget::leaveEvent(event);
     }
     void mouseReleaseEvent(QMouseEvent *event) override {
         if (selectionSize == 0 && event->button() == Qt::LeftButton)
@@ -178,7 +204,13 @@ class Canvas final : public QWidget {
             paint.drawLine(center - QPointF(0, 14), center + QPointF(0, 14));
         }
         outline(original, QColor("#ffc457"));
-        outline(draft, QColor("#28e2e2"));
+        if (complete) {
+            auto preview = draft;
+            if (!draft.isEmpty() && hover.x() >= 0 && !draft.contains(hover))
+                preview << hover;
+            outline(preview, Qt::red);
+        } else
+            outline(draft, QColor("#28e2e2"));
         if (!selection.isEmpty())
             outline(QPolygon(selection), QColor("#28e2e2"));
     }
@@ -318,13 +350,13 @@ bool singleFence(const QByteArray &reply, QPolygon &points) {
 QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapshot, const QPolygon &existing,
                      QString &change, bool ignore) {
     QDialog dialog(parent);
-    dialog.setWindowTitle((ignore ? QString("绘制屏蔽区 · ") : QString("绘制围栏 · ")) + host);
+    dialog.setWindowTitle((ignore ? ui::text("绘制屏蔽区 · ") : QString("绘制围栏 · ")) + host);
     dialog.setObjectName(ignore ? "ignoreEditor" : "fenceEditor");
     dialog.resize(700, 520);
     auto *layout = new QVBoxLayout(&dialog);
     auto *tip =
-        new QLabel(ignore ? "请输入当前视频未缩放的原始尺寸，顺序点选 3–8 "
-                            "个顶点，双击最后一点或点击应用。此处只显示本次草稿。"
+        new QLabel(ignore ? "输入视频原图宽高，顺序点选 3–8 个顶点。红线为本次草稿。双击末点或点击应用。"
+                            "超过 8 点将移除最早点，须点应用后核对。"
                           : "请核对主码流原始尺寸，勿使用裁切或拼接画面。黄色为设备原围栏，青色为草稿。"
                             "请顺序点选 3–6 个顶点。协议已在模拟设备验证，尚未验证实机。");
     tip->setWordWrap(true);
@@ -346,11 +378,17 @@ QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapsho
     auto *canvas = new Canvas(snapshot, existing);
     if (ignore) {
         canvas->maxPoints = 8;
+        canvas->setMouseTracking(true);
         canvas->complete = [&dialog] { dialog.accept(); };
     }
     layout->addWidget(canvas, 1);
     auto *status = new QLabel;
     status->setWordWrap(true);
+    if (ignore) {
+        status->setObjectName("ignoreDraft");
+        // Reserve space before the first point so the image does not jump.
+        status->setMinimumHeight(status->fontMetrics().lineSpacing() * 3);
+    }
     layout->addWidget(status);
     auto *bar = new QHBoxLayout;
     layout->addLayout(bar);
@@ -370,14 +408,21 @@ QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapsho
     canvas->changed = [=] {
         const bool ready = canvas->fits();
         const auto &points = canvas->draft;
-        status->setText(ignore && !ready             ? QString("请填写当前视频的原图宽高。")
-                        : ignore && points.isEmpty() ? QString("请在图像上点选屏蔽区顶点。")
-                        : !ready                     ? QString("请填写能够容纳原围栏的主码流宽高。")
-                        : points.isEmpty()
-                            ? "当前区域    " + describe(existing)
-                            : QString("草稿    %1%2")
-                                  .arg(describe(points),
-                                       valid(points, canvas->maxPoints) ? "" : "    不能交叉或连续三点共线"));
+        status->setText(
+            ignore && !ready             ? QString("请填写当前视频的原图宽高。")
+            : ignore && points.isEmpty() ? QString("请在图像上点选屏蔽区顶点。")
+            : ignore && points.size() < 3
+                ? ui::text("草稿  %1  还需 %2 个顶点。").arg(describe(points)).arg(3 - points.size())
+            : !ready ? QString("请填写能够容纳原围栏的主码流宽高。")
+            : points.isEmpty()
+                ? "当前区域    " + describe(existing)
+                : ui::text("草稿    %1%2")
+                      .arg(describe(points),
+                           valid(points, canvas->maxPoints) ? "" : ui::text("    不能交叉或连续三点共线")));
+        if (!canvas->displaced.isEmpty())
+            status->setText(ui::text("仅保留最近 8 点，已移除 %1 点。可撤销或点击应用核对。")
+                                .arg(canvas->displaced.size()) +
+                            "\n" + status->text());
         undo->setEnabled(!points.isEmpty());
         reset->setEnabled(!points.isEmpty());
         save->setEnabled(ready && points != existing && valid(points, canvas->maxPoints));
@@ -389,15 +434,22 @@ QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapsho
         QObject::connect(input, &QSpinBox::valueChanged, &dialog, [=] {
             canvas->source = QSize(w->value(), h->value());
             canvas->draft.clear();
+            canvas->displaced.clear();
+            canvas->hover = {-1, -1};
             canvas->changed();
         });
     QObject::connect(undo, &QPushButton::clicked, &dialog, [=] {
         if (!canvas->draft.isEmpty())
             canvas->draft.removeLast();
+        if (!canvas->displaced.isEmpty())
+            canvas->draft.prepend(canvas->displaced.takeLast());
+        canvas->hover = {-1, -1};
         canvas->changed();
     });
     QObject::connect(reset, &QPushButton::clicked, &dialog, [=] {
         canvas->draft.clear();
+        canvas->displaced.clear();
+        canvas->hover = {-1, -1};
         canvas->changed();
     });
     QObject::connect(save, &QPushButton::clicked, &dialog, &QDialog::accept);
@@ -412,7 +464,10 @@ QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapsho
         const auto &points = canvas->draft;
         if (result != QDialog::Accepted || !valid(points, 8))
             return {};
-        change = QString("原图  %1 × %2\n屏蔽区  %3").arg(w->value()).arg(h->value()).arg(describe(points));
+        change = ui::text("原图  %1 × %2\n屏蔽区  %3").arg(w->value()).arg(h->value()).arg(describe(points));
+        if (!canvas->displaced.isEmpty())
+            change.prepend(ui::text("仅发送最近 8 点，已移除最早的 %1 点。").arg(canvas->displaced.size()) +
+                           "\n");
         QByteArray payload = QByteArray::fromHex("0A00");
         payload.append(char(points.size()));
         for (auto point : points) {

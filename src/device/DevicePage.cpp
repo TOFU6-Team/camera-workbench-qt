@@ -6,6 +6,8 @@
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
 #include "FenceEditor.h"
+#include "AcquisitionSetup.h"
+#include "desk/Language.h"
 #include "MonitorPanel.h"
 #include "NetworkSettings.h"
 #include "LensTablePage.h"
@@ -336,6 +338,8 @@ class DevicePanel : public QWidget {
                 emit owner->monitorReady(connectedHost, loggedIn);
         });
         connect(&session, &Session::ended, this, [this] {
+            areaNotice.clear();
+            ++areaRevision;
             mixTimer.stop();
             sessionProof.clear();
             sessionAccount.clear();
@@ -538,7 +542,15 @@ class DevicePanel : public QWidget {
         stopMotion();
         ++generation;
         monitorTarget = dest;
+        resetAreaSelection();
         syncMonitor();
+    }
+
+    void resetAreaSelection() {
+        ++areaRevision;
+        areaNotice.clear();
+        if (warningCode == 0x0B33)
+            warn(0x0B33, {});
     }
 
     void setMonitorDeviceType(const QString &ip, const QString &type, int channel, int direction) {
@@ -547,7 +559,7 @@ class DevicePanel : public QWidget {
             monitor->tools->setScanDirection(address, channel, direction);
         if (address == areaIp && type == areaType && channel == areaChannel)
             return;
-        ++areaRevision;
+        resetAreaSelection();
         areaIp = address;
         areaType = type;
         areaChannel = channel;
@@ -658,6 +670,47 @@ class DevicePanel : public QWidget {
         return openParameter(0x0B34);
     }
 
+    std::function<bool()> captureSetup(int channel, std::function<bool()> validPreview) {
+        const auto revision = generation, selection = areaRevision;
+        const QString ip = connectedHost;
+        return [this, revision, selection, ip, channel, validPreview] {
+            auto unchanged = [&] {
+                return revision == generation && selection == areaRevision && ip == connectedHost &&
+                       channel == areaChannel && maintenanceAdmin && monitor && monitor->isVisible() &&
+                       !captureCommand && ignoreAccess() && validPreview();
+            };
+            const auto serial = cache.value(0x0D08);
+            const int address = serial.size() == 7 ? (quint8(serial.at(5)) >> 4) : 0;
+            if (editingFence || !address || !unchanged()) {
+                QMessageBox::warning(
+                    monitor, ui::text("数据采集"),
+                    ui::text(
+                        "请由管理员登录已绑定的 AI-Camera 或 Littro-IPC，确认通道、视频和镜头地址后重试。"));
+                return false;
+            }
+            AcquisitionResult result;
+            {
+                QScopedValueRollback<bool> busy(editingFence, true);
+                result = prepareCapture(monitor, session, ip, channel, address, captureCommand, unchanged);
+            }
+            if (result.sent && revision == generation && ip == connectedHost && session.ready()) {
+                for (int code : {0x0B17, 0x0B27, 0x0B09}) {
+                    if (result.readings.contains(code))
+                        receive(code, result.readings.value(code), {}, {});
+                    else
+                        clearReading(code);
+                }
+                if (selection == areaRevision)
+                    areaNotice =
+                        result.ignoreCleared ? ui::text("设备已应答清空屏蔽区，未读回区域。") : QString();
+            }
+            if (!result.message.isEmpty())
+                logLine(result.message);
+            syncMonitor(-1);
+            return result.ready && unchanged();
+        };
+    }
+
     bool canDragVideo() const {
         if (editingFence || fenceRequest || moving || cameraBusy() || pendingQuery || pendingMaintenance ||
             firmware)
@@ -708,6 +761,9 @@ class DevicePanel : public QWidget {
     QString monitorTarget, areaIp, areaType;
     int areaChannel = -1;
     quint64 areaRevision = 0;
+    // 0B33 reports a command status only. Never cache a draft as device geometry.
+    quint64 sentAreaRevision = 0;
+    QString areaNotice, sentAreaAction;
     bool fromMonitor = false;
     quint64 generation = 0, fenceRequest = 0;
     QLineEdit *host = new QLineEdit, *user = new QLineEdit, *password = new QLineEdit;
@@ -762,6 +818,7 @@ class DevicePanel : public QWidget {
     int networkWrite = 0;
     QString expectedPeripheral;
     bool editingFence = false;
+    int captureCommand = 0;
     bool firmware = false;
     QByteArray releasePacket;
     QByteArray expected;
@@ -1114,7 +1171,7 @@ class DevicePanel : public QWidget {
             monitor->addressId->setValue(validId && matches() ? ptzId->value() : 0);
             monitor->present(connected && session.ready() ? connectedHost : QString(), matches(),
                              !idle, loggedIn, algorithm, cache, code);
-            monitor->setIgnoreAccess(ignoreAccess() && !editingFence);
+            monitor->setIgnoreAccess(ignoreAccess() && !editingFence, matches() ? areaNotice : QString());
             monitor->showWarning(monitorTarget == connectedHost ? warning->text() : QString());
             const bool bound = matches() && validId;
             monitor->tools->refresh(bound ? connectedHost : QString(), bound ? ptzId->value() : -1,
@@ -1273,8 +1330,8 @@ class DevicePanel : public QWidget {
             return;
         }
         const auto refresh = qScopeGuard([this] { syncMonitor(-1); });
-        const QString title = clear ? "清空屏蔽区" : "绘制屏蔽区";
-        QString change = "清空设备上的全部屏蔽区。";
+        const QString title = ui::text(clear ? "清空屏蔽区" : "绘制屏蔽区");
+        QString change = ui::text("清空设备上的全部屏蔽区。");
         QByteArray payload;
         {
             QScopedValueRollback<bool> lock(editingFence, true);
@@ -1282,8 +1339,9 @@ class DevicePanel : public QWidget {
                             : editFence(monitor, connectedHost, image, {}, change, true);
             if (payload.isEmpty() || !ready())
                 return;
-            const QString message = QString("%1  %2\n%3\n此操作将修改设备设置，无法自动读回。确认发送？")
-                                        .arg(connectedHost, areaType, change);
+            const QString message =
+                ui::text("%1  %2  通道 %3").arg(connectedHost, areaType).arg(areaChannel) + "\n" + change +
+                "\n" + ui::text("此操作将修改设备设置，无法自动读回。确认发送？");
             if (QMessageBox::question(monitor, title, message, QMessageBox::Yes | QMessageBox::Cancel,
                                       QMessageBox::Cancel) != QMessageBox::Yes)
                 return;
@@ -1293,15 +1351,23 @@ class DevicePanel : public QWidget {
             logLine("视频或会话已变化，未修改屏蔽区。");
             return;
         }
+        sentAreaRevision = areaRevision;
+        sentAreaAction =
+            clear ? ui::text("通道 %1 · 清空全部屏蔽区").arg(areaChannel)
+                  : ui::text("通道 %1 · 写入屏蔽区（%2 点）").arg(areaChannel).arg(quint8(payload[2]));
+        if (warningCode == 0x0B33)
+            warn(0x0B33, {});
+        areaNotice = sentAreaAction + ui::text("，等待设备应答。");
         pendingMaintenance = 0x0B33;
         if (!session.request(0x0B33, payload)) {
             pendingMaintenance = 0;
+            areaNotice.clear();
             warn(0x0B33, "屏蔽区操作未发送。");
             return;
         }
         if (pendingMaintenance) {
             enableTools(false);
-            logLine(title + "，等待设备应答。");
+            logLine(areaNotice);
         }
     }
 
@@ -1751,11 +1817,13 @@ class DevicePanel : public QWidget {
         emit owner->controlStatus(connectedHost, port->value(), message);
     }
 
-    void logLine(const QString &message) {
+    void logLine(const QString &message) { logActivity(message, true); }
+
+    void logActivity(const QString &message, bool showOnMonitor) {
         journal->appendPlainText(QTime::currentTime().toString("HH:mm:ss") + "    " + connectedHost + "    " +
                                  message);
         status->setText(message);
-        if (monitor && matches())
+        if (showOnMonitor && monitor && matches())
             monitor->showStatus(message);
         emit owner->activity(message);
     }
@@ -1783,6 +1851,8 @@ class DevicePanel : public QWidget {
     }
 
     void receive(int code, const QByteArray &p, QString err, const QByteArray &frame) {
+        if (captureCommand && code == captureCommand)
+            return;
         if (code == 0x0A04) {
             if (pendingMaintenance != code)
                 return;
@@ -1800,12 +1870,17 @@ class DevicePanel : public QWidget {
         }
         if (code == 0x0B33 && pendingMaintenance == code) {
             pendingMaintenance = 0;
-            const QString message = err.isEmpty() ? QString("屏蔽区指令已应答，未读回，请核对设备画面。")
-                                                  : "屏蔽区操作未确认，" + err;
-            if (!err.isEmpty() || warningCode == code)
-                warn(code, err.isEmpty() ? QString() : message);
+            const bool current = sentAreaRevision == areaRevision && matches();
+            const QString message =
+                sentAreaAction + (err.isEmpty() ? ui::text("，已应答，未读回。请核对设备画面。")
+                                                : ui::text("，操作未确认，") + ui::text(err));
+            if (current) {
+                areaNotice = message;
+                if (!err.isEmpty() || warningCode == code)
+                    warn(code, err.isEmpty() ? QString() : message);
+            }
             enableTools(session.ready());
-            logLine(message);
+            logActivity(message, current);
             return;
         }
         if (mainDispatch && code == pendingMaintenance) {
@@ -2051,6 +2126,9 @@ void DevicePage::setMonitorDeviceType(const QString &ip, const QString &type, in
 }
 void DevicePage::setMonitorFrameProvider(std::function<QImage(const QString &)> provider) {
     panel->frameProvider = std::move(provider);
+}
+std::function<bool()> DevicePage::captureSetup(int channel, std::function<bool()> validPreview) {
+    return panel->captureSetup(channel, std::move(validPreview));
 }
 bool DevicePage::canDragVideo() const {
     return panel->canDragVideo();

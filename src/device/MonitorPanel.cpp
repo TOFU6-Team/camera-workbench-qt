@@ -218,6 +218,13 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
             "限 AI-Camera 或 Littro-IPC 的当前视频。请先登录同一设备。此操作没有已验证的读回指令。");
     connect(drawIgnore, &QPushButton::clicked, this, [this] { emit ignoreRequested(false); });
     connect(clearIgnore, &QPushButton::clicked, this, [this] { emit ignoreRequested(true); });
+    ignoreStatus = new QLabel;
+    ignoreStatus->setObjectName("ignoreStatus");
+    ignoreStatus->setTextFormat(Qt::PlainText);
+    ignoreStatus->setWordWrap(true);
+    ignoreStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    ignoreStatus->hide();
+    upper->addWidget(ignoreStatus);
     row = new QHBoxLayout;
     upper->addLayout(row);
     row->addWidget(reference = action("基准点校正", "monitorReference"));
@@ -522,9 +529,13 @@ void MonitorPanel::showStatus(const QString &text) {
     info->setToolTip(text);
 }
 
-void MonitorPanel::setIgnoreAccess(bool enabled) {
+void MonitorPanel::setIgnoreAccess(bool enabled, const QString &notice) {
     drawIgnore->setEnabled(enabled);
     clearIgnore->setEnabled(enabled);
+    if (ignoreStatus->text() != notice) {
+        ignoreStatus->setText(notice);
+        ignoreStatus->setVisible(!notice.isEmpty());
+    }
 }
 
 void MonitorPanel::present(const QString &address, bool matched, bool busy, bool loggedIn, int algorithm,

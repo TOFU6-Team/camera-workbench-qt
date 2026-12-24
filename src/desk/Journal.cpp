@@ -5,6 +5,7 @@
 #include "Language.h"
 #include "Operators.h"
 #include "TargetDashboard.h"
+#include "TargetSheet.h"
 #include "tofu/TargetHistory.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
@@ -70,8 +71,16 @@ void bindDates(QSqlQuery &q, const QDate &from, const QDate &until, bool compare
 class Histogram : public QWidget {
   public:
     desk::TargetDashboard *dashboard = nullptr;
+    QHBoxLayout *filter = nullptr;
+    QVector<QPushButton *> outputs;
+    std::function<void(bool)> arrange;
+    bool original = false;
+    void enableOutput(bool enabled) {
+        for (auto *button : outputs)
+            button->setEnabled(enabled && (button != outputs.last() || original));
+    }
     QCheckBox *details = nullptr;
-    QLabel *fromLabel = nullptr, *untilLabel = nullptr;
+    QLabel *untilLabel = nullptr;
     bool statistics = false;
     QMap<int, qint64> totals;
     QList<qint64> hours, secondHours;
@@ -296,7 +305,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         auto *filter = new QHBoxLayout;
         v->addLayout(filter);
         chart = new Histogram;
-        filter->addWidget(chart->fromLabel = new QLabel("对比日"));
+        chart->filter = filter;
         filter->addWidget(from);
         filter->addWidget(chart->untilLabel = new QLabel("至"));
         filter->addWidget(until);
@@ -323,6 +332,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         auto output = [&](QString label, QString key, int mode) {
             auto *button = new QPushButton(label);
             button->setObjectName("statistics" + key);
+            chart->outputs << button;
             actions->addWidget(button);
             connect(button, &QPushButton::clicked, this, [this, mode] { outputStatistics(mode); });
         };
@@ -463,6 +473,81 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         refresh();
     });
     v->addLayout(foot);
+    if (!logs) {
+        auto *side = new QFrame;
+        side->setObjectName("statisticsSide");
+        side->setFixedWidth(ui::english() ? 240 : 210);
+        auto *controls = new QVBoxLayout(side);
+        controls->setContentsMargins(5, 7, 5, 7);
+        auto *options = new QGridLayout;
+        auto *queryLabel = new QLabel, *comparisonLabel = new QLabel;
+        options->addWidget(new QLabel("设备通道"), 0, 0);
+        options->addWidget(queryLabel, 1, 0);
+        options->addWidget(comparisonLabel, 2, 0);
+        options->setColumnStretch(1, 1);
+        controls->addLayout(options);
+        auto *buttons = new QGridLayout;
+        controls->addLayout(buttons);
+        auto *extras = new QVBoxLayout;
+        controls->addLayout(extras);
+        controls->addStretch();
+        main->addWidget(side);
+        side->hide();
+        auto *print = chart->outputs[0], *pdf = chart->outputs[1], *excel = chart->outputs[2];
+        auto *sheet = new QPushButton("小时统计表…");
+        sheet->setObjectName("statisticsHourly");
+        chart->outputs << sheet;
+        controls->insertWidget(2, sheet);
+        connect(sheet, &QPushButton::clicked, this, [this] { outputStatistics(3); });
+        auto *saved = statisticsBar->findChild<QPushButton *>("statisticsDeviceCache");
+        auto *actions = static_cast<QHBoxLayout *>(statisticsTools->layout());
+        auto *bar = static_cast<QHBoxLayout *>(statisticsBar->layout());
+        // Move the actual controls. The journal and dashboard must share one filter,
+        // one permission check and one action per click.
+        chart->arrange = [=](bool active) {
+            queryLabel->setText(ui::text(compare->isChecked() ? "查询日" : "结束日期"));
+            comparisonLabel->setText(ui::text(compare->isChecked() ? "对比日" : "开始日期"));
+            if (chart->original == active)
+                return;
+            chart->original = active;
+            pdf->setText(ui::text(active ? "PDF" : "导出 PDF"));
+            excel->setText(ui::text(active ? "XLS" : "导出 Excel"));
+            deleteStats->setText(ui::text(active ? "删除" : "按条件删除"));
+            clearStats->setText(ui::text(active ? "清空" : "清空统计"));
+            chart->untilLabel->setVisible(!active);
+            if (active) {
+                options->addWidget(channel, 0, 1);
+                options->addWidget(until, 1, 1);
+                options->addWidget(from, 2, 1);
+                options->addWidget(compare, 3, 0, 1, 2);
+                options->addWidget(source, 4, 0, 1, 2);
+                int i = 0;
+                for (auto *button : {search, print, pdf, excel, deleteStats, clearStats}) {
+                    buttons->addWidget(button, i / 2, i % 2);
+                    ++i;
+                }
+                for (auto *control : QList<QWidget *>{readDevice, saved, save, chart->details, category})
+                    extras->addWidget(control);
+            } else {
+                auto *filter = chart->filter;
+                filter->insertWidget(0, from);
+                for (auto *control :
+                     QList<QWidget *>{until, compare, category, channel, source, search, save})
+                    filter->addWidget(control, control == source ? 1 : 0);
+                for (auto *button : {print, pdf, excel})
+                    actions->addWidget(button);
+                bar->insertWidget(0, chart->details);
+                bar->addWidget(readDevice);
+                bar->addWidget(saved);
+                foot->insertWidget(1, deleteStats);
+                foot->insertWidget(2, clearStats);
+            }
+            side->setVisible(active);
+            for (auto *control : QList<QWidget *>{from, until, channel, category, source, search, save, print,
+                                                  pdf, excel, readDevice, saved})
+                control->show();
+        };
+    }
     auto reset = [this] {
         page = 0;
         refresh();
@@ -499,6 +584,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         page = 0;
         if (statisticsTools && category->currentData().toString() == "统计") {
             statisticsTools->setEnabled(false);
+            chart->enableOutput(false);
             csvButton->setEnabled(false);
         }
         typing->start(220);
@@ -581,7 +667,8 @@ void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, i
             summary->setText("请连接已绑定的设备，并选择对应通道和完整 IP，或清除筛选。");
             return;
         }
-        if (!device->targetHistory()->openChannel(ip, port, ch, from->date(), until->date(), valid, persist))
+        if (!device->targetHistory()->openChannel(ip, port, ch, qMin(from->date(), until->date()),
+                                                  qMax(from->date(), until->date()), valid, persist))
             summary->setText("请确认同一设备已登录并接通数据通道。查询进行中请稍候，中断后请重连。");
     });
 }
@@ -723,7 +810,7 @@ void Journal::showAlarm(qint64 id) {
 }
 bool Journal::validRange() const {
     return (logs && (!fromEnabled->isChecked() || !untilEnabled->isChecked())) ||
-           from->date() <= until->date();
+           (!logs && desk::TargetDashboard::enabled() && comparing()) || from->date() <= until->date();
 }
 int Journal::selectedChannel() const {
     return logs && !useChannel->isChecked() ? -1 : channel->currentData().toInt();
@@ -795,7 +882,8 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
 // Reports retain the date, source and channel. The histogram combines matching hours across days.
 QSqlQuery Journal::hourly(bool report) {
     QSqlQuery q(store.db);
-    q.setForwardOnly(true);
+    const bool sheet = report && chart->original;
+    q.setForwardOnly(!sheet);
     const int bound = selectedChannel();
     QString sql = report
                       ? "SELECT class_id,hour || ':00',amount,source,"
@@ -803,20 +891,26 @@ QSqlQuery Journal::hourly(bool report) {
                             channelColumn(store)
                       : QStringLiteral("SELECT substr(hour,12,2),class_id,SUM(amount),") +
                             (comparing() ? "substr(hour,1,10)" : "MIN(substr(hour,1,10))");
-    if (store.mysql())
+    if (sheet) {
+        sql = store.mysql() ? "SELECT CONCAT(hour,':00:00'),channel" : "SELECT hour || ':00:00',channel";
+        for (int id = 161; id <= 164; ++id)
+            sql += QString(",SUM(CASE WHEN class_id=%1 THEN amount ELSE 0 END)").arg(id);
+    } else if (store.mysql())
         sql.replace("hour || ':00'", "CONCAT(hour,':00')");
     sql += " FROM hourly WHERE kind=?" + dateClause("hour", comparing());
     if (!source->text().isEmpty())
         sql += " AND instr(source,?)>0";
     if (bound >= 0)
         sql += " AND channel=?";
-    sql += report ? " ORDER BY hour DESC,channel,source,class_id" : " GROUP BY substr(hour,12,2),class_id";
+    sql += sheet    ? " AND class_id BETWEEN 161 AND 164 GROUP BY hour,channel ORDER BY hour DESC,channel"
+           : report ? " ORDER BY hour DESC,channel,source,class_id"
+                    : " GROUP BY substr(hour,12,2),class_id";
     if (!report && comparing())
         sql += ",substr(hour,1,10)";
     if (store.postgres())
         sql.replace("instr(", "strpos(");
     q.prepare(sql);
-    if (report)
+    if (report && !sheet)
         for (int id = 161; id <= 164; ++id)
             q.addBindValue(desk::classLabel(id));
     q.addBindValue(category->currentData().toString());
@@ -832,27 +926,24 @@ void Journal::outputStatistics(int mode) {
     if (logs || category->currentData().toString() != "统计" || !validRange() ||
         !statisticsTools->isEnabled())
         return;
-    LogReport::Columns fields{"目标统计",
-                              {"类别", "接收时段（本机）", "计数", "来源", "类别编号与本机别名", "设备通道"}};
-    desk::TargetDashboard::Data report;
-    auto reportRows = [&] {
-        // A preview may request a second render. Rebuild from that query, never
-        // from the current screen or a separate aggregate taken at another time.
-        report = {};
-        report.setRange(from->date().toString(Qt::ISODate), until->date().toString(Qt::ISODate), comparing());
-        return hourly(true);
-    };
-    if (mode != 2 && chart->dashboard->isVisible()) {
-        fields.collect = [&](const QSqlQuery &row) {
-            const auto stamp = row.value(1).toString();
-            bool valid = false;
-            const auto hour = stamp.mid(11, 2).toInt(&valid);
-            if (valid)
-                report.add(hour, row.value(0).toInt(), row.value(2).toLongLong(),
-                           !report.comparison.label.isEmpty() && stamp.left(10) == report.comparison.label);
-        };
-        fields.appendix = [&] { return desk::TargetDashboard::report(report); };
+    if (!Operators::allowed(store.permissions, 5))
+        return;
+    if (chart->original) {
+        const auto start = from->date(), end = until->date();
+        const auto address = source->text();
+        const auto ch = selectedChannel();
+        const bool split = comparing();
+        desk::outputTargetSheet(
+            this, store, mode, start, end, split, [this] { return hourly(true); },
+            [=] {
+                return chart->original && category->currentData() == "统计" && from->date() == start &&
+                       until->date() == end && source->text() == address && selectedChannel() == ch &&
+                       comparing() == split;
+            });
+        return;
     }
+    const LogReport::Columns fields{
+        "目标统计", {"类别", "接收时段（本机）", "计数", "来源", "类别编号与本机别名", "设备通道"}};
     bool ok = true;
     if (!mode) {
         QPrinter printer(QPrinter::HighResolution);
@@ -861,7 +952,7 @@ void Journal::outputStatistics(int mode) {
         QPrintPreviewDialog preview(&printer, this);
         preview.setWindowTitle("打印预览 · 目标统计");
         connect(&preview, &QPrintPreviewDialog::paintRequested, &preview,
-                [&](QPrinter *target) { ok = LogReport::render(*target, reportRows(), fields); });
+                [&](QPrinter *target) { ok = LogReport::render(*target, hourly(true), fields); });
         preview.exec();
     } else {
         const bool pdf = mode == 1;
@@ -870,7 +961,7 @@ void Journal::outputStatistics(int mode) {
                                          pdf ? "PDF (*.pdf)" : "Excel (*.xlsx)");
         if (file.isEmpty())
             return;
-        ok = pdf ? LogReport::pdf(file, reportRows(), fields) : LogReport::excel(file, hourly(true), fields);
+        ok = pdf ? LogReport::pdf(file, hourly(true), fields) : LogReport::excel(file, hourly(true), fields);
     }
     if (!ok)
         QMessageBox::warning(this, "输出失败", "请检查统计数据、文件路径或打印机状态。");
@@ -966,9 +1057,9 @@ void Journal::refresh() {
     const bool configured = !logs && stats && desk::TargetDashboard::enabled();
     const bool dashboard = configured && !chart->details->isChecked();
     if (!logs) {
+        chart->arrange(dashboard);
         chart->details->setVisible(configured);
-        chart->fromLabel->setVisible(dashboard && comparing());
-        chart->untilLabel->setText(ui::text(dashboard && comparing() ? "查询日" : "至"));
+        chart->untilLabel->setText(ui::text(comparing() ? "与" : "至"));
         if (!dashboard || !validRange())
             chart->dashboard->hide();
         for (auto *widget :
@@ -979,7 +1070,8 @@ void Journal::refresh() {
             b->setVisible(stats && store.permissions == 127);
             b->setEnabled(stats && store.permissions == 127 && validRange());
         }
-        statisticsBar->setVisible(stats);
+        statisticsBar->setVisible(stats && !dashboard);
+        chart->enableOutput(false);
         statisticsTools->setEnabled(false);
         csvButton->setText(stats ? "原始报文 CSV" : "导出 CSV");
         csvButton->setEnabled(!stats);
@@ -1067,8 +1159,11 @@ void Journal::refresh() {
             chart->dashboard->show();
         }
         if (stats) {
-            statisticsTools->setEnabled(!chart->totals.isEmpty() && !daily.lastError().isValid());
-            csvButton->setEnabled(count > 0);
+            const bool available = !chart->totals.isEmpty() && !daily.lastError().isValid() &&
+                                   Operators::allowed(store.permissions, 5);
+            statisticsTools->setEnabled(available);
+            chart->enableOutput(available);
+            csvButton->setEnabled(count > 0 && Operators::allowed(store.permissions, 5));
         }
     }
     auto *old = rows->item(rows->currentRow(), 0);
@@ -1189,15 +1284,20 @@ void Journal::exportData() {
         refresh();
         return;
     }
+    const auto user = store.operatorName;
+    const bool stats = !logs && category->currentData() == "统计";
     const auto file =
         QFileDialog::getSaveFileName(this, "导出筛选结果", logs ? "logs.csv" : "events.csv", "CSV (*.csv)");
-    if (file.isEmpty())
+    if (file.isEmpty() ||
+        (stats && (store.operatorName != user || !Operators::allowed(store.permissions, 5) ||
+                   category->currentData() != "统计")))
         return;
     if (!saveCsv(file))
         QMessageBox::warning(this, "导出失败", "数据库读取或写入失败。");
 }
 bool Journal::saveCsv(const QString &file) {
-    if (!validRange())
+    if (!validRange() ||
+        (!logs && category->currentData() == "统计" && !Operators::allowed(store.permissions, 5)))
         return false;
     QSaveFile out(file);
     if (!out.open(QIODevice::WriteOnly))

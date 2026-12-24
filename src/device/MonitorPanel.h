@@ -18,7 +18,7 @@ class MonitorPanel final : public QScrollArea {
     explicit MonitorPanel(QWidget *parent);
     void present(const QString &address, bool matched, bool busy, bool loggedIn, int algorithm,
                  const QMap<int, QByteArray> &readings, int changed);
-    void setIgnoreAccess(bool enabled);
+    void setIgnoreAccess(bool enabled, const QString &notice);
     void showStatus(const QString &text);
     void showWarning(const QString &text);
     QSpinBox *velocity, *addressId, *cameraId;
@@ -48,7 +48,7 @@ class MonitorPanel final : public QScrollArea {
     QTableWidget *positions;
     QPushButton *record;
     QLabel *mosaic;
-    QLabel *info, *telemetry, *warning;
+    QLabel *info, *telemetry, *warning, *ignoreStatus;
     QComboBox *mode, *picture;
     QCheckBox *categories[4];
     QSpinBox *wiper;

@@ -24,6 +24,13 @@ struct Access {
 namespace discovery {
 QUrl address(const QByteArray &packet, const QString &sender, const QString &id);
 QUrl choose(QWidget *parent);
+struct Equipment {
+    QString vendor, model;
+    QString kind() const {
+        return model.isEmpty() ? QString() : model.startsWith("48M-Tofu") ? "GSS" : "IPC";
+    }
+};
+Equipment reported(QWidget *pane, const QUrl &endpoint);
 using Import = std::function<bool(const QList<QUrl> &)>;
 QWidget *embedded(Import add, quint16 loopbackPort = 0);
 QList<QUrl> chooseSeveral(QWidget *parent);

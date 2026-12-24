@@ -22,8 +22,12 @@ class OpenFolderProbe final : public QObject {
     Q_OBJECT
   public:
     QUrl path;
+    QList<QUrl> reports;
   public slots:
-    void capture(const QUrl &url) { path = url; }
+    void capture(const QUrl &url) {
+        path = url;
+        reports.append(url);
+    }
 };
 
 int main(int argc, char **argv) {
@@ -41,9 +45,12 @@ int main(int argc, char **argv) {
     console::theme();
     QDir out(app.arguments().at(1));
     CHECK(out.mkpath("."));
+    OpenFolderProbe reports;
+    QDesktopServices::setUrlHandler("file", &reports, "capture");
+    const auto resetFiles = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
     CHECK(checkStatisticsActions(temp.path()));
     CHECK(checkJournalChannels(temp.path(), out));
-    CHECK(checkLocalReports(temp.path(), out));
+    CHECK(checkLocalReports(temp.path(), out, reports.reports));
     Store store(temp.filePath("profiles.sqlite"));
     CHECK(store.error.isEmpty());
     Workbench w(store, 0, true);
@@ -103,6 +110,8 @@ int main(int argc, char **argv) {
                 return false;
             }
             QMetaObject::invokeMethod(box, "accept", Qt::DirectConnection);
+            if (key == "journalPdf" || key == "journalXlsx")
+                QTimer::singleShot(10, &app, cancelLogFileOpen);
             return box->result() == QDialog::Accepted;
         });
     };
@@ -141,7 +150,7 @@ int main(int argc, char **argv) {
     OpenFolderProbe probe;
     QDesktopServices::setUrlHandler("file", &probe, "capture");
     const bool opened = click("openDatabaseFolder");
-    QDesktopServices::unsetUrlHandler("file");
+    QDesktopServices::setUrlHandler("file", &reports, "capture");
     CHECK(opened && probe.path.toLocalFile() == temp.path());
     CHECK(answer("appRestart", QMessageBox::No));
     CHECK(click("homeRead"));

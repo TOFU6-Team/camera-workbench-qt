@@ -557,7 +557,7 @@ QWidget *Workbench::buildPreferences() {
                 [text, key] { QSettings().setValue(key, text->text().trimmed()); });
     }
     names->addRow(labels);
-    names->addRow(new QLabel("仅作本机统计别名。留空显示原始编号。"));
+    names->addRow(new QLabel("明细默认显示编号，仪表盘沿用原版名称。"));
     auto *map = panel(right, "地图配置");
     auto *core = new QComboBox;
     core->setObjectName("cboxMapCore");

@@ -16,7 +16,7 @@ QString LogReport::Columns::value(const QSqlQuery &query, int column) const {
     case 2:
         return query.value(7).toString();
     case 3:
-        return query.value(5).toInt() ? query.value(5).toString() : QString();
+        return QString::number(query.value(5).toInt());
     case 4:
         return query.value(6).toString();
     case 5:
@@ -37,7 +37,8 @@ bool LogReport::pdf(const QString &file, QSqlQuery query, const Columns &fields)
         writer.setPageOrientation(QPageLayout::Landscape);
         writer.setPageMargins(fields.originalLog ? QMarginsF(10, 12, 10, 12) : QMarginsF(13, 12, 13, 12),
                               QPageLayout::Millimeter);
-        writer.setTitle(fields.originalLog ? fields.name : "TOFU6指挥系统 · " + fields.name);
+        writer.setTitle(fields.originalLog || fields.targetSheet ? fields.name
+                                                                 : "TOFU6指挥系统 · " + fields.name);
         if (!render(writer, std::move(query), fields))
             return false;
     }
@@ -65,7 +66,9 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         return false;
     // The first five columns stay compatible with device and user exports.
     std::array<int, 9> columns{0, 74, 279, 390, 543, 1100};
-    if (fields.originalLog)
+    if (fields.targetSheet)
+        columns = {0, 267, 434, 601, 767, 934, 1100};
+    else if (fields.originalLog)
         columns = {0, 64, 235, 363, 470, 577, 1004, 1100};
     else if (n == 6)
         columns = {0, 74, 279, 390, 543, 984, 1100};
@@ -87,11 +90,12 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         ++page;
         painter.resetTransform();
         painter.scale(scale, scale);
-        if (fields.originalLog) {
+        if (fields.originalLog || fields.targetSheet) {
             painter.setPen(Qt::black);
             font(18, true);
             painter.drawText(QRect(0, 0, 1100, 46), Qt::AlignCenter, fields.name);
-            painter.fillRect(0, 50, 1100, 32, QColor("#d3d3d3"));
+            if (table)
+                painter.fillRect(0, 50, 1100, fields.targetSheet ? 44 : 32, QColor("#d3d3d3"));
         } else {
             painter.setPen(QColor("#1e3749"));
             font(23, true);
@@ -104,15 +108,20 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
             painter.setPen(Qt::white);
         }
         font(14, true);
-        for (int i = 0; table && i < n; ++i)
-            painter.drawText(QRect(columns[i] + 7, 50, columns[i + 1] - columns[i] - 14, 32),
-                             fields.originalLog ? Qt::AlignCenter : Qt::AlignVCenter, titles[i]);
+        for (int i = 0; table && i < n; ++i) {
+            const int flags = fields.targetSheet   ? int(Qt::AlignCenter) | int(Qt::TextWrapAnywhere)
+                              : fields.originalLog ? Qt::AlignCenter
+                                                   : Qt::AlignVCenter;
+            painter.drawText(
+                QRect(columns[i] + 7, 50, columns[i + 1] - columns[i] - 14, fields.targetSheet ? 44 : 32),
+                flags, titles[i]);
+        }
         painter.setPen(QColor("#466074"));
         font(13);
         painter.drawLine(0, height - 33, 1100, height - 33);
         painter.drawText(QRect(0, height - 30, 1100, 29), Qt::AlignRight | Qt::AlignVCenter,
                          QString("第 %1 页").arg(page));
-        y = 82;
+        y = fields.targetSheet ? 94 : 82;
         return true;
     };
     if (!header())
@@ -162,7 +171,7 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
             if (take <= 0)
                 return false;
             const int rowHeight = take * step + 10;
-            if (fields.originalLog) {
+            if (fields.originalLog || fields.targetSheet) {
                 painter.setPen(QColor("#737373"));
                 for (int i = 0; i < n; ++i)
                     painter.drawRect(QRect(columns[i], y, columns[i + 1] - columns[i], rowHeight));
@@ -177,15 +186,19 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
                         text = QString("续 %1").arg(cell(0));
                     painter.drawText(
                         QRect(columns[i] + 7, y + 5 + j * step, columns[i + 1] - columns[i] - 14, step),
-                        (fields.originalLog ? Qt::AlignCenter : Qt::AlignVCenter) | Qt::TextSingleLine, text);
+                        (fields.originalLog || fields.targetSheet ? Qt::AlignCenter : Qt::AlignVCenter) |
+                            Qt::TextSingleLine,
+                        text);
                 }
             y += rowHeight;
             offset += take;
         }
     }
+    if (fields.expectedRows >= 0 && fields.expectedRows != count)
+        return false;
     if (!count)
         painter.drawText(QRect(0, 98, 1100, 40), Qt::AlignCenter, "当前筛选范围内无记录");
-    else if (fields.appendix && !snapshot && !query.lastError().isValid()) {
+    else if (fields.appendix && (snapshot || !query.lastError().isValid())) {
         const auto figure = fields.appendix();
         if (figure.isNull() || !header(false))
             return false;

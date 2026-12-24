@@ -1423,7 +1423,7 @@ struct VideoPage::Impl {
         tile->update();
         emit page->activity(QString("通道 %1 已停止数据采集").arg(tile->index() + 1), tile->index() + 1);
     }
-    void startAcquisition(Tile *tile) {
+    void startAcquisition(Tile *tile, const std::function<bool()> &prepare) {
         if (!tile->channel.ready() || !tile->isVisible() || tile->acquisition.isActive())
             return;
         const auto generation = tile->generation;
@@ -1442,7 +1442,14 @@ struct VideoPage::Impl {
         path->setWordWrap(true);
         path->setMaximumWidth(340);
         form->addRow("图片目录", path);
-        form->addRow(new QLabel("仅在本机定时保存当前视频帧。右键可停止采集。"));
+        QCheckBox *setup = nullptr;
+        if (prepare) {
+            setup = new QCheckBox("同步设置设备（将清除围栏和屏蔽区）");
+            setup->setObjectName("videoAcquisitionPrepare");
+            form->addRow(setup);
+            form->addRow(new QLabel("不勾选时仅在本机采集。右键可停止采集。"));
+        } else
+            form->addRow(new QLabel("仅在本机定时保存当前视频帧。右键可停止采集。"));
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         buttons->button(QDialogButtonBox::Ok)->setObjectName("videoAcquisitionStart");
         buttons->button(QDialogButtonBox::Ok)->setText("开始采集");
@@ -1453,6 +1460,10 @@ struct VideoPage::Impl {
         form->addRow(buttons);
         if (prompt.exec() != QDialog::Accepted || tile->generation != generation ||
             tile != tiles[selected()] || !tile->channel.ready() || !tile->isVisible())
+            return;
+        if (setup && setup->isChecked() &&
+            (!prepare() || tile->generation != generation || tile != tiles[selected()] ||
+             !tile->isVisible() || !tile->channel.ready() || tile->acquisition.isActive()))
             return;
         const int sec = interval->value();
         QSettings().setValue("video/acquisitionInterval", sec);
@@ -2020,12 +2031,12 @@ bool VideoPage::playStream(const QString &url, const QString &user, const QStrin
     return true;
 }
 
-bool VideoPage::toggleAcquisition() {
+bool VideoPage::toggleAcquisition(std::function<bool()> prepare) {
     auto *tile = d->tiles[d->selected()];
     if (tile->acquisition.isActive())
         d->stopAcquisition(tile);
     else if (tile->channel.ready() && tile->isVisible())
-        d->startAcquisition(tile);
+        d->startAcquisition(tile, prepare);
     else
         return false;
     return true;

@@ -19,7 +19,7 @@ class VideoPage final : public QWidget {
     void setPlayback(bool on);
     bool playStream(const QString &url, const QString &user, const QString &password, bool retry);
     void stopCurrent();
-    bool toggleAcquisition();
+    bool toggleAcquisition(std::function<bool()> prepare = {});
     void stopAcquisition();
     void stopHost(const QString &ip);
     void pauseEncoding(const QString &ip);

@@ -99,6 +99,13 @@ static bool checkStatisticsActions(const QString &root) {
     return !del->isVisible() && !clear->isVisible() && intact(0);
 }
 
+static void cancelLogFileOpen() {
+    auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+    if (!box || box->objectName() != "journalOpenResult" || !box->button(QMessageBox::Cancel))
+        qFatal("Expected the log report open prompt");
+    box->button(QMessageBox::Cancel)->click();
+}
+
 // A real 0.10 schema, including rows that do not have a verifiable channel.
 static bool checkJournalChannels(const QString &root, const QDir &out) {
 #define EXPECT_CHANNEL(expr)                                                                                 \
@@ -193,6 +200,8 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
             if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
                 edit->setText(file.fileName());
             QMetaObject::invokeMethod(dialog, "accept");
+            if (button == "journalXlsx" || button == "journalPdf")
+                QTimer::singleShot(10, &guard, cancelLogFileOpen);
             if (dialog->isVisible())
                 dialog->reject();
         });
@@ -324,7 +333,9 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     useType->click();
     EXPECT_CHANNEL(logsTable->rowCount() == 3 && !types->isEnabled());
     useChannel->click();
-    EXPECT_CHANNEL(logsTable->rowCount() == 7 && !channels->isEnabled());
+    EXPECT_CHANNEL(logsTable->rowCount() == 10 && !channels->isEnabled());
+    EXPECT_CHANNEL(value("SELECT count(*) FROM diary WHERE module='用户操作' AND note='导出本地日志' "
+                         "AND channel=0") == 3);
     useChannel->click();
     useType->click();
     EXPECT_CHANNEL(logsTable->rowCount() == 1);
@@ -341,13 +352,13 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
         logs.findChild<QPushButton *>("journalClear")->click();
     };
     clearLogs(true);
-    EXPECT_CHANNEL(value("SELECT count(*) FROM diary") == 7);
+    EXPECT_CHANNEL(value("SELECT count(*) FROM diary") == 10);
     channels->setCurrentIndex(channels->findData(2));
     clearLogs(false);
     EXPECT_CHANNEL(!logsTable->rowCount() && value("SELECT count(*) FROM diary WHERE channel=1") == 1 &&
                    value("SELECT count(*) FROM diary WHERE channel=2 AND module='视频'") == 1);
     logs.findChild<QPushButton *>("journalReset")->click();
-    EXPECT_CHANNEL(!useChannel->isChecked() && !useType->isChecked() && logsTable->rowCount() == 6);
+    EXPECT_CHANNEL(!useChannel->isChecked() && !useType->isChecked() && logsTable->rowCount() == 9);
     auto *byDate = logs.findChild<QPushButton *>("journalDeleteRange");
     auto *clearAll = logs.findChild<QPushButton *>("journalClearAll");
     EXPECT_CHANNEL(byDate && clearAll && byDate->isVisible() && clearAll->isVisible());
