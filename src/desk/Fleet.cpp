@@ -1,4 +1,5 @@
 #include "Fleet.h"
+#include "WorldLayer.h"
 #include "ConsoleStyle.h"
 #include <algorithm>
 #include <cmath>
@@ -239,6 +240,8 @@ QString localMap() {
     const auto selected = tileDirectory(QSettings().value("map/path").toString());
     if (!selected.isEmpty())
         return selected;
+    if (QStandardPaths::isTestModeEnabled())
+        return {};
     QDir bin(QCoreApplication::applicationDirPath());
     // On macOS the executable lives three levels below the folder that contains the app.
     for (int i = 0; i <= 3; ++i) {
@@ -266,11 +269,13 @@ class TileCanvas final : public QWidget {
     int minZoom = 1, maxZoom = 20, nativeZoom = 20, homeZoom = 3;
     QPointF homeCenter{.5, .5};
     bool imagery = true;
+    QSet<int> sparseLevels;
     std::function<void()> changed;
     void view(QPointF point, int level) {
         center = point;
         zoom = qBound(minZoom, level, maxZoom);
         clamp();
+        limitDetail();
         update();
         if (changed)
             changed();
@@ -279,10 +284,13 @@ class TileCanvas final : public QWidget {
     void load(const QString &path) {
         root = path;
         setProperty("tileRoot", path);
+        sparseLevels.clear();
         cache.clear();
+        unavailable.clear();
+        lastSummary.clear();
         homeCenter = {.5, .5};
         homeZoom = 3;
-        minZoom = 1;
+        minZoom = 2;
         maxZoom = nativeZoom = 20;
         if (root.isEmpty())
             return home();
@@ -293,9 +301,21 @@ class TileCanvas final : public QWidget {
                 levels << i;
         if (levels.isEmpty())
             return home();
-        minZoom = levels.first();
+        minZoom = qMin(minZoom, levels.first());
         nativeZoom = levels.last();
-        maxZoom = qMin(20, nativeZoom + 4);
+        // A single tile in a regional overview produces an isolated square.
+        // Detect it by coverage, independent of the region and file extension.
+        for (int z : levels) {
+            if (z > 8 || z >= nativeZoom)
+                break;
+            QDirIterator paths(base.filePath(QString::number(z)), {"*.jpg", "*.jpeg", "*.png"}, QDir::Files,
+                               QDirIterator::Subdirectories);
+            if (paths.hasNext())
+                paths.next();
+            if (!paths.hasNext())
+                sparseLevels.insert(z);
+        }
+        maxZoom = qMax(world.lastLevel() + 2, qMin(20, nativeZoom + 4));
         const auto ini = base.absoluteFilePath("../../config/video_system.ini");
         if (base.dirName() == "tiles" && QFileInfo::exists(ini)) {
             QSettings config(ini, QSettings::IniFormat);
@@ -311,8 +331,8 @@ class TileCanvas final : public QWidget {
         // A bare XYZ directory may contain only a small, regional subset of the world.
         auto median = [](const QDir &dir, bool folders) {
             QList<int> numbers;
-            for (const auto &name : dir.entryList(folders ? QDir::Dirs | QDir::NoDotAndDotDot : QDir::Files,
-                                                   QDir::NoSort)) {
+            for (const auto &name :
+                 dir.entryList(folders ? QDir::Dirs | QDir::NoDotAndDotDot : QDir::Files, QDir::NoSort)) {
                 bool ok;
                 int value = QFileInfo(name).baseName().toInt(&ok);
                 if (ok && value >= 0)
@@ -329,58 +349,175 @@ class TileCanvas final : public QWidget {
             homeCenter = QPointF(x + .5, y + .5) / (1 << nativeZoom);
         home();
     }
+    WorldLayer world;
+    QCache<QString, bool> unavailable{1536};
+    int angleRest = 0, pixelRest = 0;
+    QString lastSummary;
+    std::function<void(QString, QString)> coverage;
+    const QPixmap *imageAt(int z, int x, int y) {
+        if (root.isEmpty() || z < 0 || z > nativeZoom)
+            return nullptr;
+        const QString key = QString("%1/%2/%3").arg(z).arg(x).arg(y);
+        if (auto *pix = cache.object(key))
+            return pix;
+        if (unavailable.contains(key))
+            return nullptr;
+        for (auto ext : {".jpg", ".png", ".jpeg"}) {
+            const auto path = QDir(root).filePath(key + ext);
+            if (!QFileInfo(path).isFile())
+                continue;
+            QImageReader reader(path);
+            reader.setScaledSize({256, 256});
+            const auto image = reader.read();
+            if (image.isNull())
+                continue;
+            cache.insert(key, new QPixmap(QPixmap::fromImage(image)));
+            return cache.object(key);
+        }
+        unavailable.insert(key, new bool(true));
+        return nullptr;
+    }
+    int localLevel(QPointF point, int z) {
+        if (root.isEmpty())
+            return -1;
+        // Accept a finer level too. Sparse XYZ packages sometimes omit intermediate levels.
+        for (int level = nativeZoom; level >= qMax(0, z - 4); --level) {
+            int side = 1 << level;
+            int x = qBound(0, int(point.x() * side), side - 1);
+            int y = qBound(0, int(point.y() * side), side - 1);
+            if (imageAt(level, x, y))
+                return level;
+        }
+        return -1;
+    }
+    void limitDetail() {
+        if (!imagery || zoom <= world.lastLevel() + 2)
+            return;
+        if (localLevel(center, zoom) >= 0)
+            return;
+        // A very large magnification of a global overview can turn the whole
+        // viewport into a solid color. Keep the requested location visible.
+        const int best = localLevel(center, 0);
+        zoom = qMin(zoom, qMax(world.lastLevel() + 2, best + 4));
+        clamp();
+    }
     double scale() const { return 256. * (1 << zoom); }
     QPointF offset() const { return QPointF(width() * .5, height() * .5) - center * scale(); }
     void adjust(int dz, QPointF mouse) {
-        auto focus = (mouse - offset()) / scale();
         const int level = qBound(minZoom, zoom + dz, maxZoom);
-        view(focus - (mouse - QPointF(width() * .5, height() * .5)) / (256. * (1 << level)), level);
+        if (level == zoom)
+            return;
+        const QPointF focus = (mouse - offset()) / scale();
+        const QPointF point = focus - (mouse - QPointF(width() * .5, height() * .5)) / (256. * (1 << level));
+        if (imagery && level > zoom && level > world.lastLevel() + 2 && localLevel(point, level) < 0) {
+            if (info)
+                info("当前位置没有更细的离线影像，可导入该区域的 XYZ 瓦片");
+            return;
+        }
+        view(point, level);
     }
     void clamp() {
-        center.setX(qBound(0., center.x(), 1.));
-        center.setY(qBound(0., center.y(), 1.));
+        if (center.x() < 0 || center.x() > 1)
+            center.setX(center.x() - std::floor(center.x()));
+        const double edge = qMin(.5, height() / (2. * scale()));
+        center.setY(qBound(edge, center.y(), 1. - edge));
+    }
+    QPointF marker(const Profile &p) const {
+        auto delta = Atlas::project(p.lat, p.lon) - center;
+        delta.rx() -= std::round(delta.x());
+        return delta * scale() + QPointF(width() * .5, height() * .5);
     }
     void paintEvent(QPaintEvent *) override {
         QPainter g(this);
         g.fillRect(rect(), QColor("#333f4a"));
-        const auto off = offset();
-        const int source = imagery ? qMin(nativeZoom, zoom) : zoom;
-        const int side = 256 << (zoom - source);
-        const int xmin = int(std::floor(-off.x() / side)), ymin = int(std::floor(-off.y() / side));
+        const auto off = offset().toPoint();
+        const int xmin = int(std::floor(-off.x() / 256.)), ymin = int(std::floor(-off.y() / 256.));
+        const int span = 1 << zoom;
+        const int worldZ = qMin(world.lastLevel(), zoom);
+        const int worldShift = zoom - worldZ;
+        const bool globalOnly = sparseLevels.contains(zoom);
+        bool anyLocal = false, anyWorld = false, enlarged = false;
+        int lowest = zoom;
         g.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        for (int x = xmin; x <= xmin + width() / side + 1; x++)
-            for (int y = ymin; y <= ymin + height() / side + 1; y++) {
-                if (x < 0 || y < 0 || x >= (1 << source) || y >= (1 << source))
+        for (int column = xmin; column <= xmin + width() / 256 + 1; ++column)
+            for (int y = ymin; y <= ymin + height() / 256 + 1; ++y) {
+                if (y < 0 || y >= span)
                     continue;
-                QRect tile(off.toPoint() + QPoint(x * side, y * side), QSize(side, side));
-                const auto key = QString("%1/%2/%3").arg(source).arg(x).arg(y);
-                if (imagery && !root.isEmpty() && !cache.contains(key)) {
-                    for (const auto &ext : {".png", ".jpg", ".jpeg"}) {
-                        auto path = QDir(root).filePath(key + ext);
-                        if (!QFileInfo::exists(path))
-                            continue;
-                        QImageReader reader(path);
-                        reader.setScaledSize({256, 256});
-                        auto image = reader.read();
-                        if (!image.isNull()) {
-                            cache.insert(key, new QPixmap(QPixmap::fromImage(image)));
-                            break;
-                        }
-                    }
-                }
-                if (auto *pix = imagery ? cache.object(key) : nullptr)
-                    g.drawPixmap(tile, *pix);
-                else {
+                const int x = ((column % span) + span) % span;
+                const QRect tile(off + QPoint(column * 256, y * 256), QSize(256, 256));
+                if (!rect().intersects(tile))
+                    continue;
+                if (!imagery) {
                     g.setPen(QColor("#455464"));
                     g.drawRect(tile);
                     g.setPen(QColor("#a6bac9"));
-                    g.drawText(tile.adjusted(8, 5, -8, -5), Qt::AlignTop | Qt::AlignLeft, key);
+                    g.drawText(tile.adjusted(8, 5, -8, -5), Qt::AlignTop | Qt::AlignLeft,
+                               QString("%1/%2/%3").arg(zoom).arg(x).arg(y));
+                    continue;
+                }
+                const QPixmap *image = nullptr;
+                int shift = 0;
+                if (!globalOnly && !root.isEmpty()) {
+                    for (int z = qMin(nativeZoom, zoom); z >= qMax(0, zoom - 4); --z) {
+                        shift = zoom - z;
+                        image = imageAt(z, x >> shift, y >> shift);
+                        if (image)
+                            break;
+                    }
+                }
+                if (image) {
+                    anyLocal = true;
+                    enlarged |= shift > 0;
+                    lowest = qMin(lowest, zoom - shift);
+                } else {
+                    anyWorld = true;
+                    shift = worldShift;
+                    image = world.tile(worldZ, x >> shift, y >> shift);
+                }
+                if (!image)
+                    continue;
+                const int divisions = 1 << shift;
+                if (!shift) {
+                    g.drawPixmap(tile, *image);
+                } else {
+                    // Clip a single continuous parent transform so bilinear interpolation
+                    // remains continuous across the edges of adjacent children.
+                    const double size = 256. / divisions;
+                    const QRectF crop(size * (x % divisions), size * (y % divisions), size, size);
+                    const QRectF source = crop.adjusted(-1, -1, 1, 1).intersected(QRectF(0, 0, 256, 256));
+                    const QRectF target(QPointF(tile.topLeft()) +
+                                            (source.topLeft() - crop.topLeft()) * divisions,
+                                        source.size() * divisions);
+                    g.save();
+                    g.setClipRect(tile);
+                    g.drawPixmap(target, *image, source);
+                    g.restore();
                 }
             }
+        const auto title = !imagery    ? QString("坐标网格")
+                           : !anyLocal ? QString("全球概览")
+                           : anyWorld  ? QString("局部＋全球概览")
+                           : enlarged  ? QString("本地影像 · 放大")
+                                       : QString("本地影像");
+        QString explanation;
+        if (imagery && anyWorld) {
+            explanation = "全球概览 · NASA Earth Observatory\nBlue Marble 2004 / 08";
+            if (!anyLocal && zoom >= world.lastLevel() + 2 && localLevel(center, zoom + 1) < 0)
+                explanation += "\n\n此处缺少更精细的离线影像，可导入当地 XYZ 瓦片。";
+        }
+        if (imagery && enlarged) {
+            if (!explanation.isEmpty())
+                explanation += "\n\n";
+            explanation += QString("局部使用第 %1 级影像放大。").arg(lowest);
+        }
+        if (coverage && lastSummary != title + explanation) {
+            lastSummary = title + explanation;
+            coverage(title, explanation);
+        }
         g.setRenderHint(QPainter::Antialiasing);
         for (const auto &p : devices)
             if (p.located) {
-                auto px = Atlas::project(p.lat, p.lon) * scale() + off;
+                auto px = marker(p);
                 g.setPen(QPen(Qt::white, 2));
                 g.setBrush(QColor("#ea524a"));
                 g.drawEllipse(px, 8, 8);
@@ -400,11 +537,14 @@ class TileCanvas final : public QWidget {
             center += (last - e->position()) / scale();
             last = e->position();
             clamp();
+            limitDetail();
             update();
             if (changed)
                 changed();
         }
-        auto pos = Atlas::unproject((e->position() - offset()) / scale());
+        auto normalized = (e->position() - offset()) / scale();
+        normalized.rx() -= std::floor(normalized.x());
+        auto pos = Atlas::unproject(normalized);
         if (info)
             info(QString("Z%1    经度 %2    纬度 %3")
                      .arg(zoom)
@@ -413,15 +553,32 @@ class TileCanvas final : public QWidget {
     }
     void mouseDoubleClickEvent(QMouseEvent *e) override {
         for (const auto &p : devices)
-            if (p.located &&
-                QLineF(e->position(), Atlas::project(p.lat, p.lon) * scale() + offset()).length() < 15) {
+            if (p.located && QLineF(e->position(), marker(p)).length() < 15) {
                 if (choose)
                     choose(p);
                 return;
             }
         adjust(1, e->position());
     }
-    void wheelEvent(QWheelEvent *e) override { adjust(e->angleDelta().y() > 0 ? 1 : -1, e->position()); }
+    void wheelEvent(QWheelEvent *e) override {
+        // A Mac trackpad emits several tiny deltas and a zero delta at the end of a gesture.
+        const bool precise = !e->pixelDelta().isNull();
+        const int delta = precise ? e->pixelDelta().y() : e->angleDelta().y();
+        if (e->phase() == Qt::ScrollBegin)
+            angleRest = pixelRest = 0;
+        if (!delta || e->phase() == Qt::ScrollMomentum)
+            return;
+        int &rest = precise ? pixelRest : angleRest;
+        if ((delta < 0) != (rest < 0))
+            rest = 0;
+        rest += delta;
+        const int step = precise ? 64 : 120;
+        if (qAbs(rest) >= step) {
+            adjust(rest > 0 ? 1 : -1, e->position());
+            rest %= step;
+        }
+        e->accept();
+    }
 };
 Atlas::Atlas(Store &s) {
     auto *row = new QHBoxLayout(this);
@@ -444,7 +601,12 @@ Atlas::Atlas(Store &s) {
     };
     auto *local = nav("离 线 地 图", console::Map);
     auto *grid = nav("坐 标 网 格", console::Target);
+    local->setObjectName("mapOffline");
+    grid->setObjectName("mapGrid");
     bar->addStretch();
+    auto *overview = new QPushButton("全球概览");
+    overview->setObjectName("mapOverview");
+    bar->addWidget(overview);
     auto *folder = new QPushButton("打开地图目录…");
     bar->addWidget(folder);
     canvas = new TileCanvas;
@@ -459,9 +621,8 @@ Atlas::Atlas(Store &s) {
         b->setStyleSheet("QPushButton {background:white;color:#202020;font-size:21px;"
                          "font-weight:bold;border:1px solid #aaa;padding:0;}"
                          "QPushButton:hover {background:#ddd;}");
-        connect(b, &QPushButton::clicked, this, [this, delta] {
-            canvas->view(canvas->center, canvas->zoom + delta);
-        });
+        connect(b, &QPushButton::clicked, this,
+                [this, delta] { canvas->view(canvas->center, canvas->zoom + delta); });
     }
     auto *panel = new QFrame;
     panel->setObjectName("side");
@@ -480,12 +641,15 @@ Atlas::Atlas(Store &s) {
         field->setSingleStep(.001);
         field->setButtonSymbols(QAbstractSpinBox::NoButtons);
     }
+    lon->setObjectName("mapLongitude");
+    lat->setObjectName("mapLatitude");
     form->addRow("目标经度", lon);
     form->addRow("目标纬度", lat);
     auto *layer = new QLabel;
     form->addRow("地图类型", layer);
     auto *level = new QSpinBox;
     level->setObjectName("mapZoom");
+    level->setKeyboardTracking(false);
     form->addRow("缩放级别", level);
     auto *list = new QComboBox;
     list->setPlaceholderText("选择已定位设备");
@@ -495,6 +659,7 @@ Atlas::Atlas(Store &s) {
     nearby->setReadOnly(true);
     form->addRow("最近设备", nearby);
     auto *go = new QPushButton("定位目标坐标");
+    go->setObjectName("mapGo");
     auto *display = new QPushButton("居中显示选择设备");
     auto *open = new QPushButton("查看设备参数");
     auto *feed = new QPushButton("显示选择设备视频");
@@ -504,6 +669,16 @@ Atlas::Atlas(Store &s) {
     for (auto *b : {go, display, open, feed, find, reset, reload})
         v->addWidget(b);
     v->addStretch();
+    auto *credit = new QLabel;
+    credit->setObjectName("mapCoverage");
+    credit->setWordWrap(true);
+    credit->setTextFormat(Qt::PlainText);
+    credit->setStyleSheet("color:#c5d6e1;font-size:12px");
+    v->addWidget(credit);
+    canvas->coverage = [layer, credit](const QString &title, const QString &note) {
+        layer->setText(title);
+        credit->setText(note);
+    };
     auto *where = new QLabel;
     where->setWordWrap(true);
     where->setTextFormat(Qt::PlainText);
@@ -521,25 +696,26 @@ Atlas::Atlas(Store &s) {
     };
     auto showLayer = [=](bool images) {
         canvas->imagery = images;
-        layer->setText(images ? "离线卫星图" : "坐标网格");
+        canvas->lastSummary.clear();
+        canvas->limitDetail();
+        canvas->changed();
         layer->setToolTip(canvas->root);
         (images ? local : grid)->setChecked(true);
         canvas->update();
     };
-    connect(local, &QToolButton::clicked, this, [=] {
-        if (canvas->root.isEmpty())
-            folder->click();
-        showLayer(!canvas->root.isEmpty());
+    connect(local, &QToolButton::clicked, this, [showLayer] { showLayer(true); });
+    connect(overview, &QPushButton::clicked, this, [this, showLayer] {
+        showLayer(true);
+        canvas->view(canvas->center, 3);
     });
     connect(grid, &QToolButton::clicked, this, [showLayer] { showLayer(false); });
-    connect(go, &QPushButton::clicked, this, [=] {
-        canvas->view(project(lat->value(), lon->value()), level->value());
-    });
+    connect(go, &QPushButton::clicked, this,
+            [=] { canvas->view(project(lat->value(), lon->value()), level->value()); });
     connect(level, &QSpinBox::valueChanged, this, [go] { go->click(); });
     connect(reset, &QPushButton::clicked, this, [this] { canvas->home(); });
     connect(reload, &QPushButton::clicked, this, [this, showLayer] {
         canvas->load(localMap());
-        showLayer(!canvas->root.isEmpty());
+        showLayer(true);
     });
     auto centerDevice = [this, list] {
         int i = list->currentIndex();
@@ -608,7 +784,11 @@ Atlas::Atlas(Store &s) {
         s.log("地图", "选择本地瓦片目录");
     });
     canvas->load(localMap());
-    showLayer(!canvas->root.isEmpty());
+    showLayer(true);
+}
+
+void Atlas::showLocation(double longitude, double latitude, int zoom) {
+    canvas->view(project(latitude, longitude), zoom);
 }
 
 void Atlas::locate(const Profile &p) {

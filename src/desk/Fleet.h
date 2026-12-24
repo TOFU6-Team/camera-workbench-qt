@@ -30,6 +30,7 @@ class Atlas final : public QWidget {
   public:
     explicit Atlas(Store &s);
     void locate(const Profile &p);
+    void showLocation(double longitude, double latitude, int zoom);
     static QPointF project(double lat, double lon);
     static QPointF unproject(QPointF world);
   signals:

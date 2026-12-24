@@ -70,6 +70,9 @@ def deploy(app, build):
         f"-executable={offscreen}")
     (resources / "qt.conf").write_text("[Paths]\nPlugins = PlugIns\n", encoding="utf8")
     copy(ROOT / "LICENSE", resources / "Notices/Workbench-LICENSE")
+    copy(ROOT / "docs/map.md", resources / "Notices/Map.md")
+    if (build / "earth.mbtiles").is_file():
+        copy(build / "earth.mbtiles",resources / "earth.mbtiles")
     copy(ROOT / "docs/three-classes.md", resources / "Notices/Models.md")
 
 

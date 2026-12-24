@@ -1,4 +1,5 @@
-"""Verify the Git index before shipping a source-only repository."""
+"""Check sources and the pinned NASA overview before exporting the Git bundle."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ os.chdir(root)
 allowed = {".gitignore", ".clang-format", ".gitattributes", "CMakeLists.txt", "run.sh", "run.cmd", "LICENSE", "README.md", "CONTRIBUTING.md",
            "CHANGELOG.md", "SECURITY.md"}
 rules = {
-    "src": {".cpp", ".h", ".hpp"}, "tests": {".cpp", ".h", ".py"}, "scripts": {".py", ".sh"},
+    "src": {".cpp", ".h", ".hpp"}, "tests": {".cpp", ".h", ".py"}, "scripts": {".py", ".sh", ".cpp"},
     "adapters": {".py", ".txt"}, "docs": {".md"}, ".github": {".md", ".yml", ".yaml"}
 }
 patterns = [
@@ -33,6 +34,12 @@ for entry in filter(None, entries):
     path = Path(os.fsdecode(name))
     if mode not in ("100644", "100755") or stage != "0":
         issues.append((path, "只接收普通源码文件"))
+        continue
+    # This is the sole binary asset in the source tree. Only allow NASA's unmodified JPEG.
+    if path.as_posix() == "assets/blue-marble-200408.jpg" and mode == "100644":
+        if hashlib.sha256(git("cat-file", "blob", oid)).hexdigest() != (
+                "f76d7b94445e8975a755c849ddaa93ed07b7e01118fb0b7e6bc5546a68c18d5c"):
+            issues.append((path, "全球概览图与已核对的 NASA 来源不符"))
         continue
     if str(path) not in allowed and path.suffix not in rules.get(path.parts[0], set()):
         issues.append((path, "请核对文件是否应进入源码仓库"))
@@ -55,4 +62,4 @@ for path, message in issues:
     print(path, message, file=sys.stderr)
 if issues or len(entries) < 2:
     sys.exit(1)
-print(f"PASS · 已检查暂存区的 {len(entries)-1} 个文本文件")
+print(f"PASS · 已检查暂存区的 {len(entries)-1} 个文件")

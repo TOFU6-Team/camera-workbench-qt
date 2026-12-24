@@ -1,4 +1,5 @@
 #include "desk/Workbench.h"
+#include "desk/Fleet.h"
 #include "desk/ConsoleStyle.h"
 #include "ai/LocalAIPage.h"
 #include <QPushButton>
@@ -25,6 +26,7 @@ int main(int argc, char **argv) {
         if (verb == "--help" || verb == "-h") {
             print("TOFU6指挥系统 " WORKBENCH_VERSION "\n"
                   "camera [--video | --device | --tofu | --ai]\n"
+                  "camera --map LONGITUDE LATITUDE ZOOM\n"
                   "camera query IP [--user NAME --password-stdin] [--json]\n"
                   "camera demo [--json]\ncamera inspect [HEX] [--json]\n"
                   "camera unpack STREAM NEW_DIRECTORY [--json]");
@@ -148,7 +150,15 @@ int main(int argc, char **argv) {
 #endif
     if (mode == "--video")
         initial = 0;
-    else if (mode == "--tofu")
+    else if (mode == "--map" && args.size() == 4) {
+        bool x, y, z;
+        const auto lon = args[1].toDouble(&x), lat = args[2].toDouble(&y);
+        const auto zoom = args[3].toInt(&z);
+        if (!x || !y || !z || !qIsFinite(lon) || !qIsFinite(lat) || qAbs(lon) > 180 ||
+            qAbs(lat) > 85.05112878 || zoom < 2 || zoom > 20)
+            return 2;
+        initial = 6;
+    } else if (mode == "--tofu")
         initial = 2;
     else if (mode == "--ai")
         initial = 8;
@@ -174,5 +184,7 @@ int main(int argc, char **argv) {
     if (checking)
         return window.check(args.at(1)) ? 0 : 1;
     window.show();
+    if (mode == "--map")
+        window.findChild<Atlas *>()->showLocation(args[1].toDouble(), args[2].toDouble(), args[3].toInt());
     return app.exec();
 }

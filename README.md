@@ -82,7 +82,7 @@ python3.12 -m venv .venv
 ./run.sh --ai
 ```
 
-如需直接试验真实参数，可按[人、无人机、鸟三类检测](docs/three-classes.md)生成本地 ONNX，再点击「三类模型」。权重由使用者主动从固定版本下载，Git 仅保存源码和测试。
+如需直接试验真实参数，可按[人、无人机、鸟三类检测](docs/three-classes.md)生成本地 ONNX，再点击「三类模型」。权重由使用者主动从固定版本下载，模型权重不进入 Git。
 
 点击「填入示例」后点「加载并运行」，检查红色区域的检测框。首次生成后只需最后一行。Windows 命令、ONNX 依赖、训练输出格式和调试方法见[本地推理接入指南](docs/local-ai.md)。
 
@@ -102,7 +102,7 @@ cmake --build build --config Release --parallel 4
 3. 只查询设备模型时，打开「系统设置 → 设备参数」，填 IP 后点「查询模型」。模型选项、波段和算法版本均来自设备应答，无法据此判定 YOLO 代际或权重文件。编辑参数前先读取当前值。云台、上传、调度和参数写入会影响设备。
 4. 在「系统设置 → 摄像机管理」保存分组、端口、码流和经纬度。回到监控，双击已存设备接入，右键选择主码流、子码流或接入设置。无设备时可在画面上右键选择「视频接入与录像设置」，用合成源预览。
 5. 「目标与告警」分开显示逐帧结果、设备统计与告警。档案、原始 AIInfo、分类汇总、告警确认和操作日志保存在本机应用数据目录的 `workbench.sqlite`。数据库未加密，不会自动清理，请根据现场数据要求管理目录及磁盘空间。导出 JSON/CSV 可能含设备地址和位置。
-6. 「电子地图」[支持原版离线地图目录](docs/map.md)及本机 XYZ 瓦片目录。文件层级为 `z/x/y.jpg` 或 `z/x/y.png`，坐标采用 Web Mercator。可拖动、缩放和双击设备点。无底图时显示坐标网格。
+6. 「电子地图」[支持原版离线地图目录](docs/map.md)及本机 XYZ 瓦片目录。文件层级为 `z/x/y.jpg` 或 `z/x/y.png`，坐标采用 Web Mercator。可拖动、缩放和双击设备点。没有当地影像时显示全球概览，编号网格可以手动切换。
 
 ## 命令行示例
 
@@ -122,4 +122,4 @@ build/bin/camera unpack ./local/session.bin ./local/frames --json
 - [视频、告警录像及回放](docs/video.md) · [ONVIF](docs/onvif.md)
 - [功能差异与实测范围](docs/coverage.md) · [编译复测与团队协作](CONTRIBUTING.md)
 
-本仓库的原创代码按 [MIT](LICENSE) 许可发布。Qt、FFmpeg、Ultralytics、PyTorch、ONNX Runtime 和其他依赖各自使用自身许可。仓库未包含厂商代码、安装包、地图瓦片、模型权重或用户数据。
+本仓库的原创代码按 [MIT](LICENSE) 许可发布。Qt、FFmpeg、Ultralytics、PyTorch、ONNX Runtime 和其他依赖各自使用自身许可。源码附带 [NASA Earth Observatory 全球概览图](docs/map.md)，不包含厂商代码、安装包、区域地图瓦片、模型权重或用户数据。

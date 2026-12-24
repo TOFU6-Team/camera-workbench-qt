@@ -6,3 +6,4 @@
 *.cmd text eol=crlf
 *.md text eol=lf
 *.yml text eol=lf
+assets/blue-marble-200408.jpg binary
