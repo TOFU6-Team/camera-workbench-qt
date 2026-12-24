@@ -309,9 +309,17 @@ bool Workbench::check(const QString &dir) {
         setPage(i);
         QApplication::processEvents();
         if (i == 2) {
-            QEventLoop wait;
-            QTimer::singleShot(300, &wait, &QEventLoop::quit);
-            wait.exec();
+            QElapsedTimer timeout;
+            timeout.start();
+            while (!tofu->hasPreview() && timeout.elapsed() < 3000) {
+                QEventLoop wait;
+                QTimer::singleShot(15, &wait, &QEventLoop::quit);
+                wait.exec();
+            }
+            if (!tofu->hasPreview()) {
+                qWarning() << "48M preview missing after device selection";
+                return false;
+            }
         }
         if (stack->currentIndex() != i || !grab().save(QDir(dir).filePath(keys[i] + ".png")))
             return false;

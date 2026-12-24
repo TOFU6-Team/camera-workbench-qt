@@ -12,6 +12,7 @@ class TofuPage final : public QWidget {
     void setHost(const QString &ip);
     void setPort(int port);
     QString currentHost() const;
+    bool hasPreview() const;
     void connectDevice(const QString &ip, int port = 8089);
     bool send8089(int type, const QJsonObject &body = {});
     void setBandSession(const QString &ip, bool ready);

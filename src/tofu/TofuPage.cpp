@@ -232,7 +232,7 @@ class TofuPage::Impl : public QObject {
         connect(&decode, &QFutureWatcher<QImage>::finished, this, [this] {
             const auto image = decode.result();
             decoding = false;
-            if (jobGeneration == generation && current() >= 0 &&
+            if (jobGeneration == galleryGeneration && current() >= 0 &&
                 (jobRow == current() || (onlineView && follow->isChecked()))) {
                 // Under load the live ring may have advanced since decoding started.
                 // Draw metadata for the decoded JPEG, never metadata from its successor.
@@ -300,7 +300,9 @@ class TofuPage::Impl : public QObject {
     QStringList infoOrder;
     QFutureWatcher<QImage> decode;
     Frame job, displayed;
-    int generation = 0, jobGeneration = 0, jobRow = -1;
+    int generation = 0;
+    // Switching device profiles stops network work but keeps the current gallery.
+    int galleryGeneration = 0, jobGeneration = 0, jobRow = -1;
     bool pending = false, decoding = false, onlineView = false;
     int activePort = 8089;
     quint64 shots = 0;
@@ -1023,6 +1025,7 @@ class TofuPage::Impl : public QObject {
     }
     void replace(const QList<Frame> &collection, const QString &title) {
         ++generation;
+        ++galleryGeneration;
         shots = 0;
         infos.clear();
         autoPaths.clear();
@@ -1107,7 +1110,7 @@ class TofuPage::Impl : public QObject {
         }
         jobRow = i;
         job = frames.at(i);
-        jobGeneration = generation;
+        jobGeneration = galleryGeneration;
         pending = false;
         decoding = true;
         decode.setFuture(QtConcurrent::run([copy = job] { return preview(copy); }));
@@ -1236,6 +1239,9 @@ void TofuPage::bandResult(const QString &ip, int band, bool ok) {
 }
 void TofuPage::stopAll() {
     d->shutdown();
+}
+bool TofuPage::hasPreview() const {
+    return !d->canvas->sourceSize.isEmpty() && !d->canvas->sceneData.items().isEmpty();
 }
 bool TofuPage::send8089(int type, const QJsonObject &obj) {
     return d->send(type, obj);
