@@ -32,6 +32,11 @@ with tempfile.TemporaryDirectory(prefix="测试 模型 ") as tmp:
     plugin = target.parent / "adapters" / "example_custom.py"
     subprocess.run([sys.executable, "-B", str(plugin), str(folder / "卷积.pth")], check=True)
     subprocess.run([sys.executable, "-B", str(plugin), "--demo"], cwd=folder, check=True)
+    preset = folder / "local" / "flight-eval"
+    preset.mkdir(parents=True)
+    # Only exercise preset selection here. No downloads or third-party parameters in CTest.
+    (preset / "three-1280.onnx").touch()
+    (preset / "sample.jpg").touch()
     subprocess.run([str(target), sys.executable, str(folder), str(output)], cwd=folder, check=True, timeout=140)
     for name, expected in (("onnx", [[80,32],[176,32],[176,96],[80,96]]),
                            ("custom", [[60,20],[190,20],[190,106],[60,106]])):

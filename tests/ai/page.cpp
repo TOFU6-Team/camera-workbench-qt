@@ -39,6 +39,16 @@ int main(int argc, char **argv) {
         return code;
     };
     page.findChild<QLineEdit *>("aiPython")->setText(app.arguments().at(1));
+    auto *preset = page.findChild<QPushButton *>("aiThree");
+    if (!preset)
+        return error(15);
+    preset->click();
+    if (source->currentIndex() != 0 || backend->currentData() != "onnx" ||
+        page.findChild<QSpinBox *>("aiSize")->value() != 1280 ||
+        !page.findChild<QLineEdit *>("aiModel")->text().endsWith("three-1280.onnx") ||
+        !page.findChild<QLineEdit *>("aiPicture")->text().endsWith("sample.jpg") ||
+        !start->isEnabled() || !page.currentResult().isEmpty())
+        return error(16);
     page.findChild<QPushButton *>("aiDemo")->click();
     start->click();
     if (!until([&] { return start->isEnabled(); }))

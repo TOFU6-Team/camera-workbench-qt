@@ -29,6 +29,7 @@ class Preview final : public QWidget {
         QTransform t;
         t.translate(target.left(), target.top());
         t.scale(target.width() / frame.image.width(), target.height() / frame.image.height());
+        QList<QRectF> badges;
         for (const auto &d : frame.detections) {
             auto polygon = t.map(d.points);
             QColor color = QColor::fromHsv((quint64(d.classId) * 47 + 164) % 360, 165, 246);
@@ -42,6 +43,25 @@ class Preview final : public QWidget {
             badge.moveTo(
                 qMax(target.x(), qMin(corner.x(), target.right() - badge.width())),
                 qMax(target.y(), qMin(corner.y() - badge.height(), target.bottom() - badge.height())));
+            // Keep both labels legible when two classifiers disagree about the same object.
+            auto freeSpace = [&](const QRectF &candidate) {
+                if (!target.contains(candidate))
+                    return false;
+                for (const auto &previous : badges)
+                    if (candidate.intersects(previous))
+                        return false;
+                return true;
+            };
+            if (!freeSpace(badge)) {
+                for (int step : {-1, 1, -2, 2}) {
+                    auto next = badge.translated(0, step * (badge.height() + 2));
+                    if (freeSpace(next)) {
+                        badge = next;
+                        break;
+                    }
+                }
+            }
+            badges.append(badge);
             p.fillRect(badge, QColor(8, 23, 32, 225));
             p.setPen(color);
             p.drawText(badge, Qt::AlignCenter, label);
@@ -92,7 +112,7 @@ struct LocalAIPage::Impl {
     qint64 previous = 0;
     QString pendingSource, timestamp;
     bool paused = false;
-    QPushButton *demo;
+    QPushButton *demo, *three;
     int accepted = 0;
     QElapsedTimer elapsed;
 
@@ -277,7 +297,37 @@ struct LocalAIPage::Impl {
             size->setValue(640);
             status->setText("已填入固定卷积示例。点击加载并运行，检查是否框出红色区域。");
         });
-        buttons->addWidget(demo);
+        three = new QPushButton("三类模型");
+        three->setObjectName("aiThree");
+        three->setToolTip("填入本地人、无人机、鸟检测配置。默认组合的无人机最低置信度为 0.50。");
+        QObject::connect(three, &QPushButton::clicked, q, [this] {
+            const QString file = "three-1280.onnx";
+            QDir dir(QDir::current().filePath("local/flight-eval"));
+            if (!QFileInfo(dir.filePath(file)).isFile())
+                dir = QDir(QCoreApplication::applicationDirPath() + "/../../local/flight-eval");
+            if (!QFileInfo(dir.filePath(file)).isFile())
+                return status->setText("请先按 docs/three-classes.md 安装依赖，在项目目录运行 "
+                                       "python scripts/compose_three.py --fetch");
+            reset();
+            source->setCurrentIndex(0);
+            if (picture->text().trimmed().isEmpty() && dir.exists("sample.jpg"))
+                picture->setText(dir.absoluteFilePath("sample.jpg"));
+            backend->setCurrentIndex(backend->findData("onnx"));
+            model->setText(dir.absoluteFilePath(file));
+            plugin->clear();
+            labels->clear();
+            task->setCurrentIndex(0);
+            device->setCurrentIndex(0);
+            version->setText("YOLO11s + YOLO26n · 本地试验");
+            confidence->setValue(0.25);
+            iou->setValue(0.45);
+            size->setValue(1280);
+            status->setText("已填入三类模型。默认无人机阈值下限为 0.50。请确认图片或切换来源后加载。");
+        });
+        auto *presets = new QHBoxLayout;
+        presets->addWidget(demo);
+        presets->addWidget(three);
+        right->addLayout(presets);
         buttons->addWidget(start, 1);
         buttons->addWidget(halt);
         right->addLayout(buttons);
@@ -333,6 +383,7 @@ struct LocalAIPage::Impl {
         settings->setEnabled(!running);
         start->setEnabled(!running);
         demo->setEnabled(!running);
+        three->setEnabled(!running);
         source->setEnabled(!running);
         picture->parentWidget()->setEnabled(!running);
         halt->setEnabled(running);
