@@ -242,6 +242,16 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     live->setChecked(true);
     foot->addWidget(live);
     if (!logs) {
+        deleteStats = new QPushButton("按条件删除");
+        clearStats = new QPushButton("清空统计");
+        deleteStats->setObjectName("statisticsDelete");
+        clearStats->setObjectName("statisticsClear");
+        deleteStats->setToolTip("按起止日期及完整来源删除本机统计。来源留空时包含全部来源。");
+        clearStats->setToolTip("清空本机所有日期、所有来源的统计，忽略当前筛选条件。");
+        foot->addWidget(deleteStats);
+        foot->addWidget(clearStats);
+        connect(deleteStats, &QPushButton::clicked, this, [this] { deleteStatistics(false); });
+        connect(clearStats, &QPushButton::clicked, this, [this] { deleteStatistics(true); });
         ack = new QPushButton("确认所选告警");
         ack->setObjectName("acknowledgeAlarm");
         ack->setEnabled(false);
@@ -498,9 +508,90 @@ void Journal::outputStatistics(int mode) {
     if (!ok)
         QMessageBox::warning(this, "输出失败", "请检查统计数据、文件路径或打印机状态。");
 }
+void Journal::deleteStatistics(bool all) {
+    auto allowed = [this] {
+        return !logs && category->currentText() == "统计" && store.permissions == 127 && validRange();
+    };
+    if (!allowed())
+        return;
+    const auto begin = from->date(), end = until->date();
+    const QString address = source->text(), user = store.operatorName;
+    // The original channel selector identifies one source. A partial address is
+    // useful for searching but must not delete other sources with the same prefix.
+    auto run = [&](QString sql, QString timeColumn) {
+        sql += " WHERE kind='统计'";
+        if (!all) {
+            sql += " AND " + timeColumn + ">=? AND " + timeColumn + "<?";
+            if (!address.isEmpty())
+                sql += " AND source=?";
+        }
+        QSqlQuery q(store.db);
+        q.prepare(sql);
+        if (!all) {
+            q.addBindValue(begin.toString(Qt::ISODate));
+            q.addBindValue(end.addDays(1).toString(Qt::ISODate));
+            if (!address.isEmpty())
+                q.addBindValue(address);
+        }
+        q.exec();
+        return q;
+    };
+    auto snapshot = [&] {
+        auto q = run("SELECT count(*),max(id) FROM event", "stamp");
+        if (!q.next())
+            return QPair<qint64, qint64>{-1, -1};
+        return qMakePair(q.value(0).toLongLong(), q.value(1).toLongLong());
+    };
+    const auto before = snapshot();
+    if (before.first <= 0) {
+        summary->setText(before.first < 0 ? "读取本机统计失败。"
+                         : all || address.isEmpty() ? "没有可删除的本机统计。"
+                                                   : "没有匹配的本机统计，请填写完整来源地址。");
+        return;
+    }
+    const QString scope = all ? "所有日期、所有来源，忽略当前筛选条件"
+                              : QString("%1 至 %2，%3").arg(
+                                    begin.toString(Qt::ISODate), end.toString(Qt::ISODate),
+                                    address.isEmpty() ? "所有来源" : "来源完全匹配 " + address);
+    QMessageBox confirm(QMessageBox::Warning, all ? "清空全部本机统计" : "按条件删除本机统计",
+                        QString("将永久删除 %1 条本机统计报文及对应的小时汇总。\n%2\n"
+                                "告警和逐帧识别记录会保留。是否继续？").arg(before.first).arg(scope),
+                        QMessageBox::Yes | QMessageBox::No, this);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes || !allowed() || user != store.operatorName ||
+        begin != from->date() || end != until->date() || address != source->text())
+        return;
+    if (!store.db.transaction()) {
+        summary->setText(store.db.lastError().text());
+        return;
+    }
+    // Do not include reports received while the confirmation box was open.
+    if (snapshot() != before) {
+        store.db.rollback();
+        refresh();
+        summary->setText("统计记录已变化，未删除。请重新确认。");
+        return;
+    }
+    auto removed = run("DELETE FROM event", "stamp");
+    if (!removed.isActive() || removed.numRowsAffected() != before.first ||
+        !run("DELETE FROM hourly", "hour").isActive() || !store.db.commit()) {
+        store.db.rollback();
+        summary->setText("删除失败，统计数据未更改。");
+        return;
+    }
+    store.log("系统", QString("删除本机统计 %1 条，%2").arg(before.first).arg(scope));
+    page = 0;
+    refresh();
+}
+
 void Journal::refresh() {
     bool stats = category->currentText() == "统计", alarm = category->currentText() == "告警";
     if (!logs) {
+        for (auto *b : {deleteStats, clearStats}) {
+            b->setVisible(stats && store.permissions == 127);
+            b->setEnabled(stats && store.permissions == 127 && validRange());
+        }
         statisticsTools->setVisible(stats);
         statisticsTools->setEnabled(false);
         csvButton->setText(stats ? "原始报文 CSV" : "导出 CSV");

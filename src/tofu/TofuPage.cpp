@@ -479,6 +479,9 @@ class TofuPage::Impl : public QObject {
     QPushButton *visibleBand = new QPushButton("停止并切至可见光");
     QLabel *bandNote = new QLabel;
     QString bandHost;
+    QTimer positionTimeout{this};
+    QPointF expectedLocation;
+    quint64 freshPositionPacket = 0;
     int bandEpoch = 0;
     bool dual = false;
     BandSchedule schedule;
@@ -799,6 +802,56 @@ class TofuPage::Impl : public QObject {
         return {};
     }
     bool bandReady() const { return dual && !pairedHost().isEmpty(); }
+    void endPositionCheck(const QString &text) {
+        positionTimeout.stop();
+        emit q->positionResult(hostName, activePort, text, false);
+    }
+    void setPosition(const QString &ip, int port, double lon, double lat) {
+        if (positionTimeout.isActive())
+            return;
+        if (ip.isEmpty() || ip != pairedHost() || port != activePort || !std::isfinite(lon) ||
+            !std::isfinite(lat) || std::abs(lon) > 180 || std::abs(lat) > 85.051128 ||
+            moving || schedule.pending() || schedule.active() || QApplication::activeModalWidget()) {
+            emit q->positionResult(ip, port, "会话、设备状态或坐标无效，未发送。", false);
+            return;
+        }
+        const auto longitude = QString::number(std::abs(lon), 'f', 7) + (lon < 0 ? 'W' : 'E');
+        const auto latitude = QString::number(std::abs(lat), 'f', 7) + (lat < 0 ? 'S' : 'N');
+        const auto epoch = bandEpoch;
+        freshPositionPacket = parser.nextFreshPacket();
+        expectedLocation = {lon, lat};
+        if (!send(0x20, {{"ControlType", "SetLatlng"}, {"Latitude", latitude}, {"Longitude", longitude}}) ||
+            epoch != bandEpoch || ip != pairedHost()) {
+            emit q->positionResult(ip, port, "发送异常，设备状态未核实。", false);
+            return;
+        }
+        positionTimeout.start(8000);
+        emit q->positionResult(ip, port, "已发送，等待同值坐标上报。", true);
+    }
+    void checkPosition(const QJsonObject &obj) {
+        if (!positionTimeout.isActive() || pairedHost().isEmpty() || parser.packets < freshPositionPacket ||
+            obj.contains("Error") || !obj.contains("Latitude") || !obj.contains("Longitude"))
+            return;
+        auto matches = [](const QJsonValue &field, double expected, bool longitude) {
+            const auto value = field.toString().trimmed().toUpper();
+            static const QRegularExpression format(R"(^[0-9]{1,3}(?:\.[0-9]{1,10})?[NSEW]\z)");
+            if (!format.match(value).hasMatch())
+                return false;
+            const auto direction = value.back();
+            if (!(longitude ? QStringLiteral("EW") : QStringLiteral("NS")).contains(direction))
+                return false;
+            bool ok = false;
+            auto magnitude = value.chopped(1).toDouble(&ok);
+            if (!ok || magnitude > (longitude ? 180. : 90.))
+                return false;
+            if (direction == 'S' || direction == 'W')
+                magnitude = -magnitude;
+            return qRound64(magnitude * 1e7) == qRound64(expected * 1e7);
+        };
+        if (matches(obj.value("Longitude"), expectedLocation.x(), true) &&
+            matches(obj.value("Latitude"), expectedLocation.y(), false))
+            endPositionCheck("设备上报坐标相同，永久保存未核实。");
+    }
     void refreshBand() {
         const bool enabled = schedule.active();
         const bool idle = !enabled && !schedule.pending();
@@ -820,6 +873,9 @@ class TofuPage::Impl : public QObject {
         refreshBand();
     }
     void resetBand() {
+        if (positionTimeout.isActive())
+            endPositionCheck("会话中断，设备坐标未核实。");
+        emit q->positionSession({}, 0);
         if (minPixels && recognition) {
             minPixels->setText("—");
             recognition->setText("—");
@@ -844,6 +900,8 @@ class TofuPage::Impl : public QObject {
         }
         if (deviceHistory)
             deviceHistory->bind(pairedHost());
+        if (!pairedHost().isEmpty())
+            emit q->positionSession(pairedHost(), activePort);
         refreshBand();
     }
     bool foreground() const {
@@ -1579,6 +1637,11 @@ class TofuPage::Impl : public QObject {
     }
     void initSocket() {
         socket.setReadBufferSize(1048576);
+        positionTimeout.setSingleShot(true);
+        positionTimeout.setObjectName("tofuPositionTimeout");
+        connect(&positionTimeout, &QTimer::timeout, this, [this] {
+            endPositionCheck("未收到同值坐标上报，未自动重试。");
+        });
         hold.setSingleShot(true);
         retry.setSingleShot(true);
         connect(&hold, &QTimer::timeout, this, [this] { release(); });
@@ -1591,6 +1654,8 @@ class TofuPage::Impl : public QObject {
                 shutdown("已取消重连");
         });
         connect(&socket, &QTcpSocket::connected, this, [this] {
+            if (!pairedHost().isEmpty())
+                emit q->positionSession(pairedHost(), activePort);
             if (deviceHistory) {
                 deviceHistory->detach(true);
                 deviceHistory->bind(pairedHost());
@@ -1752,6 +1817,8 @@ class TofuPage::Impl : public QObject {
             refreshPosition();
         }
         const auto kind = obj.value("ControlType").toString();
+        if (kind == "ZoomInfo")
+            checkPosition(obj);
         if (kind == "TargetCount") {
             if (deviceHistory)
                 deviceHistory->receive(pairedHost(), obj);
@@ -2217,6 +2284,9 @@ void TofuPage::connectDevice(const QString &ip, int port) {
 void TofuPage::setBandSession(const QString &ip, bool ready) {
     d->bindBand(ip, ready);
 }
+void TofuPage::requestPosition(const QString &ip, int port, double longitude, double latitude) {
+    d->setPosition(ip, port, longitude, latitude);
+}
 void TofuPage::bandResult(const QString &ip, int band, bool ok) {
     d->finishBand(ip, band, ok);
 }
@@ -2248,6 +2318,8 @@ bool TofuPage::hasPreview() const {
     return !d->canvas->previewImage.isNull();
 }
 bool TofuPage::send8089(int type, const QJsonObject &obj) {
+    if (type == 0x20 || obj.value("ControlType").toString() == "SetLatlng")
+        return false;
     return d->send(type, obj);
 }
 

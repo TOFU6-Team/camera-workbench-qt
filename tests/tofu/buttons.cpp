@@ -3,6 +3,7 @@
 #include "tofu/Stream.h"
 #include "device/DeviceWire.h"
 #include "device/DevicePage.h"
+#include "desk/Fleet.h"
 #include <QNetworkProxy>
 #include <QtWidgets>
 #include <QTcpServer>
@@ -554,9 +555,31 @@ int main(int argc, char **argv) {
     });
     QObject::connect(&controller, &DevicePage::sessionClosed, &service, [&] { service.stopAll(); });
     QTcpSocket *ctrl = nullptr, *stream = nullptr;
+    // Run the independent control and data keepalives just like the simulated
+    // device. A slower UI run can span both timers during the maintenance test.
+    auto acknowledgePulse = [](QTcpSocket *peer, const QByteArray &pulse, const QByteArray &reply) {
+        while (peer->bytesAvailable() >= pulse.size() && peer->peek(pulse.size()) == pulse) {
+            peer->read(pulse.size());
+            peer->write(reply);
+            qInfo() << "Loopback heartbeat" << pulse.toHex();
+        }
+    };
+    auto controlPulse = [=](QTcpSocket *peer) {
+        acknowledgePulse(peer, CameraWire::encode(0x0A03, QByteArray::fromHex("000f")),
+                         CameraWire::encode(0x0A03, QByteArray(1, 0)));
+    };
+    auto dataPulse = [=](QTcpSocket *peer) {
+        acknowledgePulse(peer, tofu::request(17), tofu::request(18));
+    };
     auto take = [&](QTcpSocket *peer, const QByteArray &expected) {
-        return until([&] { return peer->bytesAvailable() >= expected.size(); }) &&
-               peer->read(expected.size()) == expected;
+        if (!until([&] { return peer->bytesAvailable() >= expected.size(); }))
+            return false;
+        const auto match = peer->read(expected.size()) == expected;
+        if (peer == ctrl)
+            controlPulse(peer);
+        if (peer == stream)
+            dataPulse(peer);
+        return match;
     };
     const QString user = "fixture", secret = "demo";
     const auto thresholds = QByteArray::fromHex("000001001f00210022002300240025004e");
@@ -571,6 +594,7 @@ int main(int argc, char **argv) {
             !until([&] { return control.hasPendingConnections(); }))
             return false;
         ctrl = control.nextPendingConnection();
+        QObject::connect(ctrl, &QTcpSocket::readyRead, ctrl, [controlPulse, ctrl] { controlPulse(ctrl); });
         if (!take(ctrl, encode(0x0A01, loginPayload(ip, user, secret))))
             return false;
         ctrl->write(encode(0x0A01, QByteArray(1, 0)));
@@ -582,6 +606,7 @@ int main(int argc, char **argv) {
         if (!until([&] { return data.hasPendingConnections(); }))
             return false;
         stream = data.nextPendingConnection();
+        QObject::connect(stream, &QTcpSocket::readyRead, stream, [dataPulse, stream] { dataPulse(stream); });
         const QMap<int, QByteArray> replies{{0x0B09, QByteArray(2, 0)},
                                             {0x0B13, originalNetwork},
                                             {0x0B34, thresholds},
@@ -698,7 +723,104 @@ int main(int argc, char **argv) {
     VERIFY(historyWindow && historyWindow->isVisible() && readHistory && exportHistory && rows &&
            startDay && endDay && feedback && !readHistory->isEnabled() && !exportHistory->isEnabled());
     historyWindow->close();
-    VERIFY(login());
+    {
+        Store locations(dir.filePath("positions.sqlite"));
+        Profile place;
+        place.name = "Loopback";
+        place.kind = "IPC";
+        place.ip = ip;
+        place.control = control.serverPort();
+        place.data = data.serverPort();
+        VERIFY(locations.save(place));
+        Atlas atlas(locations);
+        QObject::connect(&service, &TofuPage::positionSession, &atlas, &Atlas::setPositionSession);
+        QObject::connect(&atlas, &Atlas::positionRequested, &service, &TofuPage::requestPosition);
+        QObject::connect(&service, &TofuPage::positionResult, &atlas, &Atlas::positionResult);
+        atlas.resize(1280, 760);
+        atlas.show();
+        auto *write = atlas.findChild<QPushButton *>("mapWritePosition");
+        auto *list = atlas.findChild<QComboBox *>("mapDevice");
+        auto *lon = atlas.findChild<QDoubleSpinBox *>("mapLongitude");
+        auto *lat = atlas.findChild<QDoubleSpinBox *>("mapLatitude");
+        auto *note = atlas.findChild<QLabel *>("mapDeviceStatus");
+        auto *timeout = service.findChild<QTimer *>("tofuPositionTimeout");
+        VERIFY(write && list && lon && lat && note && timeout && !write->isEnabled());
+        list->setCurrentIndex(0);
+        VERIFY(!write->isEnabled() && login() && write->isVisible() && write->isEnabled());
+        lon->setValue(-72.1234567);
+        lat->setValue(-23.7654321);
+        auto act = [&](bool first, bool second, bool replaceSession = false) {
+            if (!write->isEnabled() || !write->isVisible())
+                return false;
+            int prompts = 0;
+            bool valid = true;
+            QTimer timer;
+            QObject::connect(&timer, &QTimer::timeout, [&] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box)
+                    return;
+                ++prompts;
+                valid &= box->defaultButton() == box->button(QMessageBox::Cancel) &&
+                         box->text().contains(ip) && box->text().contains(place.name) &&
+                         box->text().contains("-72.1234567") && box->text().contains("-23.7654321") &&
+                         box->text().contains(prompts == 1 ? "数据端口" : "永久保存");
+                if (replaceSession && prompts == 1) {
+                    service.setBandSession(ip, false);
+                    service.setBandSession(ip, true);
+                }
+                box->button((prompts == 1 ? first : second) ? QMessageBox::Save : QMessageBox::Cancel)->click();
+            });
+            timer.start(5);
+            write->click();
+            return valid && prompts == (first && !replaceSession ? 2 : 1);
+        };
+        VERIFY(act(false, false) && act(true, false) && act(true, true, true));
+        VERIFY(!service.send8089(0x20, {{"ControlType", "SetLatlng"}}));
+        service.requestPosition(ip, place.data + 1, 12, 12);
+        service.requestPosition("127.0.0.2", place.data, 12, 12);
+        service.requestPosition(ip, place.data, 181, 12);
+        const QByteArray body = R"({"ControlType":"SetLatlng","Latitude":"23.7654321S","Longitude":"72.1234567W"})";
+        const auto packet = QByteArray::fromHex("ec9120000000") + char(body.size()) + body;
+        auto zoom = [](QString lat, QString lon) {
+            return tofu::request(5, {{"ControlType", "ZoomInfo"}, {"Latitude", lat}, {"Longitude", lon}});
+        };
+        const auto echo = zoom("23.7654321s", "72.1234567W");
+        stream->write(echo.left(11));
+        wait(30);
+        VERIFY(!stream->bytesAvailable() && act(true, true) && !write->isEnabled() &&
+               note->text().contains("已发送") && take(stream, packet) && timeout->isActive());
+        service.requestPosition(ip, place.data, -72.1234567, -23.7654321);
+        stream->write(echo.mid(11) + zoom("23.7654321N", "72.1234567W") +
+                      zoom("23.7654321W", "72.1234567W") + zoom("23.7654321S", "-72.1234567E") +
+                      zoom("23.7654322S", "72.1234567W") + packet + echo.left(17));
+        wait(40);
+        VERIFY(!stream->bytesAvailable() && !write->isEnabled() && note->text().contains("等待同值"));
+        stream->write(echo.mid(17));
+        VERIFY(until([&] { return write->isEnabled(); }) && note->text().contains("上报坐标相同") &&
+               !timeout->isActive() && !locations.profiles().first().located);
+        VERIFY(act(true, true) && take(stream, packet) && timeout->interval() == 8000);
+        // Let the real timeout span both keepalives. Any replay of SetLatlng
+        // would remain in the mock server's input queue.
+        QElapsedTimer deadline;
+        deadline.start();
+        while (!write->isEnabled() && deadline.elapsed() < 10500)
+            wait(25);
+        VERIFY(write->isEnabled() && note->text().contains("未自动重试") && !stream->bytesAvailable());
+        stream->write(echo);
+        wait(25);
+        VERIFY(!stream->bytesAvailable() && note->text().contains("未自动重试"));
+        VERIFY(act(true, true) && take(stream, packet));
+        service.setBandSession(ip, false);
+        stream->write(echo);
+        wait(30);
+        VERIFY(!write->isEnabled() && !timeout->isActive() && note->text().contains("会话中断") &&
+               locations.profiles().first().toJson() == place.toJson());
+        service.setBandSession(ip, true);
+        service.controlReading(ip, 0x0B34, thresholds);
+        VERIFY(write->isEnabled() && !stream->bytesAvailable());
+        qInfo() << "PASS paired map position, double consent, exact SetLatlng, fragmented ZoomInfo,"
+                   " stale packets, timeout, lost session, local record unchanged";
+    }
     serviceTabs->setCurrentIndex(0);
     VERIFY(params48->item(17, 1)->text() == "31" && params48->item(18, 1)->text() == "78");
     auto changed = thresholds + QByteArray(4, 0);

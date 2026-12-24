@@ -198,12 +198,13 @@ QByteArray Source::manifest() const {
         "ffconcat version 1.0\nfile '" + QUrl(location).toEncoded().replace("'", "%27") + "'\n";
     if (legacy)
         return mode == Http ? input : QByteArray{};
+    const auto timeout = QByteArray::number(qBound(500, networkTimeoutMs, 30000) * 1000);
     if (mode == Http)
-        input += "option rw_timeout 6000000\n";
+        input += "option rw_timeout " + timeout + "\n";
     else {
         input += mode == Udp ? "option rtsp_transport udp\n" : "option rtsp_transport tcp\n";
         input += audio ? "option allowed_media_types video+audio\n" : "option allowed_media_types video\n";
-        input += "option timeout 6000000\n";
+        input += "option timeout " + timeout + "\n";
     }
     return input;
 }
@@ -240,8 +241,8 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
             if (!url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment())
                 return {};
             args << "-rtsp_transport" << (mode == Udp ? "udp" : "tcp") << "-stimeout"
-                 << "6000000"
-                 << "-i" << QString::fromUtf8(url.toEncoded());
+                 << QString::number(qBound(500, networkTimeoutMs, 30000) * 1000) << "-i"
+                 << QString::fromUtf8(url.toEncoded());
         } else {
             args << "-f"
                  << "concat"
@@ -300,8 +301,11 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
         args << "pipe:1";
     } else {
         args << "-vf"
-             << "scale=w=min(1280\\,iw):h=min(720\\,ih):force_original_aspect_ratio=decrease:"
-                "force_divisible_by=2:flags=fast_bilinear"
+             << QString("scale=w=min(1280\\,iw):h=min(720\\,ih):force_original_aspect_ratio=decrease:"
+                        "force_divisible_by=2:flags=%1")
+                    .arg(imageFlag == 1   ? "bicubic"
+                         : imageFlag == 2 ? "bilinear"
+                                          : "fast_bilinear")
              << "-c:v"
              << "mjpeg"
              << "-threads"
@@ -322,9 +326,9 @@ Channel::Channel(QObject *parent) : QObject(parent) {
     alarmStop.setTimerType(Qt::PreciseTimer);
     connect(&alarmStop, &QTimer::timeout, this, &Channel::stopRecording);
     watchdog.setSingleShot(true);
-    watchdog.setInterval(15000);
-    connect(&watchdog, &QTimer::timeout, this,
-            [this] { shutdown(false, "15 秒未收到画面，请检查网络和视频地址"); });
+    connect(&watchdog, &QTimer::timeout, this, [this] {
+        shutdown(false, QString("%1 秒未收到画面，请检查网络和视频地址").arg(watchdog.interval() / 1000.));
+    });
     connect(&player, &QProcess::readyReadStandardError, this, &Channel::readPlayerError);
     connect(&player, &QProcess::readyReadStandardOutput, this, &Channel::pumpFrames);
     connect(&recorder, &QProcess::readyReadStandardOutput, this, &Channel::pumpMovie);
@@ -411,7 +415,9 @@ bool Channel::start(const Source &source, const QString &program) {
     bytes.clear();
     lastFrame.clear();
     previewTime.invalidate();
-    watchdog.start();
+    // Keep the original frame watchdog grace period for slow initial decodes,
+    // and never abort before a longer network timeout selected by the operator.
+    watchdog.start(qBound(15000, current.networkTimeoutMs, 30000));
     emit status("正在缓冲…", false);
     if (stopRequested)
         return false;

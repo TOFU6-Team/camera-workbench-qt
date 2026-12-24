@@ -20,6 +20,7 @@ class TofuPage final : public QWidget {
     void connectDevice(const QString &ip, int port = 8089);
     bool send8089(int type, const QJsonObject &body = {});
     void setBandSession(const QString &ip, bool ready);
+    void requestPosition(const QString &ip, int port, double longitude, double latitude);
     void bandResult(const QString &ip, int band, bool ok);
     void stopAll();
     void maintenanceResult(const QString &ip, int code, const QString &issue);
@@ -34,6 +35,8 @@ class TofuPage final : public QWidget {
     void previewReset();
     void manualDataSession();
     void dataStatus(const QString &ip, int port, const QString &status);
+    void positionSession(const QString &ip, int port);
+    void positionResult(const QString &ip, int port, const QString &text, bool pending);
     void maintenanceRequested(const QString &ip, int code, const QByteArray &payload);
     // Acknowledged restart only. Workbench owns the one-use control login.
     void restartScheduled(const QString &ip, int dataPort);

@@ -1,3 +1,4 @@
+#include "desk/CredentialStore.h"
 #include "desk/Access.h"
 #include <QtWidgets>
 
@@ -21,16 +22,14 @@ bool cancelDraft(QDialog *dialog) {
         !toggle(boot, true) || remember->isVisible())
         return false;
     user->setText("temporary-user");
-#ifdef Q_OS_MACOS
-    if (!toggle(remember, true) || !toggle(remember, false))
+    if (vault::supported()) {
+        if (!toggle(remember, true) || !toggle(remember, false))
+            return false;
+        user->clear();
+        if (remember->isVisible())
+            return false;
+    } else if (remember->isVisible() || boot->isChecked() || boot->isEnabled())
         return false;
-    user->clear();
-    if (remember->isVisible())
-        return false;
-#else
-    if (remember->isVisible() || boot->isChecked() || boot->isEnabled())
-        return false;
-#endif
     cancel->click();
     return !dialog->isVisible() && dialog->result() == QDialog::Rejected;
 }

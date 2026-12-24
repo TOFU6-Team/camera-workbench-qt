@@ -72,6 +72,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     header->setContentsMargins(15, 4, 3, 5);
     header->setSpacing(6);
     auto *logo = new QLabel;
+    logo->setObjectName("headerLogo");
+    logo->setFixedSize(48, 48);
+    logo->setAlignment(Qt::AlignCenter);
     logo->setPixmap(console::brand(48));
     header->addWidget(logo);
     header->addSpacing(7);
@@ -86,10 +89,16 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     name->addWidget(second);
     subtitle = second;
     header->addLayout(name, 1);
+    primaryBar = new QWidget;
+    primaryBar->setObjectName("primaryNavigation");
+    auto *primaryLayout = new QBoxLayout(QBoxLayout::LeftToRight, primaryBar);
+    primaryLayout->setContentsMargins(0, 0, 0, 0);
+    primaryLayout->setSpacing(6);
+    header->addWidget(primaryBar);
     auto nav = [&](int n, const QString &text, console::Symbol glyph) {
         auto *b = tab(text, glyph);
         headings[n] = b;
-        header->addWidget(b);
+        primaryLayout->addWidget(b);
         connect(b, &QToolButton::clicked, this, [this, n] { setPage(n == 3 ? lastOptions : n); });
     };
     nav(0, "视频监控", console::Live);
@@ -100,9 +109,12 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     extraClock = console::clockPanel();
     header->addWidget(extraClock);
     base->addWidget(mast);
-    auto *center = new QHBoxLayout;
+    auto *body = new QHBoxLayout;
+    body->setSpacing(1);
+    base->addLayout(body, 1);
+    auto *center = new QBoxLayout(QBoxLayout::LeftToRight);
     center->setSpacing(1);
-    base->addLayout(center, 1);
+    body->addLayout(center, 1);
     side = new QFrame;
     side->setObjectName("side");
     side->setFixedWidth(132);
@@ -115,7 +127,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     navArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *navContent = new QWidget;
     navArea->setWidget(navContent);
-    auto *subnav = new QVBoxLayout(navContent);
+    auto *subnav = new QBoxLayout(QBoxLayout::TopToBottom, navContent);
     subnav->setSpacing(3);
     subnav->setContentsMargins(3, 4, 3, 4);
     auto section = [&](int i, console::Symbol glyph) {
@@ -212,6 +224,32 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         shortCut->setEnabled(Operators::allowed(store.permissions, i));
         connect(shortCut, &QShortcut::activated, this, [this, i] { setPage(i); });
     }
+    auto *navStyle = findChild<QComboBox *>("desktop/navStyle");
+    auto place = [=](int index) {
+        const bool primaryLeft = index < 2, secondaryTop = (index & 1) != 0;
+        primaryLayout->setDirection(primaryLeft ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        primaryLayout->setAlignment(primaryLeft ? Qt::AlignTop : Qt::AlignVCenter);
+        if (primaryLeft && primaryBar->parentWidget() != root) {
+            header->removeWidget(primaryBar);
+            body->insertWidget(0, primaryBar);
+        } else if (!primaryLeft && primaryBar->parentWidget() != mast) {
+            body->removeWidget(primaryBar);
+            header->insertWidget(header->indexOf(extraClock), primaryBar);
+        }
+        primaryBar->setVisible(!immersive);
+        center->setDirection(secondaryTop ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+        subnav->setDirection(secondaryTop ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
+        navArea->setHorizontalScrollBarPolicy(secondaryTop ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
+        navArea->setVerticalScrollBarPolicy(secondaryTop ? Qt::ScrollBarAlwaysOff : Qt::ScrollBarAsNeeded);
+        side->setMinimumSize(secondaryTop ? QSize(0, 68) : QSize(132, 0));
+        side->setMaximumSize(secondaryTop ? QSize(QWIDGETSIZE_MAX, 68) : QSize(132, QWIDGETSIZE_MAX));
+        QTimer::singleShot(0, this, [this, navArea] {
+            if (side->isVisible() && sections.contains(page))
+                navArea->ensureWidgetVisible(sections[page], 3, 3);
+        });
+    };
+    connect(navStyle, &QComboBox::currentIndexChanged, this, place);
+    place(navStyle->currentIndex());
     auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(esc, &QShortcut::activated, this, [this] {
         if (immersive)
@@ -259,6 +297,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     connect(device, &DevicePage::controlReading, tofu, &TofuPage::controlReading);
     connect(tofu, &TofuPage::maintenanceRequested, device, &DevicePage::requestMaintenance);
     connect(device, &DevicePage::maintenanceResult, tofu, &TofuPage::maintenanceResult);
+    connect(tofu, &TofuPage::positionSession, atlas, &Atlas::setPositionSession);
+    connect(atlas, &Atlas::positionRequested, tofu, &TofuPage::requestPosition);
+    connect(tofu, &TofuPage::positionResult, atlas, &Atlas::positionResult);
     connect(fleet, &Fleet::selected, this, &Workbench::route);
     connect(atlas, &Atlas::selected, this, &Workbench::route);
     connect(&s, &Store::devicesChanged, this, &Workbench::renderProfiles);
@@ -444,6 +485,12 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     connect(device, &DevicePage::alarm, this, [this](const QString &ip) {
         const auto id = store.alarm(ip);
         video->alarm(ip);
+        signalAlarm();
+        if (alarmGap == 0 && video->selectedHost() != ip)
+            return;
+        if (alarmGap > 0 && lastAlarm.isValid() && lastAlarm.elapsed() < 1000 * alarmGap)
+            return;
+        lastAlarm.start();
         report("设备告警  ·  " + ip, true);
         alerts->item(0, 0)->setData(Qt::UserRole, id);
     });
@@ -573,8 +620,10 @@ QWidget *Workbench::buildDevices() {
     };
     connect(tree, &QTreeWidget::itemDoubleClicked, this, [this, selected](QTreeWidgetItem *item) {
         auto p = selected(item);
-        if (p.id)
-            enroll(p, false);
+        if (p.id && p.enabled) {
+            const int preferred = QSettings().value("desktop/stream", 0).toInt();
+            enroll(p, false, preferred == 2 ? 1 : preferred == 1 ? 0 : -1, true);
+        }
     });
     connect(tree, &QTreeWidget::customContextMenuRequested, this, [this, selected](const QPoint &pt) {
         auto p = selected(tree->itemAt(pt));
@@ -761,7 +810,7 @@ void Workbench::lookup() {
         setPage(4);
     }
 }
-void Workbench::enroll(Profile p, bool edit, int stream) {
+void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
     if (!p.id && p.ip.isEmpty()) {
         const QString keyword = search->text().trimmed();
         p.ip = CameraWire::canonical(keyword);
@@ -781,7 +830,7 @@ void Workbench::enroll(Profile p, bool edit, int stream) {
             const QString hint = matches.isEmpty() ? "未找到匹配档案，请输入设备 IPv4 地址或点击 ＋ 新增设备"
                                                    : "匹配到多个档案，请在设备列表中选择一项后接入";
             report(hint);
-            statusBar()->showMessage(hint, 5000);
+            statusBar()->showMessage(hint, tipMs);
             search->setFocus();
             return;
         }
@@ -814,6 +863,38 @@ void Workbench::enroll(Profile p, bool edit, int stream) {
     }
     if ((edit || !p.id) && !Access::edit(this, store, a, checking))
         return;
+    if (fromTree && a.video) {
+        const int policy = QSettings().value("desktop/openPolicy", 0).toInt();
+        if (!a.device.validate().isEmpty() || QUrl(a.url()).host() != a.device.ip)
+            return connectPlan(a);
+        if (policy == 1 || (policy != 2 && !video->channelIdle(video->selectedChannel()))) {
+            int idx = 1;
+            while (idx <= VideoPage::ChannelCount && !video->channelIdle(idx))
+                ++idx;
+            if (idx > VideoPage::ChannelCount)
+                return report("没有空闲通道，请先停止一路视频");
+            video->selectChannel(idx);
+        } else if (policy == 2 && !video->channelIdle(video->selectedChannel())) {
+            if (!video->replaceable() || !device->canDragVideo() || restart)
+                return report("当前正在录像或执行操作，请结束后再替换");
+            const int channel = video->selectedChannel();
+            const auto generation = video->selectedGeneration();
+            if (QMessageBox::warning(
+                    this, "切换当前通道",
+                    QString("停止通道 %1 的预览，改为接入 %2？").arg(channel).arg(a.device.ip),
+                    QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes ||
+                video->selectedChannel() != channel || video->selectedGeneration() != generation ||
+                !video->replaceable() || !device->canDragVideo() || restart)
+                return;
+            const auto records = store.profiles();
+            if (std::none_of(records.begin(), records.end(), [&](const auto &record) {
+                    return record.enabled && record.id == p.id && record.toJson() == p.toJson();
+                }))
+                return report("设备档案已变化，未切换通道");
+            // playStream validates the source and waits for the previous decoder before launching.
+            // A separate asynchronous stop here would require a second double-click.
+        }
+    }
     connectPlan(a);
 }
 
@@ -925,7 +1006,7 @@ void Workbench::route(const Profile &p, int action) {
             atlas->locate(p);
             setPage(6);
         } else
-            statusBar()->showMessage("请先保存带经纬度的档案", 4500);
+            statusBar()->showMessage("请先保存带经纬度的档案", tipMs);
         return;
     }
     if (action == 5) {
@@ -954,7 +1035,7 @@ void Workbench::setPage(int i) {
     if (i < 0 || i >= pages.size())
         return;
     if (!Operators::allowed(store.permissions, i)) {
-        statusBar()->showMessage("当前操作员无此页面权限", 4500);
+        statusBar()->showMessage("当前操作员无此页面权限", tipMs);
         return;
     }
     if (immersive && i != page)
@@ -1000,6 +1081,7 @@ void Workbench::setImmersive(bool on) {
     immersive = on;
     video->setFullScreenMode(on);
     mast->setVisible(!on);
+    primaryBar->setVisible(!on);
     devices->setVisible(!on && page == 0);
     controls->setVisible(!on && page == 0);
     statusBar()->setVisible(!on);
@@ -1031,6 +1113,10 @@ Workbench::~Workbench() {
         QObject::disconnect(child, nullptr, this, nullptr);
 }
 void Workbench::closeEvent(QCloseEvent *e) {
+    if (!checking && !restarting && store.verifyOnExit && !Operators::confirmExit(store, this)) {
+        e->ignore();
+        return;
+    }
     if (auto *ports = findChild<SerialBridge *>())
         ports->closePorts();
     stop();

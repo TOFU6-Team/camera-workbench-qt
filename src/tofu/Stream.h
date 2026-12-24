@@ -44,6 +44,8 @@ class Decoder {
     std::function<void(const QByteArray &)> snapshot;
     bool feed(const QByteArray &chunk);
     bool complete() const { return buffer.isEmpty() && pictures.isEmpty(); }
+    // Ignore a frame already in progress when the user issued a new request.
+    quint64 nextFreshPacket() const { return packets + (buffer.isEmpty() ? 0 : 1); }
     quint64 packets = 0;
     QString error;
 

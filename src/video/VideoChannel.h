@@ -25,6 +25,8 @@ struct Source {
     bool audio = false;
     QString hardware;
     int demoPattern = 0;
+    int imageFlag = 0;
+    int networkTimeoutMs = 6000;
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;
     bool matchesIPv4(const QString &ip) const;

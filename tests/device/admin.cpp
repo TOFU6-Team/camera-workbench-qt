@@ -6,6 +6,7 @@
 #include "desk/Fleet.h"
 #include "desk/TableOutput.h"
 #include "desk/ConsoleStyle.h"
+#include "journal_actions.h"
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \
@@ -38,6 +39,7 @@ int main(int argc, char **argv) {
     console::theme();
     QDir out(app.arguments().at(1));
     CHECK(out.mkpath("."));
+    CHECK(checkStatisticsActions(temp.path()));
     Store store(temp.filePath("profiles.sqlite"));
     CHECK(store.error.isEmpty());
     Workbench w(store, 0, true);
@@ -466,6 +468,109 @@ int main(int argc, char **argv) {
         d->findChild<QPushButton *>("operatorEnter")->click();
     });
     CHECK(Operators::login(again) && again.permissions == 2);
+    CHECK(again.verifyOnExit);
+    auto verifyExit = [&](int action) {
+        bool observed = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QDialog *>(app.activeModalWidget());
+            if (!box)
+                return;
+            auto *edit = box->findChild<QLineEdit *>("logoutPassword");
+            auto *yes = box->findChild<QPushButton *>("exitConfirm");
+            auto *cancel = box->findChild<QPushButton *>("exitCancel");
+            if (!edit || !yes || !cancel || edit->echoMode() != QLineEdit::Password)
+                return box->reject();
+            observed = true;
+            if (action == 0)
+                return cancel->click();
+            edit->setText(action == 1 ? QUuid::createUuid().toString() : secret);
+            yes->click();
+            if (action == 1) {
+                observed = box->isVisible() && edit->text().isEmpty() && !yes->isEnabled();
+                cancel->click();
+            }
+        });
+        timer.start(25);
+        const bool accepted = Operators::confirmExit(again, nullptr);
+        return observed && accepted == (action == 2);
+    };
+    CHECK(verifyExit(0) && verifyExit(1) && verifyExit(2));
+    QString memoryUser, memoryValue, identifier;
+    int writes = 0, reads = 0, removes = 0;
+    auto simulated = [&](vault::Action action, const QString &id, QString &user, QString &value) {
+        if (action == vault::Action::Store) {
+            ++writes;
+            identifier = id;
+            memoryUser = user;
+            memoryValue = value;
+            return true;
+        }
+        if (id != identifier)
+            return false;
+        if (action == vault::Action::Remove) {
+            ++removes;
+            memoryValue.clear();
+            return true;
+        }
+        ++reads;
+        user = memoryUser;
+        value = memoryValue;
+        return !value.isEmpty();
+    };
+    auto signIn = [&](int step) {
+        QTimer timer;
+        timer.setSingleShot(true);
+        bool ok = false;
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QDialog *>(app.activeModalWidget());
+            if (!box)
+                return;
+            auto *list = box->findChild<QComboBox *>("operatorList");
+            auto *edit = box->findChild<QLineEdit *>("loginPassword");
+            auto *remember = box->findChild<QCheckBox *>("operatorRemember");
+            auto *automatic = box->findChild<QCheckBox *>("operatorAutoLogin");
+            if (!list || !edit || !remember || !automatic || edit->echoMode() != QLineEdit::Password ||
+                !edit->text().isEmpty() || list->findText("回放员") < 0 || list->findText("维护员") < 0)
+                return box->reject();
+            if (step == 2)
+                return box->reject();
+            if (step == 3) {
+                ok = !remember->isChecked() && !automatic->isChecked();
+                return box->findChild<QPushButton *>("operatorCancel")->click();
+            }
+            list->setCurrentIndex(list->findText("回放员"));
+            if (step == 1) {
+                edit->setText(secret);
+                remember->click();
+                automatic->click();
+                ok = automatic->isChecked() && remember->isChecked();
+            } else {
+                list->setCurrentIndex(list->findText("维护员"));
+                ok = edit->text().isEmpty() && !remember->isChecked() && !automatic->isChecked();
+                list->setCurrentIndex(list->findText("回放员"));
+                ok = ok && edit->text().isEmpty() && remember->isChecked();
+                remember->click();
+            }
+            if (!ok)
+                return box->reject();
+            box->findChild<QPushButton *>("operatorEnter")->click();
+        });
+        timer.start(30);
+        const bool entered = Operators::login(again, simulated);
+        return step == 2 ? entered : (ok && entered == (step != 3));
+    };
+    CHECK(signIn(1) && writes == 1 && memoryValue == secret && memoryUser == "回放员");
+    CHECK(signIn(2) && reads == 1 && !again.verifyOnExit && again.permissions == 2);
+    memoryValue = QUuid::createUuid().toString();
+    CHECK(signIn(3) && reads == 2);
+    memoryValue = secret;
+    CHECK(signIn(4) && removes == 1 && memoryValue.isEmpty() && again.verifyOnExit);
+    for (const auto &field : QSettings().allKeys())
+        CHECK(!QSettings().value(field).toString().contains(secret));
+    qInfo() << "PASS password confirmation, simulated credential store, account change, auto login, "
+               "rejection, cancellation and forgetting";
     Workbench limited(again, 0, true);
     limited.show();
     app.processEvents();

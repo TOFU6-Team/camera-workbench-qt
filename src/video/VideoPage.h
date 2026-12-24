@@ -18,8 +18,13 @@ class VideoPage final : public QWidget {
     bool playStream(const QString &url, const QString &user, const QString &password, bool retry);
     void stopCurrent();
     void stopHost(const QString &ip);
+    void pauseEncoding(const QString &ip);
+    void resumeEncoding(const QString &ip);
+    void clearEncoding(const QString &ip);
     void setDragGuard(std::function<bool()> allow);
     int selectedChannel() const;
+    bool replaceable() const;
+    quint64 selectedGeneration() const;
     void selectChannel(int channel);
     void setLayoutEnabled(int count, bool enabled);
     bool channelIdle(int channel) const;

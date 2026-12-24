@@ -48,12 +48,21 @@ class Atlas final : public QWidget {
     void resetHome();
     void locate(const Profile &p);
     void showLocation(double longitude, double latitude, int zoom);
+    void setPositionSession(const QString &ip, int port);
+    void positionResult(const QString &ip, int port, const QString &text, bool pending);
     static QPointF project(double lat, double lon);
     static QPointF unproject(QPointF world);
   signals:
     void selected(const Profile &profile, int action);
+    void positionRequested(const QString &ip, int port, double longitude, double latitude);
 
   private:
+    QString positionHost;
+    int positionPort = 0;
+    quint64 positionEpoch = 0;
+    bool positionPending = false;
+    std::function<void()> updateButtons;
+    QLabel *positionStatus = nullptr;
     bool pendingLocal = false;
     class TileCanvas *canvas;
 };

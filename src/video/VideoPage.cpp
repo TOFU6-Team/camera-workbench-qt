@@ -6,6 +6,7 @@
 
 #include <QtWidgets>
 #include <functional>
+#include <limits>
 
 using media::Channel;
 using media::Source;
@@ -168,9 +169,14 @@ class Tile final : public QWidget {
         setToolTip("单击选择，双击放大或还原，右键打开菜单。拖到另一格换位，拖出监控区可停止。空格可接收设备"
                    "或本地视频。");
         reconnect.setSingleShot(true);
+        resume.setSingleShot(true);
+        queued.setSingleShot(true);
+        queued.setTimerType(Qt::PreciseTimer);
+        acquisition.setTimerType(Qt::PreciseTimer);
         expiry.setSingleShot(true);
         connect(&expiry, &QTimer::timeout, this, &Tile::clearResults);
         connect(&channel, &Channel::frame, this, [this](const QImage &image) {
+            lastImage.start();
             if (picture.isNull()) {
                 began = QDateTime::currentMSecsSinceEpoch();
                 failures = 0;
@@ -206,23 +212,45 @@ class Tile final : public QWidget {
         update();
     }
 
-    void stop() {
+    void clearPause() {
+        resume.stop();
+        pausedSource = {};
+        caption.clear();
+        update();
+    }
+    void stop(Source pending = {}) {
         cancelDrag();
+        acquisition.stop();
+        resume.stop();
+        pausedSource = pending;
         QScopedValueRollback<bool> guard(stopping, true);
         ++generation;
         reconnect.stop();
+        queued.stop();
+        queuedSource = {};
         retrySource = {};
         failures = 0;
         channel.stop();
         picture = {};
-        caption.clear();
+        caption = paused() ? "编码切换中，点停止可取消恢复" : QString();
         clearResults();
         update();
     }
 
+    void enqueue(const Source &source, int delay, bool retry) {
+        ++generation;
+        input = source.mode;
+        queuedSource = source;
+        autoRetry = retry;
+        caption = "等待批量预览，点停止可取消";
+        warning = false;
+        queued.start(delay);
+        update();
+    }
+    bool paused() const { return !pausedSource.location.isEmpty(); }
     bool idle() const {
-        return !starting && !channel.active() && !channel.recording() && !reconnect.isActive() &&
-               retrySource.location.isEmpty() && picture.isNull();
+        return !starting && !queued.isActive() && !paused() && !channel.active() && !channel.recording() &&
+               !reconnect.isActive() && retrySource.location.isEmpty() && picture.isNull();
     }
 
     void clearResults() {
@@ -265,8 +293,11 @@ class Tile final : public QWidget {
     QImage previewFrame() const { return picture; }
     Channel channel;
     Source::Mode input = Source::Tcp;
-    Source retrySource;
-    QTimer reconnect;
+    Source retrySource, pausedSource, queuedSource;
+    QElapsedTimer lastImage;
+    QTimer queued;
+    QTimer reconnect, resume, acquisition;
+    int lastCaptured = 0, border = 2;
     int failures = 0;
     bool autoRetry = true;
     bool starting = false, stopping = false;
@@ -314,9 +345,18 @@ class Tile final : public QWidget {
                                  painter.fontMetrics().elidedText(caption, Qt::ElideRight, width() - 12));
             }
         }
-        if (highlighted || selected) {
-            painter.setPen(QPen(QColor(highlighted ? "#67dfb3" : "#65b8e2"), 2));
-            painter.drawRect(rect().adjusted(1, 1, -1, -1));
+        if (acquisition.isActive()) {
+            if (width() >= 120 && height() >= 60)
+                badge(painter, QPoint(5, height() - painter.fontMetrics().height() - 12),
+                      QString("采集 · %1 秒").arg(acquisition.interval() / 1000), QColor("#70edb4"));
+            else
+                painter.fillRect(width() - 12, 5, 7, 7, QColor("#70edb4"));
+        }
+        if (highlighted || (selected && border > 0)) {
+            const int line = highlighted ? 2 : border;
+            const qreal pad = line / 2.;
+            painter.setPen(QPen(QColor(highlighted ? "#67dfb3" : "#65b8e2"), line));
+            painter.drawRect(QRectF(rect()).adjusted(pad, pad, -pad, -pad));
         }
     }
     void mousePressEvent(QMouseEvent *event) override {
@@ -528,8 +568,10 @@ struct VideoPage::Impl {
                 finishPatrol();
                 sound->dismiss();
                 settings->reject();
-                for (auto *tile : tiles)
+                for (auto *tile : tiles) {
+                    stopAcquisition(tile);
                     tile->clearResults();
+                }
                 review->refresh();
             } else
                 review->stop();
@@ -600,6 +642,58 @@ struct VideoPage::Impl {
         QObject::connect(hardware, &QComboBox::currentIndexChanged, page,
                          [this] { QSettings().setValue("video/hardware", hardware->currentData()); });
         form->addRow("硬件解码", hardware);
+        auto *pictureOptions = new QHBoxLayout;
+        imageFlag = new QComboBox;
+        imageFlag->setObjectName("videoImageFlag");
+        imageFlag->addItems({"速度优先", "质量优先", "均衡处理"});
+        imageFlag->setCurrentIndex(qBound(0, saved.value("video/imageFlag", 0).toInt(), 2));
+        imageFlag->setToolTip("下次监控预览时启用对应的 FFmpeg 缩放算法，录像保存原始码流");
+        QObject::connect(imageFlag, &QComboBox::currentIndexChanged, page,
+                         [](int i) { QSettings().setValue("video/imageFlag", i); });
+        pictureOptions->addWidget(imageFlag, 1);
+        pictureOptions->addWidget(new QLabel("选中边框"));
+        auto *border = new QComboBox;
+        border->setObjectName("videoBorder");
+        for (int px = 0; px <= 5; ++px)
+            border->addItem(QString("%1 像素").arg(px), px);
+        border->setCurrentIndex(qBound(0, saved.value("video/border", 2).toInt(), 5));
+        QObject::connect(border, &QComboBox::currentIndexChanged, page, [this](int px) {
+            QSettings().setValue("video/border", px);
+            for (auto *tile : tiles) {
+                tile->border = px;
+                tile->update();
+            }
+        });
+        pictureOptions->addWidget(border);
+        form->addRow("图像处理", pictureOptions);
+        auto *networkOptions = new QHBoxLayout;
+        transport = new QComboBox;
+        transport->setObjectName("videoTransport");
+        transport->addItems({"TCP", "UDP"});
+        transport->setCurrentIndex(saved.value("video/transport", "TCP").toString() == "UDP" ? 1 : 0);
+        transport->setToolTip("用于下次 RTSP 自动接入和手动预览默认值。当前连接保持原协议。");
+        mode->setCurrentIndex(int(defaultRtsp()));
+        QObject::connect(transport, &QComboBox::currentTextChanged, page, [this](const QString &value) {
+            QSettings().setValue("video/transport", value);
+            for (auto *tile : tiles)
+                if (tile->idle() && (tile->input == Source::Tcp || tile->input == Source::Udp))
+                    tile->input = defaultRtsp();
+            mode->setCurrentIndex(int(tiles[selected()]->input));
+        });
+        networkOptions->addWidget(transport, 1);
+        networkOptions->addWidget(new QLabel("网络超时"));
+        checkTime = new QComboBox;
+        checkTime->setObjectName("videoCheckTime");
+        for (const int ms : {500, 1000, 3000, 5000, 8000, 10000, 15000, 30000})
+            checkTime->addItem(QString("%1 秒").arg(ms / 1000.), ms);
+        const int index = checkTime->findData(saved.value("video/checkTime", 3000).toInt());
+        checkTime->setCurrentIndex(index < 0 ? 2 : index);
+        checkTime->setToolTip(
+            "下次监控预览时传给 FFmpeg 的网络超时。实际等待时间还受协议和 FFmpeg 版本影响。");
+        QObject::connect(checkTime, &QComboBox::currentIndexChanged, page,
+                         [this] { QSettings().setValue("video/checkTime", checkTime->currentData()); });
+        networkOptions->addWidget(checkTime);
+        form->addRow("RTSP 默认", networkOptions);
         location = new QLineEdit;
         location->setObjectName("videoLocation");
         location->setPlaceholderText("输入完整视频地址，连接后清空");
@@ -623,6 +717,44 @@ struct VideoPage::Impl {
         bar->addWidget(stop);
         bar->addWidget(retry);
         options->addLayout(bar);
+        auto *timing = new QHBoxLayout;
+        auto *period = new QComboBox;
+        period->setObjectName("videoCheckInterval");
+        for (int sec : {0, 5, 8, 10, 30, 60})
+            period->addItem(sec ? QString("%1 秒").arg(sec) : QString("关闭"), sec);
+        int savedPeriod = period->findData(saved.value("video/checkInterval", 10).toInt());
+        period->setCurrentIndex(savedPeriod < 0 ? 3 : savedPeriod);
+        period->setToolTip("检查已出图的网络摄像机。10 秒没有新画面且允许重连时，尝试重新连接。录像中跳过。");
+        auto applyPeriod = [this, period] {
+            inspector.stop();
+            const int seconds = period->currentData().toInt();
+            if (seconds)
+                inspector.start(seconds * 1000);
+        };
+        inspector.setTimerType(Qt::PreciseTimer);
+        QObject::connect(&inspector, &QTimer::timeout, page, [this] { inspectStreams(); });
+        QObject::connect(period, &QComboBox::currentIndexChanged, page, [period, applyPeriod] {
+            QSettings().setValue("video/checkInterval", period->currentData());
+            applyPeriod();
+        });
+        applyPeriod();
+        openGap = new QComboBox;
+        openGap->setObjectName("videoOpenInterval");
+        for (int ms : {0, 100, 300, 500, 1000, 2000, 3000, 5000})
+            openGap->addItem(ms ? QString("%1 秒").arg(ms / 1000.) : QString("同时"), ms);
+        const int savedGap = openGap->findData(saved.value("video/openInterval", 2000).toInt());
+        openGap->setCurrentIndex(savedGap < 0 ? 5 : savedGap);
+        QObject::connect(openGap, &QComboBox::currentIndexChanged, page,
+                         [this] { QSettings().setValue("video/openInterval", openGap->currentData()); });
+        auto *batch = new QPushButton("批量预览…");
+        batch->setObjectName("videoBatch");
+        QObject::connect(batch, &QPushButton::clicked, page, [this] { batchPreview(); });
+        timing->addWidget(new QLabel("巡检周期"));
+        timing->addWidget(period, 1);
+        timing->addWidget(new QLabel("开流间隔"));
+        timing->addWidget(openGap, 1);
+        timing->addWidget(batch);
+        options->addLayout(timing);
 
         auto *policies = new QHBoxLayout;
         options->addLayout(policies);
@@ -742,6 +874,33 @@ struct VideoPage::Impl {
         for (int i = 0; i < VideoPage::ChannelCount; ++i) {
             auto *tile = new Tile(i + 1, monitor);
             tiles.append(tile);
+            tile->input = defaultRtsp();
+            QObject::connect(&tile->queued, &QTimer::timeout, tile, [this, tile] {
+                const auto source = tile->queuedSource;
+                tile->queuedSource = {};
+                if (stoppingAll || !tile->idle() || source.channel != tile->index() + 1)
+                    return;
+                if (tile->autoRetry && source.mode != Source::Demo)
+                    tile->retrySource = source;
+                if (!tile->channel.start(source, media::tool("ffmpeg", preferred)))
+                    tile->retrySource = {};
+                if (tile == tiles[selected()])
+                    selectedChanged();
+                update();
+            });
+            tile->border = border->currentIndex();
+            QObject::connect(&tile->resume, &QTimer::timeout, tile, [this, tile] { resumePreview(tile); });
+            QObject::connect(&tile->acquisition, &QTimer::timeout, tile, [this, tile] {
+                if (!tile->isVisible() || !tile->channel.ready()) {
+                    stopAcquisition(tile);
+                    return;
+                }
+                if (tile->channel.frameCount() == tile->lastCaptured)
+                    return;
+                tile->lastCaptured = tile->channel.frameCount();
+                if (tile->channel.snapshot(directory("photo")).isEmpty())
+                    stopAcquisition(tile);
+            });
             tile->select = [this, tile] {
                 finishPatrol();
                 selector->setCurrentIndex(tile->index());
@@ -781,6 +940,19 @@ struct VideoPage::Impl {
                 audio->setEnabled(canChangeAudio());
                 menu.addSeparator();
                 menu.addAction("抓图", photo, &QToolButton::click)->setEnabled(photo->isEnabled());
+                const bool running = tile->acquisition.isActive();
+                const auto generation = tile->generation;
+                auto *collect = menu.addAction(
+                    running ? "停止数据采集" : "数据采集…", page, [this, tile, generation, running] {
+                        if (tile->generation != generation || tile != tiles[selected()])
+                            return;
+                        if (running)
+                            stopAcquisition(tile);
+                        else
+                            startAcquisition(tile);
+                    });
+                collect->setObjectName("videoAcquisition");
+                collect->setEnabled(running || tile->channel.ready());
                 menu.addAction(rec->toolTip(), rec, &QToolButton::click)->setEnabled(rec->isEnabled());
                 menu.addAction(full->toolTip(), full, &QToolButton::click);
                 menu.addSeparator();
@@ -827,6 +999,7 @@ struct VideoPage::Impl {
             });
             QObject::connect(&tile->channel, &Channel::ended, page, [this, tile] {
                 const int i = tile->index();
+                stopAcquisition(tile);
                 if (!tile->retrySource.location.isEmpty() && tile->channel.retryAllowed()) {
                     const int delay = qMin(30, 3 << qMin(4, tile->failures++));
                     tile->scheduleRetry(delay);
@@ -1056,10 +1229,197 @@ struct VideoPage::Impl {
     int count() const { return split->currentData().toInt(); }
     Channel &current() const { return tiles[selected()]->channel; }
 
+    Source::Mode defaultRtsp() const { return transport->currentIndex() == 1 ? Source::Udp : Source::Tcp; }
+    void inspectStreams() {
+        if (stoppingAll)
+            return;
+        for (auto *tile : tiles)
+            if (tile->queued.isActive())
+                return;
+        for (auto *tile : tiles) {
+            if (!tile->autoRetry || tile->retrySource.location.isEmpty() || !tile->channel.ready() ||
+                tile->channel.recording() || tile->starting || tile->stopping || tile->paused() ||
+                !tile->lastImage.isValid() || tile->lastImage.elapsed() < 10000)
+                continue;
+            // Channel::ended uses the existing retry policy, preserving cancellation and credentials.
+            tile->channel.stop();
+            emit page->activity(
+                QString("通道 %1 巡检发现 10 秒没有新画面，已请求重连").arg(tile->index() + 1));
+        }
+    }
+    void batchPreview() {
+        QList<Tile *> free;
+        for (auto *tile : tiles)
+            if (tile->isVisible() && tile->idle())
+                free.append(tile);
+        if (free.size() < 2) {
+            fail("批量预览需要至少两个可见的空闲通道，请切换分屏或先停止部分通道");
+            return;
+        }
+        QDialog dialog(settings);
+        dialog.setWindowTitle("批量预览");
+        dialog.setObjectName("videoBatchDialog");
+        auto *body = new QVBoxLayout(&dialog);
+        auto *demo = new QCheckBox("使用合成源");
+        demo->setObjectName("videoBatchDemo");
+        auto *retryBatch = new QCheckBox("断线重连");
+        retryBatch->setObjectName("videoBatchRetry");
+        retryBatch->setChecked(true);
+        auto *line = new QHBoxLayout;
+        line->addWidget(demo);
+        line->addWidget(retryBatch);
+        line->addStretch();
+        line->addWidget(new QLabel("通道数"));
+        auto *number = new QSpinBox;
+        number->setObjectName("videoBatchCount");
+        number->setRange(2, int(free.size()));
+        line->addWidget(number);
+        body->addLayout(line);
+        body->addWidget(new QLabel(
+            QString("按下列顺序启动预览，间隔 %1。地址仅供本次使用。").arg(openGap->currentText())));
+        auto *fields = new QTableWidget(int(free.size()), 2);
+        fields->setHorizontalHeaderLabels({"通道", "RTSP 或 HTTP(S) 视频地址"});
+        fields->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        fields->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        fields->verticalHeader()->hide();
+        fields->setMinimumWidth(380);
+        fields->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        QList<QLineEdit *> addresses;
+        QList<quint64> revisions;
+        for (int row = 0; row < free.size(); ++row) {
+            auto *input = new QLineEdit;
+            input->setEchoMode(QLineEdit::Password);
+            input->setObjectName(QString("videoBatchAddress%1").arg(row + 1));
+            input->setPlaceholderText("输入完整视频地址");
+            addresses.append(input);
+            revisions.append(free[row]->generation);
+            fields->setItem(row, 0, new QTableWidgetItem(QString::number(free[row]->index() + 1)));
+            fields->setCellWidget(row, 1, input);
+            fields->setRowHidden(row, row >= number->value());
+        }
+        body->addWidget(fields);
+        QObject::connect(number, &QSpinBox::valueChanged, &dialog, [fields](int count) {
+            for (int row = 0; row < fields->rowCount(); ++row)
+                fields->setRowHidden(row, row >= count);
+        });
+        QObject::connect(demo, &QCheckBox::toggled, &dialog, [addresses, retryBatch](bool on) {
+            retryBatch->setEnabled(!on);
+            for (auto *input : addresses)
+                input->setEnabled(!on);
+        });
+        auto *notice = new QLabel;
+        notice->setWordWrap(true);
+        if (autoRecord->isChecked())
+            notice->setText("自动录像已启用，所有新通道都将录制。");
+        body->addWidget(notice);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        auto *run = buttons->button(QDialogButtonBox::Ok);
+        run->setText("开始预览");
+        run->setObjectName("videoBatchStart");
+        buttons->button(QDialogButtonBox::Cancel)->setText("取消");
+        buttons->button(QDialogButtonBox::Cancel)->setObjectName("videoBatchCancel");
+        body->addWidget(buttons);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+            if (media::tool("ffmpeg", preferred).isEmpty())
+                return notice->setText("找不到 FFmpeg，请先在视频设置中选择可执行文件。");
+            QList<Source> sources;
+            for (int i = 0; i < number->value(); ++i) {
+                auto *tile = free[i];
+                if (stoppingAll || !tile->isVisible() || !tile->idle() || tile->generation != revisions[i])
+                    return notice->setText("通道状态已变化，请取消并重新选择。");
+                const auto url = demo->isChecked() ? QString() : addresses[i]->text().trimmed();
+                const auto scheme = QUrl(url).scheme();
+                Source source{demo->isChecked()
+                                  ? Source::Demo
+                                  : (scheme == "http" || scheme == "https" ? Source::Http : defaultRtsp()),
+                              url, tile->index() + 1};
+                if (!source.valid())
+                    return notice->setText(
+                        QString("通道 %1 的地址无效，未启动任何预览。").arg(source.channel));
+                applySourceOptions(source, false);
+                sources.append(source);
+            }
+            const int delay = openGap->currentData().toInt();
+            for (int i = 0; i < sources.size(); ++i)
+                free[i]->enqueue(sources[i], i * delay, retryBatch->isChecked());
+            dialog.accept();
+        });
+        if (dialog.exec() == QDialog::Accepted) {
+            mode->setCurrentIndex(int(tiles[selected()]->input));
+            retry->setChecked(tiles[selected()]->autoRetry);
+            settings->accept();
+            update();
+        }
+    }
+    void resumePreview(Tile *tile) {
+        if (!tile->paused() || stoppingAll)
+            return;
+        // A previous FFmpeg process may still be draining its final recording bytes.
+        if (tile->stopping || tile->channel.active() || tile->channel.recording()) {
+            tile->resume.start(100);
+            return;
+        }
+        const Source source = tile->pausedSource;
+        tile->clearPause();
+        if (tile->autoRetry)
+            tile->retrySource = source;
+        if (!tile->channel.start(source, media::tool("ffmpeg", preferred)))
+            tile->retrySource = {};
+        if (tile == tiles[selected()])
+            selectedChanged();
+        update();
+    }
+    void stopAcquisition(Tile *tile) {
+        if (!tile->acquisition.isActive())
+            return;
+        tile->acquisition.stop();
+        tile->update();
+        emit page->activity(QString("通道 %1 已停止数据采集").arg(tile->index() + 1));
+    }
+    void startAcquisition(Tile *tile) {
+        if (!tile->channel.ready() || !tile->isVisible() || tile->acquisition.isActive())
+            return;
+        const auto generation = tile->generation;
+        QDialog prompt(page);
+        prompt.setObjectName("videoAcquisitionDialog");
+        prompt.setWindowTitle(QString("通道 %1 数据采集").arg(tile->index() + 1));
+        auto *form = new QFormLayout(&prompt);
+        auto *interval = new QSpinBox;
+        interval->setObjectName("videoAcquisitionSeconds");
+        interval->setRange(1, std::numeric_limits<int>::max() / 1000);
+        interval->setValue(QSettings().value("video/acquisitionInterval", 1).toInt());
+        interval->setSuffix(" 秒");
+        form->addRow("采集间隔", interval);
+        auto *path = new QLabel(QDir::toNativeSeparators(directory("photo")));
+        path->setTextFormat(Qt::PlainText);
+        path->setWordWrap(true);
+        path->setMaximumWidth(340);
+        form->addRow("图片目录", path);
+        form->addRow(new QLabel("仅在本机定时保存当前视频帧。右键可停止采集。"));
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Ok)->setObjectName("videoAcquisitionStart");
+        buttons->button(QDialogButtonBox::Ok)->setText("开始采集");
+        buttons->button(QDialogButtonBox::Cancel)->setObjectName("videoAcquisitionCancel");
+        buttons->button(QDialogButtonBox::Cancel)->setText("取消");
+        QObject::connect(buttons, &QDialogButtonBox::accepted, &prompt, &QDialog::accept);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, &prompt, &QDialog::reject);
+        form->addRow(buttons);
+        if (prompt.exec() != QDialog::Accepted || tile->generation != generation ||
+            tile != tiles[selected()] || !tile->channel.ready() || !tile->isVisible())
+            return;
+        const int sec = interval->value();
+        QSettings().setValue("video/acquisitionInterval", sec);
+        tile->lastCaptured = tile->channel.frameCount();
+        tile->acquisition.start(sec * 1000);
+        tile->update();
+        emit page->activity(
+            QString("通道 %1 已开始数据采集，每 %2 秒保存一帧").arg(tile->index() + 1).arg(sec));
+    }
     bool canDrop(Tile *tile) const {
-        return !stoppingAll && !settings->isVisible() && !QApplication::activeModalWidget() &&
-               tabs->currentIndex() == 0 && tile->isVisible() && !tile->starting && !tile->stopping &&
-               (!allowDrag || allowDrag());
+        return !stoppingAll && !tile->paused() && !tile->queued.isActive() && !settings->isVisible() &&
+               !QApplication::activeModalWidget() && tabs->currentIndex() == 0 && tile->isVisible() &&
+               !tile->starting && !tile->stopping && (!allowDrag || allowDrag());
     }
     bool canMove(Tile *tile) const { return canDrop(tile) && tile == tiles[selected()] && !tile->idle(); }
     Tile *tileAt(QPoint p) const {
@@ -1254,19 +1614,24 @@ struct VideoPage::Impl {
         awaitingIdle = !tiles[selected()]->idle();
         emit page->selectedSourceChanged(selected() + 1, page->selectedHost());
     }
+    void applySourceOptions(Source &source, bool explicitAudio) {
+        source.hardware = media::selectedDecoder();
+        source.imageFlag = imageFlag->currentIndex();
+        source.networkTimeoutMs = checkTime->currentData().toInt();
+        if (!explicitAudio && source.mode == Source::Local)
+            source.audio = audioDefault->isChecked();
+        if (!explicitAudio &&
+            (source.mode == Source::Tcp || source.mode == Source::Udp || source.mode == Source::Http))
+            source.audio = QSettings().value(audioKey(source), audioDefault->isChecked()).toBool();
+    }
     bool launch(Source source, bool autoRetry, bool explicitAudio = false) {
         finishPatrol();
-        source.hardware = media::selectedDecoder();
         if (source.mode == Source::Local) {
             if (!localMovie(source.location))
                 return fail("请选择本地视频文件");
             autoRetry = false;
-            if (!explicitAudio)
-                source.audio = audioDefault->isChecked();
         }
-        if (!explicitAudio &&
-            (source.mode == Source::Tcp || source.mode == Source::Udp || source.mode == Source::Http))
-            source.audio = QSettings().value(audioKey(source), audioDefault->isChecked()).toBool();
+        applySourceOptions(source, explicitAudio);
         if (stoppingAll || source.channel != selected() + 1 || !source.valid())
             return fail("视频地址无效，请核对当前通道、协议及完整地址");
         const auto program = media::tool("ffmpeg", preferred);
@@ -1352,8 +1717,10 @@ struct VideoPage::Impl {
             delete item;
         const int n = zoom ? 1 : count();
         for (int i = 0; i < VideoPage::ChannelCount; ++i) {
-            if (n == 1 ? i != selected() : i < first || i >= first + n)
+            if (n == 1 ? i != selected() : i < first || i >= first + n) {
+                stopAcquisition(tiles[i]);
                 tiles[i]->hide();
+            }
             tiles[i]->setSelected(i == selected());
         }
         if (!patrolTimer.isActive()) {
@@ -1382,13 +1749,15 @@ struct VideoPage::Impl {
     }
 
     void update() {
+        const bool paused = tiles[selected()]->paused() || tiles[selected()]->queued.isActive();
         const bool busy =
-            current().active() || current().recording() || tiles[selected()]->reconnect.isActive();
+            paused || current().active() || current().recording() || tiles[selected()]->reconnect.isActive();
         start->setEnabled(!busy);
         authorized->setEnabled(!busy &&
                                (mode->currentIndex() == Source::Tcp || mode->currentIndex() == Source::Udp));
         mode->setEnabled(!busy);
-        retry->setEnabled(mode->currentIndex() != Source::Demo && mode->currentIndex() != Source::Local);
+        retry->setEnabled(!paused && mode->currentIndex() != Source::Demo &&
+                          mode->currentIndex() != Source::Local);
         location->setEnabled(!busy && mode->currentIndex() != Source::Demo);
         stop->setEnabled(busy);
         stopGlyph->setEnabled(busy);
@@ -1447,10 +1816,11 @@ struct VideoPage::Impl {
     GlyphButton *photo, *rec, *full, *stopGlyph, *patrol;
     media::SoundButton *sound;
     QCheckBox *autoRecord, *audioDefault;
-    QComboBox *segment, *hardware;
+    QComboBox *segment, *hardware, *imageFlag, *checkTime, *transport;
     QString probed;
     QSpinBox *patrolSeconds;
-    QTimer patrolTimer;
+    QTimer patrolTimer, inspector;
+    QComboBox *openGap;
     bool advancing = false, beforeZoom = false;
     QList<GlyphButton *> layouts;
     QCheckBox *alarmPhoto, *alarmMovie, *retry;
@@ -1484,8 +1854,10 @@ void VideoPage::hideEvent(QHideEvent *event) {
     d->sound->dismiss();
     for (auto *tile : d->tiles)
         tile->channel.setSound(0);
-    for (auto *tile : d->tiles)
+    for (auto *tile : d->tiles) {
+        d->stopAcquisition(tile);
         tile->clearResults();
+    }
     if (d->settings->isVisible())
         d->settings->reject();
     QWidget::hideEvent(event);
@@ -1511,6 +1883,15 @@ void VideoPage::setFullScreenMode(bool on) {
 
 void VideoPage::setLayoutEnabled(int count, bool enabled) {
     d->enableLayout(count, enabled);
+}
+
+bool VideoPage::replaceable() const {
+    auto *tile = d->tiles[d->selected()];
+    return !tile->channel.recording() && !tile->starting && !tile->stopping && !tile->paused();
+}
+
+quint64 VideoPage::selectedGeneration() const {
+    return d->tiles[d->selected()]->generation;
 }
 
 void VideoPage::selectChannel(int channel) {
@@ -1547,7 +1928,7 @@ void VideoPage::setDetections(int channel, const QJsonObject &result) {
 
 bool VideoPage::playStream(const QString &url, const QString &user, const QString &password, bool retry) {
     const auto scheme = QUrl(url.trimmed()).scheme();
-    Source source{scheme == "http" || scheme == "https" ? Source::Http : Source::Tcp, url.trimmed(),
+    Source source{scheme == "http" || scheme == "https" ? Source::Http : d->defaultRtsp(), url.trimmed(),
                   selectedChannel()};
     if (!user.isEmpty() || !password.isEmpty())
         source = source.withCredentials(user, password);
@@ -1566,11 +1947,51 @@ void VideoPage::setDragGuard(std::function<bool()> allow) {
     d->allowDrag = std::move(allow);
 }
 
+void VideoPage::pauseEncoding(const QString &ip) {
+    bool selected = false;
+    for (auto *tile : std::as_const(d->tiles)) {
+        if (tile->queued.isActive() && tile->queuedSource.matchesIPv4(ip)) {
+            selected |= tile == d->tiles[d->selected()];
+            tile->stop();
+            continue;
+        }
+        if (tile->paused() || tile->stopping ||
+            (!tile->channel.source().matchesIPv4(ip) && !tile->retrySource.matchesIPv4(ip)))
+            continue;
+        selected |= tile == d->tiles[d->selected()];
+        // Cancel pending retries, but remember only a stream which has already received frames.
+        tile->stop(tile->channel.ready() ? tile->channel.source() : Source{});
+    }
+    if (selected)
+        d->selectedChanged();
+    d->update();
+}
+
+void VideoPage::resumeEncoding(const QString &ip) {
+    for (auto *tile : std::as_const(d->tiles))
+        if (tile->pausedSource.matchesIPv4(ip))
+            d->resumePreview(tile);
+}
+
+void VideoPage::clearEncoding(const QString &ip) {
+    bool selected = false;
+    for (auto *tile : std::as_const(d->tiles)) {
+        if (!tile->pausedSource.matchesIPv4(ip))
+            continue;
+        selected |= tile == d->tiles[d->selected()];
+        tile->clearPause();
+    }
+    if (selected)
+        d->selectedChanged();
+    d->update();
+}
+
 void VideoPage::stopHost(const QString &ip) {
     // Connection changes must also cancel retries after the active source has been cleared.
     bool changed = false;
     for (auto *tile : std::as_const(d->tiles)) {
-        if (!tile->channel.source().matchesIPv4(ip) && !tile->retrySource.matchesIPv4(ip))
+        if (!tile->channel.source().matchesIPv4(ip) && !tile->retrySource.matchesIPv4(ip) &&
+            !tile->pausedSource.matchesIPv4(ip) && !tile->queuedSource.matchesIPv4(ip))
             continue;
         changed |= tile == d->tiles[d->selected()];
         tile->stop();
@@ -1595,7 +2016,7 @@ void VideoPage::openSource(const QString &url) {
         d->selector->setCurrentIndex(free);
     }
     const QString scheme = QUrl(url).scheme();
-    d->mode->setCurrentIndex(scheme == "http" || scheme == "https" ? Source::Http : Source::Tcp);
+    d->mode->setCurrentIndex(scheme == "http" || scheme == "https" ? Source::Http : d->defaultRtsp());
     d->location->setText(url);
     d->note->setText("已填入视频源，点击预览开始连接");
     d->showSettings();

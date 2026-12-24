@@ -1,6 +1,7 @@
 // Synthetic local server and offscreen GUI. No camera, account, settings file or port reservation needed.
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
+#include "device/Panorama.h"
 #include "desk/ConsoleStyle.h"
 #include <QApplication>
 #include <QDateTime>
@@ -16,6 +17,7 @@
 #include <QTemporaryDir>
 #include <QPlainTextEdit>
 #include <QLabel>
+#include <QKeyEvent>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
@@ -29,6 +31,7 @@
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTableWidget>
+#include <QToolButton>
 #include <QTcpServer>
 #include <QUuid>
 #include <QThread>
@@ -44,6 +47,46 @@ template <typename Condition> bool waitFor(Condition condition, int limit = 5000
         QThread::msleep(5);
     }
     return condition();
+}
+
+bool panoramaPreferences() {
+    QSettings preferences;
+    QLabel thumbnail;
+    int requests = 0;
+    auto check = [&](int before, int key, int after) {
+        Panorama window(nullptr, &thumbnail);
+        QObject::connect(&window, &Panorama::startRequested, &window, [&] { ++requests; });
+        QObject::connect(&window, &Panorama::aimRequested, &window, [&] { ++requests; });
+        QObject::connect(&window, &Panorama::packet, &window, [&] { ++requests; });
+        window.show();
+        QCoreApplication::processEvents();
+        for (auto name : {"scanMode", "scanClickMode"}) {
+            auto *box = window.findChild<QComboBox *>(name);
+            if (!box || !box->isVisible() || !box->isEnabled() || box->currentIndex() != before)
+                return false;
+            if (key) {
+                QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+                QKeyEvent release(QEvent::KeyRelease, key, Qt::NoModifier);
+                QApplication::sendEvent(box, &press);
+                QApplication::sendEvent(box, &release);
+            }
+            if (box->currentIndex() != after)
+                return false;
+        }
+        window.clearDevice();
+        return !requests && !window.running() && !window.canAim() &&
+               window.findChild<QComboBox *>("scanMode")->currentIndex() == after &&
+               window.findChild<QComboBox *>("scanClickMode")->currentIndex() == after;
+    };
+    if (!check(0, Qt::Key_Down, 1) || !check(1, Qt::Key_Up, 0) || !check(0, 0, 0))
+        return false;
+    preferences.setValue("Scan/RunMode", 2);
+    preferences.setValue("Scan/ClickFunction", -1);
+    const bool valid = check(0, 0, 0);
+    preferences.remove("Scan");
+    if (valid)
+        qInfo() << "PASS panorama scan/click preferences, invalid fallback, no automatic action";
+    return valid;
 }
 
 // A TCP accept alone must not unlock control. Exercise reconnects on the same page
@@ -1157,6 +1200,59 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
     }
     if (!read || !apply || !read->isVisible() || !apply->isVisible())
         return false;
+    auto *image = tab->findChild<QToolButton *>("deviceImageConfig");
+    auto *custom = tab->findChild<QToolButton *>("deviceCustomParameters");
+    auto *mix = tab->findChild<QToolButton *>("deviceImageMix");
+    auto *progress = page.findChild<QLabel *>("deviceEncodingStatus");
+    if (!image || !custom || !mix || !progress || progress->isVisible())
+        return false;
+    for (auto *group : {mix, custom}) {
+        qInfo() << "Checking parameter group" << group->objectName();
+        if (!group->isVisible() || group->arrowType() != Qt::RightArrow)
+            return false;
+        group->click();
+        QCoreApplication::processEvents();
+        const int code = group == mix ? 0x0B21 : 0x0B34;
+        if (catalogList->currentItem()->data(Qt::UserRole).toInt() != code ||
+            group->arrowType() != Qt::DownArrow || !apply->isEnabled())
+            return false;
+        auto *edit = tab->findChild<QSpinBox *>();
+        if (!edit || !edit->isVisible())
+            return false;
+        edit->setValue(7);
+        group->click();
+        QCoreApplication::processEvents();
+        if (edit->isVisible() || apply->isEnabled() || group->arrowType() != Qt::RightArrow)
+            return false;
+        group->click();
+        QCoreApplication::processEvents();
+        if (!edit->isVisible() || !apply->isEnabled() || edit->value() != 7)
+            return false;
+    }
+    image->click();
+    QCoreApplication::processEvents();
+    if (catalogList->currentItem()->data(Qt::UserRole).toInt() != 0x0E0E || !apply->isEnabled())
+        return false;
+    QStringList lifecycle;
+    QElapsedTimer elapsed;
+    QObject tracker;
+    auto event = [&](const QString &ip, const QString &kind) {
+        if (ip != "127.0.0.1")
+            qFatal("Video settings signalled on wrong device");
+        if (kind == "pause")
+            elapsed.start();
+        qInfo() << "Encoding 2.1.3.9" << kind << elapsed.elapsed() << "ms";
+        if ((kind == "resume" && elapsed.elapsed() < 10000) ||
+            (kind == "finish" && elapsed.elapsed() < 13000))
+            qFatal("Video settings countdown ended early");
+        lifecycle << kind;
+    };
+    QObject::connect(&page, &DevicePage::encodingPreviewPaused, &tracker,
+                     [&](const QString &ip) { event(ip, "pause"); });
+    QObject::connect(&page, &DevicePage::encodingPreviewResumeRequested, &tracker,
+                     [&](const QString &ip) { event(ip, "resume"); });
+    QObject::connect(&page, &DevicePage::encodingPreviewFinished, &tracker,
+                     [&](const QString &ip) { event(ip, "finish"); });
     int checked = 0, guarded = 0;
     for (int i = 0; i < catalogList->count(); ++i) {
         catalogList->setCurrentRow(i);
@@ -1231,6 +1327,9 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
             QObject::connect(&timer, &QTimer::timeout, &observer, [&] {
                 if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
                     accepted = box->text().contains(commandName(query));
+                    if (query == 0x0E0E)
+                        accepted = accepted && box->text().contains("停止录像") &&
+                                   box->text().contains("手动恢复") && box->text().contains("10 秒");
                     box->button(yes ? QMessageBox::Yes : QMessageBox::Cancel)->click();
                 }
             });
@@ -1240,13 +1339,29 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
         };
         if (field(true) != c.value || !submit(false) || step != 1 || !submit(true))
             return false;
-        if (!waitFor([&] { return step == 3 && saw("读回与发送值不同") && apply->isEnabled(); }) ||
-            saw("读回一致") || field(false) != before)
+        auto settled = [&](int n, const QString &text) {
+            if (!waitFor([&] { return step == n && saw(text); }))
+                return false;
+            if (query == 0x0E0E) {
+                if (!progress->isVisible() || read->isEnabled() || apply->isEnabled() ||
+                    page.canDragVideo() || lifecycle != QStringList{"pause"} ||
+                    page.showThresholdDetails("127.0.0.1"))
+                    return false;
+                if (!waitFor([&] { return !progress->isVisible(); }, 15500))
+                    return false;
+                const QStringList wanted =
+                    n == 3 ? QStringList{"pause", "finish"} : QStringList{"pause", "resume", "finish"};
+                if (lifecycle != wanted || !read->isEnabled())
+                    return false;
+                lifecycle.clear();
+            }
+            return apply->isEnabled();
+        };
+        if (!settled(3, "读回与发送值不同") || saw("读回一致") || field(false) != before)
             return false;
         events.clear();
-        if (field(true) != c.value || !submit(true) ||
-            !waitFor([&] { return step == 5 && saw("读回一致") && apply->isEnabled(); }) ||
-            saw("读回与发送值不同") || field(false) != (query == 0x0B10 ? 0 : c.value))
+        if (field(true) != c.value || !submit(true) || !settled(5, "读回一致") || saw("读回与发送值不同") ||
+            field(false) != (query == 0x0B10 ? 0 : c.value))
             return false;
         ++checked;
     }
@@ -1319,7 +1434,7 @@ bool networkEditorChecks() {
     const auto network = fields({host, "255.255.255.0", "127.0.0.254", "10.5.0.2"});
     const auto current = fields({"127.0.0.8"});
     auto send = [&](int code, const QByteArray &p) { peer->write(encode(code, p)); };
-    auto start = [&](bool auth) {
+    auto start = [&](bool auth, const QByteArray &fw = {}) {
         if (auth) {
             page.findChild<QLineEdit *>("deviceUser")->setText("fixture");
             page.findChild<QLineEdit *>("devicePassword")->setText(secret);
@@ -1338,6 +1453,8 @@ bool networkEditorChecks() {
                 return false;
             if (cmd == 0x0B13)
                 send(cmd, network);
+            else if (cmd == 0x0E05 && !fw.isEmpty())
+                send(cmd, QByteArray(1, 0) + fw + QByteArray(43, 0));
             else if (cmd == 0x0B34 || cmd == 0x0B09)
                 send(cmd, QByteArray(cmd == 0x0B34 ? 17 : 2, 0));
             else
@@ -1372,6 +1489,23 @@ bool networkEditorChecks() {
     };
     CHECK_NET(start(false) && reread(network) && !page.showThresholdDetails(host));
     CHECK_NET(!serial->isEnabled() && !address->isEnabled() && !stream->isEnabled());
+    auto *image = page.findChild<QToolButton *>("deviceImageConfig");
+    auto *apply = page.findChild<QPushButton *>("deviceWriteItem");
+    auto *progress = page.findChild<QLabel *>("deviceEncodingStatus");
+    CHECK_NET(image && apply && progress);
+    const auto initial = QByteArray::fromHex("00aabbcc00ddee100000110000000000000000");
+    const auto expected = QByteArray::fromHex("aabbcc03ddee060001110000000000000000");
+    auto loadEncoding = [&] {
+        tabs->setCurrentIndex(1);
+        image->click();
+        if (!expect(0x0E0E))
+            return false;
+        send(0x0E0E, initial);
+        return waitFor([&] { return page.findChild<QComboBox *>("deviceResolution") != nullptr; });
+    };
+    CHECK_NET(loadEncoding() && !apply->isEnabled());
+    list->setCurrentRow(5);
+    link->click();
     connect->click();
     CHECK_NET(waitFor([&] { return ends.size() == 1; }) && page.canDragVideo());
     CHECK_NET(start(true) && !serial->isEnabled() && address->isEnabled() && stream->isEnabled());
@@ -1470,6 +1604,61 @@ bool networkEditorChecks() {
     CHECK_NET(confirm(address, true, true) && restarts.size() == 3);
     CHECK_NET(waitFor([&] { return !read->isEnabled(); }));
     qInfo() << "PASS main network settings: four-field IP, serial verification, RTSP update and interruption";
+    int pauses = 0, resumes = 0, finishes = 0;
+    QObject tracker;
+    QObject::connect(&page, &DevicePage::encodingPreviewPaused, &tracker, [&](const QString &) { ++pauses; });
+    QObject::connect(&page, &DevicePage::encodingPreviewResumeRequested, &tracker,
+                     [&](const QString &) { ++resumes; });
+    QObject::connect(&page, &DevicePage::encodingPreviewFinished, &tracker,
+                     [&](const QString &) { ++finishes; });
+    auto updateEncoding = [&] {
+        auto *resolution = page.findChild<QComboBox *>("deviceResolution");
+        auto *rate = page.findChild<QComboBox *>("deviceBitRate");
+        auto *codec = page.findChild<QComboBox *>("deviceCodec");
+        if (!resolution || !rate || !codec || resolution->count() != 4 || rate->count() != 5 ||
+            codec->count() != 2 || resolution->currentIndex() != 1 || rate->currentIndex() ||
+            codec->currentIndex() || rate->itemData(4).toInt() != 512)
+            return false;
+        resolution->setCurrentIndex(0);
+        rate->setCurrentIndex(2);
+        codec->setCurrentIndex(1);
+        return confirm(apply, true) && expect(0x0E0F, expected);
+    };
+    CHECK_NET(start(true, "2.1.3.9"));
+    for (const auto &ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
+        CHECK_NET(loadEncoding() && updateEncoding());
+        send(0x0E0F, ack);
+        CHECK_NET(waitFor([&] { return !page.findChild<QComboBox *>("deviceResolution"); }) && !pauses &&
+                  !finishes && !progress->isVisible());
+    }
+    CHECK_NET(loadEncoding() && updateEncoding());
+    send(0x0E0F, QByteArray(1, 0));
+    CHECK_NET(expect(0x0E0E) && pauses == 1 && !finishes);
+    peer->abort();
+    CHECK_NET(waitFor([&] { return finishes == 1 && !progress->isVisible(); }));
+    CHECK_NET(start(true, "2.1.3.8") && loadEncoding() && updateEncoding());
+    send(0x0E0F, QByteArray(1, 0));
+    CHECK_NET(expect(0x0E0E) && pauses == 2 && progress->isVisible());
+    send(0x0E0E, QByteArray(1, 0) + expected);
+    CHECK_NET(waitFor([&] { return events.contains("视频编码 读回一致"); }));
+    if (!dest.isEmpty())
+        CHECK_NET(page.grab().save(QDir(dest).filePath("encoding-wait.png")));
+    CHECK_NET(waitFor(
+        [&] {
+            const auto pulse = encode(0x0A03, QByteArray::fromHex("000f"));
+            if (peer->peek(pulse.size()) == pulse) {
+                peer->read(pulse.size());
+                send(0x0A03, QByteArray(1, 0));
+            }
+            return finishes == 2;
+        },
+        15500));
+    CHECK_NET(!resumes && !progress->isVisible() && apply->isEnabled() && !peer->bytesAvailable());
+    if (!dest.isEmpty())
+        CHECK_NET(page.grab().save(QDir(dest).filePath("encoding.png")));
+    page.stopAll();
+    qInfo()
+        << "PASS video encoding controls, invalid acknowledgments, interrupted readback and older firmware";
     return true;
 #undef CHECK_NET
 }
@@ -1486,6 +1675,8 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
+    if (!panoramaPreferences())
+        return 19;
     if (!networkEditorChecks())
         return 18;
     if (!cameraActionChecks())
@@ -1531,6 +1722,10 @@ int main(int argc, char **argv) {
                 if (encode(code, p) != pending.left(12 + n))
                     qFatal("Invalid outgoing packet");
                 pending.remove(0, 12 + n);
+                if (code == 0x0A03 && p == QByteArray::fromHex("000f")) {
+                    peer->write(encode(code, QByteArray(1, 0)));
+                    continue;
+                }
                 if (respond) {
                     respond(code, p, peer);
                     continue;
@@ -1540,6 +1735,8 @@ int main(int argc, char **argv) {
                     if (cmd.code == code) {
                         ++reads;
                         answer = QByteArray(qMax(cmd.length, 1), 0);
+                        if (code == 0x0E05)
+                            answer.replace(1, 7, "2.1.3.9");
                         if (code == 0x0B1E)
                             answer[1] = char(combination);
                         if (code == 0x0B34) {

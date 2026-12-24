@@ -2,9 +2,7 @@
 #include "device/DeviceWire.h"
 #include <QtWidgets>
 #include <QtNetwork>
-#ifdef Q_OS_MACOS
-#include <Security/Security.h>
-#endif
+#include "CredentialStore.h"
 
 namespace {
 QString pathFor(const Profile &p, bool sub) {
@@ -14,58 +12,9 @@ QString pathFor(const Profile &p, bool sub) {
     return QString("rtsp://%1:554/live/%2").arg(p.ip).arg(sub ? 2 : 1);
 }
 
-enum class Action { Store, Read, Remove };
+using vault::Action;
 bool credential(Action mode, const QString &identity, QString &account, QString &secret) {
-#ifdef Q_OS_MACOS
-    auto item = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
-                                          &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(item, kSecClass, kSecClassGenericPassword);
-    CFDictionarySetValue(item, kSecAttrService, CFSTR("TOFU6 Startup"));
-    auto name = identity.toCFString();
-    CFDictionarySetValue(item, kSecAttrAccount, name);
-    CFRelease(name);
-    bool ok = false;
-    if (mode == Action::Remove) {
-        auto status = SecItemDelete(item);
-        ok = status == errSecSuccess || status == errSecItemNotFound;
-    } else if (mode == Action::Store) {
-        auto values = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
-                                                &kCFTypeDictionaryValueCallBacks);
-        auto payload = QJsonDocument(QJsonArray{account, secret}).toJson(QJsonDocument::Compact);
-        auto data =
-            CFDataCreate(nullptr, reinterpret_cast<const UInt8 *>(payload.constData()), payload.size());
-        CFDictionarySetValue(values, kSecValueData, data);
-        const auto status = SecItemUpdate(item, values);
-        if (status == errSecItemNotFound) {
-            CFDictionarySetValue(item, kSecValueData, data);
-            ok = SecItemAdd(item, nullptr) == errSecSuccess;
-        } else
-            ok = status == errSecSuccess;
-        CFRelease(values);
-        CFRelease(data);
-    } else {
-        CFDictionarySetValue(item, kSecReturnData, kCFBooleanTrue);
-        CFTypeRef data = nullptr;
-        if (SecItemCopyMatching(item, &data) == errSecSuccess && data) {
-            auto fields =
-                QJsonDocument::fromJson(QByteArray::fromCFData(static_cast<CFDataRef>(data))).array();
-            if (fields.size() == 2) {
-                account = fields.at(0).toString();
-                secret = fields.at(1).toString();
-                ok = !account.isEmpty() && !secret.isEmpty();
-            }
-            CFRelease(data);
-        }
-    }
-    CFRelease(item);
-    return ok;
-#else
-    Q_UNUSED(mode)
-    Q_UNUSED(identity)
-    Q_UNUSED(account)
-    Q_UNUSED(secret)
-    return false;
-#endif
+    return vault::access(mode, identity, account, secret);
 }
 
 QString prefix(int id) {
@@ -214,7 +163,7 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
     autoRow->addWidget(save);
     autoRow->addWidget(boot);
     form->addRow("连接选项", autoRow);
-    auto *remember = box("accessKeychain", "将本台设备的登录信息保存在 Mac 钥匙串", false);
+    auto *remember = box("accessKeychain", "将本台设备的登录信息保存在系统凭据库", false);
     form->addRow("", remember);
     auto refresh = [&] {
         cp->setEnabled(control->isChecked());
@@ -226,16 +175,16 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         boot->setEnabled(save->isChecked());
         if (!save->isChecked())
             boot->setChecked(false);
-#ifdef Q_OS_MACOS
-        remember->setVisible(!test && boot->isChecked() && !user->text().isEmpty());
-#else
-        remember->hide();
-        boot->setToolTip("当前平台仅支持无需账号的设备在启动时自动接入");
-        if (!user->text().isEmpty()) {
-            boot->setChecked(false);
-            boot->setEnabled(false);
+        if (vault::supported()) {
+            remember->setVisible(!test && boot->isChecked() && !user->text().isEmpty());
+        } else {
+            remember->hide();
+            boot->setToolTip("当前构建仅支持无需账号的设备在启动时自动接入");
+            if (!user->text().isEmpty()) {
+                boot->setChecked(false);
+                boot->setEnabled(false);
+            }
         }
-#endif
     };
     for (auto *b : {control, data, video, save, boot})
         QObject::connect(b, &QCheckBox::toggled, &dialog, refresh);
@@ -303,7 +252,7 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         if (a.video && QUrl(a.url()).host() != a.device.ip)
             return fail("自动接入时所选码流必须与设备 IP 相同");
         if (a.startup && !a.user.isEmpty() && (test || !remember->isVisible() || !remember->isChecked()))
-            return fail("需要登录时，请授权保存至钥匙串或取消启动时自动接入");
+            return fail("需要登录时，请授权保存至系统凭据库或取消启动时自动接入");
         if (a.saved) {
             if (!a.device.id) {
                 for (auto &other : store.profiles())
@@ -333,7 +282,7 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
                     if (wasStartup)
                         forgetStartup();
                     a.startup = false;
-                    QMessageBox::warning(&dialog, "启动接入", "钥匙串保存失败。仅连接本次会话。");
+                    QMessageBox::warning(&dialog, "启动接入", "系统凭据库保存失败。仅连接本次会话。");
                 } else {
                     if (a.user.isEmpty() || cfg.value("access/start").toString() != a.identity())
                         forgetStartup();

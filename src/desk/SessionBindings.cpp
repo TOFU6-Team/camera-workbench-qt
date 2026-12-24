@@ -26,6 +26,9 @@ void Workbench::detachChannel(int channel) {
 }
 
 void Workbench::bindDeviceActions() {
+    connect(device, &DevicePage::encodingPreviewPaused, video, &VideoPage::pauseEncoding);
+    connect(device, &DevicePage::encodingPreviewResumeRequested, video, &VideoPage::resumeEncoding);
+    connect(device, &DevicePage::encodingPreviewFinished, video, &VideoPage::clearEncoding);
     video->setDragGuard([this] {
         return page == 0 && !restart && !QApplication::activeModalWidget() && device->canDragVideo();
     });

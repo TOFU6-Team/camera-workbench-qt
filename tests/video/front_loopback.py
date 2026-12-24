@@ -30,9 +30,9 @@ def run(binary):
                 server.shutdown()
             for worker in threads:
                 worker.join()
-    # One initial connection, its automatic retry, and an explicit connection closed by the user.
-    if len(feed.sessions) != 3 or not all("PLAY" in s for s in feed.sessions):
-        raise RuntimeError(f"expected one reconnect and a manual start, saw {feed.sessions}")
+    # Initial connection, retry, explicit start, manual recording, encoding resume, final explicit start.
+    if len(feed.sessions) != 6 or not all("PLAY" in s for s in feed.sessions):
+        raise RuntimeError(f"expected six authorized RTSP connections, saw {feed.sessions}")
     if scenario == "auth" and not all("authorized" in s for s in feed.sessions):
         raise RuntimeError("lost temporary authorization during reconnect")
     if len(denied.sessions) != 1 or "401" not in denied.sessions[0]:

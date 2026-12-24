@@ -1,5 +1,6 @@
 #include "Fleet.h"
 #include "Access.h"
+#include "Operators.h"
 #include "TableOutput.h"
 #include "WorldLayer.h"
 #include "ConsoleStyle.h"
@@ -471,8 +472,11 @@ void Fleet::refresh() {
 static constexpr double pi = 3.14159265358979323846;
 #include "OnlineTiles.h"
 
+static bool validMapPoint(double lon, double lat) {
+    return std::abs(lon) <= 180 && std::abs(lat) <= 85.051128;
+}
 static bool validHome(double lon, double lat, int level) {
-    return std::abs(lon) <= 180 && std::abs(lat) <= 85.051128 && level >= 2 && level <= 20;
+    return validMapPoint(lon, lat) && level >= 2 && level <= 20;
 }
 
 QPointF Atlas::project(double lat, double lon) {
@@ -532,6 +536,7 @@ class TileCanvas final : public QWidget {
     int maxLevel() const { return online.active() ? 20 : maxZoom; }
     QSet<int> sparseLevels;
     std::function<void()> changed;
+    QCheckBox *zoomControls = nullptr;
     void view(QPointF point, int level) {
         center = point;
         zoom = qBound(minZoom, level, maxLevel());
@@ -554,6 +559,9 @@ class TileCanvas final : public QWidget {
     }
     void load(const QString &path) {
         root = path;
+        const bool customZoom = QSettings().contains("map/zoomControls");
+        if (!customZoom)
+            zoomControls->setChecked(true);
         setProperty("tileRoot", path);
         sparseLevels.clear();
         cache.clear();
@@ -590,6 +598,8 @@ class TileCanvas final : public QWidget {
         const auto ini = base.absoluteFilePath("../../config/video_system.ini");
         if (base.dirName() == "tiles" && QFileInfo::exists(ini)) {
             QSettings config(ini, QSettings::IniFormat);
+            if (!customZoom)
+                zoomControls->setChecked(config.value("MapConfig/MapZoomControlShow", 1).toInt() != 0);
             auto parts = config.value("MapConfig/MapCenter").toStringList().join(',').split(',');
             bool xOk, yOk;
             double x = parts.value(0).toDouble(&xOk), y = parts.value(1).toDouble(&yOk);
@@ -674,6 +684,37 @@ class TileCanvas final : public QWidget {
     }
     double scale() const { return 256. * (1 << zoom); }
     QPointF offset() const { return QPointF(width() * .5, height() * .5) - center * scale(); }
+    QImage snapshot() {
+        QImage image = grab().toImage();
+        if (image.isNull())
+            return {};
+        // Keep the original getBounds information with the image. West > east
+        // identifies a view across the date line. Clip repeated worlds to one.
+        auto corner = [this](QPointF pixel) {
+            auto p = (pixel - offset()) / scale();
+            p.rx() -= std::floor(p.x());
+            p.ry() = qBound(0., p.y(), 1.);
+            return Atlas::unproject(p);
+        };
+        const auto nw = corner({0, 0}), se = corner({double(width()), double(height())});
+        QJsonObject bounds{{"west", width() >= scale() ? -180. : nw.x()},
+                           {"east", width() >= scale() ? 180. : se.x()},
+                           {"north", nw.y()}, {"south", se.y()}, {"zoom", zoom}};
+        image.setText("MapBounds", QString::fromUtf8(QJsonDocument(bounds).toJson(QJsonDocument::Compact)));
+        QString credit = online.active() ? online.credit : QString();
+        if (imagery && lastSummary.contains("NASA"))
+            credit = "NASA Earth Observatory · Blue Marble 2004 / 08";
+        if (!credit.isEmpty()) {
+            QPainter painter(&image);
+            painter.setFont(font());
+            const int flags = Qt::AlignRight | Qt::AlignBottom | Qt::TextWrapAnywhere;
+            const auto area = painter.boundingRect(rect().adjusted(6, 4, -6, -4), flags, credit);
+            painter.fillRect(area.adjusted(-6, -4, 6, 4), QColor(0, 0, 0, 165));
+            painter.setPen(Qt::white);
+            painter.drawText(rect().adjusted(6, 4, -6, -4), flags, credit);
+        }
+        return image;
+    }
     void adjust(int dz, QPointF mouse) {
         const int level = qBound(minZoom, zoom + dz, maxLevel());
         if (level == zoom)
@@ -888,7 +929,26 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     auto *grid = nav("坐 标 网 格", console::Target);
     local->setObjectName("mapOffline");
     grid->setObjectName("mapGrid");
+    positionStatus = new QLabel;
+    positionStatus->setObjectName("mapDeviceStatus");
+    positionStatus->setTextFormat(Qt::PlainText);
+    positionStatus->setFixedWidth(128);
+    positionStatus->setWordWrap(true);
+    bar->addWidget(positionStatus);
     bar->addStretch();
+    auto *showZoom = new QCheckBox("显示缩放按钮");
+    showZoom->setObjectName("mapZoomControls");
+    showZoom->setChecked(QSettings().value("map/zoomControls", true).toBool());
+    bar->addWidget(showZoom);
+    connect(showZoom, &QCheckBox::clicked, this, [](bool checked) {
+        QSettings().setValue("map/zoomControls", checked);
+    });
+    auto *devices = new QPushButton("重新加载设备");
+    devices->setObjectName("mapReloadDevices");
+    bar->addWidget(devices);
+    auto *snapshot = new QPushButton("保存地图截图…");
+    snapshot->setObjectName("mapSnapshot");
+    bar->addWidget(snapshot);
     auto *overview = new QPushButton("全球概览");
     overview->setObjectName("mapOverview");
     bar->addWidget(overview);
@@ -896,6 +956,7 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     folder->setObjectName("mapFolder");
     bar->addWidget(folder);
     canvas = new TileCanvas;
+    canvas->zoomControls = showZoom;
     canvas->setMinimumSize(280, 240);
     canvas->setMouseTracking(true);
     canvas->setObjectName("offlineMap");
@@ -904,6 +965,8 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
         auto *b = new QPushButton(delta > 0 ? "+" : "−", canvas);
         b->setObjectName(delta > 0 ? "mapPlus" : "mapMinus");
         b->setGeometry(12, delta > 0 ? 12 : 43, 31, 31);
+        b->setVisible(showZoom->isChecked());
+        connect(showZoom, &QCheckBox::toggled, b, &QWidget::setVisible);
         b->setStyleSheet("QPushButton {background:white;color:#202020;font-size:21px;"
                          "font-weight:bold;border:1px solid #aaa;padding:0;}"
                          "QPushButton:hover {background:#ddd;}");
@@ -916,13 +979,15 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     row->addWidget(panel);
     auto *v = new QVBoxLayout(panel);
     v->setContentsMargins(7, 7, 7, 7);
+    v->setSpacing(4);
     auto *form = new QFormLayout;
+    form->setVerticalSpacing(4);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     v->addLayout(form);
     auto *lon = new QDoubleSpinBox, *lat = new QDoubleSpinBox;
     for (auto *field : {lon, lat}) {
         const double limit = field == lon ? 180 : 85.051128;
-        field->setDecimals(6);
+        field->setDecimals(7);
         field->setRange(-limit, limit);
         field->setSingleStep(.001);
         field->setButtonSymbols(QAbstractSpinBox::NoButtons);
@@ -938,16 +1003,24 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     level->setKeyboardTracking(false);
     form->addRow("缩放级别", level);
     auto *list = new QComboBox;
-    list->setPlaceholderText("选择已定位设备");
+    list->setObjectName("mapDevice");
+    list->setPlaceholderText("请选择设备");
     list->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     form->addRow("选择设备", list);
     auto *nearby = new QLineEdit;
+    nearby->setObjectName("mapNearestName");
     nearby->setReadOnly(true);
+    for (auto *field : {lon, lat})
+        connect(field, &QDoubleSpinBox::valueChanged, nearby, &QLineEdit::clear);
     form->addRow("最近设备", nearby);
     auto *go = new QPushButton("定位目标坐标");
     go->setObjectName("mapGo");
     auto *display = new QPushButton("居中显示选择设备");
     display->setObjectName("mapCenter");
+    auto *position = new QPushButton("更新本机档案坐标…");
+    position->setObjectName("mapUpdatePosition");
+    auto *write = new QPushButton("写入设备坐标…");
+    write->setObjectName("mapWritePosition");
     auto *open = new QPushButton("查看设备参数");
     open->setObjectName("mapControl");
     auto *feed = new QPushButton("显示选择设备视频");
@@ -958,7 +1031,7 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     reset->setObjectName("mapHome");
     auto *reload = new QPushButton("重新刷新地图");
     reload->setObjectName("mapRefresh");
-    for (auto *b : {go, display, open, feed, find, reset, reload})
+    for (auto *b : {go, display, position, write, open, feed, find, reset, reload})
         v->addWidget(b);
     v->addStretch();
     auto *credit = new QLabel;
@@ -973,15 +1046,23 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     };
     auto *failure = new QLabel;
     failure->setObjectName("mapStatus");
+    failure->setTextFormat(Qt::PlainText);
     failure->setWordWrap(true);
     failure->hide();
     v->addWidget(failure);
+    auto report = [failure](const QString &text) {
+        failure->setText(text);
+        failure->show();
+    };
     auto *where = new QLabel;
     where->setWordWrap(true);
     where->setTextFormat(Qt::PlainText);
     v->addWidget(where);
     canvas->info = [where](const QString &text) { where->setText(text); };
-    canvas->choose = [this](Profile p) { emit selected(p, 0); };
+    canvas->choose = [this, &s](Profile p) {
+        if (Operators::allowed(s.permissions, 1))
+            emit selected(p, 0);
+    };
     canvas->changed = [=] {
         QSignalBlocker guard(level);
         level->setRange(canvas->minZoom, canvas->maxLevel());
@@ -1036,41 +1117,149 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
         canvas->load(localMap());
         showLayer(true);
     });
+    connect(snapshot, &QPushButton::clicked, this, [this, report] {
+        const auto image = canvas->snapshot();
+        if (image.isNull())
+            return report("无法获取当前地图图像。");
+        QFileDialog dialog(this, "保存地图截图", "2.jpg", "地图图片 (*.jpg *.jpeg *.png)");
+        dialog.setAcceptMode(QFileDialog::AcceptSave);
+        dialog.setDefaultSuffix("jpg");
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        const auto file = dialog.selectedFiles().value(0);
+        const auto ext = QFileInfo(file).suffix().toLower();
+        if (ext != "jpg" && ext != "jpeg" && ext != "png")
+            return report("请选择 JPEG 或 PNG 格式。");
+        QSaveFile output(file);
+        if (!output.open(QIODevice::WriteOnly) ||
+            !image.save(&output, ext == "png" ? "PNG" : "JPEG", ext == "png" ? -1 : 95) ||
+            !output.commit())
+            return report("地图截图保存失败，请检查目标目录和可用空间。");
+        report("已保存地图截图。");
+    });
     auto centerDevice = [this, list] {
         int i = list->currentIndex();
-        if (i >= 0 && i < canvas->devices.size())
+        if (i >= 0 && i < canvas->devices.size() && canvas->devices[i].located)
             locate(canvas->devices[i]);
     };
     connect(list, &QComboBox::activated, this, centerDevice);
     connect(display, &QPushButton::clicked, this, centerDevice);
-    auto updateButtons = [=] {
-        for (auto *button : {display, open, feed})
-            button->setEnabled(list->currentIndex() >= 0);
+    updateButtons = [=, &s] {
+        const int index = list->currentIndex();
+        const bool valid = index >= 0 && index < canvas->devices.size();
+        const bool edit = Operators::allowed(s.permissions, 3);
+        display->setEnabled(valid && canvas->devices[index].located);
+        open->setEnabled(valid && Operators::allowed(s.permissions, 1));
+        feed->setEnabled(valid && Operators::allowed(s.permissions, 0));
+        position->setEnabled(valid && edit && devices->isEnabled());
+        position->setToolTip(edit ? "将上方目标经纬度保存到所选设备的本机档案，不写入设备。"
+                                  : "修改档案需要系统配置权限。");
+        const bool paired = valid && edit && canvas->devices[index].ip == positionHost &&
+                            canvas->devices[index].data == positionPort;
+        write->setEnabled(paired && !positionPending && devices->isEnabled());
+        write->setToolTip(!edit ? "需要系统配置权限。"
+                          : !paired ? "请登录所选设备并联动连接档案中的数据端口。"
+                          : positionPending ? "正在等待设备上报。"
+                                            : "将目标经纬度发送到当前已登录设备，本机档案保持不变。");
     };
     connect(list, &QComboBox::currentIndexChanged, this, updateButtons);
     auto updateList = [=, &s] {
         auto id = list->currentData();
+        const QSignalBlocker guard(list);
         canvas->devices.clear();
         list->clear();
+        int located = 0;
         for (const auto &p : s.profiles())
-            if (p.enabled && p.located) {
+            if (p.enabled && p.validate().isEmpty()) {
                 canvas->devices << p;
-                list->addItem(p.name, p.id);
+                list->addItem(p.located ? p.name : p.name + "（未定位）", p.id);
+                located += p.located;
             }
         list->setCurrentIndex(list->findData(id));
         updateButtons();
         nearby->clear();
-        find->setEnabled(list->count() > 0);
+        find->setEnabled(located > 0);
         canvas->update();
+        return located;
     };
     connect(&s, &Store::devicesChanged, this, updateList);
     updateList();
+    connect(devices, &QPushButton::clicked, this, [=] {
+        devices->setEnabled(false);
+        updateButtons();
+        QTimer::singleShot(200, this, [=] {
+            devices->setEnabled(true);
+            const int located = updateList();
+            report(list->count() ? QString("已加载 %1 台设备，其中 %2 台已定位。").arg(list->count()).arg(located)
+                                 : QString("没有可用的设备档案。"));
+        });
+    });
+    auto setLocation = [=, &s](bool remote) {
+        const int index = list->currentIndex();
+        if (index < 0 || index >= canvas->devices.size() || !Operators::allowed(s.permissions, 3))
+            return;
+        auto p = canvas->devices.at(index);
+        const auto epoch = positionEpoch;
+        auto intendedDevice = [this, p, epoch] {
+            return positionHost == p.ip && positionPort == p.data && positionEpoch == epoch && !positionPending;
+        };
+        if (remote && !intendedDevice())
+            return;
+        const double x = lon->value(), y = lat->value();
+        if (!lon->hasAcceptableInput() || !lat->hasAcceptableInput() || !validMapPoint(x, y))
+            return report("请检查目标经纬度。");
+        if (!remote && p.located && p.lon == x && p.lat == y)
+            return report("本机档案坐标未改变。");
+        auto coordinates = [](double x, double y) {
+            return QString("经度 %1，纬度 %2").arg(x, 0, 'f', 7).arg(y, 0, 'f', 7);
+        };
+        const QString summary = QString("设备 %1（%2）\n本机档案  %3\n目标位置  %4")
+                                    .arg(p.name, p.ip, p.located ? coordinates(p.lon, p.lat) : QString("未定位"),
+                                         coordinates(x, y));
+        for (int step = 0; step < (remote ? 2 : 1); ++step) {
+            const QString title = !remote ? "更新本机档案坐标" : step ? "确认写入设备坐标" : "核对写入设备";
+            const QString hint = !remote ? "仅修改本机档案，不向设备发送坐标。"
+                                 : step ? "将立即向设备发送一次。设备上报相同值也无法证明已永久保存。"
+                                        : QString("数据端口 %1。此操作可能改变设备位置，本机档案保持不变。").arg(p.data);
+            QMessageBox confirm(remote ? QMessageBox::Warning : QMessageBox::Question, title,
+                                summary + "\n\n" + hint, QMessageBox::Save | QMessageBox::Cancel, this);
+            confirm.setTextFormat(Qt::PlainText);
+            confirm.setDefaultButton(QMessageBox::Cancel);
+            confirm.button(QMessageBox::Save)->setText(!remote ? "保存到本机" : step ? "发送一次" : "继续核对");
+            confirm.button(QMessageBox::Cancel)->setText("取消");
+            if (confirm.exec() != QMessageBox::Save)
+                return;
+            // The nested event loop may have changed either session, the selection or the profile.
+            const auto current = s.profiles();
+            if (!Operators::allowed(s.permissions, 3) || list->currentData().toInt() != p.id ||
+                (remote && !intendedDevice()) || lon->value() != x || lat->value() != y ||
+                std::none_of(current.cbegin(), current.cend(), [&p](const Profile &other) {
+                    return p.id == other.id && p.toJson() == other.toJson();
+                })) {
+                updateList();
+                return report("设备、档案、坐标或会话已变化，请重新核对。");
+            }
+        }
+        if (remote)
+            return emit positionRequested(p.ip, p.data, x, y);
+        p.lon = x;
+        p.lat = y;
+        p.located = true;
+        if (!s.save(p))
+            return report("无法保存坐标，请检查本机设备档案。");
+        canvas->view(project(y, x), canvas->zoom);
+        report("坐标已保存到本机档案。");
+    };
+    connect(position, &QPushButton::clicked, this, [setLocation] { setLocation(false); });
+    connect(write, &QPushButton::clicked, this, [setLocation] { setLocation(true); });
     connect(find, &QPushButton::clicked, this, [=] {
         double best = -2;
         int index = -1;
         double y = lat->value() * pi / 180;
         for (int i = 0; i < canvas->devices.size(); ++i) {
             const auto &p = canvas->devices[i];
+            if (!p.located)
+                continue;
             double other = p.lat * pi / 180;
             double score = std::sin(y) * std::sin(other) +
                            std::cos(y) * std::cos(other) * std::cos((p.lon - lon->value()) * pi / 180);
@@ -1106,6 +1295,24 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     // enumeration. Do not access that folder while the monitor is starting.
     canvas->load(pendingLocal ? QString{} : localMap());
     showLayer(true);
+}
+
+void Atlas::setPositionSession(const QString &ip, int port) {
+    ++positionEpoch;
+    positionHost = ip;
+    positionPort = port;
+    positionPending = false;
+    if (!ip.isEmpty())
+        positionStatus->clear();
+    updateButtons();
+}
+
+void Atlas::positionResult(const QString &ip, int port, const QString &text, bool pending) {
+    if (ip.isEmpty() || ip != positionHost || port != positionPort)
+        return;
+    positionPending = pending;
+    positionStatus->setText(QString("%1:%2\n%3").arg(ip).arg(port).arg(text));
+    updateButtons();
 }
 
 void Atlas::loadLocalOnce() {

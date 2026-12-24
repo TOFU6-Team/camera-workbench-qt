@@ -5,6 +5,8 @@
 #include <cmath>
 
 namespace {
+constexpr auto scanStyle = "Scan/RunMode";
+constexpr auto clickAction = "Scan/ClickFunction";
 double wrap(double d) {
     return std::remainder(d, 360.);
 }
@@ -60,6 +62,10 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
     clickMode = new QComboBox;
     clickMode->setObjectName("scanClickMode");
     clickMode->addItems({"查看局部图像", "转动云台到选中位置"});
+    // Only an explicit choice is a preference. Restoring it does not start
+    // a scan or make an image from another device eligible for positioning.
+    connect(mode, &QComboBox::activated, this, [](int index) { QSettings().setValue(scanStyle, index); });
+    connect(clickMode, &QComboBox::activated, this, [](int index) { QSettings().setValue(clickAction, index); });
     params->addWidget(new QLabel("单击拼接图"), 5, 0);
     params->addWidget(clickMode, 5, 1, 1, 3);
     body->addWidget(options);
@@ -152,7 +158,9 @@ void Panorama::clearDevice() {
     composite = {};
     frameCount = 0;
     completed = false;
-    clickMode->setCurrentIndex(0);
+    const QSettings preferences;
+    mode->setCurrentIndex(preferences.value(scanStyle).toString() == "1" ? 1 : 0);
+    clickMode->setCurrentIndex(preferences.value(clickAction).toString() == "1" ? 1 : 0);
     poseTime.invalidate();
     preview->setText("等待扫描");
     status->setText("需登录控制会话、读取串口 ID 并接入同机视频。");

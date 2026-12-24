@@ -54,44 +54,6 @@ bool Operators::authenticate(Store &store, const QString &user, const QString &s
     store.permissions = q.value(3).toInt();
     return true;
 }
-bool Operators::login(Store &store) {
-    QSqlQuery count(store.db);
-    if (!count.exec("SELECT count(*) FROM local_operator") || !count.next())
-        return false;
-    if (!count.value(0).toInt())
-        return true;
-    count.finish();
-    QDialog box;
-    box.setWindowTitle("TOFU6指挥系统 · 本机登录");
-    box.setObjectName("operatorLogin");
-    box.setMinimumWidth(395);
-    auto *f = new QFormLayout(&box);
-    auto *account = new QLineEdit, *secret = new QLineEdit;
-    secret->setEchoMode(QLineEdit::Password);
-    account->setObjectName("loginName");
-    secret->setObjectName("loginPassword");
-    f->addRow("操作员", account);
-    f->addRow("本机密码", secret);
-    auto *info = new QLabel("使用本机用户管理中创建的账号。");
-    f->addRow(info);
-    auto *go = new QPushButton("登录");
-    go->setObjectName("operatorEnter");
-    go->setDefault(true);
-    f->addRow(go);
-    connect(go, &QPushButton::clicked, &box, [&] {
-        if (authenticate(store, account->text(), secret->text())) {
-            store.log("系统", "本机登录");
-            box.accept();
-            return;
-        }
-        info->setText("账号或密码不正确，或账号尚未启用。");
-        secret->clear();
-        secret->setFocus();
-        go->setEnabled(false);
-        QTimer::singleShot(1000, go, [go] { go->setEnabled(true); });
-    });
-    return box.exec() == QDialog::Accepted;
-}
 Operators::Operators(Store &store) : s(store) {
     auto *v = new QVBoxLayout(this);
     auto *row = new QHBoxLayout;
@@ -275,6 +237,8 @@ void Operators::save() {
         status->setText("保存失败，请检查用户名称是否重复。");
         return;
     }
+    if (id && change)
+        invalidateLogin(s);
     if (!table->rowCount())
         s.operatorName = user;
     s.log("系统", "保存本机用户 " + user);
@@ -300,6 +264,7 @@ void Operators::erase(bool all) {
         status->setText("没有可删除的条目。当前和最后一位管理员必须保留。");
         return;
     }
+    invalidateLogin(s);
     s.log("系统", QString("移除本机用户 %1 项").arg(q.numRowsAffected()));
     reload();
 }

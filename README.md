@@ -16,6 +16,8 @@
 
 0.6 版补充了录像机四画面回放、分段录像与声音、单台发现、设备预置、聚焦、全景扫描、统计报表、串口和 IO 采集等操作。48M 的网络、重启和维护入口会影响设备。首次连接请先验证只读查询。可按[模拟验收说明](docs/simulation.md)用临时数据库、回环设备及合成视频复测。
 
+实机接入前可用[无设备模拟测试](docs/simulation.md)检查本机构建。双击设备默认码流、系统凭据、警情提示、视频巡检及统计删除见[操作设置](docs/operating-options.md)。[原版功能对照](docs/coverage.md)列有实现差异和实机验证范围。
+
 ## 获取源码
 
 已拿到 Git 快照时，进入文件所在目录，在终端执行以下命令。
@@ -48,7 +50,7 @@ brew install cmake qtbase ffmpeg sdl2
 
 ```sh
 sudo apt update
-sudo apt install build-essential cmake qt6-base-dev libqt6sql6-sqlite qt6-qpa-plugins libgl-dev libxkbcommon-dev ffmpeg libsdl2-dev fonts-noto-cjk
+sudo apt install build-essential cmake qt6-base-dev libqt6sql6-sqlite qt6-qpa-plugins libgl-dev libxkbcommon-dev ffmpeg libsdl2-dev libsecret-1-dev fonts-noto-cjk
 ./run.sh
 ```
 

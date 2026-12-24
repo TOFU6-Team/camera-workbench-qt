@@ -28,12 +28,14 @@ class Journal : public QWidget {
     QTimer *timer;
     class Histogram *chart = nullptr;
     QWidget *statisticsTools = nullptr;
+    QPushButton *deleteStats = nullptr, *clearStats = nullptr;
     QPushButton *csvButton = nullptr;
     void showEvent();
     void exportData();
     void printLogs(bool pdf);
     QSqlQuery hourly(bool report);
     void outputStatistics(int mode);
+    void deleteStatistics(bool all);
     void deleteLogs(bool filtered);
     bool validRange() const;
     QSqlQuery query(bool all, bool countOnly = false, qint64 newerThan = 0);

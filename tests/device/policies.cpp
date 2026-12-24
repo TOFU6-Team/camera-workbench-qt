@@ -3,6 +3,7 @@
 #include "desk/DeskPolicy.h"
 #include "desk/Journal.h"
 #include "desk/Workbench.h"
+#include "device/DevicePage.h"
 #include <QtNetwork>
 
 namespace {
@@ -147,6 +148,56 @@ int main(int argc, char **argv) {
     auto combo = [&](QString id) { return w.findChild<QComboBox *>(id); };
     auto number = [&](QString id) { return w.findChild<QSpinBox *>(id); };
     auto check = [&](QString id) { return w.findChild<QCheckBox *>(id); };
+    auto *primary = w.findChild<QWidget *>("primaryNavigation");
+    auto *secondary = w.findChild<QToolButton *>("goto基本设置");
+    REQUIRE(primary && secondary);
+    const auto color = qApp->palette().color(QPalette::Window);
+    for (int i : {1, 2, 0}) {
+        combo("desktop/style")->setCurrentIndex(i);
+        REQUIRE((qApp->palette().color(QPalette::Window) == color) == (i == 0));
+    }
+    for (int i : {0, 1, 3, 2}) {
+        combo("desktop/navStyle")->setCurrentIndex(i);
+        spin(75);
+        REQUIRE(QSettings().value("desktop/navStyle").toInt() == i && primary->isVisible() &&
+                (primary->parentWidget()->objectName() == "mast") == (i >= 2));
+        auto *subrow = qobject_cast<QBoxLayout *>(secondary->parentWidget()->layout());
+        REQUIRE(subrow && (subrow->direction() == QBoxLayout::LeftToRight) == ((i & 1) != 0));
+        REQUIRE(press("goto视频监控") && press("goto系统设置") && secondary->isVisible());
+        REQUIRE(w.grab().save(app.arguments()[1] + QString("/nav-%1.png").arg(i)));
+    }
+    auto *strip = w.findChild<QWidget *>("videoStrip");
+    REQUIRE(strip && !strip->isHidden() && press("desktop/showTools") && strip->isHidden());
+    REQUIRE(press("desktop/showTools") && !strip->isHidden());
+    const auto picture = folder.filePath("icon.png");
+    QImage logo(192, 96, QImage::Format_RGB32);
+    logo.fill(QColor(28, 85, 230));
+    REQUIRE(logo.save(picture));
+    QTimer::singleShot(40, &w, [&] {
+        if (auto *f = qobject_cast<QFileDialog *>(app.activeModalWidget())) {
+            f->setDirectory(folder.path());
+            f->selectFile(picture);
+            if (auto *edit = f->findChild<QLineEdit *>("fileNameEdit"))
+                edit->setText(picture);
+            QMetaObject::invokeMethod(f, "accept");
+            if (f->isVisible())
+                f->reject();
+        }
+    });
+    REQUIRE(press("logoPick"));
+    const auto logoData = QSettings().value("desktop/logo").toByteArray();
+    REQUIRE(QImage::fromData(logoData, "PNG").size() == QSize(144, 72));
+    REQUIRE(w.findChild<QLabel *>("headerLogo")->pixmap().size() == QSize(48, 24));
+    REQUIRE(press("logoReset") && !QSettings().contains("desktop/logo"));
+    for (const auto &key : QStringList{"desktop/openPolicy", "desktop/stream"}) {
+        REQUIRE(combo(key) && combo(key)->count() == 3);
+        for (int i : {2, 1, 0}) {
+            combo(key)->setCurrentIndex(i);
+            REQUIRE(QSettings().value(key).toInt() == i);
+        }
+    }
+    number("desktop/tipSeconds")->setValue(3);
+    REQUIRE(QSettings().value("desktop/tipSeconds").toInt() == 3);
     const QString testLogin = folder.filePath("test-login");
     REQUIRE(press("loginStartup") && QFileInfo::exists(testLogin));
     QFile info(testLogin);
@@ -237,10 +288,47 @@ int main(int argc, char **argv) {
             QFileInfo::exists(folder.filePath("normal.jpg")));
     REQUIRE(QFileInfo::exists(folder.filePath(alarm.left(alarm.size() - 1) + "e.jpg")));
     REQUIRE(w.grab().save(app.arguments()[1] + "/policies.png"));
+    auto *alerts = w.findChild<QTableWidget *>("monitorAlarms");
+    auto *controller = w.findChild<DevicePage *>();
+    REQUIRE(alerts && controller);
+    const int before = alerts->rowCount();
+    auto *repeat = w.findChild<QTimer *>("alarmRepeatTimer");
+    REQUIRE(repeat && !repeat->isActive());
+    int played = 0;
+    QObject::connect(repeat, &QTimer::timeout, &w, [&] {
+        if (repeat->isActive())
+            ++played;
+    });
+    number("desktop/alarmRepeats")->setValue(2);
+    number("desktop/alarmDisplay")->setValue(0);
+    controller->alarm("127.0.0.1");
+    REQUIRE(alerts->rowCount() == before);
+    number("desktop/alarmDisplay")->setValue(3);
+    controller->alarm("127.0.0.1");
+    controller->alarm("127.0.0.1");
+    REQUIRE(alerts->rowCount() == before + 1);
+    number("desktop/alarmDisplay")->setValue(-1);
+    controller->alarm("127.0.0.1");
+    REQUIRE(alerts->rowCount() == before + 2);
+    REQUIRE(repeat->isActive() && waitUntil([&] { return !repeat->isActive(); }) && played == 2);
+    number("desktop/alarmRepeats")->setValue(0);
+    QSqlQuery query(store.db);
+    REQUIRE(query.exec("SELECT COUNT(*) FROM event WHERE source='127.0.0.1'") && query.next() &&
+            query.value(0).toInt() == 4);
+    number("desktop/hidePointer")->setValue(1);
     number("idleFull")->setValue(1);
     REQUIRE(press("goto视频监控"));
     w.activateWindow();
     REQUIRE(waitUntil([&] { return w.findChild<QToolButton *>("videoFull")->isChecked(); }, 3300));
+    REQUIRE(waitUntil(
+        [&] {
+            return QApplication::overrideCursor() &&
+                   QApplication::overrideCursor()->shape() == Qt::BlankCursor;
+        },
+        3200));
+    QKeyEvent input(QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+    QApplication::sendEvent(&w, &input);
+    REQUIRE(!QApplication::overrideCursor());
     REQUIRE(press("videoFull") && !w.findChild<QToolButton *>("videoFull")->isChecked());
     w.close();
     qInfo() << "PASS startup preference in temp, layouts, alarm policy, class aliases, idle, loopback IO/QR "

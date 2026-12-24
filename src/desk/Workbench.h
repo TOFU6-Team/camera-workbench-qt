@@ -36,6 +36,7 @@ class Workbench final : public QMainWindow {
     QString authenticatedHost;
     bool joined = false, checking, immersive = false, previousFull = false;
     QTimer retry;
+    bool restarting = false;
     int attempts = 0, page = -1, pairedChannel = 0;
     Access active;
     struct Restart {
@@ -57,8 +58,14 @@ class Workbench final : public QMainWindow {
     QWidget *buildSerial();
     QList<QShortcut *> navigation;
     int messageLimit = 100, alarmLimit = 100;
+    int tipMs = 5000, alarmGap = -1;
+    QElapsedTimer lastAlarm;
+    void monitorPreferences(QFormLayout *form);
     void editShortcuts();
-    QWidget *extraClock;
+    QWidget *extraClock, *primaryBar;
+    QTimer *alarmRepeat;
+    int alarmSoundsLeft = 0;
+    void signalAlarm();
     QLabel *subtitle;
     int lastOptions = 10;
     void renderProfiles();
@@ -67,7 +74,7 @@ class Workbench final : public QMainWindow {
     void setPage(int index);
     void setImmersive(bool on);
     void stop();
-    void enroll(Profile p = {}, bool edit = true, int stream = -1);
+    void enroll(Profile p = {}, bool edit = true, int stream = -1, bool fromTree = false);
     void connectPlan(const Access &a);
     void dial();
     void openData(const QString &ip, bool authorized);

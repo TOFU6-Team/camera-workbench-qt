@@ -26,6 +26,7 @@ class Store : public QObject {
     bool remove(int id);
     bool removeBatch(const QList<Profile> &expected);
     QString operatorName;
+    bool verifyOnExit = false;
     int permissions = 127;
     void log(const QString &area, const QString &text, const QString &device = {});
     static QMap<int, qint64> counts(const QJsonObject &info, bool stats);

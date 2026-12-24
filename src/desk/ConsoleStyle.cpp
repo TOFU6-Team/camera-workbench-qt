@@ -235,8 +235,7 @@ void theme() {
         p.setColor(r, QColor("#f2f4f8"));
         p.setColor(QPalette::Disabled, r, QColor("#919aa8"));
     }
-    qApp->setPalette(p);
-    qApp->setStyleSheet(R"(
+    QString sheet = QStringLiteral(R"(
         QWidget {font-size:13px}
         QWidget#mast {background:qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 #40454e,stop:1 #333740);border-bottom:1px solid #242931}
         QWidget#bay, QFrame#side {background:#42474f;border:1px solid #2f343d}
@@ -279,5 +278,28 @@ void theme() {
         QMenu::item:selected {background:#4387b0;color:#fff}
         QMenu::item:disabled {color:#858c99}
     )");
+    const int style = QSettings().value("desktop/style", 0).toInt();
+    if (style == 1 || style == 2) {
+        auto tone = [style](QColor color) {
+            const int value = color.value();
+            if (value > 198 || color.saturation() > 100)
+                return color;
+            if (style == 1)
+                return QColor::fromHsv(212, qMin(145, 38 + color.saturation() * 2), qMax(24, value - 8));
+            const int grey = qMax(19, value - 16);
+            return QColor(grey, grey + 1, grey + 3);
+        };
+        for (auto role : {QPalette::Window, QPalette::Base, QPalette::AlternateBase, QPalette::Button,
+                          QPalette::Dark, QPalette::Light, QPalette::Mid, QPalette::ToolTipBase})
+            p.setColor(role, tone(p.color(role)));
+        const QRegularExpression hues(QStringLiteral("#[0-9a-fA-F]{6}"));
+        auto matches = hues.globalMatch(sheet);
+        while (matches.hasNext()) {
+            const auto match = matches.next();
+            sheet.replace(match.capturedStart(), 7, tone(QColor(match.captured())).name());
+        }
+    }
+    qApp->setPalette(p);
+    qApp->setStyleSheet(sheet);
 }
 } // namespace console

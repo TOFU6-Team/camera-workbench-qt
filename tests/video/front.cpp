@@ -38,6 +38,7 @@ class FolderVisitor final : public QObject {
 #include "review_controls.h"
 #include "drag_controls.h"
 #include "extensions.h"
+#include "sampling.h"
 
 int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -54,8 +55,11 @@ int main(int argc, char **argv) {
                                      QString::fromLatin1(argv[3]) == "--duration");
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--drag")
         return checkDragControls();
+    if (argc == 2 && QString::fromLatin1(argv[1]) == "--sampling")
+        return checkSamplingControls();
     REQUIRE(checkReviewControls() == 0);
     REQUIRE(checkDragControls() == 0);
+    REQUIRE(checkSamplingControls() == 0);
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--controls")
         return 0;
     REQUIRE(argc == 4);
@@ -193,12 +197,21 @@ int main(int argc, char **argv) {
     REQUIRE(retry && retry->isEnabled() && retry->isChecked());
     retry->click();
     retry->click();
+    QTemporaryDir samples;
+    REQUIRE(samples.isValid());
+    QSettings().setValue("media/photo", samples.path());
+    REQUIRE(chooseAcquisition(tile, true));
     REQUIRE(waitFor([&] { return page.selectedHost().isEmpty(); }));
+    REQUIRE(activity.join(' ').contains("已停止数据采集"));
+    const auto taken = QDir(samples.path()).entryList({"*.jpg"}, QDir::Files);
+    REQUIRE(!taken.isEmpty());
     REQUIRE(page.previewFrame(4).isNull() && activity.join(' ').contains("后重连"));
     REQUIRE(waitFor([&] { return page.selectedHost() == "127.0.0.1"; }, 11000));
     REQUIRE(hosts.count("4/127.0.0.1") == 2);
     REQUIRE(waitFor([&] { return page.selectedHost().isEmpty(); }));
     REQUIRE(!page.channelIdle(4));
+    REQUIRE(taken == QDir(samples.path()).entryList({"*.jpg"}, QDir::Files));
+    QSettings().remove("media/photo");
     const auto beforeStop = hosts.size();
     page.stopHost("127.0.0.2");
     REQUIRE(!page.channelIdle(4) && hosts.size() == beforeStop);
@@ -276,9 +289,51 @@ int main(int argc, char **argv) {
     page.setPlayback(false);
     REQUIRE(page.playStream(url.arg(port), user, password, true));
     REQUIRE(waitFor([&] { return page.selectedHost() == "127.0.0.1"; }));
+    page.clearEncoding("127.0.0.1");
+    page.pauseEncoding("127.0.0.2");
+    REQUIRE(page.selectedHost() == "127.0.0.1");
+    auto *rec = button("videoRecord");
+    rec->click();
+    REQUIRE(waitFor([&] { return rec->isChecked(); }));
+    spin(1200);
+    page.selectChannel(1);
+    button("videoConfigure")->click();
+    page.findChild<QComboBox *>("videoMode")->setCurrentIndex(3);
+    page.findChild<QPushButton *>("videoStart")->click();
+    REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull(); }));
+    page.pauseEncoding("127.0.0.1");
+    REQUIRE(page.previewFrame(2).isNull() && !page.channelIdle(2) && !page.previewFrame(1).isNull());
+    page.resumeEncoding("127.0.0.2");
+    REQUIRE(!page.channelIdle(2));
+    page.resumeEncoding("127.0.0.1");
+    REQUIRE(waitFor([&] { return !page.previewFrame(2).isNull(); }));
+    REQUIRE(page.selectedChannel() == 1);
+    page.selectChannel(2);
+    REQUIRE(page.selectedHost() == "127.0.0.1" && !rec->isChecked());
+    page.pauseEncoding("127.0.0.1");
+    page.clearEncoding("127.0.0.1");
+    page.resumeEncoding("127.0.0.1");
+    REQUIRE(waitFor([&] { return page.channelIdle(2); }));
+    REQUIRE(page.playStream(url.arg(port), user, password, true));
+    REQUIRE(waitFor([&] { return page.selectedHost() == "127.0.0.1"; }));
+    page.pauseEncoding("127.0.0.1");
+    REQUIRE(button("videoEnd")->isEnabled());
+    button("videoEnd")->click();
+    page.resumeEncoding("127.0.0.1");
+    REQUIRE(waitFor([&] { return page.channelIdle(2); }));
+    button("videoConfigure")->click();
+    page.findChild<QComboBox *>("videoMode")->setCurrentIndex(3);
+    page.findChild<QPushButton *>("videoStart")->click();
+    REQUIRE(waitFor([&] { return !page.previewFrame(2).isNull(); }));
+    page.resumeEncoding("127.0.0.1");
+    spin(600);
+    REQUIRE(page.selectedHost().isEmpty() && !page.previewFrame(2).isNull());
+    qInfo()
+        << "PASS per-IP encoding pause and restore, clear, no manual recording restart, user cancellation";
     page.close();
     spin(3650);
     REQUIRE(page.channelIdle(2) && page.selectedHost().isEmpty() && page.previewFrame(2).isNull());
-    qInfo() << "PASS: monitor layouts, snapshot, recording protection, reconnect, cancellation, denial and playback";
+    qInfo() << "PASS: monitor layouts, snapshot, recording protection, reconnect, cancellation, denial and "
+               "playback";
     return 0;
 }

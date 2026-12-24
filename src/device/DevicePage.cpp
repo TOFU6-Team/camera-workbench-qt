@@ -33,6 +33,7 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 using namespace CameraWire;
@@ -54,6 +55,19 @@ QSpinBox *spin(int low, int high, int value) {
     s->setRange(low, high);
     s->setValue(value);
     return s;
+}
+// The main client uses the first seven-byte field of 0E05. Unknown formats
+// must not reopen a stream after a device-side encoding change.
+bool encodingCanResume(const QByteArray &version) {
+    if (version.size() != 51)
+        return false;
+    int value = 0;
+    for (int i = 1; i < 8; i += 2) {
+        if ((i > 1 && version[i - 1] != '.') || version[i] < '0' || version[i] > '9')
+            return false;
+        value = value * 10 + version[i] - '0';
+    }
+    return value >= 2139;
 }
 QPlainTextEdit *viewer() {
     auto *v = new QPlainTextEdit;
@@ -147,6 +161,11 @@ class DevicePanel : public QWidget {
         warning->setStyleSheet("color:#ffdda8; background:#544435; padding:5px 9px");
         warning->hide();
         layout->addWidget(warning);
+        encodingStatus->setObjectName("deviceEncodingStatus");
+        encodingStatus->hide();
+        layout->addWidget(encodingStatus);
+        encodingTimer.setTimerType(Qt::PreciseTimer);
+        connect(&encodingTimer, &QTimer::timeout, this, &DevicePanel::encodingProgress);
         layout->addWidget(tabs, 1);
         buildSummary();
         buildParameters();
@@ -203,6 +222,7 @@ class DevicePanel : public QWidget {
             else {
                 stopMotion();
                 userStopped = true;
+                finishEncoding(false);
                 session.close();
                 enableTools(false);
             }
@@ -239,6 +259,7 @@ class DevicePanel : public QWidget {
                 emit owner->monitorReady(connectedHost, loggedIn);
         });
         connect(&session, &Session::ended, this, [this] {
+            finishEncoding(false);
             if (pendingMaintenance == 0x0D0F || pendingMaintenance == 0x0D10) {
                 pendingMaintenance = 0;
                 userStopped = true;
@@ -502,16 +523,7 @@ class DevicePanel : public QWidget {
             canonical(ip) != connectedHost || !session.idle() || pendingMaintenance || pendingQuery || firmware ||
             moving || cameraBusy() || editingFence || QApplication::activeModalWidget())
             return false;
-        for (int i = 0; i < catalogList->count(); ++i) {
-            if (catalogList->item(i)->data(Qt::UserRole).toInt() != 0x0B34)
-                continue;
-            tabs->setCurrentIndex(1);
-            catalogList->setCurrentRow(i);
-            if (!cache.contains(0x0B34))
-                fetch(0x0B34);
-            return true;
-        }
-        return false;
+        return openParameter(0x0B34);
     }
 
     bool canDragVideo() const {
@@ -535,6 +547,7 @@ class DevicePanel : public QWidget {
         stopMotion();
         password->clear();
         userStopped = true;
+        finishEncoding(false);
         session.shutdown();
     }
 
@@ -571,6 +584,14 @@ class DevicePanel : public QWidget {
     QListWidget *catalogList = new QListWidget;
     QPushButton *read = button("读取此项"), *readAll = button("读取全部"), *apply = button("确认修改…");
     QLabel *note = caption(""), *raw = caption(""), *settingTitle = caption("");
+    QMap<int, QToolButton *> parameterGroups;
+    QScrollArea *parameterScroll = new QScrollArea;
+    bool folded = false;
+    QLabel *encodingStatus = caption("");
+    QString encodingHost;
+    QTimer encodingTimer;
+    QElapsedTimer encodingClock;
+    bool encodingConfirmed = false, resumeAttempted = false;
     QFormLayout *fields = new QFormLayout;
     QList<QWidget *> editors;
     Setting current;
@@ -665,14 +686,36 @@ class DevicePanel : public QWidget {
         catalogList->setCurrentRow(0);
         h->addWidget(catalogList);
         auto *v = new QVBoxLayout;
+        auto *groups = new QHBoxLayout;
+        auto addGroup = [this, groups](int code, const QString &name, const QString &title) {
+            auto *group = new QToolButton;
+            group->setObjectName(name);
+            group->setText(title);
+            group->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            group->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            parameterGroups[code] = group;
+            groups->addWidget(group);
+            connect(group, &QToolButton::clicked, this, [this, code] {
+                if (code == selected() && !folded && code != 0x0E0E) {
+                    folded = true;
+                    updateGroup();
+                } else
+                    openParameter(code);
+            });
+        };
+        addGroup(0x0E0E, "deviceImageConfig", "图像配置");
+        addGroup(0x0B34, "deviceCustomParameters", "自定义参数");
+        addGroup(0x0B21, "deviceImageMix", "画面融合");
+        v->addLayout(groups);
         auto *row = new QHBoxLayout;
         row->addWidget(settingTitle, 1);
         row->addWidget(read);
         read->setObjectName("deviceReadItem");
         row->addWidget(readAll);
         row->addWidget(apply);
+        apply->setObjectName("deviceWriteItem");
         v->addLayout(row);
-        auto *scroll = new QScrollArea;
+        auto *scroll = parameterScroll;
         scroll->setWidgetResizable(true);
         auto *content = new QWidget;
         auto *body = new QVBoxLayout(content);
@@ -694,8 +737,19 @@ class DevicePanel : public QWidget {
         v->addWidget(scroll, 1);
         h->addLayout(v, 1);
         tabs->addTab(page, "参数读写");
-        connect(catalogList, &QListWidget::currentRowChanged, this, [this] { showSetting(); });
-        connect(read, &QPushButton::clicked, this, [this] { fetch(selected()); });
+        connect(catalogList, &QListWidget::currentRowChanged, this, [this] {
+            folded = false;
+            showSetting();
+        });
+        connect(catalogList, &QListWidget::itemClicked, this, [this] {
+            if (folded)
+                openParameter(selected());
+        });
+        connect(read, &QPushButton::clicked, this, [this] {
+            folded = false;
+            updateGroup();
+            fetch(selected());
+        });
         connect(readAll, &QPushButton::clicked, this, [this] {
             for (const auto &item : catalog())
                 fetch(item.code);
@@ -705,6 +759,38 @@ class DevicePanel : public QWidget {
     }
 
     int selected() const { return catalogList->currentItem()->data(Qt::UserRole).toInt(); }
+
+    bool openParameter(int code) {
+        for (int row = 0; row < catalogList->count(); ++row) {
+            if (catalogList->item(row)->data(Qt::UserRole).toInt() != code)
+                continue;
+            tabs->setCurrentIndex(1);
+            catalogList->setCurrentRow(row);
+            folded = false;
+            updateGroup();
+            if (!cache.contains(code) && session.idle() && !pendingQuery && !pendingMaintenance && !firmware)
+                fetch(code);
+            return true;
+        }
+        return false;
+    }
+
+    bool editableSetting() const {
+        return session.ready() && current.writable() && !pendingQuery && !pendingMaintenance && !firmware &&
+               (selected() != 0x0B05 || !labels(algorithm).isEmpty()) &&
+               (selected() != 0x0E0E || (loggedIn && announced && !userStopped));
+    }
+
+    void updateGroup() {
+        for (auto it = parameterGroups.cbegin(); it != parameterGroups.cend(); ++it) {
+            const bool active = selected() == it.key() && !folded;
+            it.value()->setArrowType(active ? Qt::DownArrow : Qt::RightArrow);
+            it.value()->setToolTip(active && it.key() != 0x0E0E ? "收起当前参数"
+                                                                : "打开" + commandName(it.key()));
+        }
+        parameterScroll->setVisible(!folded);
+        apply->setEnabled(!folded && editableSetting());
+    }
 
     void fetch(int code) {
         if (moving || cameraBusy() || pendingMaintenance || firmware || !session.request(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
@@ -777,19 +863,42 @@ class DevicePanel : public QWidget {
         apply->setEnabled(false);
         raw->clear();
         current = {};
+        updateGroup();
         if (!cache.contains(code)) {
             note->setText(session.ready() ? "点击「读取此项」获取当前值。" : "建立会话后可以读取参数。");
             return;
         }
         const auto p = cache.value(code);
         current = decode(code, p, algorithm);
-        bool editable = session.ready() && current.writable() && !pendingQuery && !pendingMaintenance && !firmware &&
-                        (code != 0x0B05 || !labels(algorithm).isEmpty());
+        const bool editable = editableSetting();
         note->setText(current.detail);
+        if (code == 0x0E0E)
+            note->setText(!loggedIn ? "请登录设备后修改视频编码。"
+                          : encodingCanResume(cache.value(0x0E05))
+                              ? "更新将结束预览和录像。读回一致时约 10 秒后尝试恢复原预览，录像需手动恢复。"
+                              : "固件较旧或版本未知。更新后请手动恢复预览和录像。");
         raw->setText("载荷    " + QString::fromLatin1(p.toHex(' ').toUpper()));
         for (const auto &f : current.fields) {
             QWidget *widget = nullptr;
-            if (f.choices.isEmpty())
+            if (code == 0x0E0E) {
+                auto *combo = new QComboBox;
+                const int index = editors.size();
+                combo->setObjectName(index == 0   ? "deviceResolution"
+                                     : index == 1 ? "deviceBitRate"
+                                                  : "deviceCodec");
+                if (index == 1) {
+                    for (int kb : {4096, 2048, 1536, 1024, 512})
+                        combo->addItem(QString::number(kb / 1024.) + "M", kb);
+                } else {
+                    const QList<int> order = index == 0 ? QList<int>{3, 0, 1, 2} : QList<int>{0, 1};
+                    for (int key : order)
+                        combo->addItem(f.choices.value(key), key);
+                }
+                if (combo->findData(f.value) < 0)
+                    combo->addItem("设备原值 " + QString::number(f.value), f.value);
+                combo->setCurrentIndex(combo->findData(f.value));
+                widget = combo;
+            } else if (f.choices.isEmpty())
                 widget = spin(qMin(f.low, f.value), qMax(f.high, f.value), f.value);
             else {
                 auto *combo = new QComboBox;
@@ -804,7 +913,7 @@ class DevicePanel : public QWidget {
             editors << widget;
             fields->addRow(f.title, widget);
         }
-        apply->setEnabled(editable);
+        updateGroup();
     }
 
     bool matches() const {
@@ -965,7 +1074,7 @@ class DevicePanel : public QWidget {
     }
 
     void writeSetting() {
-        if (!session.ready() || !current.writable() || pendingQuery)
+        if (folded || !editableSetting())
             return;
         if (!session.idle()) {
             status->setText("读取进行中，请等待本轮读取完毕再提交。");
@@ -981,8 +1090,10 @@ class DevicePanel : public QWidget {
             int n = s ? s->value() : c->currentData().toInt();
             numbers << n;
             const auto &f = current.fields.at(i);
-            if (n != f.value)
-                changes << f.title + "    " + QString::number(f.value) + " → " + QString::number(n);
+            if (n != f.value) {
+                const auto before = c ? c->itemText(c->findData(f.value)) : QString::number(f.value);
+                changes << f.title + "    " + before + " → " + (c ? c->currentText() : QString::number(n));
+            }
         }
         if (changes.isEmpty()) {
             status->setText("参数没有变化。");
@@ -1005,13 +1116,22 @@ class DevicePanel : public QWidget {
                  const QStringList &changes, bool front) {
         const auto before = generation;
         const auto modelId = algorithm;
+        QString impact;
+        if (code == 0x0E0E) {
+            impact = "\n\n更新应答后将结束该地址的预览并停止录像，录像需要手动恢复。"
+                     "设备参数将锁定约 13 秒。";
+            impact += encodingCanResume(cache.value(0x0E05)) ? "读回一致时约 10 秒后尝试恢复原预览。"
+                                                             : "固件较旧或版本未知，预览也需要手动恢复。";
+        }
         if (QMessageBox::question(
                 front ? static_cast<QWidget *>(monitor.data()) : this, "确认修改设备参数",
                 QString("%1  ·  %2\n\n%3\n\n将写入设备并请求读回。请确认设备型号与参数含义。")
-                    .arg(connectedHost, commandName(code), changes.join('\n')),
+                        .arg(connectedHost, commandName(code), changes.join('\n')) +
+                    impact,
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
             return;
-        if (before != generation || !session.idle() || moving || cameraBusy() || firmware ||
+        if (before != generation || !session.idle() || moving || cameraBusy() || firmware || pendingQuery ||
+            pendingMaintenance || (code == 0x0E0E && (!loggedIn || !announced || userStopped)) ||
             cache.value(code) != original ||
             (code == 0x0B17 && (!loggedIn || !monitor || !monitor->isVisible() || !frameProvider ||
                                 frameProvider(connectedHost).isNull())) ||
@@ -1027,6 +1147,72 @@ class DevicePanel : public QWidget {
         } else if (session.ready()) {
             enableTools(true);
         }
+    }
+
+    // Hold the original query lock through the 13-second device reconfiguration
+    // window. The readback is independent of the delayed video restart.
+    void pauseEncoding() {
+        const QString address = connectedHost;
+        encodingHost = address;
+        encodingConfirmed = resumeAttempted = false;
+        emit owner->encodingPreviewPaused(address);
+        if (encodingHost != address)
+            return;
+        // Stop callbacks can drain a recording. Count the full delay from
+        // their return, so none of that work shortens the quiet interval.
+        encodingClock.start();
+        encodingTimer.start(250);
+        encodingProgress();
+        QTimer::singleShot(0, this, [this] { catalogList->scrollToItem(catalogList->currentItem()); });
+        if (!session.request(0x0E0E)) {
+            warn(0x0E0E, "视频编码未能读回，不自动恢复预览。");
+            clearReading(0x0E0E);
+        }
+    }
+
+    void encodingProgress() {
+        if (encodingHost.isEmpty())
+            return;
+        if (!loggedIn || !announced || connectedHost != encodingHost || userStopped || !session.ready())
+            return finishEncoding(false);
+        const auto elapsed = encodingClock.elapsed();
+        if (elapsed >= 13000)
+            return finishEncoding(true);
+        const bool allowed = encodingCanResume(cache.value(0x0E05));
+        if (elapsed >= 10000 && !resumeAttempted) {
+            resumeAttempted = true;
+            if (encodingConfirmed && allowed && session.idle()) {
+                const auto address = encodingHost;
+                emit owner->encodingPreviewResumeRequested(address);
+                if (encodingHost != address)
+                    return;
+                logLine("视频编码读回一致，已请求恢复原预览。录像需手动恢复。");
+            }
+        }
+        const auto reason = !allowed             ? QString("固件较旧或版本未知，请手动恢复预览。")
+                            : !encodingConfirmed ? QString("读回一致后才会尝试恢复预览。")
+                            : resumeAttempted    ? QString("请核对预览。录像需手动恢复。")
+                                                 : QString("准备恢复原预览。");
+        encodingStatus->setText(QString("%1 · 视频编码更新，%2 秒后解锁。%3")
+                                    .arg(encodingHost)
+                                    .arg(13 - elapsed / 1000)
+                                    .arg(reason));
+        encodingStatus->show();
+    }
+
+    void finishEncoding(bool elapsed) {
+        if (encodingHost.isEmpty())
+            return;
+        const auto address = encodingHost;
+        encodingHost.clear();
+        encodingTimer.stop();
+        encodingStatus->hide();
+        pendingQuery = 0;
+        if (elapsed) {
+            enableTools(session.ready());
+            logLine("视频编码更新等待结束。请核对预览，录像需手动恢复。");
+        }
+        emit owner->encodingPreviewFinished(address);
     }
 
     void buildMotion() {
@@ -1330,7 +1516,9 @@ class DevicePanel : public QWidget {
             showSetting();
     }
 
-    void receive(int code, const QByteArray &p, const QString &err, const QByteArray &frame) {
+    void receive(int code, const QByteArray &p, QString err, const QByteArray &frame) {
+        if (code == 0x0E0F && err.isEmpty() && p.size() != 1)
+            err = "视频编码应答长度不符";
         const auto name = commandName(code);
         if (code == 0x0B13 || code == 0x0B29)
             network->updateReading(code, err.isEmpty() ? p : QByteArray());
@@ -1398,7 +1586,8 @@ class DevicePanel : public QWidget {
                 const int failedBand = pendingBand;
                 warn(pendingQuery, lastError + "。请重新读取。");
                 clearReading(pendingQuery);
-                pendingQuery = 0;
+                if (encodingHost.isEmpty())
+                    pendingQuery = 0;
                 pendingBand = 0;
                 enableTools(session.ready());
                 if (failedBand)
@@ -1426,7 +1615,10 @@ class DevicePanel : public QWidget {
                 logLine("波段切换已应答，正在复核设备波段与模型。");
             else
                 logLine(name + " 已应答，准备读回");
-            fetch(pendingQuery);
+            if (code == 0x0E0F)
+                pauseEncoding();
+            else
+                fetch(pendingQuery);
         } else {
             if (code == warningCode)
                 warn(0, {});
@@ -1481,7 +1673,10 @@ class DevicePanel : public QWidget {
                 verified = equal;
                 if (!equal)
                     warn(code, name + "读回与发送值不同，已显示实际读数，请核实。");
-                pendingQuery = 0;
+                if (code == 0x0E0E && !encodingHost.isEmpty())
+                    encodingConfirmed = equal;
+                else
+                    pendingQuery = 0;
                 enableTools(session.ready());
             } else
                 logLine(name + " 已读取");

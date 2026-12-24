@@ -37,6 +37,9 @@ class DevicePage final : public QWidget {
     void bandResult(const QString &ip, int band, bool ok);
     void maintenanceResult(const QString &ip, int code, const QString &issue);
     void networkRestartRequested(const QString &ip);
+    void encodingPreviewPaused(const QString &ip);
+    void encodingPreviewResumeRequested(const QString &ip);
+    void encodingPreviewFinished(const QString &ip);
     void hostChanged(const QString &ip);
     void controlStatus(const QString &ip, int port, const QString &status);
     void activity(const QString &message);

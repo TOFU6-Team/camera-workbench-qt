@@ -208,6 +208,179 @@ bool exerciseSidebar(Store &store, const QDir &out, const QString &root) {
            v.map->property("tileRoot").toString() == expected;
 }
 
+bool exerciseEditing(const QString &db, const QDir &out) {
+#define CHECK_MAP(expr) do { if (!(expr)) { qCritical() << "Map edit failed" << __LINE__ << #expr; return false; } } while (0)
+    Store store(db);
+    View v(store, out);
+    auto button = [&](const char *name) {
+        auto *b = v.atlas.findChild<QAbstractButton *>(name);
+        return b && b->isVisible() ? b : nullptr;
+    };
+    auto *devices = button("mapReloadDevices"), *save = button("mapUpdatePosition");
+    auto *snap = button("mapSnapshot"), *send = button("mapWritePosition");
+    auto *zoom = button("mapZoomControls"), *plus = button("mapPlus"), *minus = button("mapMinus");
+    auto *overview = button("mapOverview");
+    auto *center = button("mapCenter"), *find = button("mapNearest");
+    auto *list = v.atlas.findChild<QComboBox *>("mapDevice");
+    auto *status = v.atlas.findChild<QLabel *>("mapStatus");
+    auto *nearest = v.atlas.findChild<QLineEdit *>("mapNearestName");
+    CHECK_MAP(devices && save && snap && send && zoom && plus && minus && overview && center && find && list && status &&
+              nearest && !save->isEnabled() && !send->isEnabled());
+    zoom->click();
+    CHECK_MAP(!plus->isVisible() && !minus->isVisible() && !QSettings().value("map/zoomControls").toBool());
+    {
+        View reopened(store, out);
+        CHECK_MAP(!reopened.atlas.findChild<QAbstractButton *>("mapPlus")->isVisible() &&
+                  !reopened.atlas.findChild<QAbstractButton *>("mapMinus")->isVisible());
+    }
+    zoom->click();
+    CHECK_MAP(plus->isVisible() && minus->isVisible());
+    v.grid->click();
+    const int start = v.level->value();
+    plus->click();
+    CHECK_MAP(v.level->value() == start + 1);
+    minus->click();
+    CHECK_MAP(v.level->value() == start);
+    v.atlas.showLocation(77.5, 16, 14);
+    overview->click();
+    CHECK_MAP(v.level->value() == 3 && v.offline->isChecked() && v.lon->value() == 77.5 && v.lat->value() == 16);
+    devices->click();
+    CHECK_MAP(!devices->isEnabled() && waitFor([&] { return devices->isEnabled(); }) &&
+              status->text().contains("没有可用"));
+    Profile p;
+    p.name = "Test";
+    p.ip = "127.0.0.1";
+    p.kind = "IPC";
+    p.note = "untouched";
+    CHECK_MAP(store.save(p) && list->count() == 1);
+    list->setCurrentIndex(0);
+    CHECK_MAP(!center->isEnabled() && !find->isEnabled() && save->isEnabled() && !send->isEnabled());
+    p = store.profiles().first();
+    v.lon->setValue(-179.9612345);
+    v.lat->setValue(-4.1287052);
+    auto confirm = [&](bool accept, std::function<void()> before = {}) {
+        bool prompted = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                qFatal("Missing map confirmation");
+            prompted = box->text().contains(p.ip) && box->text().contains("仅修改本机") &&
+                       box->defaultButton() == box->button(QMessageBox::Cancel);
+            if (before)
+                before();
+            box->button(accept ? QMessageBox::Save : QMessageBox::Cancel)->click();
+        });
+        timer.start(10);
+        save->click();
+        return prompted;
+    };
+    CHECK_MAP(confirm(false) && store.profiles().first().toJson() == p.toJson());
+    CHECK_MAP(confirm(true, [&] {
+        p.note = "external change";
+        store.save(p);
+    }) && store.profiles().first().toJson() == p.toJson() && status->text().contains("重新核对"));
+    QSqlQuery sql(store.db);
+    CHECK_MAP(sql.exec("PRAGMA query_only=on") && confirm(true) && status->text().contains("无法保存") &&
+              sql.exec("PRAGMA query_only=off") && !store.profiles().first().located);
+    CHECK_MAP(confirm(true) && status->text().contains("保存到本机") && center->isEnabled());
+    p.located = true;
+    p.lon = -179.9612345;
+    p.lat = -4.1287052;
+    CHECK_MAP(store.profiles().first().toJson() == p.toJson() && find->isEnabled());
+    save->click();
+    CHECK_MAP(status->text().contains("未改变"));
+    find->click();
+    CHECK_MAP(nearest->text() == p.name);
+    {
+        QSignalBlocker block(&store);
+        p.name = "Edited";
+        CHECK_MAP(store.save(p) && list->currentText() != p.name);
+    }
+    devices->click();
+    CHECK_MAP(!save->isEnabled() && waitFor([&] { return devices->isEnabled(); }) &&
+              save->isEnabled() && list->currentText() == p.name && nearest->text().isEmpty() &&
+              list->currentData().toInt() == p.id);
+    store.permissions = 4;
+    v.atlas.setPositionSession(p.ip, p.data);
+    CHECK_MAP(!save->isEnabled() && !send->isEnabled() && !button("mapControl")->isEnabled() &&
+              !button("mapVideo")->isEnabled());
+    store.permissions = 127;
+    v.atlas.setPositionSession(p.ip, p.data + 1);
+    CHECK_MAP(save->isEnabled() && !send->isEnabled());
+    v.atlas.setPositionSession("127.0.0.2", p.data);
+    CHECK_MAP(!send->isEnabled());
+    v.offline->click();
+    v.atlas.showLocation(p.lon, p.lat, 3);
+    QTemporaryDir images;
+    CHECK_MAP(images.isValid());
+    auto capture = [&](const QString &name) {
+        bool shown = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                qFatal("Missing screenshot chooser");
+            shown = dialog->acceptMode() == QFileDialog::AcceptSave;
+            if (name.isEmpty())
+                return dialog->reject();
+            const auto file = images.filePath(name);
+            dialog->setDirectory(images.path());
+            dialog->selectFile(file);
+            if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                edit->setText(file);
+            QMetaObject::invokeMethod(dialog, "accept");
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        timer.start(35);
+        snap->click();
+        return shown;
+    };
+    CHECK_MAP(capture("") && capture("wrong.txt") && !QFileInfo::exists(images.filePath("wrong.txt")) &&
+              status->text().contains("格式"));
+    for (const auto *name : {"saved-view.png", "saved-view.jpg"}) {
+        CHECK_MAP(capture(name) && status->text().contains("已保存地图截图"));
+        const QImage saved(images.filePath(name));
+        CHECK_MAP(!saved.isNull() && saved.size() == v.map->grab().size() &&
+                  closeColor(saved.pixelColor(saved.rect().center()), QColor("#ea524a"), 20));
+        if (QString(name).endsWith(".png")) {
+            auto bounds = QJsonDocument::fromJson(saved.text("MapBounds").toUtf8()).object();
+            CHECK_MAP(bounds.value("zoom").toInt() == 3 &&
+                      bounds.value("west").toDouble() > bounds.value("east").toDouble() &&
+                      bounds.value("south").toDouble() < p.lat && bounds.value("north").toDouble() > p.lat);
+        }
+    }
+    CHECK_MAP(v.atlas.grab().save(out.filePath("map-edited.png")));
+    CHECK_MAP(store.remove(p.id) && !save->isEnabled() && !send->isEnabled() && !find->isEnabled());
+    QTemporaryDir package;
+    CHECK_MAP(package.isValid() && QDir(package.path()).mkpath("config"));
+    const auto tiles = package.filePath("maparcgis/tiles");
+    QImage tile(256, 256, QImage::Format_RGB32);
+    tile.fill(Qt::green);
+    CHECK_MAP(writeTile(tiles, 3, 5, 3, tile));
+    QSettings original(package.filePath("config/video_system.ini"), QSettings::IniFormat);
+    original.setValue("MapConfig/MapZoomControlShow", 0);
+    original.sync();
+    QSettings settings;
+    settings.setValue("map/path", tiles);
+    settings.remove("map/zoomControls");
+    auto *reload = button("mapRefresh");
+    CHECK_MAP(reload);
+    reload->click();
+    CHECK_MAP(!zoom->isChecked() && !plus->isVisible() && !minus->isVisible());
+    zoom->click();
+    reload->click();
+    CHECK_MAP(zoom->isChecked() && plus->isVisible() && minus->isVisible() &&
+              original.value("MapConfig/MapZoomControlShow").toInt() == 0);
+    settings.remove("map/zoomControls");
+    settings.remove("map/path");
+    return true;
+#undef CHECK_MAP
+}
+
 bool exerciseOnline(Store &store, QDir out) {
     QTcpServer server;
     if (!server.listen(QHostAddress::LocalHost, 0))
@@ -359,6 +532,9 @@ int main(int argc, char **argv) {
     if (!exerciseOnline(store, out))
         return 15;
     qInfo() << "PASS loopback online XYZ, attribution, refresh, invalid replies, fallback, custom home";
+    if (!exerciseEditing(work.filePath("edit.sqlite"), out))
+        return 17;
+    qInfo() << "PASS map controls, local coordinates, concurrent edit, read-only failure, reload, JPEG/PNG and bounds";
     const auto root = work.filePath("tiles");
     QImage image(256, 256, QImage::Format_RGB32);
     image.fill(Qt::red);

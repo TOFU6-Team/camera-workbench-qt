@@ -1,0 +1,205 @@
+#pragma once
+#include <QTcpServer>
+#include <QTcpSocket>
+
+static bool chooseAcquisition(QWidget *source, bool accept) {
+    bool shown = false;
+    QTimer response;
+    response.setSingleShot(true);
+    QObject::connect(&response, &QTimer::timeout, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        auto *interval = dialog->findChild<QSpinBox *>("videoAcquisitionSeconds");
+        if (!interval)
+            return dialog->reject();
+        interval->setValue(0);
+        shown = interval->value() == 1;
+        interval->setValue(accept ? 1 : 6);
+        dialog->findChild<QPushButton *>(accept ? "videoAcquisitionStart" : "videoAcquisitionCancel")
+            ->click();
+    });
+    response.start(100);
+    return context(source, "videoAcquisition") && shown;
+}
+
+// Use the actual context menu, dialog and a private screenshot directory.
+static int checkSamplingControls() {
+    QTemporaryDir tmp;
+    REQUIRE(tmp.isValid());
+    QSettings().clear();
+    QSettings().setValue("video/folder", tmp.path());
+    const auto files = [&] { return QDir(tmp.path()).entryList({"*.jpg"}, QDir::Files, QDir::Name); };
+    VideoPage page;
+    page.resize(810, 540);
+    page.show();
+    spin(60);
+    auto combo = [&](QString id) { return page.findChild<QComboBox *>(id); };
+    auto button = [&](QString id) { return page.findChild<QPushButton *>(id); };
+    auto tool = [&](QString id) { return page.findChild<QToolButton *>(id); };
+    auto tile = [&](int ch) { return page.findChild<QWidget *>(QString("videoTile%1").arg(ch)); };
+    tool("videoConfigure")->click();
+    auto *period = combo("videoCheckInterval");
+    auto *gap = combo("videoOpenInterval");
+    REQUIRE(period->currentData().toInt() == 10 && gap->currentData().toInt() == 2000);
+    for (int secs : {5, 8, 10, 30, 60, 0}) {
+        period->setCurrentIndex(period->findData(secs));
+        REQUIRE(period->currentIndex() >= 0 && QSettings().value("video/checkInterval").toInt() == secs);
+    }
+    for (int ms : {100, 300, 500, 1000, 2000, 3000, 5000, 0}) {
+        gap->setCurrentIndex(gap->findData(ms));
+        REQUIRE(gap->currentIndex() >= 0 && QSettings().value("video/openInterval").toInt() == ms);
+    }
+    bool rejected = false;
+    QTimer::singleShot(50, &page, [&] {
+        auto *batchRetry = page.findChild<QCheckBox *>("videoBatchRetry");
+        batchRetry->click();
+        auto *address = page.findChild<QLineEdit *>("videoBatchAddress1");
+        address->setText("rtsp://127.0.0.1/not-connected");
+        button("videoBatchStart")->click();
+        rejected =
+            !batchRetry->isChecked() && address->isVisible() && page.channelIdle(1) && page.channelIdle(2);
+        button("videoBatchCancel")->click();
+    });
+    button("videoBatch")->click();
+    REQUIRE(rejected && page.channelIdle(1) && page.channelIdle(2));
+    gap->setCurrentIndex(gap->findData(1000));
+    QList<qint64> starts;
+    QElapsedTimer launchClock;
+    const auto watch = QObject::connect(&page, &VideoPage::activity, [&](const QString &text) {
+        if (text.contains("正在缓冲"))
+            starts.append(launchClock.elapsed());
+    });
+    QTimer::singleShot(50, &page, [&] {
+        page.findChild<QSpinBox *>("videoBatchCount")->setValue(3);
+        page.findChild<QCheckBox *>("videoBatchDemo")->click();
+        launchClock.start();
+        button("videoBatchStart")->click();
+    });
+    button("videoBatch")->click();
+    REQUIRE(!page.channelIdle(1) && !page.channelIdle(2) && !page.channelIdle(3));
+    page.selectChannel(3);
+    tool("videoEnd")->click();
+    REQUIRE(page.channelIdle(3));
+    REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull() && !page.previewFrame(2).isNull(); }));
+    REQUIRE(waitFor([&] { return launchClock.elapsed() >= 2200; }));
+    REQUIRE(starts.size() == 2 && starts[1] - starts[0] >= 900 && page.channelIdle(3));
+    QObject::disconnect(watch);
+    page.stopAll();
+    page.selectChannel(1);
+    tool("videoConfigure")->click();
+    combo("videoMode")->setCurrentIndex(0);
+    qInfo() << "PASS 8 opening intervals, 6 inspection periods, invalid address rollback, queue spacing and "
+               "cancellation";
+    REQUIRE(combo("videoTransport")->currentText() == "TCP");
+    combo("videoTransport")->setCurrentIndex(1);
+    REQUIRE(combo("videoMode")->currentIndex() == media::Source::Udp);
+    REQUIRE(QSettings().value("video/transport").toString() == "UDP");
+    for (const int ms : {500, 1000, 3000, 5000, 8000, 10000, 15000, 30000}) {
+        auto *check = combo("videoCheckTime");
+        check->setCurrentIndex(check->findData(ms));
+        REQUIRE(check->currentData().toInt() == ms);
+        media::Source source{media::Source::Udp, "rtsp://127.0.0.1/media"};
+        source.networkTimeoutMs = check->currentData().toInt();
+        const auto value = QByteArray::number(ms * 1000);
+        REQUIRE(source.manifest().contains("rtsp_transport udp") &&
+                source.manifest().contains("timeout " + value));
+        source.mode = media::Source::Http;
+        source.location = "http://127.0.0.1/local";
+        REQUIRE(source.manifest().contains("rw_timeout " + value));
+        source.mode = media::Source::Tcp;
+        source.location = "rtsp://127.0.0.1/media";
+        source.legacy = true;
+        REQUIRE(source.arguments(false).contains(QString::fromLatin1(value)));
+    }
+    const QStringList flags{"fast_bilinear", "bicubic", "bilinear"};
+    for (int i = 0; i < flags.size(); ++i) {
+        combo("videoImageFlag")->setCurrentIndex(i);
+        media::Source src{media::Source::Demo};
+        src.imageFlag = combo("videoImageFlag")->currentIndex();
+        REQUIRE(src.arguments(false).join(' ').contains("flags=" + flags[i]));
+    }
+    for (int px = 0; px <= 5; ++px) {
+        combo("videoBorder")->setCurrentIndex(px);
+        const auto pic = tile(1)->grab().toImage();
+        REQUIRE((pic.pixelColor(pic.width() / 2, 0) == QColor("#65b8e2")) == (px > 0));
+    }
+    REQUIRE(QSettings().value("video/border").toInt() == 5 &&
+            QSettings().value("video/checkTime").toInt() == 30000);
+    REQUIRE(QSettings().value("video/imageFlag").toInt() == 2);
+    button("videoCloseSettings")->click();
+    page.openSource("rtsp://127.0.0.1/not-opened");
+    REQUIRE(combo("videoMode")->currentIndex() == media::Source::Udp);
+    combo("videoTransport")->setCurrentIndex(0);
+    REQUIRE(combo("videoMode")->currentIndex() == media::Source::Tcp);
+    combo("videoMode")->setCurrentIndex(3);
+    button("videoStart")->click();
+    REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull(); }));
+    REQUIRE(chooseAcquisition(tile(1), false));
+    REQUIRE(!QSettings().contains("video/acquisitionInterval") && files().isEmpty());
+    REQUIRE(chooseAcquisition(tile(1), true));
+    REQUIRE(waitFor([&] { return files().size() == 1; }, 2300));
+    REQUIRE(files().first().startsWith("CH01-"));
+    dragTo(tile(1), centerOf(tile(4)));
+    REQUIRE(waitFor([&] { return files().size() == 2; }, 2200));
+    REQUIRE(files().last().startsWith("CH04-"));
+    REQUIRE(context(tile(4), "videoAcquisition"));
+    for (const auto &path : files())
+        REQUIRE(QImage(tmp.filePath(path)).size() == QSize(640, 360));
+    spin(1150);
+    REQUIRE(files().size() == 2);
+    REQUIRE(chooseAcquisition(tile(4), true));
+    page.setPlayback(true);
+    page.setPlayback(false);
+    spin(1150);
+    REQUIRE(files().size() == 2);
+    REQUIRE(chooseAcquisition(tile(4), true));
+    page.stopCurrent();
+    REQUIRE(waitFor([&] { return page.channelIdle(4) && button("videoStart")->isEnabled(); }));
+    tool("videoConfigure")->click();
+    button("videoStart")->click();
+    REQUIRE(waitFor([&] { return !page.previewFrame(4).isNull(); }));
+    spin(1150);
+    REQUIRE(files().size() == 2);
+    page.stopAll();
+    if (QCoreApplication::arguments().contains("--sampling")) {
+        // A local HTTP camera sends decodable frames then stalls without closing TCP.
+        QProcess encode;
+        encode.start(media::tool("ffmpeg"), {"-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                                             "testsrc2=size=320x180:rate=15", "-t", "9", "-an", "-c:v",
+                                             "mpeg2video", "-f", "mpegts", "pipe:1"});
+        REQUIRE(encode.waitForFinished(8000) && !encode.exitCode());
+        const auto data = encode.readAllStandardOutput();
+        REQUIRE(!data.isEmpty());
+        QTcpServer server;
+        REQUIRE(server.listen(QHostAddress::LocalHost, 0));
+        QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            QObject::connect(socket, &QTcpSocket::readyRead, socket, [socket, &data] {
+                socket->readAll();
+                if (socket->property("sent").toBool())
+                    return;
+                socket->setProperty("sent", true);
+                socket->write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n");
+                socket->write(data);
+            });
+        });
+        page.selectChannel(1);
+        QStringList events;
+        const auto messages =
+            QObject::connect(&page, &VideoPage::activity, [&](const QString &text) { events << text; });
+        REQUIRE(
+            page.playStream(QString("http://127.0.0.1:%1/live.ts").arg(server.serverPort()), {}, {}, true));
+        REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull(); }));
+        period->setCurrentIndex(period->findData(5));
+        REQUIRE(waitFor([&] { return events.join(' ').contains("巡检发现"); }, 17500));
+        REQUIRE(page.previewFrame(1).isNull() && events.join(' ').contains("后重连"));
+        page.stopAll();
+        QObject::disconnect(messages);
+        qInfo() << "PASS local HTTP stalled-video inspection and scheduled reconnect";
+    }
+    QSettings().clear();
+    qInfo() << "PASS scaling, network timeout, TCP/UDP defaults, borders, timed captures, swap, stop and "
+               "replacement";
+    return 0;
+}

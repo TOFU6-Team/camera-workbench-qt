@@ -285,6 +285,7 @@ QWidget *Workbench::buildPreferences() {
         if (page == 0 && !immersive)
             setImmersive(true);
     });
+    monitorPreferences(panel(right, "界面与接入"));
     auto *limit = new QSpinBox, *alarms = new QSpinBox;
     for (auto *edit : {limit, alarms}) {
         auto key = edit == limit ? "desktop/messages" : "desktop/alarms";
@@ -320,9 +321,10 @@ QWidget *Workbench::buildPreferences() {
             return;
         stop();
         QSettings().sync();
-        if (QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{}))
+        if (QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{})) {
+            restarting = true;
             close();
-        else
+        } else
             QMessageBox::warning(this, "启动失败", "请手动重新打开程序。");
     });
     auto *vid = panel(left, "视频参数");
