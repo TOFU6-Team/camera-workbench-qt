@@ -12,15 +12,15 @@ using media::Channel;
 using media::Source;
 
 // Filter strictly to a numeric loopback port. No device URL is accepted from the test runner.
-int exercise(const QString &directory, quint16 port) {
+int exercise(const QString &directory, quint16 port, bool allChannels = false) {
     const QString program = media::tool("ffmpeg");
     if (program.isEmpty() || directory.isEmpty() || !QDir().mkpath(directory)) {
         qWarning() << "FFmpeg or output directory unavailable";
         return 1;
     }
     const QString folder = QDir(directory).absolutePath();
-    std::array<Channel, 4> channels;
-    const int count = port ? 1 : 4;
+    std::array<Channel, 16> channels;
+    const int count = port ? 1 : (allChannels ? 16 : 4);
     const QString loopback = QString("rtsp://127.0.0.1:%1/camera").arg(port);
     for (const QString &invalid :
          QStringList{"file:///example", "rtsp://a/a\nfile 'x'", "rtsp://a/x%0d", "rtsp://a:65536/test"}) {
@@ -131,7 +131,19 @@ int exercise(const QString &directory, quint16 port) {
         if (channels[i].lastMovie().isEmpty() ||
             QImageReader(snapshots.at(i)).read().size() != QSize(640, 360))
             return 10;
+        if (allChannels) {
+            QProcess check;
+            check.start(program, {"-nostdin", "-v", "error", "-xerror", "-threads", "2", "-i",
+                                  channels[i].lastMovie(), "-map", "0:v:0", "-f", "null", "-"});
+            if (!check.waitForFinished(5000) || check.exitStatus() != QProcess::NormalExit ||
+                check.exitCode() != 0) {
+                qWarning() << "Video decode failed for channel" << i + 1 << check.readAllStandardError();
+                return 21;
+            }
+        }
     }
+    if (allChannels)
+        qInfo() << "PASS 16 JPEG snapshots and full decoding of all 16 recordings";
     if (!port)
         qInfo() << "PASS alarm IPv4 match, snapshot throttle, extension, auto-stop and manual recording";
     // Seek into the newly recorded stream and decode it through the same local playback path.
@@ -152,8 +164,8 @@ int exercise(const QString &directory, quint16 port) {
 }
 } // namespace
 
-int VideoPage::selfTest(const QString &directory) {
-    return exercise(directory, 0);
+int VideoPage::selfTest(const QString &directory, bool allChannels) {
+    return exercise(directory, 0, allChannels);
 }
 
 int VideoPage::rtspTest(const QString &directory, quint16 port) {

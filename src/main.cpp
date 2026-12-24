@@ -65,8 +65,8 @@ int main(int argc, char **argv) {
     }
     if (mode == "--check-onvif")
         return OnvifPage::selfTest();
-    if (mode == "--check-video" && args.size() == 2)
-        return VideoPage::selfTest(args.at(1));
+    if ((mode == "--check-video" || mode == "--check-video16") && args.size() == 2)
+        return VideoPage::selfTest(args.at(1), mode == "--check-video16");
     if (mode == "--check-rtsp" && args.size() == 3 && args.at(2).toUShort())
         return VideoPage::rtspTest(args.at(1), args.at(2).toUShort());
     if (mode == "--check-tofu" && args.size() == 2)

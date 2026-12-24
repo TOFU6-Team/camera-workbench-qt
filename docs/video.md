@@ -28,6 +28,9 @@ Qt 负责界面和通道调度。视频功能调用系统可执行程序 `ffmpeg
 ```sh
 build/bin/camera --check-video build/video-check
 python3 -B tests/video/loopback.py build/bin/camera build/rtsp-check
+build/bin/camera --check-video16 build/video16-check
 ```
 
 第一条同时检查四路 640 × 360 合成画面、抓图、录像和本地跳转播放。测试直接调用通道层验证自动录制、抓图限频、手工录像保护和重复告警续录，并独立检查 IP 匹配规则。第二条在 127.0.0.1 随机端口提供 H.264 视频，核对两次 RTSP 会话、预览更新、JPEG 和整段 MP4 解码。测试所见的回调次数可能包含重复帧，不等于独立视频帧数。实际 16 路性能、UDP、加密取流与不同厂商的认证方式需要现场验证。
+
+第三条将合成源增至 16 路，并对每张抓图检查尺寸，对每段视频进行全片解码。该测试约录制四秒钟，最多同时运行 32 个 FFmpeg 进程。请在本机资源充足时单独运行。测试覆盖通道层，未测多路高清网络输入、界面帧率或长时间稳定性。

@@ -9,7 +9,7 @@
 ```sh
 git remote add team "<团队空仓库地址>"
 git push -u team main
-git push team v0.2.0 v0.2.1
+git push team v0.2.0 v0.2.1 v0.2.2
 ```
 
 已从快照克隆的成员，在团队 main 发布之后切换远端。
@@ -53,6 +53,9 @@ git push -u origin HEAD
 | tofu | JPEG 拆分与还原、图号匹配、屏蔽、双机调度、TCP 和停止指令 |
 | onvif | 四个本机 SOAP 操作以及地址限制 |
 | video、rtsp | 四路合成源、告警短录、媒体回放与单路 RTSP 预览/录制 |
+| video16（可选） | 同时启动 16 路合成源，逐路检查 JPEG 和 MP4 全片解码 |
+
+单独启用 16 路短测时，配置 CMake 加上 `-DCAMERA_VIDEO16_TEST=ON`。编译后运行 `ctest --test-dir build -C Release -R '^video16$' --output-on-failure`。也可用[视频页面的测试命令](docs/video.md)直接运行。
 
 截图和媒体保存在构建目录，不会进入 Git。测试图和事件均为合成数据。接入实机后另行核对视频通道数量、设备应答、运动停止、断流恢复与稳定性。
 
