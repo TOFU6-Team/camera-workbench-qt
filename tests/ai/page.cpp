@@ -100,6 +100,10 @@ int main(int argc, char **argv) {
         if (!page.grab().save(output.filePath(which + ".png")))
             return 4;
     }
+    auto *sample = tofu.findChild<QAction *>("tofuDemo");
+    if (!sample)
+        return error(19);
+    sample->trigger();
     source->setCurrentIndex(1);
     page.findChild<QLineEdit *>("aiModel")->setText(input.filePath("矩形.onnx"));
     backend->setCurrentIndex(backend->findData("onnx"));

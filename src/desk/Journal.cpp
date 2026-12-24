@@ -11,10 +11,10 @@ class Histogram : public QWidget {
     }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
-        p.fillRect(rect(), QColor("#f0f5f7"));
+        p.fillRect(rect(), QColor("#393f48"));
         p.setRenderHint(QPainter::Antialiasing);
         const int mid = width() * 55 / 100;
-        p.setPen(QColor("#29485b"));
+        p.setPen(QColor("#eef4fa"));
         p.drawText(14, 23, "接收时段分布  ·  本地小时");
         p.drawText(mid + 18, 23, "类别计数  ·  原始 Class 编号");
         if (hours.isEmpty() || totals.isEmpty()) {
@@ -24,12 +24,12 @@ class Histogram : public QWidget {
         qint64 peak = qMax<qint64>(1, *std::max_element(hours.cbegin(), hours.cend()));
         qreal step = (mid - 76) / 24.0;
         const int bottom = height() - 25;
-        p.setPen(QColor("#708897"));
+        p.setPen(QColor("#bac5cf"));
         p.drawText(10, 50, QString::number(peak));
         p.drawLine(46, bottom, mid - 15, bottom);
         for (int i = 0; i < 24; i++) {
             int h = int((bottom - 36) * double(hours[i]) / peak);
-            p.fillRect(QRectF(48 + i * step, bottom - h, qMax(2., step - 3), h), QColor("#118678"));
+            p.fillRect(QRectF(48 + i * step, bottom - h, qMax(2., step - 3), h), QColor("#46abc7"));
             if (i % 3 == 0)
                 p.drawText(int(48 + i * step), bottom + 17, QString::number(i));
         }
@@ -43,7 +43,7 @@ class Histogram : public QWidget {
             auto value = totals.value(sorted[i]);
             p.drawText(mid + 18, y + 13, sorted[i] < 0 ? QString("未提供") : QString::number(sorted[i]));
             int amount = int(qMax(1, width() - mid - 176) * double(value) / max);
-            p.fillRect(mid + 92, y + 3, amount, 10, QColor(i % 2 ? "#399ad2" : "#117d76"));
+            p.fillRect(mid + 92, y + 3, amount, 10, QColor(i % 2 ? "#399ad2" : "#47b5a8"));
             p.drawText(mid + 98 + amount, y + 13, QString::number(value));
         }
     }

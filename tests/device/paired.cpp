@@ -22,7 +22,7 @@ template <typename Predicate> bool until(Predicate done) {
 
 QTcpSocket *acceptOne(QTcpServer &listener) {
     return until([&] { return listener.hasPendingConnections(); }) ? listener.nextPendingConnection()
-                                                                  : nullptr;
+                                                                   : nullptr;
 }
 
 bool expect(QTcpSocket *peer, const QByteArray &bytes) {
@@ -159,7 +159,8 @@ int main(int argc, char **argv) {
     if (!expect(aux, reads) || !state(auxState, "TCP 已连接"))
         return fail("join after login");
     const auto info = QJsonDocument::fromJson(R"({"ControlType":"AIInfo","Index":73,"ObjectCount":1,
-        "Object":{"01":{"Class":7,"Points":{"Left":10,"Top":11,"Right":30,"Bottom":32}}}})").object();
+        "Object":{"01":{"Class":7,"Points":{"Left":10,"Top":11,"Right":30,"Bottom":32}}}})")
+                          .object();
     aux->write(tofu::request(5, info));
     if (!until([&] { return state(auxState, "业务帧"); }))
         return fail("AIInfo");
@@ -196,7 +197,119 @@ int main(int argc, char **argv) {
     QCoreApplication::processEvents();
     if (data.hasPendingConnections() || control.hasPendingConnections())
         return fail("stale login");
+
+    // Drive the main window and its actual access dialog with the same loopback peers.
+    auto *monitor = window.findChild<QToolButton *>("goto视频监控");
+    auto *quick = window.findChild<QPushButton *>("quickAccess");
+    auto *apply = window.findChild<QPushButton *>("monitorSetAI");
+    auto *pip = window.findChild<QComboBox *>("monitorPip");
+    auto *wiper = window.findChild<QSpinBox *>("monitorWiper");
+    if (!monitor || !quick || !apply || !pip || !wiper)
+        return fail("monitor controls missing");
+    monitor->click();
+    if (!quick->isVisible() || !quick->isEnabled() || apply->isEnabled())
+        return fail("monitor entry state");
+    bool accepted = false;
+    QTimer::singleShot(20, &window, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        auto *ip = dialog->findChild<QLineEdit *>("accessIp");
+        auto *name = dialog->findChild<QLineEdit *>("accessName");
+        auto *id = dialog->findChild<QLineEdit *>("accessUser");
+        auto *password = dialog->findChild<QLineEdit *>("accessPassword");
+        auto *cp = dialog->findChild<QSpinBox *>("accessControlPort");
+        auto *dp = dialog->findChild<QSpinBox *>("accessDataPort");
+        auto *connect = dialog->findChild<QPushButton *>("accessConnect");
+        if (dialog->objectName() != "accessDialog" || !ip || !name || !id || !password || !cp || !dp ||
+            !connect || password->echoMode() != QLineEdit::Password)
+            return dialog->reject();
+        for (const auto *option :
+             {"accessControl", "accessData", "accessRetry", "accessVideo", "accessSave"}) {
+            auto *check = dialog->findChild<QCheckBox *>(option);
+            if (!check)
+                return dialog->reject();
+            check->setChecked(check->objectName() != "accessVideo" && check->objectName() != "accessSave");
+        }
+        ip->setText(profile.ip);
+        name->setText("Temporary connection");
+        id->setText(account);
+        password->setText(key);
+        cp->setValue(profile.control);
+        dp->setValue(profile.data);
+        connect->click();
+        accepted = dialog->result() == QDialog::Accepted;
+        if (!accepted)
+            dialog->reject();
+    });
+    quick->click();
+    if (!accepted || store.profiles().size() != 1 || store.profiles().first().name != profile.name ||
+        !QSettings().value("access/start").toString().isEmpty())
+        return fail("temporary access dialog or unwanted persistence");
+
+    QByteArray network;
+    for (const auto &text : {profile.ip, QString("255.0.0.0"), QString("127.0.0.2")})
+        network.append(char(text.size())).append(text.toLatin1());
+    const QList<QPair<int, QByteArray>> monitorReads{{0x0B09, QByteArray(2, 0)},
+                                                     {0x0B13, network},
+                                                     {0x0B34, QByteArray(17, 0)},
+                                                     {0x0B05, QByteArray::fromHex("000500")},
+                                                     {0x0B20, QByteArray::fromHex("0010")},
+                                                     {0x0D08, QByteArray::fromHex("00010000000700")},
+                                                     {0x0B44, QByteArray::fromHex("0001")}};
+    auto *preview = window.findChild<QToolButton *>("dataPreview");
+    if (!preview || preview->isVisible())
+        return fail("unexpected data thumbnail");
+    const auto joinMonitor = [&] {
+        peer = acceptOne(control);
+        if (!expect(peer, login) || data.hasPendingConnections() || apply->isEnabled())
+            return false;
+        peer->write(encode(0x0A01, QByteArray(1, 0)));
+        for (int code : {0x0E05, 0x0B1E}) {
+            if (!expect(peer, encode(code)) || data.hasPendingConnections())
+                return false;
+            peer->write(example(code));
+        }
+        for (const auto &read : monitorReads) {
+            if (!expect(peer, encode(read.first, read.first == 0x0D08 ? QByteArray(1, 1) : QByteArray())))
+                return false;
+            peer->write(encode(read.first, read.second));
+        }
+        aux = acceptOne(data);
+        if (!expect(aux, reads) || !state(mainState, "已登录") || !state(auxState, "TCP 已连接") ||
+            !until([&] {
+                return apply->isEnabled() && pip->currentData().toInt() == 16 && wiper->value() == 1;
+            }))
+            return false;
+        aux->write(frame);
+        return until([&] {
+                   return state(auxState, "已收到图像") && tofuPage->hasPreview() && preview->isVisible();
+               }) &&
+               !peer->bytesAvailable() && !aux->bytesAvailable() && !data.hasPendingConnections();
+    };
+    const auto loseControl = [&] {
+        peer->abort();
+        return finished(aux) && !apply->isEnabled() && !tofuPage->hasPreview() && !preview->isVisible() &&
+               state(mainState, "连接中断");
+    };
+    if (!joinMonitor() || !loseControl())
+        return fail("monitor login, control readback, image, or loss");
+    QElapsedTimer elapsed;
+    elapsed.start();
+    if (!joinMonitor() || elapsed.elapsed() < 1500)
+        return fail("monitor automatic reconnect");
+    if (!loseControl())
+        return fail("monitor loss after reconnect");
+    halt->click();
+    QEventLoop cancellation;
+    QTimer::singleShot(2550, &cancellation, &QEventLoop::quit);
+    cancellation.exec();
+    if (control.hasPendingConnections() || data.hasPendingConnections() || apply->isEnabled() ||
+        tofuPage->hasPreview())
+        return fail("stop all left a pending monitor retry");
+    qInfo() << "PASS main-window access dialog, automatic control/data pairing, reconnect and cancellation";
     window.close();
-    qInfo() << "PASS paired Workbench query, denial, authenticated join, AIInfo/SQLite, JPEG, unbind, loss, stop";
+    qInfo()
+        << "PASS paired Workbench query, denial, authenticated join, AIInfo/SQLite, JPEG, unbind, loss, stop";
     return 0;
 }

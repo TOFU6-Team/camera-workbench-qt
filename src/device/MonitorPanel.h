@@ -1,0 +1,48 @@
+#pragma once
+#include <QMap>
+#include <QScrollArea>
+
+class QLabel;
+class QTableWidget;
+class QPushButton;
+class QComboBox;
+class QCheckBox;
+class QSpinBox;
+class QButtonGroup;
+
+// The monitor and parameter pages use a single Session, cache and pending write.
+class MonitorPanel final : public QScrollArea {
+    Q_OBJECT
+  public:
+    explicit MonitorPanel(QWidget *parent);
+    void present(const QString &address, bool matched, bool busy, int algorithm,
+                 const QMap<int, QByteArray> &readings, int changed);
+    void showStatus(const QString &text);
+    QSpinBox *velocity, *addressId;
+
+  signals:
+    void refresh();
+    void modify(int code, const QList<int> &values);
+    void moveLens(int direction);
+    void releaseLens();
+    void parameters();
+    void regions();
+    void fenceRequested();
+
+  protected:
+    void resizeEvent(QResizeEvent *event) override;
+    void hideEvent(QHideEvent *e) override;
+
+  private:
+    QTableWidget *readingsTable = nullptr;
+    QLabel *info, *telemetry;
+    QComboBox *mode, *picture;
+    QCheckBox *categories[4];
+    QSpinBox *wiper;
+    QButtonGroup *gate;
+    QWidget *disc;
+    QPushButton *query, *fence, *writeMode, *writeClasses, *writePicture, *writeWiper;
+    QPushButton *zoomIn, *zoomOut;
+    QString previousAddress;
+    bool wasMatched = false;
+};

@@ -14,6 +14,10 @@ class LocalAIPage final : public QWidget {
     ~LocalAIPage() override;
     void stop();
     QJsonObject currentResult() const;
+    bool analyzeChannel(int channel);
+    int runningChannel() const;
+  signals:
+    void streamAnalysis(int channel, const QString &status);
 
   private:
     struct Impl;

@@ -43,6 +43,7 @@ class Channel final : public QObject {
     void waitForStop(int timeoutMs);
     bool active() const { return player.state() != QProcess::NotRunning; }
     bool ready() const { return active() && !lastFrame.isEmpty(); }
+    bool retryAllowed() const { return !permanentError; }
     bool recording() const { return recorder.state() != QProcess::NotRunning; }
     const Source &source() const { return current; }
     int frameCount() const { return frames; }
@@ -79,7 +80,8 @@ class Channel final : public QObject {
     QString executable, movie, playerError;
     QFile output;
     bool stopRequested = false;
-    bool writeError = false;
+    bool writeError = false, permanentError = false;
+    QByteArray diagnosticTail;
     int frames = 0;
 };
 

@@ -10,6 +10,7 @@ class OnvifPage final : public QWidget {
     ~OnvifPage() override;
     void setHost(const QString &ip);
     void stopAll();
+    void setEndpoint(const QUrl &url);
     static int selfTest();
   signals:
     void streamSelected(const QString &url);

@@ -11,6 +11,9 @@ class TofuPage final : public QWidget {
     ~TofuPage() override;
     void setHost(const QString &ip);
     void setPort(int port);
+    void setAutoReconnect(bool enabled);
+    void showShieldControls();
+    void controlReading(const QString &ip, int code, const QByteArray &payload);
     QString currentHost() const;
     bool hasPreview() const;
     QImage previewFrame(QString *frameId = nullptr) const;
@@ -22,6 +25,8 @@ class TofuPage final : public QWidget {
     static int selfTest(const QString &directory);
     static QJsonObject unpack(const QString &file, const QString &destination);
   signals:
+    void imageReady();
+    void deviceDetailsRequested();
     void previewReset();
     void manualDataSession();
     void dataStatus(const QString &ip, int port, const QString &status);

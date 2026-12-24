@@ -59,13 +59,18 @@ struct OnvifPage::Impl {
         grid->addWidget(port, 0, 2);
         grid->addWidget(secure, 0, 3);
         grid->addWidget(query, 0, 4);
+        automatic = new QPushButton("自动取流");
+        automatic->setObjectName("onvifAuto");
+        automatic->setProperty("primary", true);
+        automatic->setToolTip("查询设备，按第一个视频配置取得同 IP 的 RTSP 地址并预览");
+        grid->addWidget(automatic, 0, 5);
         grid->addWidget(new QLabel("服务路径"), 1, 0);
         grid->addWidget(path, 1, 1);
         grid->addWidget(otherPort, 1, 2, 1, 3);
         grid->addWidget(new QLabel("账号"), 2, 0);
         grid->addWidget(username, 2, 1);
         grid->addWidget(password, 2, 2, 1, 2);
-        grid->addWidget(clear, 2, 4);
+        grid->addWidget(clear, 2, 4, 1, 2);
         grid->setColumnStretch(1, 2);
         layout->addLayout(grid);
         info = new QLabel;
@@ -114,11 +119,13 @@ struct OnvifPage::Impl {
         });
         QObject::connect(otherPort, &QCheckBox::toggled, page, [this] { invalidate(false); });
         QObject::connect(query, &QPushButton::clicked, page, [this] { begin(); });
+        QObject::connect(automatic, &QPushButton::clicked, page, [this] { begin(true); });
         QObject::connect(table, &QTableWidget::currentCellChanged, page, [this] {
             address->clear();
             update();
         });
         QObject::connect(fetch, &QPushButton::clicked, page, [this] {
+            autoPlay = false;
             if (table->currentRow() < 0)
                 return;
             address->clear();
@@ -140,6 +147,7 @@ struct OnvifPage::Impl {
     void update() {
         const bool idle = !pending;
         query->setEnabled(idle);
+        automatic->setEnabled(idle);
         for (auto *control : QList<QWidget *>{host, port, secure, path, otherPort, username, password, table})
             control->setEnabled(idle);
         fetch->setEnabled(idle && table->currentRow() >= 0);
@@ -157,6 +165,7 @@ struct OnvifPage::Impl {
     }
 
     void invalidate(bool resetAccount) {
+        autoPlay = false;
         cancel();
         if (resetAccount) {
             username->clear();
@@ -172,8 +181,9 @@ struct OnvifPage::Impl {
         update();
     }
 
-    void begin() {
+    void begin(bool play = false) {
         invalidate(false);
+        autoPlay = play;
         QHostAddress addressIp(host->text().trimmed());
         const int first = int(addressIp.toIPv4Address() >> 24);
         if (addressIp.protocol() != QAbstractSocket::IPv4Protocol ||
@@ -281,6 +291,10 @@ struct OnvifPage::Impl {
                 if (table->rowCount())
                     table->setCurrentCell(0, 0);
                 message->setText(QString("已读取 %1 个视频配置").arg(table->rowCount()));
+                if (autoPlay && table->rowCount()) {
+                    send(Method::Stream, table->item(0, 1)->text());
+                    return;
+                }
                 break;
             case Method::Stream: {
                 QUrl uri(result.stream, QUrl::StrictMode);
@@ -291,6 +305,12 @@ struct OnvifPage::Impl {
                 }
                 address->setText(QString::fromLatin1(uri.toEncoded()));
                 message->setText("已移除地址中的账号信息，流地址可能含临时令牌，请勿公开");
+                if (autoPlay) {
+                    autoPlay = false;
+                    update();
+                    transfer->click();
+                    return;
+                }
                 break;
             }
             }
@@ -306,7 +326,8 @@ struct OnvifPage::Impl {
     QSpinBox *port;
     QCheckBox *secure, *otherPort, *useCredentials;
     QTableWidget *table;
-    QPushButton *query, *fetch, *transfer;
+    bool autoPlay = false;
+    QPushButton *query, *fetch, *transfer, *automatic;
     QLabel *info, *message;
 };
 
@@ -317,6 +338,13 @@ OnvifPage::~OnvifPage() {
 }
 void OnvifPage::stopAll() {
     d->invalidate(true);
+}
+void OnvifPage::setEndpoint(const QUrl &url) {
+    d->invalidate(true);
+    d->host->setText(url.host());
+    d->secure->setChecked(url.scheme() == "https");
+    d->port->setValue(url.port(d->secure->isChecked() ? 443 : 80));
+    d->path->setText(url.path().isEmpty() ? "/onvif/device_service" : url.path());
 }
 void OnvifPage::setHost(const QString &ip) {
     d->host->setText(ip);
@@ -401,6 +429,7 @@ int OnvifPage::selfTest() {
     QEventLoop loop;
     QTimer poll;
     bool asked = false;
+    bool autoCheck = false;
     QString stream;
     QObject::connect(&page, &OnvifPage::streamSelected, &loop, [&](const QString &url) { stream = url; });
     QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
@@ -417,7 +446,18 @@ int OnvifPage::selfTest() {
             ui.fetch->click();
             return;
         }
-        ui.transfer->click();
+        if (!autoCheck) {
+            ui.transfer->click();
+            if (received != 4 || invalid || stream != "rtsp://127.0.0.1:8554/example") {
+                loop.exit(4);
+                return;
+            }
+            autoCheck = true;
+            received = 0;
+            stream.clear();
+            ui.automatic->click();
+            return;
+        }
         loop.exit(received == 4 && !invalid && stream == "rtsp://127.0.0.1:8554/example" ? 0 : 4);
     });
     poll.start(20);
@@ -425,6 +465,6 @@ int OnvifPage::selfTest() {
     ui.query->click();
     const int result = loop.exec();
     if (result == 0)
-        qInfo() << "PASS ONVIF four SOAP operations and stream selection on loopback";
+        qInfo() << "PASS ONVIF manual and automatic stream selection on loopback";
     return result;
 }

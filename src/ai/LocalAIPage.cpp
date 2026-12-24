@@ -78,6 +78,11 @@ QString defaultPython() {
     const QString command = "python3";
 #endif
     const QDir bin(QCoreApplication::applicationDirPath());
+#ifdef Q_OS_MACOS
+    const auto embedded = QDir::cleanPath(bin.filePath("../Resources/runtime/bin/python3"));
+    if (QFileInfo(embedded).isExecutable())
+        return embedded;
+#endif
     const auto path = QDir::cleanPath(bin.filePath("../../" + relative));
     if (QFileInfo(path).isExecutable())
         return path; // Preserve the virtual environment symlink.
@@ -268,7 +273,7 @@ struct LocalAIPage::Impl {
         auto *warning =
             new QLabel("权重和脚本可能执行代码。仅使用可信文件，程序只在点击加载后启动本机 Python。");
         warning->setWordWrap(true);
-        warning->setStyleSheet("color:#775027;background:#fff3d8;padding:9px;border-radius:5px");
+        warning->setStyleSheet("color:#ffd891;background:#514b40;padding:9px;border-radius:5px");
         right->addWidget(warning);
         auto *buttons = new QHBoxLayout;
         start->setObjectName("aiStart");
@@ -338,8 +343,8 @@ struct LocalAIPage::Impl {
         auto *presets = new QHBoxLayout;
         presets->addWidget(demo);
 #ifdef Q_OS_MACOS
-        if (QFileInfo(QCoreApplication::applicationDirPath() +
-                      "/../Resources/flight-eval/sample.jpg").isFile()) {
+        if (QFileInfo(QCoreApplication::applicationDirPath() + "/../Resources/flight-eval/sample.jpg")
+                .isFile()) {
             demo->setText("试用样图");
             QObject::disconnect(demo, &QPushButton::clicked, q, nullptr);
             QObject::connect(demo, &QPushButton::clicked, q, [this] {
@@ -374,10 +379,19 @@ struct LocalAIPage::Impl {
                 status->setText("48M 来源已变化，旧结果已清除");
             }
         });
+        QObject::connect(video, &VideoPage::selectedSourceChanged, q, [this](int channel, const QString &) {
+            if (source->currentIndex() == channel + 2) {
+                ++sourceEpoch;
+                reset();
+                video->setDetections(channel, {});
+            }
+        });
         QObject::connect(&sampling, &QTimer::timeout, q, [this] { sample(); });
         QObject::connect(&worker, &ai::Inference::failed, q, [this](const QString &message) {
             enable(false);
             status->setText("推理已停止  ·  " + message);
+            if (source->currentIndex() >= 3)
+                emit q->streamAnalysis(0, status->text());
         });
         QObject::connect(&worker, &ai::Inference::started, q, [this] {
             QSettings out;
@@ -388,6 +402,8 @@ struct LocalAIPage::Impl {
             out.setValue("labels", absolute(labels));
             out.setValue("python", python->text().trimmed());
             status->setText("模型已加载，等待画面");
+            if (source->currentIndex() >= 3)
+                emit q->streamAnalysis(source->currentIndex() - 2, "本地识别运行中");
             pause->setEnabled(true);
             sampling.start(qCeil(1000.0 / fps->value()));
             sample();
@@ -407,8 +423,8 @@ struct LocalAIPage::Impl {
         enable(false);
         reset();
 #ifdef Q_OS_MACOS
-        if (QFileInfo(QCoreApplication::applicationDirPath() +
-                      "/../Resources/flight-eval/three-1280.onnx").isFile() &&
+        if (QFileInfo(QCoreApplication::applicationDirPath() + "/../Resources/flight-eval/three-1280.onnx")
+                .isFile() &&
             (!QFileInfo(absolute(model)).isFile() || !QFileInfo(python->text()).isExecutable()))
             three->click();
 #endif
@@ -567,6 +583,8 @@ struct LocalAIPage::Impl {
                   {"model", QFileInfo(config["model"].toString()).fileName()}};
         for (auto key : {"task", "version", "backend", "device", "conf", "iou", "size"})
             result[key] = config[key];
+        if (source->currentIndex() >= 3)
+            video->setDetections(source->currentIndex() - 2, result);
         save->setEnabled(true);
         summary->setText(QString("%1    %2 × %3    %4 个目标    推理 %5 ms    总耗时 %6 ms")
                              .arg(pendingSource)
@@ -606,8 +624,27 @@ LocalAIPage::LocalAIPage(VideoPage *video, TofuPage *tofu, QWidget *parent)
 LocalAIPage::~LocalAIPage() {
     stop();
 }
+bool LocalAIPage::analyzeChannel(int channel) {
+    if (channel < 1 || channel > 16 || d->worker.running())
+        return false;
+    d->three->click();
+    if (d->backend->currentData() != "onnx" || !QFileInfo(absolute(d->model)).isFile() ||
+        QFileInfo(absolute(d->model)).fileName() != "three-1280.onnx")
+        return false;
+    d->source->setCurrentIndex(channel + 2);
+    d->begin();
+    return d->worker.running();
+}
+int LocalAIPage::runningChannel() const {
+    return d->worker.running() ? qMax(0, d->source->currentIndex() - 2) : 0;
+}
 void LocalAIPage::stop() {
+    const int channel = runningChannel();
     d->worker.stop();
+    if (channel && d->video) {
+        d->video->setDetections(channel, {});
+        emit streamAnalysis(0, "本地识别已停止");
+    }
     d->enable(false);
     d->status->setText("本地推理已停止");
 }

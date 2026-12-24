@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonObject>
 #include <QWidget>
 #include <memory>
 
@@ -11,14 +12,27 @@ class VideoPage final : public QWidget {
     void stopAll();
     void alarm(const QString &ip);
     void openSource(const QString &url);
+    void setPlayback(bool on);
+    bool playStream(const QString &url, const QString &user, const QString &password, bool retry);
+    void stopCurrent();
+    int selectedChannel() const;
+    void selectChannel(int channel);
+    bool channelIdle(int channel) const;
+    QString selectedHost() const;
+    void setDetections(int channel, const QJsonObject &result);
+    void setFullScreenMode(bool on);
     QImage previewFrame(int channel) const;
     static int selfTest(const QString &directory, bool allChannels = false);
     static int rtspTest(const QString &directory, quint16 port);
 
   signals:
+    void selectedSourceChanged(int channel, const QString &host);
+    void fullscreenRequested(bool on);
+    void showStatistics();
     void activity(const QString &message);
 
   private:
+    void hideEvent(QHideEvent *event) override;
     struct Impl;
     std::unique_ptr<Impl> d;
 };

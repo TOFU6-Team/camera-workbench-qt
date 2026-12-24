@@ -1,4 +1,5 @@
 #include "Workbench.h"
+#include "ConsoleStyle.h"
 #include "ai/LocalAIPage.h"
 #include "Fleet.h"
 #include "Journal.h"
@@ -6,163 +7,228 @@
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
 #include "onvif/OnvifPage.h"
-#include <QtWidgets>
+#include "device/DeviceWire.h"
 
 namespace {
-const QStringList pages = {"视频监看",   "设备控制", "48M 管理", "设备档案", "ONVIF",
-                           "目标与告警", "电子地图", "操作日志", "本地推理"};
-const QStringList titles = {"实时监看与媒体回放", "模型、版本与设备参数", "48M 图像与目标管理",
-                            "摄像机与录像机",     "ONVIF 设备与码流",     "目标统计与告警",
-                            "设备位置",           "本机操作日志",         "本地模型与检测结果"};
-const QStringList keys = {"video", "device", "tofu", "fleet", "onvif", "events", "map", "logs", "local-ai"};
-QPixmap brand(int pixels = 36) {
-    QPixmap pix(pixels, pixels);
-    pix.fill(Qt::transparent);
-    QPainter p(&pix);
-    p.scale(pixels / 36., pixels / 36.);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setBrush(QColor("#29c7a8"));
-    p.setPen(Qt::NoPen);
-    p.drawRoundedRect(QRectF(0, 0, 36, 36), 10, 10);
-    p.setPen(QPen(QColor("#0d2535"), 3));
-    p.setBrush(Qt::NoBrush);
-    p.drawEllipse(QPointF(18, 18), 9., 9.);
-    p.setBrush(QColor("#0d2535"));
-    p.drawEllipse(QPointF(18, 18), 2., 2.);
-    return pix;
+const QStringList pages = {"视频监控",   "设备参数", "48M 管理", "摄像机管理", "ONVIF",
+                           "目标与告警", "电子地图", "日志查询", "本地识别",   "视频回放"};
+const QStringList keys = {"video",  "device", "tofu", "fleet",    "onvif",
+                          "events", "map",    "logs", "local-ai", "review"};
+QToolButton *tab(const QString &text, console::Symbol icon, bool top = true) {
+    auto *button = new QToolButton;
+    button->setObjectName("goto" + text);
+    button->setProperty(top ? "menuTop" : "menuSide", true);
+    button->setCheckable(true);
+    button->setAutoExclusive(true);
+    button->setText(text);
+    button->setIcon(console::symbol(icon));
+    button->setIconSize(QSize(30, 30));
+    button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+    button->setFixedSize(top ? 79 : 116, 65);
+    button->setCursor(Qt::PointingHandCursor);
+    return button;
+}
+QLabel *heading(QString caption) {
+    auto *l = new QLabel(caption);
+    l->setAlignment(Qt::AlignCenter);
+    l->setProperty("section", true);
+    return l;
+}
+QTableWidget *timeline() {
+    auto *table = new QTableWidget(0, 2);
+    table->setHorizontalHeaderLabels({"时间", "消息"});
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->setColumnWidth(0, 69);
+    table->verticalHeader()->setDefaultSectionSize(25);
+    table->verticalHeader()->hide();
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setWordWrap(false);
+    table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    table->setStyleSheet("QTableWidget{font-size:12px;border:none}");
+    return table;
 }
 } // namespace
 
 Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test) {
-    setWindowIcon(QIcon(brand()));
-    setWindowTitle("Camera Workbench");
+    setWindowIcon(QIcon(console::brand(128)));
+    setWindowTitle("TOFU6指挥系统");
     auto *root = new QWidget;
+    root->setObjectName("shell");
     setCentralWidget(root);
-    auto *base = new QHBoxLayout(root);
-    base->setSpacing(0);
+    auto *base = new QVBoxLayout(root);
     base->setContentsMargins(0, 0, 0, 0);
-    auto *rail = new QFrame;
-    rail->setObjectName("rail");
-    rail->setFixedWidth(178);
-    auto *nav = new QVBoxLayout(rail);
-    nav->setContentsMargins(12, 24, 12, 16);
-    nav->setSpacing(12);
-    auto *banner = new QHBoxLayout;
+    base->setSpacing(1);
+    mast = new QWidget;
+    mast->setObjectName("mast");
+    mast->setFixedHeight(76);
+    auto *header = new QHBoxLayout(mast);
+    header->setContentsMargins(15, 4, 3, 5);
+    header->setSpacing(6);
     auto *logo = new QLabel;
-    logo->setPixmap(brand());
-    auto *word = new QLabel("<b>CAMERA</b><br>Workbench");
-    word->setStyleSheet("font-size:15px;color:white");
-    banner->addWidget(logo);
-    banner->addWidget(word, 1);
-    nav->addLayout(banner);
-    navigation = new QListWidget;
-    navigation->setObjectName("nav");
-    navigation->setFrameShape(QFrame::NoFrame);
-    navigation->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    navigation->setSpacing(3);
-    for (int i = 0; i < pages.size(); ++i) {
-        auto *item =
-            new QListWidgetItem(QString("%1     %2").arg(i + 1, 2, 10, QChar('0')).arg(pages[i]), navigation);
-        item->setSizeHint(QSize(140, 39));
-        auto *shortcut = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i + 1)), this);
-        connect(shortcut, &QShortcut::activated, this, [this, i] { setPage(i); });
-    }
-    nav->addWidget(navigation, 1);
-    session = new QLabel("未绑定档案");
-    session->setObjectName("session");
-    session->setTextFormat(Qt::PlainText);
-    session->setWordWrap(true);
-    nav->addWidget(session);
-    auto *ver = new QLabel("v" WORKBENCH_VERSION "    ·    Qt " + QString::fromLatin1(qVersion()));
-    ver->setStyleSheet("color:#9dbac8;font-size:11px");
-    nav->addWidget(ver);
-    base->addWidget(rail);
-    auto *content = new QWidget;
-    auto *body = new QVBoxLayout(content);
-    body->setContentsMargins(15, 10, 15, 8);
-    auto *top = new QHBoxLayout;
-    caption = new QLabel;
-    caption->setObjectName("caption");
-    top->addWidget(caption, 1);
-    link = new QCheckBox("登录后联接 8089");
-    link->setObjectName("joinData");
-    link->setToolTip("建立会话并成功登录后连接同一台设备的数据端口。仅查询模型时不启动数据连接。");
-    top->addWidget(link);
-    auto *stopButton = new QPushButton("全部断开");
-    stopButton->setObjectName("stopAll");
-    top->addWidget(stopButton);
-    connect(stopButton, &QPushButton::clicked, this, [this] {
-        stop();
-        statusBar()->showMessage("已停止设备控制、48M、视频和本地推理", 4000);
-    });
-    body->addLayout(top);
+    logo->setPixmap(console::brand(48));
+    header->addWidget(logo);
+    header->addSpacing(7);
+    auto *name = new QVBoxLayout;
+    name->setSpacing(2);
+    name->setContentsMargins(0, 4, 0, 4);
+    auto *title = new QLabel("TOFU6指挥系统");
+    title->setStyleSheet("font-size:24px;font-weight:550;color:white");
+    auto *second = new QLabel("TOFU6 Video Management Platform");
+    second->setStyleSheet("font-size:12px;color:#d0d7df");
+    name->addWidget(title);
+    name->addWidget(second);
+    header->addLayout(name, 1);
+    auto nav = [&](int n, const QString &text, console::Symbol glyph) {
+        auto *b = tab(text, glyph);
+        headings[n] = b;
+        header->addWidget(b);
+        connect(b, &QToolButton::clicked, this, [this, n] { setPage(n); });
+    };
+    nav(0, "视频监控", console::Live);
+    nav(9, "视频回放", console::Replay);
+    nav(6, "电子地图", console::Map);
+    nav(7, "日志查询", console::Log);
+    nav(3, "系统设置", console::Settings);
+    header->addWidget(console::clockPanel());
+    base->addWidget(mast);
+    auto *center = new QHBoxLayout;
+    center->setSpacing(1);
+    base->addLayout(center, 1);
+    side = new QFrame;
+    side->setObjectName("side");
+    side->setFixedWidth(132);
+    auto *subnav = new QVBoxLayout(side);
+    subnav->setSpacing(5);
+    subnav->setContentsMargins(7, 8, 7, 8);
+    auto section = [&](int i, console::Symbol glyph) {
+        auto *b = tab(pages[i], glyph, false);
+        sections[i] = b;
+        subnav->addWidget(b);
+        connect(b, &QToolButton::clicked, this, [this, i] { setPage(i); });
+    };
+    section(3, console::Camera);
+    section(1, console::Settings);
+    section(4, console::Network);
+    section(2, console::Rig);
+    section(5, console::Event);
+    section(8, console::Target);
+    subnav->addStretch();
+    auto *back = new QPushButton("返回监控");
+    subnav->addWidget(back);
+    connect(back, &QPushButton::clicked, this, [this] { setPage(0); });
+    center->addWidget(side);
     stack = new QStackedWidget;
+    center->addWidget(stack, 1);
+    video = new VideoPage;
     device = new DevicePage;
     tofu = new TofuPage;
-    video = new VideoPage;
-    onvif = new OnvifPage;
     localAI = new LocalAIPage(video, tofu);
+    onvif = new OnvifPage;
     fleet = new Fleet(s);
     atlas = new Atlas(s);
     events = new Journal(s, false);
     logs = new Journal(s, true);
-    const QList<QWidget *> widgets = {video, device, tofu, fleet, onvif, events, atlas, logs, localAI};
-    for (auto *w : widgets) {
+    monitor = new QWidget;
+    monitor->setObjectName("shell");
+    auto *layout = new QHBoxLayout(monitor);
+    layout->setSpacing(1);
+    layout->setContentsMargins(0, 0, 0, 0);
+    devices = buildDevices();
+    controls = device->createMonitorPanel(monitor);
+    controls->setMinimumWidth(259);
+    controls->setMaximumWidth(325);
+    devices->setMinimumWidth(233);
+    devices->setMaximumWidth(330);
+    layout->addWidget(devices, 19);
+    layout->addWidget(video, 60);
+    layout->addWidget(controls, 21);
+    stack->addWidget(monitor);
+    for (QWidget *w : QList<QWidget *>{device, tofu, fleet, onvif, events, atlas, logs, localAI}) {
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setWidget(w);
         stack->addWidget(scroll);
     }
-    body->addWidget(stack, 1);
-    base->addWidget(content, 1);
-    setStyleSheet(R"(
-        QFrame#rail, QListWidget#nav {background:#122e40;color:#cbdce5;border:0}
-        QListWidget#nav::item {padding-left:9px;border-radius:6px}
-        QListWidget#nav::item:hover {background:#1e4053}
-        QListWidget#nav::item:selected {color:white;background:#087969;font-weight:600}
-        QLabel#caption {font-size:19px;font-weight:650;padding:6px 9px}
-        QLabel#session {color:#90ddcc;padding:6px}
-        QPushButton[primary="true"] {background:#087c70;color:white;border-radius:5px;padding:7px}
-        QTableView,QTreeView {alternate-background-color:#eff5f7}
-        QHeaderView::section {background:#e4eef2;color:#243e4c;padding:5px;border:0}
-        QToolTip {color:#132e40;background:#ffffff}
-    )");
-    connect(navigation, &QListWidget::currentRowChanged, this, [this](int i) {
-        if (i < 0)
-            return;
-        stack->setCurrentIndex(i);
-        caption->setText(titles[i]);
-        setWindowTitle(pages[i] + "  ·  Camera Workbench");
-        if (i == 5)
-            events->refresh();
-        if (i == 7)
-            logs->refresh();
+    for (int i = 0; i < 9; ++i) {
+        auto *shortCut = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i + 1)), this);
+        connect(shortCut, &QShortcut::activated, this, [this, i] { setPage(i); });
+    }
+    auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
+    connect(esc, &QShortcut::activated, this, [this] {
+        if (immersive)
+            setImmersive(false);
+        else if (page != 0)
+            setPage(0);
     });
+    connect(video, &VideoPage::fullscreenRequested, this, &Workbench::setImmersive);
+    connect(video, &VideoPage::showStatistics, this, [this] { setPage(5); });
+    connect(video, &VideoPage::selectedSourceChanged, this, [this](int ch, const QString &ip) {
+        displayTarget();
+        if (localAI->runningChannel() &&
+            (localAI->runningChannel() != ch || video->previewFrame(ch).isNull()))
+            localAI->stop();
+        if (video->channelIdle(ch))
+            linkedChannels.remove(ch);
+        if (page == 0 && ch != pairedChannel && !ip.isEmpty() && linkedChannels.contains(ch)) {
+            auto plan = linkedChannels.value(ch);
+            if (plan.device.ip == ip && (plan.control || plan.data))
+                bindServices(plan);
+        }
+    });
+    connect(device, &DevicePage::parametersRequested, this, [this] { setPage(1); });
+    connect(tofu, &TofuPage::deviceDetailsRequested, this, [this] { setPage(1); });
+    connect(device, &DevicePage::regionsRequested, this, [this] {
+        setPage(2);
+        tofu->showShieldControls();
+    });
+    connect(device, &DevicePage::controlReading, tofu, &TofuPage::controlReading);
     connect(fleet, &Fleet::selected, this, &Workbench::route);
     connect(atlas, &Atlas::selected, this, &Workbench::route);
+    connect(&s, &Store::devicesChanged, this, &Workbench::renderProfiles);
+    connect(&s, &Store::errorOccurred, this, [this](const QString &msg) { report(msg); });
+    session = new QLabel("未连接设备");
+    session->setTextFormat(Qt::PlainText);
+    session->setMaximumWidth(200);
+    session->setStyleSheet("padding-left:6px;color:#a7d8fa");
+    statusBar()->setSizeGripEnabled(false);
+    statusBar()->addWidget(session);
+    link = new QCheckBox("登录后联接 8089");
+    link->setObjectName("joinData");
+    link->setToolTip("手动建立控制会话后联接同一设备的数据口。快速查询不会触发。");
     auto *control = new QLabel("控制  ·  未连接");
     auto *data = new QLabel("数据  ·  未连接");
     control->setObjectName("controlState");
     data->setObjectName("dataState");
-    for (auto *label : {control, data}) {
-        label->setTextFormat(Qt::PlainText);
-        label->setStyleSheet("color:#245362;padding:2px 7px");
-        statusBar()->addPermanentWidget(label);
+    for (auto *l : {control, data}) {
+        l->setTextFormat(Qt::PlainText);
+        l->setStyleSheet("font-size:12px;padding:2px 6px;color:#d4dfe9");
+        statusBar()->addPermanentWidget(l);
     }
-    auto display = [](QLabel *label, QString channel, const QString &ip, int port, const QString &state) {
-        const auto text = QString("%1  %2:%3  ·  %4").arg(channel, ip, QString::number(port), state);
+    statusBar()->addPermanentWidget(link);
+    auto *halt = new QPushButton("全部断开");
+    halt->setObjectName("stopAll");
+    halt->setStyleSheet("font-size:12px;padding:2px 9px");
+    statusBar()->addPermanentWidget(halt);
+    connect(halt, &QPushButton::clicked, this, [this] {
+        stop();
+        report("已停止取流、设备连接、重连与本地识别");
+    });
+    auto display = [this](QLabel *label, QString channel, const QString &ip, int port, const QString &state) {
+        auto text = QString("%1  %2:%3  ·  %4").arg(channel, ip, QString::number(port), state);
         label->setToolTip(text);
-        label->setText(label->fontMetrics().elidedText(text, Qt::ElideRight, 360));
+        label->setText(label->fontMetrics().elidedText(text, Qt::ElideRight, 310));
+        report(QString("%1 %2  %3").arg(channel, QString::number(port), state));
     };
-    connect(device, &DevicePage::controlStatus, this, [control, display](auto ip, int port, auto state) {
-        display(control, "控制", ip, port, state);
-    });
-    connect(tofu, &TofuPage::dataStatus, this, [data, display](auto ip, int port, auto state) {
-        display(data, "数据", ip, port, state);
-    });
+    connect(device, &DevicePage::controlStatus, this,
+            [control, display](auto ip, int port, auto state) { display(control, "控制", ip, port, state); });
+    connect(tofu, &TofuPage::dataStatus, this,
+            [data, display](auto ip, int port, auto state) { display(data, "数据", ip, port, state); });
     connect(device, &DevicePage::hostChanged, this, [this](const QString &ip) {
         if (ip != current.ip) {
+            linkedChannels.clear();
+            cancelAccess();
             current = Profile{};
             current.ip = ip;
         }
@@ -174,86 +240,476 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         }
         onvif->setHost(ip);
         session->setText(ip);
+        displayTarget();
     });
-    auto join = [this] {
-        const auto ip = authenticatedHost;
-        if (ip.isEmpty() || !link->isChecked() || joined)
-            return;
-        tofu->stopAll();
-        tofu->connectDevice(ip, current.ip == ip ? current.data : 8089);
-        tofu->setBandSession(ip, true);
-        joined = true;
-        store.log("设备控制", "持久登录后启动数据通道", ip);
-    };
-    connect(device, &DevicePage::readyForData, this, [this, join](const QString &ip) {
+    connect(device, &DevicePage::readyForData, this, [this](const QString &ip) {
         authenticatedHost = ip;
-        join();
+        if (link->isChecked())
+            openData(ip, true);
     });
     connect(tofu, &TofuPage::manualDataSession, this, [this] {
         joined = false;
+        active.data = false;
         tofu->setBandSession(authenticatedHost, false);
         link->setChecked(false);
     });
     connect(tofu, &TofuPage::bandRequested, device, &DevicePage::requestBand);
     connect(device, &DevicePage::bandResult, tofu, &TofuPage::bandResult);
-    auto unbind = [this] {
-        tofu->setBandSession(current.ip, false);
-        if (joined) {
-            tofu->stopAll();
-            joined = false;
-        }
-    };
-    connect(device, &DevicePage::sessionClosed, this, [this, unbind] {
+    connect(device, &DevicePage::sessionClosed, this, [this] {
         authenticatedHost.clear();
         unbind();
     });
-    connect(link, &QCheckBox::toggled, this, [unbind, join](bool enabled) {
-        if (enabled)
-            join();
-        else
+    connect(link, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (active.control && active.device.ip == current.ip)
+            active.data = enabled;
+        if (linkedChannels.contains(pairedChannel))
+            linkedChannels[pairedChannel].data = enabled;
+        if (!enabled)
             unbind();
+        else if (!authenticatedHost.isEmpty())
+            openData(authenticatedHost, true);
     });
-    connect(device, &DevicePage::activity, this,
-            [this](const QString &msg) { store.log("设备控制", msg, current.ip); });
+    retry.setSingleShot(true);
+    connect(&retry, &QTimer::timeout, this, &Workbench::dial);
+    connect(device, &DevicePage::monitorReady, this, [this](const QString &ip, bool auth) {
+        if (!active.control || ip != active.device.ip)
+            return;
+        attempts = 0;
+        if (active.data && !joined)
+            openData(ip, auth);
+        displayTarget();
+    });
+    connect(device, &DevicePage::monitorEnded, this, [this](const QString &ip, bool again) {
+        if (ip != active.device.ip || !active.control)
+            return;
+        unbind();
+        if (again && active.retry && attempts < 4) {
+            const int wait = 2 << attempts++;
+            retry.start(wait * 1000);
+            report(QString("%1 秒后重连控制通道").arg(wait));
+        } else {
+            if (again && active.retry)
+                report("控制重连已达上限，请检查设备");
+            linkedChannels.remove(pairedChannel);
+            cancelAccess();
+        }
+    });
+    connect(device, &DevicePage::activity, this, [this](const QString &msg) {
+        store.log("设备控制", msg, current.ip);
+        report(msg);
+    });
     connect(device, &DevicePage::alarm, this, [this](const QString &ip) {
         store.alarm(ip);
         video->alarm(ip);
-        statusBar()->showMessage("设备告警  ·  " + ip + "    在目标与告警页查看", 8000);
+        report("设备告警  ·  " + ip, true);
     });
-    connect(video, &VideoPage::activity, this, [this](const QString &msg) { store.log("视频", msg); });
+    connect(video, &VideoPage::activity, this, [this](const QString &msg) {
+        store.log("视频", msg);
+        report(msg);
+    });
     connect(tofu, &TofuPage::deviceMessage, this, [this](const QJsonObject &msg) {
         if (msg["ControlType"].toString() == "AIInfo")
             store.ingest(tofu->currentHost(), msg);
     });
     connect(onvif, &OnvifPage::streamSelected, this, [this](const QString &url) {
-        video->openSource(url);
         setPage(0);
-        store.log("ONVIF", "已选择码流地址");
+        video->playStream(url, {}, {}, true);
+        store.log("ONVIF", "已选择设备码流");
     });
-    connect(&store, &Store::errorOccurred, this,
-            [this](const QString &error) { statusBar()->showMessage(error, 8000); });
-    statusBar()->showMessage("本机工作区    ·    使用 Ctrl / ⌘ + 1 至 9 切换功能");
+    connect(localAI, &LocalAIPage::streamAnalysis, this, [this](int ch, const QString &msg) {
+        QSignalBlocker guard(analyze);
+        analyze->setChecked(ch != 0);
+        analyze->setText(ch ? "停止识别" : "本地识别");
+        report(msg);
+    });
     setPage(initial);
+    renderProfiles();
     if (test)
-        resize(1380, 880);
+        resize(1440, 860);
     else {
         auto geo = QSettings().value("desktop/geometry").toByteArray();
         if (geo.isEmpty() || !restoreGeometry(geo)) {
-            auto a = QGuiApplication::primaryScreen()->availableGeometry().size();
-            resize(qMin(1440, a.width() - 48), qMin(890, a.height() - 75));
+            auto size = QGuiApplication::primaryScreen()->availableGeometry().size();
+            resize(qMin(1600, size.width() - 38), qMin(1020, size.height() - 68));
         }
         store.log("系统", "启动 " + pages.value(initial));
+        if (initial == 0 && !QSettings().value("access/start").toString().isEmpty()) {
+            Access a;
+            if (Access::restore(store, a))
+                connectPlan(a);
+            else
+                report("启动设备或凭据已变化，请重新接入");
+        }
     }
+}
+
+QWidget *Workbench::buildDevices() {
+    auto *area = new QFrame;
+    area->setObjectName("side");
+    auto *body = new QVBoxLayout(area);
+    body->setContentsMargins(4, 0, 4, 3);
+    body->setSpacing(4);
+    auto *bar = new QHBoxLayout;
+    bar->addWidget(heading("设备列表"), 1);
+    auto *newEntry = new QToolButton;
+    newEntry->setIcon(console::symbol(console::Add));
+    newEntry->setToolTip("添加设备");
+    newEntry->setObjectName("newDevice");
+    bar->addWidget(newEntry);
+    connect(newEntry, &QToolButton::clicked, this, [this] {
+        Access a;
+        if (Access::edit(this, store, a, checking))
+            connectPlan(a);
+    });
+    auto *tools = new QToolButton;
+    tools->setIcon(console::symbol(console::Settings));
+    tools->setToolTip("设备管理与启动选项");
+    tools->setPopupMode(QToolButton::InstantPopup);
+    auto *menu = new QMenu(tools);
+    menu->addAction("摄像机管理", this, [this] { setPage(3); });
+    menu->addAction("ONVIF 取流", this, [this] { setPage(4); });
+    menu->addAction("本地识别设置", this, [this] { setPage(8); });
+    menu->addAction("停止当前通道", video, &VideoPage::stopCurrent);
+    auto *clear = menu->addAction("取消启动自动接入", this, [this] {
+        if (!checking)
+            Access::forgetStartup();
+        report("已取消下次启动自动接入");
+    });
+    connect(menu, &QMenu::aboutToShow, this,
+            [clear] { clear->setEnabled(!QSettings().value("access/start").toString().isEmpty()); });
+    tools->setMenu(menu);
+    bar->addWidget(tools);
+    body->addLayout(bar);
+    search = new QLineEdit;
+    search->setPlaceholderText("搜索设备或输入 IP");
+    search->setClearButtonEnabled(true);
+    search->setObjectName("deviceSearch");
+    body->addWidget(search);
+    tree = new QTreeWidget;
+    tree->setHeaderHidden(true);
+    tree->setIndentation(14);
+    tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    tree->setObjectName("deviceTree");
+    tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    tree->setTextElideMode(Qt::ElideRight);
+    tree->setMinimumHeight(85);
+    body->addWidget(tree, 5);
+    connect(search, &QLineEdit::textChanged, this, &Workbench::renderProfiles);
+    auto selected = [this](QTreeWidgetItem *item) {
+        int id = item ? item->data(0, Qt::UserRole).toInt() : 0;
+        if (id)
+            for (auto &p : store.profiles())
+                if (id == p.id)
+                    return p;
+        return Profile{};
+    };
+    connect(tree, &QTreeWidget::itemDoubleClicked, this, [this, selected](QTreeWidgetItem *item) {
+        auto p = selected(item);
+        if (p.id)
+            enroll(p, false);
+    });
+    connect(tree, &QTreeWidget::customContextMenuRequested, this, [this, selected](const QPoint &pt) {
+        auto p = selected(tree->itemAt(pt));
+        if (!p.id)
+            return;
+        QMenu options(this);
+        options.addAction("主码流", this, [this, p] { enroll(p, false, 0); });
+        options.addAction("子码流", this, [this, p] { enroll(p, false, 1); });
+        options.addSeparator();
+        options.addAction("接入设置", this, [this, p] { enroll(p); });
+        options.addAction("设备参数", this, [this, p] { route(p, 0); });
+        options.addAction("48M 管理", this, [this, p] { route(p, 1); });
+        options.addAction("ONVIF 取流", this, [this, p] { route(p, 5); });
+        options.exec(tree->viewport()->mapToGlobal(pt));
+    });
+    auto *buttons = new QGridLayout;
+    buttons->setSpacing(4);
+    auto action = [buttons](int row, int col, console::Symbol icon, QString title, QString id) {
+        auto *b = new QPushButton(console::symbol(icon), title);
+        b->setObjectName(id);
+        buttons->addWidget(b, row, col);
+        return b;
+    };
+    auto *add = action(0, 0, console::Bolt, "自动接入", "quickAccess");
+    add->setProperty("primary", true);
+    auto *discover = action(0, 1, console::Scan, "搜索设备", "discover");
+    auto *large = action(1, 0, console::Rig, "48M 管理", "openTofu");
+    analyze = action(1, 1, console::Target, "本地识别", "analyzeLive");
+    analyze->setCheckable(true);
+    body->addLayout(buttons);
+    auto *preview = new QToolButton;
+    preview->setObjectName("dataPreview");
+    preview->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    preview->setFixedHeight(78);
+    preview->setIconSize(QSize(112, 66));
+    preview->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    preview->setText("48M 图像");
+    preview->setToolTip("查看设备数据口最近一张图像与标注");
+    preview->hide();
+    body->addWidget(preview);
+    connect(preview, &QToolButton::clicked, this, [this] { setPage(2); });
+    connect(tofu, &TofuPage::imageReady, this, [this, preview] {
+        const auto frame = tofu->previewFrame();
+        if (frame.isNull())
+            return;
+        preview->setIcon(QPixmap::fromImage(
+            frame.scaled(preview->iconSize(), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+        preview->setText("48M 图像\n" + QTime::currentTime().toString("HH:mm:ss"));
+        preview->show();
+    });
+    connect(tofu, &TofuPage::previewReset, preview, [preview] {
+        preview->hide();
+        preview->setIcon({});
+    });
+    connect(add, &QPushButton::clicked, this, [this, selected] {
+        auto p = selected(tree->currentItem());
+        if (!search->text().isEmpty() && !CameraWire::canonical(search->text()).isEmpty())
+            p = {};
+        enroll(p);
+    });
+    connect(search, &QLineEdit::returnPressed, add, &QPushButton::click);
+    connect(discover, &QPushButton::clicked, this, &Workbench::lookup);
+    connect(large, &QPushButton::clicked, this, [this] { setPage(2); });
+    connect(analyze, &QPushButton::clicked, this, [this](bool on) {
+        if (!on) {
+            localAI->stop();
+            return;
+        }
+        const auto channel = video->selectedChannel();
+        if (video->previewFrame(channel).isNull()) {
+            analyze->setChecked(false);
+            report("请先在当前通道打开视频");
+            return;
+        }
+        if (!localAI->analyzeChannel(channel)) {
+            analyze->setChecked(false);
+            setPage(8);
+        }
+    });
+    auto *caption = heading("窗口信息");
+    body->addWidget(caption);
+    auto *info = new QStackedWidget;
+    messages = timeline();
+    alerts = timeline();
+    for (auto *t : {messages, alerts}) {
+        t->setRowCount(32);
+        info->addWidget(t);
+    }
+    messages->setObjectName("monitorMessages");
+    alerts->setObjectName("monitorAlarms");
+    body->addWidget(info, 6);
+    auto *bottom = new QHBoxLayout;
+    auto *group = new QButtonGroup(area);
+    for (int i : {1, 0}) {
+        auto *b = new QPushButton(i ? "图文警情" : "窗口信息");
+        b->setCheckable(true);
+        b->setChecked(!i);
+        group->addButton(b, i);
+        bottom->addWidget(b);
+        connect(b, &QPushButton::clicked, this, [info, i, caption, b] {
+            info->setCurrentIndex(i);
+            caption->setText(b->text());
+        });
+    }
+    connect(alerts, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (!alerts->item(row, 0))
+            return;
+        setPage(5);
+        events->showAlarm();
+    });
+    body->addLayout(bottom);
+    return area;
+}
+
+void Workbench::renderProfiles() {
+    int selected = tree->currentItem() ? tree->currentItem()->data(0, Qt::UserRole).toInt() : 0;
+    tree->clear();
+    auto *root = new QTreeWidgetItem(tree, {"Network Video"});
+    root->setIcon(0, console::symbol(console::Tree));
+    QMap<QString, QTreeWidgetItem *> groups;
+    for (auto &p : store.profiles()) {
+        if (!(p.name + " " + p.ip + " " + p.group).contains(search->text().trimmed(), Qt::CaseInsensitive))
+            continue;
+        auto *parent = root;
+        if (!p.group.isEmpty()) {
+            if (!groups.contains(p.group)) {
+                groups[p.group] = new QTreeWidgetItem(root, {p.group});
+                groups[p.group]->setIcon(0, console::symbol(console::Network));
+            }
+            parent = groups[p.group];
+        }
+        auto *entry = new QTreeWidgetItem(parent, {p.name == p.ip ? p.ip : p.name + "   " + p.ip});
+        entry->setData(0, Qt::UserRole, p.id);
+        entry->setToolTip(0, p.ip + "   双击接入，右键选择码流");
+        entry->setIcon(0, console::symbol(console::Camera));
+        if (p.id == selected)
+            tree->setCurrentItem(entry);
+    }
+    tree->expandAll();
+}
+void Workbench::report(const QString &text, bool alarm) {
+    auto *view = alarm ? alerts : messages;
+    view->insertRow(0);
+    auto *time = new QTableWidgetItem(QTime::currentTime().toString("HH:mm:ss"));
+    time->setTextAlignment(Qt::AlignCenter);
+    view->setItem(0, 0, time);
+    auto *message = new QTableWidgetItem(text.simplified());
+    message->setToolTip(text.toHtmlEscaped());
+    if (alarm)
+        message->setForeground(QColor("#ffc58c"));
+    view->setItem(0, 1, message);
+    if (view->rowCount() > 100)
+        view->removeRow(100);
+    view->scrollToTop();
+}
+void Workbench::lookup() {
+    auto addr = discovery::choose(this);
+    if (addr.isEmpty())
+        return;
+    search->setText(addr.host());
+    QMessageBox choice(QMessageBox::Question, "设备接入", addr.host(), QMessageBox::Cancel, this);
+    auto *quick = choice.addButton("自动接入", QMessageBox::AcceptRole);
+    auto *soap = choice.addButton("ONVIF 取流", QMessageBox::ActionRole);
+    choice.exec();
+    if (choice.clickedButton() == quick)
+        enroll();
+    if (choice.clickedButton() == soap) {
+        onvif->setEndpoint(addr);
+        setPage(4);
+    }
+}
+void Workbench::enroll(Profile p, bool edit, int stream) {
+    if (!p.id) {
+        p.ip = CameraWire::canonical(search->text());
+        for (auto &item : store.profiles())
+            if (item.ip == p.ip) {
+                p = item;
+                break;
+            }
+    }
+    auto a = Access::from(p);
+    if (stream >= 0) {
+        a.sub = stream;
+        a.video = true;
+        if (a.device.kind == "NVR") {
+            a.control = false;
+            a.data = false;
+        }
+    }
+    if (!edit && a.needsLogin()) {
+        Access stored;
+        if (active.device.id == p.id && active.device.ip == p.ip && active.device.control == p.control &&
+            active.device.main == p.main && active.device.sub == p.sub && !active.user.isEmpty()) {
+            a.user = active.user;
+            a.secret = active.secret;
+        } else if (!checking && a.startup && Access::restore(store, stored) && stored.device.id == p.id) {
+            a.user = stored.user;
+            a.secret = stored.secret;
+        } else
+            edit = true;
+    }
+    if ((edit || !p.id) && !Access::edit(this, store, a, checking))
+        return;
+    connectPlan(a);
+}
+
+void Workbench::connectPlan(const Access &a) {
+    if (!a.device.validate().isEmpty()) {
+        report(a.device.validate());
+        return;
+    }
+    if (a.video && QUrl(a.url()).host() != a.device.ip) {
+        report("该档案的码流来自其他主机，请在视频源设置中单独打开");
+        setPage(0);
+        video->openSource(a.url());
+        return;
+    }
+    setPage(0);
+    if (a.video) {
+        const bool use = a.shared && QUrl(a.url()).scheme().startsWith("rtsp");
+        if (!video->playStream(a.url(), use ? a.user : QString(), use ? a.secret : QString(), a.retry)) {
+            report("视频通道正在使用或地址无效，请检查视频设置");
+            if ((!a.control && !a.data) || !video->channelIdle(video->selectedChannel()))
+                return;
+        }
+    }
+    if (a.video && (a.control || a.data) && !video->channelIdle(video->selectedChannel()))
+        linkedChannels[video->selectedChannel()] = a;
+    else
+        linkedChannels.remove(video->selectedChannel());
+    bindServices(a);
+    if (a.data && !a.video && !a.control)
+        setPage(2);
+}
+void Workbench::bindServices(const Access &a) {
+    cancelAccess();
+    authenticatedHost.clear();
+    unbind();
+    device->stopAll();
+    tofu->stopAll();
+    onvif->stopAll();
+    current = a.device;
+    device->setHost(current.ip);
+    device->setPort(current.control);
+    tofu->setHost(current.ip);
+    tofu->setPort(current.data);
+    tofu->setAutoReconnect(a.retry);
+    onvif->setHost(current.ip);
+    active = a;
+    pairedChannel = video->selectedChannel();
+    session->setText(current.ip);
+    {
+        QSignalBlocker guard(link);
+        link->setChecked(a.data && a.control);
+    }
+    report(QString("通道 %1  接入 %2").arg(pairedChannel).arg(current.ip));
+    displayTarget();
+    if (a.control)
+        dial();
+    else {
+        active.secret.clear();
+        active.user.clear();
+        if (a.data)
+            openData(current.ip, false);
+    }
+}
+void Workbench::dial() {
+    if (active.device.ip.isEmpty() || !active.control)
+        return;
+    if (!device->connectFromMonitor(active.device.ip, active.device.control, active.user, active.secret))
+        report("控制连接未启动，请检查设备与登录设置");
+}
+void Workbench::openData(const QString &ip, bool authorized) {
+    if (ip.isEmpty() || joined)
+        return;
+    tofu->stopAll();
+    tofu->connectDevice(ip, current.ip == ip ? current.data : 8089);
+    tofu->setBandSession(ip, authorized);
+    joined = authorized || (active.control && active.device.ip == ip);
+}
+void Workbench::unbind() {
+    tofu->setBandSession(current.ip, false);
+    if (joined) {
+        joined = false;
+        tofu->stopAll();
+    }
+}
+void Workbench::cancelAccess() {
+    retry.stop();
+    attempts = 0;
+    active = Access{};
+    pairedChannel = 0;
+}
+void Workbench::displayTarget() {
+    auto ip = video->selectedHost();
+    if (ip.isEmpty() && pairedChannel == video->selectedChannel() && active.control && !active.video &&
+        video->channelIdle(pairedChannel))
+        ip = active.device.ip;
+    device->setMonitorTarget(page == 0 ? ip : QString{});
 }
 void Workbench::route(const Profile &p, int action) {
     if (action == 2 || action == 3) {
-        auto url = (action == 2) ? p.main : p.sub;
-        if (url.isEmpty()) {
-            statusBar()->showMessage("请在设备档案填写对应流地址", 4500);
-            return;
-        }
-        video->openSource(url);
-        setPage(0);
+        enroll(p, false, action - 2);
         return;
     }
     if (action == 4) {
@@ -270,42 +726,95 @@ void Workbench::route(const Profile &p, int action) {
         return;
     }
     if (current.ip != p.ip || current.control != p.control || current.data != p.data) {
+        linkedChannels.clear();
+        cancelAccess();
+        authenticatedHost.clear();
+        unbind();
         device->stopAll();
         tofu->stopAll();
-        joined = false;
     }
     current = p;
-    session->setText(p.name + "\n" + p.ip);
     device->setHost(p.ip);
     device->setPort(p.control);
     tofu->setHost(p.ip);
     tofu->setPort(p.data);
     onvif->setHost(p.ip);
+    session->setText(p.ip);
     setPage(action == 1 ? 2 : 1);
 }
 void Workbench::setPage(int i) {
-    navigation->setCurrentRow(i);
+    if (i < 0 || i >= pages.size())
+        return;
+    if (immersive && i != page)
+        setImmersive(false);
+    page = i;
+    stack->setCurrentIndex(i == 9 ? 0 : i);
+    side->setVisible(sections.contains(i) && i != 2);
+    headings.value(i, headings[3])->setChecked(true);
+    if (sections.contains(i))
+        sections[i]->setChecked(true);
+    devices->setVisible(i == 0 && !immersive);
+    controls->setVisible(i == 0 && !immersive);
+    link->setVisible(i == 1 || i == 2);
+    if (i == 0 || i == 9)
+        video->setPlayback(i == 9);
+    if (i == 5)
+        events->refresh();
+    if (i == 7)
+        logs->refresh();
+    displayTarget();
+}
+void Workbench::setImmersive(bool on) {
+    if (on == immersive)
+        return;
+    if (on)
+        previousFull = isFullScreen();
+    immersive = on;
+    video->setFullScreenMode(on);
+    mast->setVisible(!on);
+    devices->setVisible(!on && page == 0);
+    controls->setVisible(!on && page == 0);
+    statusBar()->setVisible(!on);
+    if (!previousFull)
+        setWindowState(windowState().setFlag(Qt::WindowFullScreen, on));
 }
 void Workbench::stop() {
+    linkedChannels.clear();
+    cancelAccess();
     authenticatedHost.clear();
     localAI->stop();
     tofu->setBandSession(current.ip, false);
-    tofu->stopAll();
+    joined = false;
     device->stopAll();
+    tofu->stopAll();
     onvif->stopAll();
     video->stopAll();
-    joined = false;
 }
 void Workbench::closeEvent(QCloseEvent *e) {
     stop();
     if (!checking) {
         QSettings().setValue("desktop/geometry", saveGeometry());
-        store.log("系统", "关闭工作区");
+        store.log("系统", "关闭指挥系统");
     }
     QMainWindow::closeEvent(e);
 }
+
 bool Workbench::check(const QString &dir) {
-    if (!QDir().mkpath(dir) || !brand(1024).save(QDir(dir).filePath("brand.png")))
+    if (!QDir().mkpath(dir) || !console::brand(1024).save(QDir(dir).filePath("brand.png")))
+        return false;
+    show();
+    setPage(0);
+    QApplication::processEvents();
+    if (!grab().save(QDir(dir).filePath("home.png")))
+        return false;
+    QTimer::singleShot(30, this, [dir] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            dialog->grab().save(QDir(dir).filePath("access.png"));
+            dialog->reject();
+        }
+    });
+    findChild<QPushButton *>("quickAccess")->click();
+    if (!QFileInfo::exists(QDir(dir).filePath("access.png")))
         return false;
     Profile p;
     p.name = "模拟设备";
@@ -320,8 +829,11 @@ bool Workbench::check(const QString &dir) {
     p = store.profiles().first();
     auto other = p;
     other.name = "第二台";
-    if (store.importProfiles({other.toJson(), p.toJson()}) || store.profiles().size() != 1)
-        return false;
+    {
+        QSignalBlocker suppressExpectedError(&store);
+        if (store.importProfiles({other.toJson(), p.toJson()}) || store.profiles().size() != 1)
+            return false;
+    }
     if (Atlas::unproject(Atlas::project(p.lat, p.lon)).manhattanLength() < 1 ||
         QLineF(Atlas::unproject(Atlas::project(p.lat, p.lon)), QPointF(p.lon, p.lat)).length() > 1e-6)
         return false;
@@ -355,6 +867,10 @@ bool Workbench::check(const QString &dir) {
         setPage(i);
         QApplication::processEvents();
         if (i == 2) {
+            auto *demo = tofu->findChild<QAction *>("tofuDemo");
+            if (!demo)
+                return false;
+            demo->trigger();
             QElapsedTimer timeout;
             timeout.start();
             while (!tofu->hasPreview() && timeout.elapsed() < 3000) {
@@ -370,8 +886,12 @@ bool Workbench::check(const QString &dir) {
         if (stack->currentIndex() != i || !grab().save(QDir(dir).filePath(keys[i] + ".png")))
             return false;
     }
+    setPage(9);
+    QApplication::processEvents();
+    if (!grab().save(QDir(dir).filePath("review.png")))
+        return false;
     events->showAlarm();
     close();
-    qInfo() << "PASS 9 pages, SQLite rollback, classification, alarm, map, CSV escaping";
+    qInfo() << "PASS 10 pages, SQLite rollback, classification, alarm, map, CSV escaping";
     return true;
 }

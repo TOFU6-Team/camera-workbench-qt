@@ -9,6 +9,9 @@ class DevicePage final : public QWidget {
     explicit DevicePage(QWidget *parent = nullptr);
     ~DevicePage() override;
     static int cli(const QStringList &args);
+    QWidget *createMonitorPanel(QWidget *parent);
+    bool connectFromMonitor(const QString &ip, int port, const QString &user, const QString &password);
+    void setMonitorTarget(const QString &ip);
   public slots:
     void setHost(const QString &ip);
     void setPort(int port);
@@ -16,6 +19,11 @@ class DevicePage final : public QWidget {
     void requestBand(const QString &ip, int band);
     void stopAll();
   signals:
+    void parametersRequested();
+    void regionsRequested();
+    void monitorReady(const QString &ip, bool authenticated);
+    void monitorEnded(const QString &ip, bool retryable);
+    void controlReading(const QString &ip, int code, const QByteArray &payload);
     void readyForData(const QString &ip);
     void sessionClosed();
     void bandResult(const QString &ip, int band, bool ok);

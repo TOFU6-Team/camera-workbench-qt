@@ -23,6 +23,7 @@ struct Frame {
     QByteArray jpeg;
     QList<Target> targets;
     bool hasInfo = false;
+    quint64 sequence = 0;
 };
 
 QByteArray request(int type, const QJsonObject &json = {});

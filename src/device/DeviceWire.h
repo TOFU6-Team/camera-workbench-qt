@@ -38,6 +38,7 @@ class Session final : public QObject {
     bool request(int code, const QByteArray &payload = {});
     bool control(const QByteArray &data);
     bool ready() const;
+    bool retryable() const { return transientFailure; }
     bool idle() const { return ready() && !current && queue.isEmpty(); }
     void close();
     void cancel();
@@ -52,14 +53,14 @@ class Session final : public QObject {
     void next();
     void consume();
     void resolve(const QByteArray &data, const QString &issue = {}, const QByteArray &frame = {});
-    void fail(const QString &issue);
+    void fail(const QString &issue, bool transient = false);
     QTcpSocket socket;
     QTimer timeout, heartbeat;
     QByteArray buffer;
     QQueue<QPair<int, QByteArray>> queue;
     int current = 0, missed = 0;
     qsizetype bufferedBeforeRequest = 0;
-    bool identified = false;
+    bool identified = false, transientFailure = false, protocolFault = false;
     bool active = false, persistent = false, authenticated = false, initialized = false;
 };
 } // namespace CameraWire

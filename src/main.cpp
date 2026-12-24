@@ -1,4 +1,5 @@
 #include "desk/Workbench.h"
+#include "desk/ConsoleStyle.h"
 #include "ai/LocalAIPage.h"
 #include <QPushButton>
 #include <QLabel>
@@ -22,7 +23,7 @@ int main(int argc, char **argv) {
         verb == "--help" || verb == "-h" || verb == "--version") {
         QCoreApplication app(argc, argv);
         if (verb == "--help" || verb == "-h") {
-            print("Camera Workbench " WORKBENCH_VERSION "\n"
+            print("TOFU6指挥系统 " WORKBENCH_VERSION "\n"
                   "camera [--video | --device | --tofu | --ai]\n"
                   "camera query IP [--user NAME --password-stdin] [--json]\n"
                   "camera demo [--json]\ncamera inspect [HEX] [--json]\n"
@@ -43,19 +44,8 @@ int main(int argc, char **argv) {
     app.setOrganizationName("CameraWorkbench");
     app.setApplicationVersion(WORKBENCH_VERSION);
     app.setStyle(QStyleFactory::create("Fusion"));
-    QPalette palette;
-    palette.setColor(QPalette::Window, QColor("#f8fafb"));
-    palette.setColor(QPalette::Base, Qt::white);
-    palette.setColor(QPalette::AlternateBase, QColor("#eef4f6"));
-    palette.setColor(QPalette::Button, QColor("#f1f5f7"));
-    palette.setColor(QPalette::Highlight, QColor("#097a70"));
-    palette.setColor(QPalette::HighlightedText, Qt::white);
-    for (auto r : {QPalette::Text, QPalette::WindowText, QPalette::ButtonText}) {
-        palette.setColor(r, QColor("#193344"));
-        palette.setColor(QPalette::Disabled, r, QColor("#879aaa"));
-    }
-    palette.setColor(QPalette::PlaceholderText, QColor("#7c8e9a"));
-    app.setPalette(palette);
+    app.setApplicationDisplayName("TOFU6指挥系统");
+    console::theme();
     auto args = app.arguments().mid(1);
     const auto mode = args.value(0);
     QTemporaryDir sandbox;
@@ -65,6 +55,44 @@ int main(int argc, char **argv) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, sandbox.path());
         QStandardPaths::setTestModeEnabled(true);
+    }
+    if (mode == "--check-monitor") {
+        Store store(sandbox.filePath("monitor.sqlite"));
+        Workbench window(store, 0, true);
+        window.show();
+        auto *video = window.findChild<VideoPage *>();
+        auto *ai = window.findChild<LocalAIPage *>();
+        auto *start = window.findChild<QPushButton *>("analyzeLive");
+        auto wait = [](auto ready, int ms) {
+            QElapsedTimer timer;
+            timer.start();
+            while (!ready() && timer.elapsed() < ms) {
+                QEventLoop loop;
+                QTimer::singleShot(25, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
+            return ready();
+        };
+        video->findChild<QComboBox *>("videoMode")->setCurrentIndex(3);
+        video->findChild<QPushButton *>("videoStart")->click();
+        bool ok = wait([&] { return !video->previewFrame(1).isNull(); }, 12000);
+        if (ok) {
+            start->click();
+            ok = wait([&] { return !ai->currentResult().isEmpty() || !start->isChecked(); }, 40000);
+            auto result = ai->currentResult();
+            ok = ok && start->isChecked() && ai->runningChannel() == 1 && result["origin"] == "local" &&
+                 result["backend"] == "onnx" && result["width"].toInt() > 0;
+            if (ok) {
+                video->selectChannel(2);
+                ok = !start->isChecked() && !ai->runningChannel();
+            }
+        }
+        if (!ok)
+            qWarning() << ai->findChild<QLabel *>("aiStatus")->text();
+        else
+            qInfo() << "PASS live preview, local ONNX and stop on channel switch";
+        window.close();
+        return ok ? 0 : 1;
     }
     if (mode == "--check-preset") {
         VideoPage video;
@@ -112,7 +140,7 @@ int main(int argc, char **argv) {
                       .toUtf8());
         return r.contains("issue") ? 2 : 0;
     }
-    int initial = 1;
+    int initial = 0;
 #ifdef TOFU_START
     initial = 2;
 #elif defined(VIDEO_START)

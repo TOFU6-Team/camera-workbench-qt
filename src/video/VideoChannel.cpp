@@ -372,6 +372,8 @@ bool Channel::start(const Source &source, const QString &program) {
     alarmPhotoTime.invalidate();
     alarmMovieTime.invalidate();
     stopRequested = false;
+    permanentError = false;
+    diagnosticTail.clear();
     playerError.clear();
     current = source;
     current.legacy = old;
@@ -388,20 +390,26 @@ bool Channel::start(const Source &source, const QString &program) {
 
 void Channel::readPlayerError() {
     // Never forward FFmpeg output to the GUI or journal. It can contain credentials.
-    const auto line = player.readAllStandardError().toLower();
-    if (stopRequested || !playerError.isEmpty() || current.mode == Source::Local ||
-        current.mode == Source::Demo)
+    const auto line = diagnosticTail + player.readAllStandardError().toLower();
+    if (stopRequested || permanentError || current.mode == Source::Local || current.mode == Source::Demo)
         return;
-    if (line.contains("401 unauthorized") || line.contains("403 forbidden"))
+    // FFmpeg can split a single diagnostic over multiple pipe reads.
+    diagnosticTail = line.right(64);
+    if (line.contains("401 unauthorized") || line.contains("403 forbidden") ||
+        line.contains("authorization failed") || line.contains("authentication failed") ||
+        line.contains("server returned 401") || line.contains("server returned 403")) {
+        permanentError = true;
         playerError = "视频访问被拒绝，请核对流地址中的账号、密码和预览权限";
-    else if (line.contains("404 not found"))
+    } else if (line.contains("404 not found")) {
+        permanentError = true;
         playerError = "未找到视频流，请核对主辅码流路径";
-    else if (line.contains("connection refused"))
+    } else if (line.contains("461 unsupported transport")) {
+        permanentError = true;
+        playerError = "设备不支持当前传输方式，请尝试切换 RTSP 的 TCP 或 UDP";
+    } else if (line.contains("connection refused"))
         playerError = "视频端口拒绝连接，请核对取流端口和设备服务";
     else if (line.contains("timed out") || line.contains("timeout reached"))
         playerError = "视频连接超时，请检查设备网络和视频端口";
-    else if (line.contains("461 unsupported transport"))
-        playerError = "设备不支持当前传输方式，请尝试切换 RTSP 的 TCP 或 UDP";
 }
 
 void Channel::pumpFrames() {
@@ -567,6 +575,7 @@ void Channel::shutdown(bool userRequest, const QString &error) {
         });
     }
     current.location.clear();
+    diagnosticTail.clear();
     bytes.clear();
     lastFrame.clear();
     emit status(error.isEmpty() ? (userRequest ? "已停止" : "播放结束") : error, !error.isEmpty());

@@ -1,6 +1,6 @@
 #pragma once
-#include <QMainWindow>
-#include "Store.h"
+#include <QtWidgets>
+#include "Access.h"
 
 class Workbench final : public QMainWindow {
     Q_OBJECT
@@ -20,15 +20,37 @@ class Workbench final : public QMainWindow {
     class Fleet *fleet;
     class Atlas *atlas;
     class Journal *events, *logs;
-    class QStackedWidget *stack;
-    class QListWidget *navigation;
-    class QLabel *caption, *session;
-    class QCheckBox *link;
+    QStackedWidget *stack;
+    QWidget *mast, *side, *monitor, *devices, *controls;
+    QTreeWidget *tree;
+    QLineEdit *search;
+    QTableWidget *messages, *alerts;
+    QLabel *session;
+    QCheckBox *link;
+    QPushButton *analyze;
+    QMap<int, QToolButton *> headings, sections;
     Store &store;
     Profile current;
     QString authenticatedHost;
-    bool joined = false, checking;
+    bool joined = false, checking, immersive = false, previousFull = false;
+    QTimer retry;
+    int attempts = 0, page = -1, pairedChannel = 0;
+    Access active;
+    QMap<int, Access> linkedChannels;
+    void bindServices(const Access &a);
+    QWidget *buildDevices();
+    void renderProfiles();
+    void report(const QString &text, bool alarm = false);
     void route(const Profile &item, int action);
     void setPage(int index);
+    void setImmersive(bool on);
     void stop();
+    void enroll(Profile p = {}, bool edit = true, int stream = -1);
+    void connectPlan(const Access &a);
+    void dial();
+    void openData(const QString &ip, bool authorized);
+    void unbind();
+    void cancelAccess();
+    void displayTarget();
+    void lookup();
 };

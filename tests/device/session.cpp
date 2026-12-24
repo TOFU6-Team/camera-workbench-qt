@@ -2,7 +2,9 @@
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QElapsedTimer>
 #include <QLineEdit>
 #include <QListWidget>
@@ -10,6 +12,7 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QTableWidget>
 #include <QTcpServer>
 #include <QUuid>
 #include <QThread>
@@ -113,12 +116,161 @@ bool connectionChecks() {
     }
     return true;
 }
+
+// Exercise the monitor widget on its own, before integrating the rest of the shell.
+bool monitorChecks() {
+    QTcpServer server;
+    server.setProxy(QNetworkProxy::NoProxy);
+    if (!server.listen(QHostAddress::LocalHost, 0))
+        return false;
+    const QString ip = "127.0.0.1";
+    const QString account = "fixture", secret = QUuid::createUuid().toString();
+    QList<bool> ready, ended;
+    QList<int> forwarded;
+    DevicePage page;
+    QWidget host;
+    QWidget *panel = page.createMonitorPanel(&host);
+    panel->resize(270, 620);
+    host.resize(panel->size());
+    host.show();
+    auto button = [&](const QString &id) { return panel->findChild<QPushButton *>(id); };
+    auto *up = button("motion8"), *zoom = button("monitorZoomIn"), *apply = button("monitorSetAI");
+    auto *mode = panel->findChild<QComboBox *>("monitorAI");
+    auto *type = panel->findChild<QCheckBox *>("monitorClass0");
+    auto *pip = panel->findChild<QComboBox *>("monitorPip");
+    auto *rain = panel->findChild<QSpinBox *>("monitorWiper");
+    auto *table = panel->findChild<QTableWidget *>();
+    auto *fence = button("monitorFence");
+    if (!up || !zoom || !mode || !type || !apply || !pip || !rain || !table || !fence ||
+        up->isEnabled() || apply->isEnabled())
+        return false;
+    QObject::connect(&page, &DevicePage::monitorReady, &page, [&](const QString &address, bool authenticated) {
+        if (address == ip)
+            ready << authenticated;
+    });
+    QObject::connect(&page, &DevicePage::monitorEnded, &page, [&](const QString &address, bool retryable) {
+        if (address == ip)
+            ended << retryable;
+    });
+    QObject::connect(&page, &DevicePage::controlReading, &page,
+                     [&](const QString &address, int code, const QByteArray &payload) {
+                         if (address == ip && !payload.isEmpty())
+                             forwarded << code;
+                     });
+    page.setMonitorTarget(ip);
+    QTcpSocket *peer = nullptr;
+    auto expect = [&](int code, const QByteArray &data = {}) {
+        const auto frame = encode(code, data);
+        return waitFor([&] { return peer->bytesAvailable() >= frame.size(); }) &&
+               peer->read(frame.size()) == frame;
+    };
+    auto begin = [&] {
+        if (!page.connectFromMonitor(ip, server.serverPort(), account, secret) ||
+            !waitFor([&] { return server.hasPendingConnections(); }))
+            return false;
+        peer = server.nextPendingConnection();
+        return expect(0x0A01, loginPayload(ip, account, secret));
+    };
+    if (page.connectFromMonitor(ip, 0, {}, {}) || page.connectFromMonitor(ip, server.serverPort(), account, {}) ||
+        !begin() || !ready.isEmpty())
+        return false;
+    peer->write(encode(0x0A01, QByteArray(1, 0)));
+    for (const int code : {0x0E05, 0x0B1E}) {
+        if (!expect(code))
+            return false;
+        peer->write(example(code));
+    }
+    const QList<QPair<int, QByteArray>> reads{
+        {0x0B09, QByteArray(2, 0)},                 {0x0B13, QByteArray(1, 9) + ip.toLatin1()},
+        {0x0B34, QByteArray(17, 0)},                {0x0B05, QByteArray::fromHex("000500")},
+        {0x0B20, QByteArray::fromHex("0010")},      {0x0D08, QByteArray::fromHex("00010000000700")},
+        {0x0B44, QByteArray::fromHex("0001")}};
+    for (const auto &read : reads) {
+        if (!expect(read.first, read.first == 0x0D08 ? QByteArray(1, 1) : QByteArray()) || up->isEnabled())
+            return false;
+        peer->write(encode(read.first, read.second));
+    }
+    if (!waitFor([&] { return up->isEnabled() && apply->isEnabled(); }) || ready != QList<bool>{true} ||
+        forwarded != QList<int>{0x0E05, 0x0B1E, 0x0B13} || mode->currentData().toInt() != 0 ||
+        !type->isChecked() || type->text() != "无人机" || pip->currentData().toInt() != 16 ||
+        rain->value() != 1 || table->item(0, 1)->text() != model(5) ||
+        table->item(1, 1)->text() != "ALG0003" || peer->bytesAvailable())
+        return false;
+
+    zoom->click();
+    if (!expect(0x0D0C, pelco(7, 32, 13)) || !expect(0x0D0C, pelco(7, 0, 0)))
+        return false;
+    QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
+    page.setMonitorTarget("127.0.0.2");
+    if (!expect(0x0D0C, pelco(7, 8, 13)) || !expect(0x0D0C, pelco(7, 0, 0)) || up->isEnabled() ||
+        apply->isEnabled() || mode->currentIndex() != -1)
+        return false;
+    page.setMonitorTarget(ip);
+    auto write = [&](QPushButton *set, int code, const char *out, int read, const char *in) {
+        if (!set || !set->isEnabled())
+            return false;
+        QTimer::singleShot(50, &page, [] {
+            if (auto *msg = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                msg->button(QMessageBox::Yes)->click();
+        });
+        set->click();
+        if (!expect(code, QByteArray::fromHex(out)) || set->isEnabled())
+            return false;
+        peer->write(encode(code, QByteArray(1, 0)));
+        if (!expect(read))
+            return false;
+        peer->write(encode(read, QByteArray::fromHex(in)));
+        return waitFor([&] { return set->isEnabled(); });
+    };
+    mode->setCurrentIndex(mode->findData(2));
+    if (!write(apply, 0x0B0A, "020000000000000000", 0x0B09, "0002") || mode->currentData().toInt() != 2)
+        return false;
+    type->click();
+    if (!write(button("monitorSetClasses"), 0x0B06, "0400", 0x0B05, "000400") || type->isChecked())
+        return false;
+    pip->setCurrentIndex(pip->findData(1));
+    if (!write(button("monitorSetPip"), 0x0B1B, "01", 0x0B20, "0001") || pip->currentData().toInt() != 1)
+        return false;
+    rain->setValue(2);
+    if (!write(button("monitorSetWiper"), 0x0B45, "02", 0x0B44, "0002") || rain->value() != 2)
+        return false;
+    int opened = 0;
+    QObject::connect(&page, &DevicePage::parametersRequested, &page, [&] { ++opened; });
+    fence->click();
+    if (opened != 1 || !expect(0x0B17) || fence->isEnabled())
+        return false;
+    peer->write(encode(0x0B17, QByteArray(229, 0)));
+    if (!waitFor([&] { return fence->isEnabled(); }) || peer->bytesAvailable())
+        return false;
+    peer->abort();
+    if (!waitFor([&] { return !ended.isEmpty(); }) || !ended.first() || up->isEnabled() || !begin())
+        return false;
+    peer->write(encode(0x0A01, QByteArray(1, 3)));
+    if (!waitFor([&] { return ended.size() == 2; }) || ended.last() || !begin())
+        return false;
+    // A broken frame followed by a disconnected socket is not a clean transport failure.
+    peer->write(encode(0x0A01, QByteArray(1, 0)));
+    if (!expect(0x0E05))
+        return false;
+    auto broken = example(0x0E05);
+    broken[10] = char(quint8(broken[10]) ^ 1);
+    peer->write(broken);
+    if (!expect(0x0B1E))
+        return false;
+    peer->abort();
+    if (!waitFor([&] { return ended.size() == 3; }) || ended.last() || !begin())
+        return false;
+    page.stopAll();
+    return ended.size() == 4 && !ended.last() && ready.size() == 1 && !up->isEnabled();
+}
 } // namespace
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     if (!connectionChecks())
         return 14;
+    if (!monitorChecks())
+        return 15;
     QTcpServer listener;
     listener.setProxy(QNetworkProxy::NoProxy);
     if (!listener.listen(QHostAddress::LocalHost, 0))

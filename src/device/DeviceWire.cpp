@@ -308,7 +308,7 @@ Session::Session(QObject *parent) : QObject(parent) {
     timeout.setSingleShot(true);
     connect(&timeout, &QTimer::timeout, this, [this] {
         if (!current)
-            fail("连接超时");
+            fail("连接超时", true);
         else {
             buffer.clear();
             resolve({}, "请求超时");
@@ -318,13 +318,13 @@ Session::Session(QObject *parent) : QObject(parent) {
         if (!active || !persistent || (!authenticated && !initialized))
             return;
         if (missed >= 3) {
-            fail("连续三次未收到心跳");
+            fail("连续三次未收到心跳", true);
             return;
         }
         ++missed;
         const auto pulse = encode(0x0A03, QByteArray::fromHex("000F"));
         if (socket.write(pulse) != pulse.size())
-            fail("心跳发送失败");
+            fail("心跳发送失败", true);
     });
     connect(&socket, &QTcpSocket::connected, this, [this] {
         timeout.stop();
@@ -334,18 +334,18 @@ Session::Session(QObject *parent) : QObject(parent) {
     connect(&socket, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError err) {
         switch (err) {
         case QAbstractSocket::ConnectionRefusedError:
-            return fail("连接被拒绝，请核对设备地址、控制端口及设备服务");
+            return fail("连接被拒绝，请核对设备地址、控制端口及设备服务", true);
         case QAbstractSocket::RemoteHostClosedError:
-            return fail("设备主动断开连接");
+            return fail("设备主动断开连接", true);
         case QAbstractSocket::SocketAccessError:
             return fail("网络访问受限，请检查本地网络权限");
         case QAbstractSocket::SocketTimeoutError:
-            return fail("连接超时，请检查设备电源和网络");
+            return fail("连接超时，请检查设备电源和网络", true);
         default:
-            return fail("连接中断或无法连接，" + socket.errorString());
+            return fail("连接中断或无法连接，" + socket.errorString(), err == QAbstractSocket::NetworkError);
         }
     });
-    connect(&socket, &QTcpSocket::disconnected, this, [this] { fail("设备已断开"); });
+    connect(&socket, &QTcpSocket::disconnected, this, [this] { fail("设备已断开", true); });
 }
 
 void Session::start(const QString &ip, quint16 port, const QByteArray &login, bool keep) {
@@ -354,6 +354,8 @@ void Session::start(const QString &ip, quint16 port, const QByteArray &login, bo
     active = true;
     persistent = keep;
     identified = false;
+    transientFailure = false;
+    protocolFault = false;
     missed = 0;
     if (!login.isEmpty())
         queue.enqueue({0x0A01, login});
@@ -390,7 +392,7 @@ void Session::next() {
     timeout.start(current == 0x0A02 ? 500 : 2000);
     const auto packet = encode(current, cmd.second);
     if (socket.write(packet) != packet.size())
-        fail("发送失败");
+        fail("发送失败", true);
 }
 
 bool Session::ready() const {
@@ -454,10 +456,12 @@ void Session::cancel() {
     emit ended();
 }
 
-void Session::fail(const QString &issue) {
+void Session::fail(const QString &issue, bool transient) {
     if (!active)
         return;
     const auto code = current;
+    // Never replay credentials when the peer closed during authentication.
+    transientFailure = transient && !protocolFault && code != 0x0A01 && code != 0x0A02;
     if (code != 0x0A02)
         emit response(code, {}, issue, {});
     cancel();
@@ -494,11 +498,14 @@ void Session::consume() {
         auto pos = buffer.indexOf(magic);
         if (pos < 0) {
             const bool keep = buffer.endsWith(char(0xeb));
+            if (buffer.size() > int(keep))
+                protocolFault = true;
             bufferedBeforeRequest = keep && bufferedBeforeRequest == buffer.size() ? 1 : 0;
             buffer = keep ? magic.left(1) : QByteArray();
             break;
         }
         if (pos) {
+            protocolFault = true;
             bufferedBeforeRequest = qMax<qsizetype>(0, bufferedBeforeRequest - pos);
             buffer.remove(0, pos);
         }
@@ -514,11 +521,16 @@ void Session::consume() {
         const int code = number(frame, 5);
         auto data = frame.mid(9, size - 12);
         QString problem = invalid(frame);
+        if (!problem.isEmpty())
+            protocolFault = true;
         if (problem.isEmpty())
             problem = error(code, data);
-        if (code == 0x0A03 && problem.isEmpty())
-            missed = 0;
-        else if (code && code == current && !predatesRequest)
+        if (code == 0x0A03) {
+            if (problem.isEmpty())
+                missed = 0;
+            else
+                protocolFault = true;
+        } else if (code && code == current && !predatesRequest)
             resolve(data, problem, frame);
         else if (persistent && (authenticated || initialized) &&
                  (code == 0x0C01 || code == 0x0C02 || code == 0x0C08 || code == 0x0D0C))

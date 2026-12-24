@@ -1,10 +1,12 @@
 #include "DevicePage.h"
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
+#include "MonitorPanel.h"
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
 #include <QDateTime>
+#include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -14,6 +16,7 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -121,10 +124,18 @@ class DevicePanel : public QWidget {
             enableTools(true);
             for (int q : {0x0B09, 0x0B13, 0x0B34})
                 session.request(q);
+            if (fromMonitor)
+                for (const int code : {0x0B05, 0x0B20, 0x0D08, 0x0B44})
+                    fetch(code);
+            syncMonitor(-1);
+            if (monitor && matches())
+                monitor->showStatus("正在读取设备参数");
             if (loggedIn) {
                 announced = true;
                 emit owner->readyForData(connectedHost);
             }
+            if (session.ready())
+                emit owner->monitorReady(connectedHost, loggedIn);
         });
         connect(&session, &Session::ended, this, [this] {
             moving = false;
@@ -159,6 +170,10 @@ class DevicePanel : public QWidget {
             loggedIn = false;
             pendingQuery = 0;
             pendingBand = 0;
+            ++generation;
+            syncMonitor();
+            if (!queryOnly)
+                emit owner->monitorEnded(connectedHost, !userStopped && session.retryable());
         });
         connect(tabs, &QTabWidget::currentChanged, this, [this] { stopMotion(); });
         connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
@@ -176,6 +191,74 @@ class DevicePanel : public QWidget {
         if (!connected && value > 0 && value <= 65535)
             port->setValue(value);
     }
+    QWidget *createMonitor(QWidget *parent) {
+        if (monitor)
+            return monitor;
+        monitor = new MonitorPanel(parent);
+        monitor->addressId->setValue(ptzId->value());
+        monitor->velocity->setValue(speed->value());
+        for (auto pair : {qMakePair(monitor->addressId, ptzId), qMakePair(monitor->velocity, speed)}) {
+            connect(pair.first, &QSpinBox::valueChanged, pair.second, &QSpinBox::setValue);
+            connect(pair.second, &QSpinBox::valueChanged, pair.first, &QSpinBox::setValue);
+        }
+        connect(monitor, &MonitorPanel::parameters, this, [this] {
+            tabs->setCurrentIndex(1);
+            emit owner->parametersRequested();
+        });
+        connect(monitor, &MonitorPanel::regions, owner, &DevicePage::regionsRequested);
+        connect(monitor, &MonitorPanel::fenceRequested, this, [this] {
+            if (!matches() || moving || pendingQuery || !session.idle())
+                return;
+            for (int i = 0; i < catalogList->count(); ++i)
+                if (catalogList->item(i)->data(Qt::UserRole).toInt() == 0x0B17)
+                    catalogList->setCurrentRow(i);
+            tabs->setCurrentIndex(1);
+            fetch(0x0B17);
+            syncMonitor(-1);
+            emit owner->parametersRequested();
+        });
+        connect(monitor, &MonitorPanel::refresh, this, [this] {
+            if (!matches() || moving || pendingQuery || !session.idle())
+                return;
+            for (int code : {0x0B1E, 0x0B09, 0x0B05, 0x0B20, 0x0D08, 0x0B44})
+                fetch(code);
+            syncMonitor(-1);
+        });
+        connect(monitor, &MonitorPanel::modify, this, &DevicePanel::editMonitor);
+        connect(monitor, &MonitorPanel::moveLens, this, [this](int direction) {
+            if (matches() && cache.contains(0x0D08) && !pendingQuery && session.idle())
+                beginMotion(direction);
+        });
+        connect(monitor, &MonitorPanel::releaseLens, this, &DevicePanel::stopMotion);
+        syncMonitor();
+        return monitor;
+    }
+
+    void target(const QString &ip) {
+        const QString dest = canonical(ip);
+        if (dest == monitorTarget)
+            return;
+        stopMotion();
+        ++generation;
+        monitorTarget = dest;
+        syncMonitor();
+    }
+
+    bool connectMonitor(const QString &ip, int newPort, const QString &account, const QString &secret) {
+        const QString address = canonical(ip);
+        if (address.isEmpty() || newPort < 1 || newPort > 65535 ||
+            ((!account.isEmpty() || !secret.isEmpty()) && loginPayload(address, account, secret).isEmpty()))
+            return false;
+        if (connected)
+            shutdown();
+        setHost(address);
+        setPort(newPort);
+        user->setText(account);
+        password->setText(secret);
+        start(true, true);
+        return true;
+    }
+
     void requestBand(const QString &ip, int requested) {
         const auto address = canonical(ip);
         const auto refuse = [&](const QString &why) {
@@ -231,6 +314,10 @@ class DevicePanel : public QWidget {
   private:
     DevicePage *owner;
     Session session;
+    QPointer<MonitorPanel> monitor;
+    QString monitorTarget;
+    bool fromMonitor = false;
+    quint64 generation = 0;
     QLineEdit *host = new QLineEdit, *user = new QLineEdit, *password = new QLineEdit;
     QSpinBox *port = spin(1, 65535, 8888);
     QPushButton *quick = button("查询模型"), *persistent = button("建立会话");
@@ -395,6 +482,65 @@ class DevicePanel : public QWidget {
         apply->setEnabled(editable);
     }
 
+    bool matches() const {
+        return !monitorTarget.isEmpty() && monitorTarget == connectedHost && connected && session.ready() &&
+               !queryOnly && !userStopped;
+    }
+
+    void syncMonitor(int code = 0) {
+        if (monitor)
+            monitor->present(connected && session.ready() ? connectedHost : QString(), matches(),
+                             pendingQuery || !session.idle(), algorithm, cache, code);
+    }
+
+    void editMonitor(int code, QList<int> numbers) {
+        if (!matches() || !monitor || moving || pendingQuery || !session.idle())
+            return;
+        const auto original = cache.value(code);
+        const auto property = decode(code, original, algorithm);
+        if (!property.writable() || property.fields.size() != numbers.size())
+            return;
+        const quint64 before = generation;
+        if (code == 0x0B09 && numbers[0] > 2) {
+            QDialog dialog(monitor);
+            dialog.setWindowTitle("确认图像坐标");
+            auto *form = new QFormLayout(&dialog);
+            form->addRow(caption("请按设备原始图像填写像素坐标。"));
+            QList<QSpinBox *> input;
+            for (int i = 1; i < 5; ++i) {
+                auto *item = spin(0, 65535, numbers[i]);
+                input << item;
+                form->addRow(property.fields[i].title, item);
+            }
+            auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            form->addRow(buttons);
+            connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+            connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+            if (dialog.exec() != QDialog::Accepted || before != generation || !matches())
+                return;
+            for (int i = 1; i < 5; ++i)
+                numbers[i] = input[i - 1]->value();
+        } else if (code == 0x0B09) {
+            numbers = {numbers[0], 0, 0, 0, 0};
+        }
+        QStringList changes;
+        for (int i = 0; i < numbers.size(); ++i) {
+            const auto &field = property.fields[i];
+            const auto n = numbers[i];
+            if (n < field.low || n > field.high || (!field.choices.isEmpty() && !field.choices.contains(n)))
+                return;
+            if (n != field.value || (code == 0x0B09 && numbers[0] > 2)) {
+                const auto text = [&](int v) { return field.choices.value(v, QString::number(v)); };
+                changes << field.title + "    " + text(field.value) + " → " + text(n);
+            }
+        }
+        if (changes.isEmpty()) {
+            monitor->showStatus("参数没有变化");
+            return;
+        }
+        submit(code, property.writeCode, original, numbers, changes, true);
+    }
+
     void writeSetting() {
         if (!session.ready() || !current.writable() || pendingQuery)
             return;
@@ -419,24 +565,35 @@ class DevicePanel : public QWidget {
             status->setText("参数没有变化。");
             return;
         }
+        submit(code, writeCode, original, numbers, changes, false);
+    }
+
+    void submit(int code, int writeCode, const QByteArray &original, const QList<int> &numbers,
+                const QStringList &changes, bool front) {
         const auto payload = pack(code, original, numbers);
         if (payload.isEmpty()) {
             status->setText("参数组合无效，请检查范围与顺序。");
             return;
         }
+        const auto before = generation;
+        const auto modelId = algorithm;
         if (QMessageBox::question(
-                this, "确认修改设备参数",
+                front ? static_cast<QWidget *>(monitor.data()) : this, "确认修改设备参数",
                 QString("%1  ·  %2\n\n%3\n\n将写入设备并请求读回。请确认设备型号与参数含义。")
                     .arg(connectedHost, commandName(code), changes.join('\n')),
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
             return;
-        if (!session.idle() || cache.value(code) != original) {
-            status->setText("会话或读数已变化，请重新读取。");
+        if (before != generation || !session.idle() || cache.value(code) != original ||
+            (front && (!matches() || !monitor)) || (code == 0x0B05 && modelId != algorithm)) {
+            logLine("会话或读数已变化，请重新读取。");
             return;
         }
-        if (session.request(writeCode, payload)) {
-            pendingQuery = code;
-            expected = payload;
+        pendingQuery = code;
+        expected = payload;
+        if (!session.request(writeCode, payload)) {
+            pendingQuery = 0;
+            logLine("本次修改未发送，请检查设备连接。");
+        } else if (session.ready()) {
             enableTools(true);
         }
     }
@@ -453,15 +610,7 @@ class DevicePanel : public QWidget {
             key->setMinimumSize(70, 40);
             grid->addWidget(key, i / 3, i % 3);
             const int direction = codes.at(i);
-            connect(key, &QPushButton::pressed, this, [this, direction] {
-                stopMotion();
-                activeID = ptzId->value();
-                if (session.control(pelco(activeID, direction, speed->value()))) {
-                    moving = (direction != 0);
-                    if (moving)
-                        motionTimer.start(2000);
-                }
-            });
+            connect(key, &QPushButton::pressed, this, [this, direction] { beginMotion(direction); });
             connect(key, &QPushButton::released, this, &DevicePanel::stopMotion);
         }
         motionTimer.setSingleShot(true);
@@ -479,6 +628,16 @@ class DevicePanel : public QWidget {
         body->addWidget(pad);
         body->addStretch();
         tabs->addTab(page, "云台与镜头");
+    }
+
+    void beginMotion(int direction) {
+        stopMotion();
+        activeID = ptzId->value();
+        if (session.control(pelco(activeID, direction, speed->value()))) {
+            moving = (direction != 0);
+            if (moving)
+                motionTimer.start(2000);
+        }
     }
 
     void stopMotion() {
@@ -529,6 +688,7 @@ class DevicePanel : public QWidget {
         readAll->setEnabled(yes && !pendingQuery);
         pad->setEnabled(yes);
         showSetting();
+        syncMonitor(-1);
     }
 
     void reset() {
@@ -546,7 +706,7 @@ class DevicePanel : public QWidget {
         status->setText("等待查询");
     }
 
-    void start(bool keep) {
+    void start(bool keep, bool viaMonitor = false) {
         if (connected)
             return;
         connectedHost = canonical(host->text());
@@ -563,6 +723,8 @@ class DevicePanel : public QWidget {
             }
         }
         reset();
+        ++generation;
+        fromMonitor = viaMonitor;
         userStopped = wasOnline = false;
         queryOnly = !keep;
         loggedIn = false;
@@ -582,6 +744,8 @@ class DevicePanel : public QWidget {
         journal->appendPlainText(QTime::currentTime().toString("HH:mm:ss") + "    " + connectedHost + "    " +
                                  message);
         status->setText(message);
+        if (monitor && matches())
+            monitor->showStatus(message);
         emit owner->activity(message);
     }
 
@@ -629,6 +793,7 @@ class DevicePanel : public QWidget {
             logLine("收到设备告警");
             emit owner->alarm(connectedHost);
         } else if (code == 0x0C02 || code == 0x0C08) {
+            cache[code] = p;
             logLine(name + "    " + decode(code, p, algorithm).detail);
         } else if (code == 0x0D0C) {
             logLine("云台控制收到应答");
@@ -650,6 +815,9 @@ class DevicePanel : public QWidget {
             }
             if (code == 0x0B1E) {
                 algorithm = quint8(p.at(1)) & 15;
+                // The mask is indexed by this model's menu. Never reuse it for a different model.
+                if (algorithm != previousAlgorithm && cache.contains(0x0B05))
+                    clearReading(0x0B05);
                 values[0]->setText(model(algorithm));
                 values[2]->setText(band(quint8(p.at(1)) >> 4));
                 if (selected() == 0x0B05)
@@ -688,6 +856,9 @@ class DevicePanel : public QWidget {
             if (selected() == code)
                 showSetting();
         }
+        syncMonitor(code);
+        if (err.isEmpty() && (code == 0x0E05 || code == 0x0B1E || code == 0x0B13))
+            emit owner->controlReading(connectedHost, code, p);
         for (int i = 0; i < catalogList->count(); ++i) {
             auto *item = catalogList->item(i);
             if (item->data(Qt::UserRole).toInt() == code)
@@ -709,6 +880,15 @@ void DevicePage::setHost(const QString &ip) {
 }
 void DevicePage::setPort(int value) {
     panel->setPort(value);
+}
+QWidget *DevicePage::createMonitorPanel(QWidget *parent) {
+    return panel->createMonitor(parent);
+}
+bool DevicePage::connectFromMonitor(const QString &ip, int port, const QString &user, const QString &password) {
+    return panel->connectMonitor(ip, port, user, password);
+}
+void DevicePage::setMonitorTarget(const QString &ip) {
+    panel->target(ip);
 }
 void DevicePage::requestBand(const QString &ip, int band) {
     panel->requestBand(ip, band);

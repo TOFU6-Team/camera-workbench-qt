@@ -43,11 +43,11 @@ def deploy(app, build):
         copy(build / "adapters" / name, resources / "adapters" / name)
     (binary / "adapters").symlink_to("../Resources/adapters", target_is_directory=True)
     plist = dict(CFBundleIdentifier="com.cameraworkbench.CameraWorkbenchQt",
-                 CFBundleExecutable="camera", CFBundlePackageType="APPL", CFBundleName="相机工作台",
-                 CFBundleDisplayName="相机工作台", CFBundleShortVersionString=version, CFBundleVersion=version,
+                 CFBundleExecutable="camera", CFBundlePackageType="APPL", CFBundleName="TOFU6指挥系统",
+                 CFBundleDisplayName="TOFU6指挥系统", CFBundleShortVersionString=version, CFBundleVersion=version,
                  CFBundleIconFile="Camera.icns", CFBundleDevelopmentRegion="zh_CN",
                  NSHighResolutionCapable=True,
-                 NSLocalNetworkUsageDescription="按你的操作连接指定的相机，读取设备状态、图像和视频流。")
+                 NSLocalNetworkUsageDescription="按你的操作发现局域网中的 ONVIF 设备，连接指定相机并读取状态、图像和视频流。")
     (contents / "Info.plist").write_bytes(plistlib.dumps(plist))
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
@@ -148,6 +148,7 @@ def check(app, preset):
                                                         cwd=tmp, env=env, timeout=60))
             if not any(x["label"] == "无人机" and x["score"] > .5 for x in result["detections"]):
                 raise RuntimeError("The preset did not recognize the sample")
+            subprocess.run([binary / "camera", "--check-monitor"], cwd=tmp, env=env, check=True, timeout=70)
             print("PASS packaged detector", result["model"], result["detections"][0]["score"])
 
 

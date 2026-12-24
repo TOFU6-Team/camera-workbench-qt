@@ -14,6 +14,7 @@ class QTableWidget;
 namespace media {
 
 class Review final : public QWidget {
+    Q_OBJECT
   public:
     explicit Review(QWidget *parent = nullptr);
     void setFolder(const QString &directory);
@@ -21,6 +22,9 @@ class Review final : public QWidget {
     QImage previewFrame() const { return current; }
     void refresh();
     void stop();
+
+  signals:
+    void showStatistics();
 
   private:
     void open(const QString &path);
@@ -36,13 +40,13 @@ class Review final : public QWidget {
     QString folder, preferred, location;
     QImage current;
     qint64 duration = 0, position = 0;
-    bool video = false;
-    QLabel *path, *surface, *notice, *clock;
+    bool video = false, exporting = false;
+    QLabel *path, *surface, *notice, *clock, *end, *total;
     QTableWidget *files;
-    QDateEdit *day;
+    QDateEdit *day, *until;
     QCheckBox *byDay;
-    QComboBox *kind, *rate;
-    QPushButton *toggle;
+    QComboBox *kind, *rate, *channelNumber;
+    QPushButton *toggle, *save;
     QSlider *progress;
 };
 } // namespace media
