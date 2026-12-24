@@ -1,3 +1,7 @@
+#include "desk/AlarmQueue.h"
+#include "desk/ScanPreference.h"
+#include "device/CameraTools.h"
+#include "device/Panorama.h"
 #include "desk/CaptureInput.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/DeskPolicy.h"
@@ -26,6 +30,198 @@ bool waitUntil(std::function<bool()> done, int ms = 2500) {
             return 1;                                                                                        \
         }                                                                                                    \
     } while (false)
+int checkStitching(const QString &database, const QDir &output) {
+    Store store(database);
+    const QString key = "desktop/panoramaStitching";
+    const QString password = QUuid::createUuid().toString();
+    REQUIRE(store.error.isEmpty() && !QSettings().contains(key));
+    enum Attempt { Cancel, Wrong, Revoke, Apply };
+    auto attempt = [&](QCheckBox *box, Attempt action) {
+        bool checked = false;
+        const auto prior = box->isChecked();
+        QObject timerOwner;
+        QTimer::singleShot(30, &timerOwner, [&] {
+            auto *d = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!d || d->objectName() != "DialogScanPw")
+                qFatal("Missing local stitching dialog");
+            auto *edit = d->findChild<QLineEdit *>("scanAdminPassword");
+            auto *accept = d->findChild<QPushButton *>("pushButton");
+            auto *cancel = d->findChild<QPushButton *>("pushButton_2");
+            auto *status = d->findChild<QLabel *>("scanAuthStatus");
+            if (!edit || !accept || !cancel || !status || accept->isEnabled() ||
+                edit->echoMode() != QLineEdit::Password || box->isChecked() != prior)
+                return d->reject();
+            if (action == Cancel) {
+                checked = d->grab().save(output.filePath("scan-preference.png"));
+                return cancel->click();
+            }
+            edit->setText(action == Wrong ? "not-the-local-password" : password);
+            if (action == Revoke)
+                store.permissions = 16;
+            accept->click();
+            if (action == Wrong) {
+                checked = d->isVisible() && edit->text().isEmpty() && !accept->isEnabled() &&
+                          !status->text().isEmpty() && box->isChecked() == prior;
+                cancel->click();
+            } else {
+                checked = !d->isVisible();
+                if (!checked)
+                    d->reject();
+            }
+        });
+        box->click();
+        return checked && box->isChecked() == (action == Apply ? !prior : prior);
+    };
+    for (bool reopen : {false, true}) {
+        Workbench window(store, 10, true);
+        window.resize(1250, 860);
+        window.show();
+        spin(35);
+        auto button = [&](const char *name) { return window.findChild<QAbstractButton *>(name); };
+        auto click = [&](const char *name) {
+            auto *b = button(name);
+            if (!b || !b->isVisible() || !b->isEnabled())
+                return false;
+            b->click();
+            spin(15);
+            return true;
+        };
+        auto *box = window.findChild<QCheckBox *>("ck2");
+        auto *scan = button("monitorScan");
+        auto *dialog = window.findChild<Panorama *>();
+        REQUIRE(box && box->isVisible() && scan && dialog && box->isChecked() == !reopen &&
+                scan->isEnabled() == !reopen);
+        if (!reopen) {
+            REQUIRE(store.operatorName.isEmpty() && !box->isEnabled() && click("goto用户管理"));
+            for (auto id : {"operatorName", "operatorPassword", "operatorRepeat"}) {
+                auto *edit = window.findChild<QLineEdit *>(id);
+                REQUIRE(edit);
+                edit->setText(QString(id) == "operatorName" ? "localAdmin" : password);
+            }
+            REQUIRE(click("operatorSave") && store.operatorName == "localAdmin" && click("goto基本设置"));
+            REQUIRE(box->isEnabled() && attempt(box, Cancel) && attempt(box, Wrong));
+            REQUIRE(!QSettings().contains(key) && scan->isEnabled() && store.permissions == 127);
+            REQUIRE(attempt(box, Revoke) && !box->isEnabled() && scan->isEnabled() &&
+                    !QSettings().contains(key) && store.permissions == 16);
+            store.permissions = 127;
+            QSqlQuery local(store.db);
+            REQUIRE(local.exec("UPDATE local_operator SET active=0 WHERE name='localAdmin'"));
+            REQUIRE(click("goto用户管理") && click("goto基本设置") && !box->isEnabled());
+            REQUIRE(local.exec("UPDATE local_operator SET active=1 WHERE name='localAdmin'"));
+            REQUIRE(click("goto用户管理") && click("goto基本设置") && box->isEnabled());
+        }
+        REQUIRE(attempt(box, Apply) && scan->isEnabled() == reopen && QSettings().contains(key) &&
+                QSettings().value(key).toBool() == reopen && store.operatorName == "localAdmin" &&
+                store.permissions == 127 && !dialog->running());
+        REQUIRE(click("goto视频监控") && click("monitorPanorama") && scan->isVisible());
+        scan->click();
+        spin(20);
+        REQUIRE(dialog->isVisible() == reopen && !dialog->running());
+        if (reopen)
+            REQUIRE(click("scanClose"));
+        else {
+            REQUIRE(click("goto系统设置") && click("goto基本设置") && attempt(box, Cancel) &&
+                    !box->isChecked() && !scan->isEnabled());
+        }
+        window.close();
+    }
+    // A preference refresh while a synthetic scan is active must leave manual stop available.
+    QWidget host;
+    auto *layout = new QVBoxLayout(&host);
+    auto *motion = new QVBoxLayout, *view = new QVBoxLayout;
+    layout->addLayout(motion);
+    layout->addLayout(view);
+    auto *tools =
+        new CameraTools(&host, motion, view, new QLabel(&host), new QSlider(&host), new QLabel(&host));
+    auto *entry = host.findChild<desk::ScanEntry *>();
+    auto *scan = host.findChild<Panorama *>();
+    auto *start = host.findChild<QPushButton *>("scanStart");
+    auto *stop = host.findChild<QPushButton *>("scanStop");
+    auto *fov = host.findChild<QDoubleSpinBox *>("scanFov");
+    REQUIRE(entry && scan && start && stop && fov);
+    int commands = 0, stops = 0;
+    tools->image = [] { return QImage(320, 180, QImage::Format_RGB32); };
+    tools->submit = [&](int, const QByteArray &) { return ++commands == 1; };
+    tools->emergencyStop = [&](const QByteArray &frame) {
+        if (frame.toHex() != "01ff010000000001")
+            return false;
+        ++stops;
+        return true;
+    };
+    tools->refresh("127.0.0.1", 1, 1, true, QByteArray(14, 0), true);
+    scan->show();
+    fov->setValue(45);
+    REQUIRE(start->isEnabled() && !stop->isEnabled() && !commands);
+    QTimer::singleShot(20, scan, [] {
+        if (auto *prompt = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            prompt->button(QMessageBox::Yes)->click();
+    });
+    start->click();
+    REQUIRE(scan->running() && commands == 1 && !stops);
+    QSettings().setValue(key, false);
+    entry->refresh();
+    REQUIRE(stop->isEnabled() && !start->isEnabled() && commands == 1 && !stops);
+    stop->click();
+    REQUIRE(!scan->running() && stops == 1 && !start->isEnabled() && commands == 1);
+    QSettings().remove(key);
+    entry->refresh();
+    REQUIRE(start->isEnabled() && !stop->isEnabled() && commands == 1);
+    qInfo() << "PASS local panorama setting, administrator, cancel, wrong password, revoke, reopen and stop";
+    return 0;
+}
+
+int checkAlarmQueue() {
+    QPointer<AlarmQueue> queue;
+    QPointer<QDialog> viewer;
+    QList<qint64> arrivals;
+    {
+        QStackedWidget host;
+        auto *list = new QTableWidget(0, 2);
+        host.addWidget(list);
+        queue = new AlarmQueue(list, &host);
+        QObject::connect(queue, &AlarmQueue::prepend, &host, [&](const QString &message) {
+            arrivals << message.toLongLong();
+            list->insertRow(0);
+            list->setItem(0, 0, new QTableWidgetItem);
+            list->setItem(0, 1, new QTableWidgetItem(message));
+        });
+        host.show();
+        spin(25);
+        auto *follow = host.findChild<QPushButton *>("alarmFollowLatest");
+        viewer = host.findChild<QDialog *>("alarmImageWindow");
+        REQUIRE(follow && follow->isVisible() && viewer);
+        follow->click();
+        REQUIRE(viewer->isVisible() && !viewer->property("eventId").isValid());
+        auto send = [&](int id) {
+            QImage image(180, 120, QImage::Format_RGB32);
+            image.fill(QColor(20 * id, 120, 60));
+            queue->append(QString::number(id), id, id, "127.0.0.1", image);
+        };
+        for (int id = 1; id <= 9; ++id)
+            send(id);
+        const QList<qint64> expected{4, 5, 6, 7, 8, 9};
+        REQUIRE(arrivals.isEmpty() && waitUntil([&] { return arrivals == expected; }));
+        REQUIRE(list->rowCount() == 6 && list->rowHeight(0) == 130);
+        for (int i = 0; i < 6; ++i)
+            REQUIRE(list->item(i, 0)->data(Qt::UserRole).toInt() == 9 - i);
+        REQUIRE(viewer->property("eventId").toInt() == 9);
+        viewer->close();
+        send(10);
+        REQUIRE(waitUntil([&] { return list->rowCount() == 7; }) && !viewer->isVisible());
+        list->setRowCount(1);
+        follow->click();
+        REQUIRE(viewer->isVisible() && viewer->property("eventId").toInt() == 10);
+        send(11);
+        host.close();
+        spin(30);
+        REQUIRE(!viewer->isVisible() && list->rowCount() == 1);
+        send(12); // Simulate abrupt owner teardown with an active dispatch timer.
+    }
+    spin(30);
+    REQUIRE(!queue && !viewer && arrivals.size() == 7);
+    qInfo() << "PASS six pending images, FIFO, newest first, no implicit reopen, close and abrupt teardown";
+    return 0;
+}
 int files(QString path) {
     int count = 0;
     QDirIterator it(path, {"*.jpg"}, QDir::Files, QDirIterator::Subdirectories);
@@ -126,8 +322,11 @@ int main(int argc, char **argv) {
     app.setApplicationName("Policies");
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, folder.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, folder.filePath("system"));
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
+    REQUIRE(checkAlarmQueue() == 0);
+    REQUIRE(checkStitching(folder.filePath("scan.sqlite"), QDir(app.arguments().at(1))) == 0);
     Store store(folder.filePath("settings.db"));
     REQUIRE(checkInputs(store, folder.path(), app.arguments()[1]) == 0);
     QSettings().setValue("video/folder", folder.path());

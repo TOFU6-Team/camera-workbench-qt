@@ -762,19 +762,20 @@ QWidget *Workbench::buildDevices() {
             caption->setText(b->text());
         });
     }
-    connect(alerts, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
-        if (!alerts->item(row, 0))
-            return;
-        const auto id = alerts->item(row, 0)->data(Qt::UserRole).toLongLong();
-        if (!id) {
-            report("该警情未成功保存");
-            return;
-        }
-        setPage(5);
-        events->showAlarm(id);
-    });
     body->addLayout(bottom);
     return area;
+}
+
+void Workbench::openAlarmRow(int row) {
+    if (!alerts->item(row, 0))
+        return;
+    const auto id = alerts->item(row, 0)->data(Qt::UserRole).toLongLong();
+    if (!id) {
+        report("该警情未成功保存");
+        return;
+    }
+    setPage(5);
+    events->showAlarm(id);
 }
 
 void Workbench::renderProfiles() {

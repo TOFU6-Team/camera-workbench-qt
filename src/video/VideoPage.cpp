@@ -50,7 +50,7 @@ class VideoTabs final : public QTabWidget {
     }
 };
 
-enum Icon { Camera = -1, Record = -2, Full = -3, Stop = -4, Connect = -5, Patrol = -6 };
+enum Icon { Camera = -1, Record = -2, Full = -3, Stop = -4, Connect = -5, Patrol = -6, AlarmPicture = -7 };
 
 class GlyphButton final : public QToolButton {
   public:
@@ -108,6 +108,13 @@ class GlyphButton final : public QToolButton {
         }
         p.setRenderHint(QPainter::Antialiasing);
         switch (glyph) {
+        case AlarmPicture:
+            p.drawRoundedRect(QRectF(1.5, 3, 17, 14), 2, 2);
+            p.drawPolyline(QPolygonF{{2, 14}, {7, 9}, {12, 14}, {14, 12}, {18, 16}});
+            p.setBrush(QColor("#efad72"));
+            p.setPen(Qt::NoPen);
+            p.drawEllipse(QPointF(14, 7.5), 2.1, 2.1);
+            break;
         case Camera:
             p.drawPolyline(
                 QPolygonF{{1, 17}, {1, 5}, {5, 5}, {7, 2}, {13, 2}, {15, 5}, {19, 5}, {19, 17}, {1, 17}});
@@ -860,6 +867,15 @@ struct VideoPage::Impl {
         tools->addWidget(patrol);
         sound = new media::SoundButton("video", strip);
         tools->addWidget(sound);
+        // frmVideoPanelTool::initIcon hides this control. Only its dedicated start/stop
+        // events change the colour. It is independent of snapshots and the alarm list.
+        alarmIndicator = new QPushButton(strip);
+        alarmIndicator->setObjectName("btnAlarm");
+        alarmIndicator->hide();
+        tools->addWidget(alarmIndicator);
+        alarmBlink = new QTimer(alarmIndicator);
+        alarmBlink->setInterval(500);
+        QObject::connect(alarmBlink, &QTimer::timeout, page, [this] { doAlarm(); });
         QObject::connect(sound, &media::SoundButton::levelChanged, page, [this] { applyVolume(); });
         QObject::connect(sound, &media::SoundButton::channelToggled, page,
                          [this](bool on) { changeAudio(on); });
@@ -876,7 +892,10 @@ struct VideoPage::Impl {
         full = new GlyphButton(Full, "全屏监控", strip);
         full->setObjectName("videoFull");
         full->setCheckable(true);
-        for (auto *btn : {configure, end, photo, rec, full})
+        auto *latest = new GlyphButton(AlarmPicture, "显示报警图", strip);
+        latest->setObjectName("btnShowAlarmImage");
+        QObject::connect(latest, &QToolButton::clicked, page, &VideoPage::showAlarmImage);
+        for (auto *btn : {configure, end, latest, photo, rec, full})
             tools->addWidget(btn);
         QObject::connect(configure, &QToolButton::clicked, page, [this] { showSettings(); });
         QObject::connect(end, &QToolButton::clicked, page, &VideoPage::stopCurrent);
@@ -1837,6 +1856,12 @@ struct VideoPage::Impl {
         summary->setText(QString("预览 %1  ·  录像 %2").arg(playing).arg(recording));
     }
 
+    void doAlarm() {
+        alarmIndicator->setStyleSheet(alarmColour ? "QPushButton{color:tomato;}"
+                                                  : "QPushButton{color:palette(text);}");
+        alarmColour = !alarmColour;
+    }
+
     VideoPage *page;
     media::Review *review;
     QList<Tile *> tiles;
@@ -1845,6 +1870,9 @@ struct VideoPage::Impl {
     QDialog *settings;
     QComboBox *split, *selector, *mode;
     QLineEdit *location;
+    QPushButton *alarmIndicator;
+    QTimer *alarmBlink;
+    bool alarmColour = true;
     QPushButton *start, *authorized, *stop, *allPhotos;
     GlyphButton *photo, *rec, *full, *stopGlyph, *patrol;
     media::SoundButton *sound;
@@ -2070,8 +2098,38 @@ void VideoPage::openSource(const QString &url) {
     d->showSettings();
 }
 
+QImage VideoPage::alarmFrame(const QString &ip, int *channel) const {
+    if (channel)
+        *channel = 0;
+    if (ip.isEmpty())
+        return {};
+    for (int i = 0; i < d->tiles.size(); ++i) {
+        auto *tile = d->tiles.at(i);
+        if (!tile->channel.ready() || !tile->channel.source().matchesIPv4(ip))
+            continue;
+        const auto frame = tile->previewFrame();
+        if (frame.isNull())
+            continue;
+        if (channel)
+            *channel = i + 1;
+        return frame;
+    }
+    return {};
+}
+
 QString VideoPage::saveAlarmUpload(int channel, const QByteArray &jpeg) {
     return media::Channel::saveAlarmFrame(d->directory("alarmPhoto"), channel, jpeg);
+}
+
+void VideoPage::startAlarm() {
+    d->alarmBlink->start();
+    d->doAlarm();
+}
+
+void VideoPage::stopAlarm() {
+    d->alarmBlink->stop();
+    d->alarmIndicator->setStyleSheet("QPushButton:hover{color:palette(dark);}"
+                                     "QPushButton:pressed{color:palette(highlight);}");
 }
 
 void VideoPage::alarm(const QString &ip, bool capturePreview) {

@@ -1,4 +1,5 @@
 #include "desk/ConsoleStyle.h"
+#include "desk/Fleet.h"
 #include "desk/Workbench.h"
 #include "video/MediaReview.h"
 #include "video/VideoPage.h"
@@ -96,6 +97,33 @@ bool verify(Store &store, QDir out) {
         w.show();
         settle();
         const auto button = [&](const QString &key) { return w.findChild<QAbstractButton *>(key); };
+        auto *core = w.findChild<QComboBox *>("cboxMapCore");
+        auto *atlas = w.findChild<Atlas *>();
+        CHECK(core && atlas && core->count() == 3 && core->currentData().toInt() == 8);
+        for (int id : {4, 6, 8}) {
+            core->setCurrentIndex(core->findData(id));
+            settle();
+            CHECK(atlas->mapCore() == id && QSettings().value("map/core").toInt() == id);
+        }
+        atlas->setMapCore(4);
+        CHECK(core->currentData().toInt() == 4);
+        atlas->setMapCore(8);
+        CHECK(core->currentData().toInt() == 8);
+        for (bool alarm : {false, true}) {
+            const QString key = alarm ? "desktop/alarms" : "desktop/messages";
+            auto *count = w.findChild<QComboBox *>(key);
+            auto *table = w.findChild<QTableWidget *>(alarm ? "monitorAlarms" : "monitorMessages");
+            CHECK(table && count && count->count() == 10 && count->currentData().toInt() == (alarm ? 10 : 0));
+            int index = 0;
+            for (int n : {0, 1, 3, 5, 10, 15, 20, 25, 30, 50}) {
+                count->setCurrentIndex(index++);
+                CHECK(count->currentData().toInt() == n && QSettings().value(key, n).toInt() == n);
+                if (n > 0)
+                    CHECK(table->rowCount() <= n);
+            }
+            count->setCurrentIndex(alarm ? 4 : 0);
+        }
+        qInfo() << "PASS map provider settings 4/6/8 and two independent ten-level message limits";
         auto *choice = w.findChild<QComboBox *>("basicSplit");
         auto *layout = w.findChild<QComboBox *>("videoSplit");
         auto *maps = button("mapImage");

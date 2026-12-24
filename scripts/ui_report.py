@@ -45,6 +45,9 @@ def main():
                 state = "菜单执行"
             elif "pressed" in direct:
                 state = "按下"
+            elif (name == "btnAlarm" and "shown" not in events and
+                  all("video_front" in events.get(e, ()) for e in ("alarmHighlight", "alarmNormal", "alarmStopped"))):
+                state = "原版隐藏指示灯，模拟信号启停和变色"
             elif name == "right5" and "toggled" in events:
                 state = "用户管理权限随管理员身份联动，独立复选框禁用"
             else:

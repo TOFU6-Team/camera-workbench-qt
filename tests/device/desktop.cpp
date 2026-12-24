@@ -1,5 +1,6 @@
 // UI and export integration checks. Only synthetic rows, loopback addresses and private temporary settings.
 #include "desk/Workbench.h"
+#include "desk/AlarmQueue.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/Journal.h"
 #include "desk/LogReport.h"
@@ -15,6 +16,131 @@
             return 1;                                                                                        \
         }                                                                                                    \
     } while (false)
+// Exercise the real stacked monitor tables, including hidden-to-visible transitions.
+// Use the display queue for synthetic images, with no network or camera session.
+static int timelineCapacity(Workbench &window, Store &store, const QDir &output) {
+    auto *device = window.findChild<DevicePage *>();
+    auto *queue = window.findChild<AlarmQueue *>();
+    auto *messages = window.findChild<QTableWidget *>("monitorMessages");
+    auto *alarms = window.findChild<QTableWidget *>("monitorAlarms");
+    auto *messageRows = window.findChild<QComboBox *>("desktop/messages");
+    auto *alarmRows = window.findChild<QComboBox *>("desktop/alarms");
+    VERIFY(device && queue && messages && alarms && messageRows && alarmRows);
+    VERIFY(messageRows->currentData().toInt() == 0 && alarmRows->currentData().toInt() == 100);
+    auto click = [&](const char *name) {
+        auto *button = window.findChild<QAbstractButton *>(name);
+        if (!button || !button->isVisible() || !button->isEnabled())
+            return false;
+        button->click();
+        QApplication::processEvents();
+        return true;
+    };
+    auto select = [&](QComboBox *box, int count) {
+        if (!click("goto系统设置") || !click("goto基本设置") || !box->isVisible() || !box->isEnabled())
+            return false;
+        for (auto *parent = box->parentWidget(); parent; parent = parent->parentWidget())
+            if (auto *area = qobject_cast<QScrollArea *>(parent)) {
+                area->ensureWidgetVisible(box);
+                break;
+            }
+        QKeyEvent home(QEvent::KeyPress, Qt::Key_Home, Qt::NoModifier);
+        QApplication::sendEvent(box, &home);
+        for (int i = 0; i < box->findData(count); ++i) {
+            QKeyEvent down(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+            QApplication::sendEvent(box, &down);
+        }
+        return box->currentData().toInt() == count &&
+               QSettings().value(box->objectName(), -1).toInt() == count && click("goto视频监控");
+    };
+    auto countAlarms = [&] {
+        QSqlQuery query(store.db);
+        return query.exec("SELECT COUNT(*) FROM event WHERE kind='告警'") && query.next()
+                   ? query.value(0).toInt()
+                   : -1;
+    };
+    const int before = countAlarms();
+    VERIFY(before >= 0);
+    int inserted = 0;
+    QImage photo(196, 128, QImage::Format_RGB32);
+    for (bool alarm : {false, true}) {
+        auto *table = alarm ? alarms : messages;
+        auto *box = alarm ? alarmRows : messageRows;
+        auto *other = alarm ? messages : alarms;
+        const char *tab = alarm ? "showAlerts" : "showMessages";
+        const int fixed = alarm ? 5 : 3;
+        const int otherRows = other->rowCount();
+        auto resize = [&](int h) {
+            window.resize(1280, h);
+            QApplication::processEvents();
+            const int rows = alarm ? (table->height() - 9) / 130
+                                   : (table->height() - 29) / table->verticalHeader()->defaultSectionSize();
+            return qMax(1, rows);
+        };
+        int sequence = 0;
+        auto text = [&](int n) { return QString("capacity-%1-%2").arg(alarm).arg(n); };
+        auto matches = [&](int expected) {
+            if (table->rowCount() != expected)
+                return false;
+            for (int i = 0; i < expected; ++i) {
+                auto *item = table->item(i, 1);
+                if (!item || item->text() != text(sequence - i) ||
+                    (alarm && (item->icon().isNull() || table->rowHeight(i) != 130)))
+                    return false;
+            }
+            return true;
+        };
+        auto fill = [&](int expected) {
+            for (int i = 0; i < expected + 2; ++i) {
+                const auto latest = text(++sequence);
+                if (!alarm) {
+                    device->activity(latest);
+                    continue;
+                }
+                const auto id = store.alarm("127.0.0.1", 1);
+                if (!id)
+                    return false;
+                ++inserted;
+                photo.fill(QColor::fromHsv(sequence * 29 % 360, 150, 200));
+                queue->append(latest, id, 1, "127.0.0.1", photo);
+                QElapsedTimer wait;
+                wait.start();
+                while (wait.elapsed() < 1500 &&
+                       (!table->item(0, 0) || table->item(0, 0)->data(Qt::UserRole).toLongLong() != id)) {
+                    QApplication::processEvents(QEventLoop::AllEvents, 10);
+                    QThread::msleep(1);
+                }
+                if (!table->item(0, 0) || table->item(0, 0)->data(Qt::UserRole).toLongLong() != id)
+                    return false;
+            }
+            return matches(expected);
+        };
+        VERIFY(select(box, fixed) && click(tab) && table->isVisible());
+        resize(640);
+        VERIFY(fill(fixed));
+        resize(1460);
+        VERIFY(matches(fixed) && other->rowCount() == otherRows);
+        VERIFY(select(box, 0) && click(tab) && table->isVisible());
+        const int tall = resize(1460);
+        VERIFY(fill(tall));
+        const int shortRows = resize(640);
+        VERIFY(shortRows < tall && matches(shortRows));
+        VERIFY(resize(1460) == tall && fill(tall));
+        QApplication::processEvents();
+        VERIFY(table->rowViewportPosition(0) >= 0 &&
+               table->rowViewportPosition(tall - 1) < table->viewport()->height());
+        VERIFY(table->grab().save(output.filePath(alarm ? "alarm-auto.png" : "message-auto.png")));
+        VERIFY(click(alarm ? "showMessages" : "showAlerts") && !table->isVisible());
+        resize(640);
+        VERIFY(click(tab) && table->isVisible() && matches(shortRows) && fill(shortRows));
+        VERIFY(select(box, fixed) && click(tab) && fill(fixed));
+        VERIFY(other->rowCount() == otherRows && QSettings().value(box->objectName()).toInt() == fixed);
+        qInfo() << "PASS real monitor capacity" << table->objectName() << "tall/short/fixed" << tall
+                << shortRows << fixed;
+    }
+    VERIFY(countAlarms() == before + inserted);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -29,6 +155,9 @@ int main(int argc, char **argv) {
     QStandardPaths::setTestModeEnabled(true);
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temp.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, temp.filePath("system"));
+    // Preserve larger limits saved by earlier versions and exercise scrolling past 30 rows.
+    QSettings().setValue("desktop/alarms", 100);
     console::theme();
     Store store(temp.filePath("desktop.sqlite"));
     VERIFY(store.error.isEmpty());
@@ -326,6 +455,7 @@ int main(int argc, char **argv) {
     VERIFY(store.save(item));
     auto fresh = Access::from(store.profiles().first());
     VERIFY(!fresh.startup && !fresh.needsLogin() && !fresh.control && !fresh.data && fresh.video);
+    VERIFY(timelineCapacity(window, store, output) == 0);
     window.close();
     qInfo() << "PASS desktop, journal pagination, reports, deletion scope, precise alarm acknowledgement and "
                "profile removal";

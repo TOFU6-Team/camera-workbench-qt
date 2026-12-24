@@ -33,12 +33,52 @@ class FolderVisitor final : public QObject {
   public slots:
     void visit(const QUrl &url) { last = url; }
 };
+class AlarmEvents final : public QObject {
+    Q_OBJECT
+  signals:
+    void startAlarm();
+    void stopAlarm();
+};
 #include "front.moc"
 
 #include "review_controls.h"
 #include "drag_controls.h"
 #include "extensions.h"
 #include "sampling.h"
+
+static int checkAlarmIndicator(VideoPage &page) {
+    // The original hides btnAlarm, even while its two dedicated events change its colour.
+    auto *indicator = page.findChild<QPushButton *>("btnAlarm");
+    REQUIRE(indicator && indicator->isHidden() && indicator->text().isEmpty() && indicator->icon().isNull());
+    auto *blink = indicator->findChild<QTimer *>();
+    REQUIRE(blink && blink->interval() == 500 && !blink->isActive());
+    page.alarm("127.0.0.1");
+    REQUIRE(!blink->isActive() && indicator->styleSheet().isEmpty());
+    AlarmEvents events;
+    QObject::connect(&events, &AlarmEvents::startAlarm, &page, &VideoPage::startAlarm);
+    QObject::connect(&events, &AlarmEvents::stopAlarm, &page, &VideoPage::stopAlarm);
+    int ticks = 0;
+    QObject::connect(blink, &QTimer::timeout, &events, [&] { ++ticks; });
+    indicator->ensurePolished();
+    const auto ink = [&] { return indicator->palette().color(QPalette::ButtonText); };
+    const auto normal = ink();
+    emit events.startAlarm();
+    REQUIRE(indicator->isHidden() && blink->isActive() && ink() == QColor("tomato"));
+    REQUIRE(waitFor([&] { return ticks == 1 && ink() == normal; }, 1600));
+    REQUIRE(waitFor([&] { return ticks == 2 && ink() == QColor("tomato"); }, 1600));
+    emit events.stopAlarm();
+    REQUIRE(!blink->isActive() && indicator->isHidden() && ink() == normal);
+    spin(570);
+    REQUIRE(ticks == 2 && ink() == normal);
+    // Stopping preserves the alternating phase. Every new start also performs one immediate change.
+    emit events.startAlarm();
+    REQUIRE(blink->isActive() && ink() == normal);
+    emit events.startAlarm();
+    REQUIRE(ink() == QColor("tomato"));
+    emit events.stopAlarm();
+    REQUIRE(!blink->isActive() && indicator->isHidden() && ink() == normal);
+    return 0;
+}
 
 int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -106,6 +146,14 @@ int main(int argc, char **argv) {
             }
         }
     }
+    auto *latest = button("btnShowAlarmImage");
+    REQUIRE(latest && latest->isVisible() && latest->isEnabled());
+    int requestsForImages = 0;
+    QObject::connect(&page, &VideoPage::showAlarmImage, &page, [&] { ++requestsForImages; });
+    latest->click();
+    int noSource = -1;
+    REQUIRE(requestsForImages == 1 && page.alarmFrame("127.0.0.1", &noSource).isNull() && noSource == 0);
+    REQUIRE(checkAlarmIndicator(page) == 0 && requestsForImages == 1);
     auto *full = button("videoFull");
     QList<bool> requests;
     QObject::connect(&page, &VideoPage::fullscreenRequested, [&](bool on) { requests.append(on); });

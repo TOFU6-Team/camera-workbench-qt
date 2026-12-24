@@ -760,7 +760,7 @@ class DevicePanel : public QWidget {
     bool maintenanceAdmin = false, mainDispatch = false;
     QScrollArea *networkScroll = new QScrollArea;
     int networkWrite = 0;
-    QString expectedServer;
+    QString expectedPeripheral;
     bool editingFence = false;
     bool firmware = false;
     QByteArray releasePacket;
@@ -869,7 +869,8 @@ class DevicePanel : public QWidget {
         body->addWidget(networkLink, 0, Qt::AlignLeft);
         connect(networkLink, &QPushButton::clicked, this, [this] { tabs->setCurrentWidget(networkScroll); });
         connect(catalogList, &QListWidget::currentRowChanged, this, [this, networkLink] {
-            networkLink->setVisible(selected() == 0x0B13 || selected() == 0x0B29);
+            networkLink->setVisible(selected() == 0x0B13 || selected() == 0x0B29 || selected() == 0x0B31 ||
+                                    selected() == 0x0B38);
         });
         networkLink->hide();
         fields->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -964,14 +965,17 @@ class DevicePanel : public QWidget {
         if (!code) {
             fetch(0x0B13);
             fetch(0x0B29);
+            fetch(0x0B31);
+            fetch(0x0B38);
             return;
         }
+        const int query = NetworkSettings::readbackCode(code);
         if (!loggedIn || !announced || !network->isVisible() ||
-            !(((code == 0x0B14 || code == 0x0B30) && data.size() == 60) ||
+            !(((code == 0x0B14 || query) && data.size() == 60) ||
               (code == 0x0B18 && !data.isEmpty() && data.size() <= 2048)))
             return network->result("请在已登录的设备上核对网络参数。");
         networkWrite = pendingMaintenance = code;
-        expectedServer = code == 0x0B30 ? canonical(QString::fromLatin1(data.left(15))) : QString();
+        expectedPeripheral = query ? canonical(QString::fromLatin1(data.left(15))) : QString();
         if (!session.request(code, data)) {
             networkWrite = pendingMaintenance = 0;
             return network->result("无法发送网络设置。请检查控制会话。");
@@ -980,7 +984,7 @@ class DevicePanel : public QWidget {
             enableTools(false);
             network->result("已提交，等待设备应答…");
         }
-        if (code != 0x0B30)
+        if (!query)
             emit owner->networkRestartRequested(connectedHost);
     }
 
@@ -988,22 +992,25 @@ class DevicePanel : public QWidget {
         QString issue = error;
         if (issue.isEmpty() && p.size() != 1)
             issue = "应答长度不符";
-        if (code == 0x0B30 && issue.isEmpty()) {
-            pendingMaintenance = 0x0B29;
-            network->result("已应答，正在读回串口服务器地址…");
-            if (session.request(0x0B29))
+        const int query = NetworkSettings::readbackCode(code);
+        if (query && issue.isEmpty()) {
+            pendingMaintenance = query;
+            network->result("已应答，正在读回" + NetworkSettings::peripheralName(query) + "…");
+            if (session.request(query))
                 return;
             issue = "无法读回";
         }
         networkWrite = pendingMaintenance = 0;
-        const bool disconnect = code != 0x0B30 || p.isEmpty();
+        const bool disconnect = !query || p.isEmpty();
         if (disconnect)
             userStopped = true;
-        const QString name = code == 0x0B18 ? "设备拉流地址" : code == 0x0B14 ? "设备地址" : "串口服务器地址";
+        const QString name = code == 0x0B18   ? "设备拉流地址"
+                             : code == 0x0B14 ? "设备地址"
+                                              : NetworkSettings::peripheralName(query);
         const auto message = name + (issue.isEmpty() ? "已应答，需重新连接核实。" : "更新未确认，" + issue);
-        if (code == 0x0B30) {
-            clearReading(0x0B29);
-            network->updateReading(0x0B29, {});
+        if (query) {
+            clearReading(query);
+            network->updateReading(query, {});
         }
         network->result(message);
         logLine(message);
@@ -1810,9 +1817,9 @@ class DevicePanel : public QWidget {
         if (code == 0x0E0F && err.isEmpty() && p.size() != 1)
             err = "视频编码应答长度不符";
         const auto name = commandName(code);
-        if (code == 0x0B13 || code == 0x0B29)
+        if (code == 0x0B13 || code == 0x0B29 || code == 0x0B31 || code == 0x0B38)
             network->updateReading(code, err.isEmpty() ? p : QByteArray());
-        if (networkWrite && code == pendingMaintenance && code != 0x0B29) {
+        if (networkWrite && code == pendingMaintenance && code == networkWrite) {
             networkReply(code, p, err);
             return;
         }
@@ -1986,12 +1993,14 @@ class DevicePanel : public QWidget {
         }
         if (err.isEmpty() && (code == 0x0E05 || code == 0x0B1E || code == 0x0B13 || code == 0x0B34))
             emit owner->controlReading(connectedHost, code, p);
-        if (networkWrite == 0x0B30 && pendingMaintenance == 0x0B29 && code == pendingMaintenance) {
-            verified = err.isEmpty() && network->serverAddress() == expectedServer;
-            const QString message = verified ? "串口服务器地址读回一致。"
-                                    : network->serverAddress().isEmpty()
-                                        ? "串口服务器地址读回失败，修改未确认。请重新读取。"
-                                        : "串口服务器地址读回不符，已显示实际值。";
+        if (networkWrite && NetworkSettings::readbackCode(networkWrite) == code &&
+            code == pendingMaintenance) {
+            const auto reported = network->addressFor(code);
+            verified = err.isEmpty() && !reported.isEmpty() && reported == expectedPeripheral;
+            const QString message = NetworkSettings::peripheralName(code) +
+                                    (verified             ? "读回一致。"
+                                     : reported.isEmpty() ? "读回失败，修改未确认。请重新读取。"
+                                                          : "读回不符，已显示实际值。");
             networkWrite = pendingMaintenance = 0;
             network->result(message);
             logLine(message);

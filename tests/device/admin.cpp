@@ -1,5 +1,6 @@
 // Exercise the visible management pages with temporary application data only.
 #include "desk/Workbench.h"
+#include <QScrollArea>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include "desk/Operators.h"
@@ -145,7 +146,23 @@ int main(int argc, char **argv) {
     w.findChild<QDoubleSpinBox *>("homeLongitude")->setValue(119.618);
     w.findChild<QDoubleSpinBox *>("homeLatitude")->setValue(28.64);
     CHECK(click("homeSave") && QSettings().value("map/homeLongitude").toDouble() == 119.618);
-    CHECK(click("homeReset") && !QSettings().contains("map/homeLongitude"));
+    auto *levels = combo("cboxMapZoom");
+    CHECK(levels && levels->count() == 15 &&
+          QSettings().value("map/homeZoom").toInt() == qMax(2, w.findChild<QSpinBox *>("mapZoom")->value()));
+    for (int level = 6; level <= 20; ++level) {
+        CHECK(levels->itemData(level - 6).toInt() == level);
+        levels->setCurrentIndex(level - 6);
+        CHECK(click("homeSave") && QSettings().value("map/homeZoom").toInt() == level);
+        if (level == 17) {
+            for (auto *area : w.findChildren<QScrollArea *>())
+                if (area->isAncestorOf(levels))
+                    area->ensureWidgetVisible(levels, 30, 100);
+            CHECK(shot("home-zoom"));
+        }
+    }
+    qInfo() << "PASS original MapZoom levels 6 through 20, preserve overview on read";
+    CHECK(click("homeReset") && !QSettings().contains("map/homeLongitude") &&
+          !QSettings().contains("map/homeZoom"));
     for (auto name : QStringList{"photo", "video", "alarmPhoto", "alarmVideo"}) {
         CHECK(file(name + "Browse", {}));
         CHECK(click(name + "Reset"));

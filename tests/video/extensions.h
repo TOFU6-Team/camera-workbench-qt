@@ -298,10 +298,15 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     REQUIRE(alarmSeconds->isEnabled());
     alarmSeconds->setValue(8);
     const auto countPhotos = [&] { return QDir(alarms.path()).entryList({"ALARM-*.jpg"}).size(); };
+    int captured = 0;
+    REQUIRE(page.alarmFrame("127.0.0.2", &captured).isNull() && !captured &&
+            !page.alarmFrame("127.0.0.1", &captured).isNull() && captured == 1);
     page.alarm("127.0.0.2");
     REQUIRE(!countPhotos() && !record->isChecked());
     page.alarm("127.0.0.1");
     REQUIRE(countPhotos() == 1 && record->isChecked());
+    const auto *indicator = page.findChild<QPushButton *>("btnAlarm");
+    REQUIRE(indicator && indicator->isHidden() && indicator->styleSheet().isEmpty());
     spin(3000);
     check("videoAlarmMovie")->click();
     REQUIRE(waitFor([&] { return !record->isChecked(); }));

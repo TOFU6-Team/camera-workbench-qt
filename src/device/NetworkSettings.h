@@ -16,10 +16,15 @@ class NetworkSettings final : public QWidget {
     void updateAccess(const QString &host, bool authenticated, bool idle);
     void updateReading(int code, const QByteArray &data);
     void result(const QString &message);
+    static int readbackCode(int writeCode);
+    static QString peripheralName(int query);
+    QString addressFor(int query) const;
     QString serverAddress() const { return serialAddress; }
 
   private:
-    QLineEdit *ip, *mask, *gateway, *server, *stream;
+    QLineEdit *ip, *mask, *gateway, *server, *stream, *rangeIp, *lightIp;
+    QPushButton *rangeUpdate, *lightUpdate, *openRanging;
+    QString rangeAddress, lightAddress;
     QLabel *reply, *access, *extra;
     QPushButton *read, *writeDevice, *writeServer, *writeStream;
     QString target, serialAddress;

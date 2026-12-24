@@ -2,6 +2,7 @@
 #include "DeviceWire.h"
 #include "Panorama.h"
 #include "desk/Language.h"
+#include "desk/ScanPreference.h"
 #include <QtWidgets>
 
 using namespace CameraWire;
@@ -139,10 +140,16 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     scanner = new Panorama(owner, mosaic);
     scanner->image = [this] { return image ? image() : QImage(); };
     auto *showScan = key("全景扫描…", "monitorScan");
-    view->addWidget(showScan);
-    connect(showScan, &QPushButton::clicked, scanner, &QDialog::open);
-    connect(scanner, &Panorama::startRequested, this, [this](const QString &parameters) {
-        if (!confirm(parameters))
+    auto *entry = new desk::ScanEntry(showScan);
+    view->addWidget(entry);
+    connect(entry, &desk::ScanEntry::availabilityChanged, this,
+            [this, entry] { scanner->setReady(enabled && !busy() && entry->allowed()); });
+    connect(showScan, &QPushButton::clicked, scanner, [this, entry] {
+        if (entry->allowed())
+            scanner->open();
+    });
+    connect(scanner, &Panorama::startRequested, this, [this, entry](const QString &parameters) {
+        if (!entry->allowed() || !confirm(parameters) || !entry->allowed())
             return;
         if (!scanner->canBegin())
             return emit activity(ui::text("视频、姿态或参数已变化，未启动扫描。"));
@@ -150,11 +157,11 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
         active = Scan;
         scanner->begin(ptzId);
     });
-    connect(scanner, &Panorama::aimRequested, this, [this](int heading) {
-        if (!scanner->canAim() ||
+    connect(scanner, &Panorama::aimRequested, this, [this, entry](int heading) {
+        if (!entry->allowed() || !scanner->canAim() ||
             !confirm(ui::text("转到拼接图水平角 %1°，俯仰角不变。请确认现场运动范围与停机条件。")
                          .arg(heading / 100., 0, 'f', 2)) ||
-            !scanner->canAim())
+            !entry->allowed() || !scanner->canAim())
             return;
         label = "拼接图定位";
         active = Scan;
@@ -358,7 +365,8 @@ void CameraTools::updateButtons() {
     zoom->setEnabled(ready);
     calibrate->setEnabled(active == Calibrate || (ready && ptzId == 1 && lensId == 1));
     calibrate->setText(active == Calibrate ? QString("中止校准 %1/5").arg(step) : "101 聚焦校准");
-    scanner->setReady(ready);
+    auto *entry = panel->findChild<desk::ScanEntry *>();
+    scanner->setReady(ready && entry && entry->allowed());
 }
 
 bool CameraTools::confirm(const QString &message) {

@@ -82,6 +82,10 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
     case 0x0B31:
     case 0x0B38: {
         QStringList names{"设备地址", "子网掩码", "默认网关", "第四段"};
+        if (query != 0x0B13)
+            names[0] = query == 0x0B29   ? "串口服务器地址"
+                       : query == 0x0B31 ? "激光测距 IP 地址"
+                                         : "激光补光 IP 地址";
         int n = 0;
         QStringList lines;
         for (int i = 0; i < p.size() && n < 4;) {

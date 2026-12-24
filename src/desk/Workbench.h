@@ -3,6 +3,7 @@
 #include <optional>
 #include "Access.h"
 
+class AlarmQueue;
 class Workbench final : public QMainWindow {
     Q_OBJECT
   public:
@@ -68,6 +69,8 @@ class Workbench final : public QMainWindow {
     QTimer *alarmRepeat;
     int alarmSoundsLeft = 0;
     void signalAlarm();
+    AlarmQueue *alarmQueue = nullptr;
+    void openAlarmRow(int row);
     void bindAlarmSources();
     void handleAlarm(const QString &ip, int dataPort, const QByteArray &jpeg);
     QLabel *subtitle;

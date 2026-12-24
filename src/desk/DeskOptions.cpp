@@ -8,12 +8,28 @@
 #include "video/VideoPage.h"
 #include "video/MediaReview.h"
 #include "Operators.h"
+#include "ScanPreference.h"
 #include "Journal.h"
 #include <QKeySequenceEdit>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
 namespace {
+class ListCapacity final : public QObject {
+    std::function<void()> update;
+
+  public:
+    ListCapacity(QTableWidget *table, QComboBox *owner, std::function<void()> callback)
+        : QObject(owner), update(std::move(callback)) {
+        table->installEventFilter(this);
+    }
+    bool eventFilter(QObject *, QEvent *ev) override {
+        if (ev->type() == QEvent::Resize || ev->type() == QEvent::Show)
+            update();
+        return false;
+    }
+};
+
 class FollowEnabled final : public QObject {
   public:
     FollowEnabled(QWidget *source, QWidget *mirror) : QObject(mirror), mirror(mirror) {
@@ -288,30 +304,43 @@ QWidget *Workbench::buildPreferences() {
             setImmersive(true);
     });
     monitorPreferences(panel(right, "界面与接入"));
-    auto *limit = new QSpinBox, *alarms = new QSpinBox;
-    for (auto *edit : {limit, alarms}) {
-        auto key = edit == limit ? "desktop/messages" : "desktop/alarms";
+    auto listCapacity = [&](bool alarm) {
+        auto *edit = new QComboBox;
+        const QString key = alarm ? "desktop/alarms" : "desktop/messages";
+        const int initial = alarm ? 10 : 0;
+        const int saved = cfg.value(key, initial).toInt();
         edit->setObjectName(key);
-        edit->setRange(1, 2000);
-        edit->setValue(cfg.value(key, 100).toInt());
-        edit->setSuffix(" 行");
-        auto update = [=](int n) {
-            if (edit == limit)
-                messageLimit = n;
-            else
-                alarmLimit = n;
-            auto *t = edit == limit ? messages : alerts;
-            if (t->rowCount() > n)
-                t->setRowCount(n);
+        QList<int> values{0, 1, 3, 5, 10, 15, 20, 25, 30, 50};
+        if (saved > 0 && saved <= 2000 && !values.contains(saved))
+            values.append(saved);
+        for (int n : values)
+            edit->addItem(n ? tr("%1 行").arg(n) : tr("0 行（自动）"), n);
+        edit->setCurrentIndex(edit->findData(values.contains(saved) ? saved : initial));
+        auto *table = alarm ? alerts : messages;
+        auto update = [this, alarm, edit, table] {
+            int n = edit->currentData().toInt();
+            if (!n) {
+                if (!table->isVisible())
+                    return;
+                n = qMax(1, alarm ? (table->height() - 9) / 130
+                                  : (table->height() - 29) /
+                                        qMax(1, table->verticalHeader()->defaultSectionSize()));
+            }
+            (alarm ? alarmLimit : messageLimit) = n;
+            if (table->rowCount() > n)
+                table->setRowCount(n);
         };
-        update(edit->value());
-        connect(edit, &QSpinBox::valueChanged, w, [=](int n) {
-            update(n);
-            QSettings().setValue(key, n);
+        new ListCapacity(table, edit, update);
+        connect(edit, &QComboBox::currentIndexChanged, w, [edit, key, update] {
+            QSettings().setValue(key, edit->currentData());
+            update();
         });
-    }
-    common->addRow("窗口信息", limit);
-    common->addRow("图文警情", alarms);
+        update();
+        return edit;
+    };
+    common->addRow("窗口信息", listCapacity(false));
+    common->addRow("图文警情", listCapacity(true));
+    common->addRow(desk::scanPreference(store, controls));
     auto *keys = cmd("快捷键设置", "shortcutSettings"), *restart = cmd("软件重启", "appRestart");
     auto *db = cmd("数据库设置", "databaseSettings");
     db->setEnabled(store.permissions == 127);
@@ -526,8 +555,21 @@ QWidget *Workbench::buildPreferences() {
     names->addRow(labels);
     names->addRow(new QLabel("仅作本机统计别名。留空显示原始编号。"));
     auto *map = panel(right, "地图配置");
+    auto *core = new QComboBox;
+    core->setObjectName("cboxMapCore");
+    core->addItem("天地图", 4);
+    core->addItem("谷歌地图", 6);
+    core->addItem("ArcGis", 8);
+    core->setCurrentIndex(core->findData(atlas->mapCore()));
+    map->addRow("地图内核", core);
+    connect(core, &QComboBox::currentIndexChanged, atlas,
+            [this, core] { atlas->setMapCore(core->currentData().toInt()); });
+    connect(atlas, &Atlas::mapCoreChanged, core, [core](int id) {
+        const QSignalBlocker guard(core);
+        core->setCurrentIndex(core->findData(id));
+    });
     auto *lon = new QDoubleSpinBox, *lat = new QDoubleSpinBox;
-    auto *zoom = new QSpinBox;
+    auto *zoom = new QComboBox;
     for (auto *f : {lon, lat}) {
         const double edge = f == lon ? 180 : 85.051128;
         f->setDecimals(6);
@@ -536,17 +578,31 @@ QWidget *Workbench::buildPreferences() {
     }
     lon->setObjectName("homeLongitude");
     lat->setObjectName("homeLatitude");
-    zoom->setRange(2, 20);
-    zoom->setObjectName("homeZoom");
+    zoom->setObjectName("cboxMapZoom");
+    for (int level = 6; level <= 20; ++level)
+        zoom->addItem(tr("缩放级别 %1").arg(level), level);
+    zoom->setMaxVisibleItems(15);
+    auto showLevel = [zoom](int level) {
+        // A world overview may be below the original menu range. Preserve the actual view until edited.
+        zoom->setProperty("capturedLevel", qBound(2, level, 20));
+        zoom->setPlaceholderText(tr("缩放级别 %1").arg(qBound(2, level, 20)));
+        zoom->setCurrentIndex(zoom->findData(level));
+    };
     auto read = [=] {
         lon->setValue(atlas->findChild<QDoubleSpinBox *>("mapLongitude")->value());
         lat->setValue(atlas->findChild<QDoubleSpinBox *>("mapLatitude")->value());
-        zoom->setValue(atlas->findChild<QSpinBox *>("mapZoom")->value());
+        showLevel(atlas->findChild<QSpinBox *>("mapZoom")->value());
     };
     read();
+    if (cfg.contains("map/homeZoom") && cfg.contains("map/homeLongitude") &&
+        cfg.contains("map/homeLatitude")) {
+        showLevel(cfg.value("map/homeZoom").toInt());
+        lon->setValue(cfg.value("map/homeLongitude").toDouble());
+        lat->setValue(cfg.value("map/homeLatitude").toDouble());
+    }
     map->addRow("中心经度", lon);
     map->addRow("中心纬度", lat);
-    map->addRow("缩放级别", zoom);
+    map->addRow("地图级别", zoom);
     auto *here = cmd("读取当前地图", "homeRead"), *save = cmd("保存中心", "homeSave"),
          *reset = cmd("恢复默认", "homeReset");
     map->addRow(bar({here, save, reset}));
@@ -561,7 +617,9 @@ QWidget *Workbench::buildPreferences() {
         feedback->setText("已读取。点保存中心后生效。");
     });
     connect(save, &QPushButton::clicked, w, [=] {
-        atlas->setHome(lon->value(), lat->value(), zoom->value());
+        const int level =
+            zoom->currentIndex() < 0 ? zoom->property("capturedLevel").toInt() : zoom->currentData().toInt();
+        atlas->setHome(lon->value(), lat->value(), level);
         feedback->setText("已保存地图中心和缩放级别。");
     });
     connect(reset, &QPushButton::clicked, w, [=] {

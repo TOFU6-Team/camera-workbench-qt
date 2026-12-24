@@ -1,0 +1,475 @@
+#include "RangingDialog.h"
+#include "DeviceWire.h"
+#include "desk/Language.h"
+#include <QtNetwork>
+#include <QtWidgets>
+
+namespace {
+constexpr int rows = 10;
+constexpr int maxLog = 2000;
+constexpr int maxFile = 65536;
+constexpr int maxHex = 1024;
+
+QString key(int row, int column) {
+    return (column ? "Order" : "OrderName") + QString::number(row + 1);
+}
+
+QString compactHex(QString input) {
+    input.remove(QRegularExpression("\\s+"));
+    static const QRegularExpression valid("^[0-9A-Fa-f]+$");
+    if (input.size() > maxHex || (input.size() % 2) || !valid.match(input).hasMatch())
+        return {};
+    return input.toUpper();
+}
+
+QString asHex(const QByteArray &bytes) {
+    return QString::fromLatin1(bytes.toHex(' ').toUpper());
+}
+
+QPushButton *action(const char *caption, const char *name) {
+    auto *button = new QPushButton(ui::text(caption));
+    button->setObjectName(name);
+    button->setAutoDefault(false);
+    return button;
+}
+} // namespace
+
+struct RangingDialog::Impl {
+    RangingDialog *window;
+    const QString boundAddress;
+    QLineEdit *address = new QLineEdit;
+    QSpinBox *port = new QSpinBox;
+    QCheckBox *osd = new QCheckBox("本地 OSD");
+    QComboBox *mode = new QComboBox;
+    QComboBox *filter = new QComboBox;
+    QPushButton *receive = action("只读接收", "rangingReceive");
+    QPushButton *importData = action("导入接收数据…", "rangingImport");
+    QTableWidget *table = new QTableWidget(rows, 3);
+    QTextEdit *log = new QTextEdit;
+    QLabel *status = new QLabel;
+    QLabel *reading = new QLabel;
+    QLabel *notice = new QLabel;
+    QTcpSocket socket;
+    QTimer timeout, freshness;
+    QByteArray partial;
+    bool listening = false;
+    enum Kind { All, Input, Local, State };
+    struct Record {
+        Kind kind;
+        QString text;
+    };
+    QList<Record> history;
+
+    Impl(RangingDialog *owner, const QString &camera, const QString &target)
+        : window(owner), boundAddress(CameraWire::canonical(target)) {
+        window->setObjectName("rangingDialog");
+        window->setWindowTitle(ui::text("激光测距"));
+        const auto available = window->screen()->availableGeometry().size() - QSize(28, 66);
+        window->resize(QSize(850, 525).boundedTo(available));
+        auto *outer = new QVBoxLayout(window);
+        outer->setContentsMargins(0, 0, 0, 0);
+        auto *scroll = new QScrollArea;
+        scroll->setObjectName("rangingScroll");
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        outer->addWidget(scroll);
+        auto *contents = new QWidget;
+        contents->setMinimumSize(740, 396);
+        auto *root = new QVBoxLayout(contents);
+        root->setSizeConstraint(QLayout::SetMinimumSize);
+        scroll->setWidget(contents);
+        auto *top = new QHBoxLayout;
+        root->addLayout(top);
+        address->setObjectName("rangingAddress");
+        address->setReadOnly(true);
+        address->setText(boundAddress);
+        address->setPlaceholderText("测距设备 IPv4");
+        address->setMaxLength(15);
+        port->setObjectName("rangingPort");
+        port->setRange(1, 65535);
+        port->setValue(26);
+        osd->setObjectName("rangingOsd");
+        osd->setToolTip("在此窗口显示最近的测距结果。");
+        auto *clear = action("清空日志", "rangingClearLog");
+        top->addWidget(new QLabel("IP 地址"));
+        top->addWidget(address, 1);
+        top->addWidget(new QLabel("端口号"));
+        top->addWidget(port);
+        top->addWidget(osd);
+        top->addWidget(clear);
+        auto *controls = new QHBoxLayout;
+        root->addLayout(controls);
+        mode->setObjectName("rangingMode");
+        mode->addItems({"设备只读", "本机模拟"});
+        controls->addWidget(mode);
+        controls->addWidget(receive);
+        controls->addWidget(importData);
+        status->setObjectName("rangingStatus");
+        status->setTextFormat(Qt::PlainText);
+        status->setWordWrap(true);
+        controls->addWidget(status, 1);
+        const auto ip = CameraWire::canonical(camera);
+        if (!ip.isEmpty())
+            controls->addWidget(new QLabel(ui::text("相机") + "  " + ip));
+        notice->setObjectName("rangingNotice");
+        notice->setWordWrap(true);
+        notice->setTextFormat(Qt::PlainText);
+        root->addWidget(notice);
+        auto *body = new QHBoxLayout;
+        root->addLayout(body, 1);
+        auto *left = new QVBoxLayout;
+        auto *right = new QVBoxLayout;
+        body->addLayout(left, 6);
+        body->addLayout(right, 5);
+        auto *templates = new QHBoxLayout;
+        left->addLayout(templates);
+        templates->addWidget(new QLabel("命令模板（仅本机）"));
+        templates->addStretch();
+        auto *load = action("载入模板…", "rangingLoad");
+        auto *save = action("保存模板…", "rangingSave");
+        templates->addWidget(load);
+        templates->addWidget(save);
+        left->addWidget(table, 1);
+        table->setObjectName("rangingOrders");
+        table->setMinimumWidth(330);
+        table->setHorizontalHeaderLabels({"名称", "命令", "模拟发送"});
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+        table->setColumnWidth(0, 110);
+        table->setColumnWidth(2, 96);
+        table->verticalHeader()->setDefaultSectionSize(32);
+        QSettings settings;
+        for (int row = 0; row < rows; ++row) {
+            for (int col = 0; col < 2; ++col) {
+                auto *item = new QTableWidgetItem(settings.value("ranging/" + key(row, col)).toString());
+                table->setItem(row, col, item);
+            }
+            auto *send = action("模拟发送", "rangingSimulate");
+            send->setObjectName("rangingSimulate" + QString::number(row + 1));
+            table->setCellWidget(row, 2, send);
+            QObject::connect(send, &QPushButton::clicked, window, [this, row] { simulate(row); });
+        }
+        QObject::connect(table, &QTableWidget::itemChanged, window, [this](QTableWidgetItem *item) {
+            if (item->column() < 2) {
+                const int limit = item->column() ? maxHex * 3 : 128;
+                if (item->text().size() > limit) {
+                    item->setText(item->text().left(limit));
+                    return;
+                }
+                QSettings().setValue("ranging/" + key(item->row(), item->column()), item->text());
+            }
+        });
+        auto *logTools = new QHBoxLayout;
+        right->addLayout(logTools);
+        filter->setObjectName("rangingFilter");
+        filter->addItems({"全部日志", "接收数据", "模拟发送", "状态记录"});
+        logTools->addWidget(filter);
+        reading->setObjectName("rangingReading");
+        reading->setTextFormat(Qt::PlainText);
+        reading->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        reading->setStyleSheet("background:#152630;color:#94efc4;font-weight:bold;padding:4px;");
+        reading->setVisible(false);
+        logTools->addWidget(reading, 1);
+        log->setObjectName("rangingLog");
+        log->setReadOnly(true);
+        log->setAcceptRichText(false);
+        log->document()->setMaximumBlockCount(maxLog);
+        right->addWidget(log, 1);
+        socket.setProxy(QNetworkProxy::NoProxy);
+        socket.setReadBufferSize(maxFile);
+        timeout.setParent(window);
+        freshness.setParent(window);
+        timeout.setObjectName("rangingTimeout");
+        freshness.setObjectName("rangingFreshness");
+        timeout.setSingleShot(true);
+        freshness.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, window, [this] { stop("只读连接超时"); });
+        QObject::connect(&freshness, &QTimer::timeout, window, [this] {
+            if (listening) {
+                partial.clear();
+                reading->setText("—");
+                setState("已连接，等待新数据");
+            }
+        });
+        QObject::connect(&socket, &QTcpSocket::connected, window, [this] {
+            timeout.stop();
+            setState("已连接到服务器");
+        });
+        QObject::connect(&socket, &QTcpSocket::readyRead, window, [this] {
+            while (listening && socket.bytesAvailable() > 0) {
+                const auto bytes = socket.read(4096);
+                if (bytes.isEmpty())
+                    break;
+                ingest(bytes);
+            }
+        });
+        QObject::connect(&socket, &QTcpSocket::disconnected, window,
+                         [this] { stop("已断开与服务器的连接"); });
+        QObject::connect(
+            &socket, &QTcpSocket::errorOccurred, window, [this](QAbstractSocket::SocketError error) {
+                stop(error == QAbstractSocket::RemoteHostClosedError ? "已断开与服务器的连接"
+                                                                     : "只读连接失败，请核对地址和端口。");
+            });
+        QObject::connect(receive, &QPushButton::clicked, window, [this] {
+            if (listening)
+                stop("已停止接收");
+            else
+                start();
+        });
+        QObject::connect(clear, &QPushButton::clicked, window, [this] {
+            history.clear();
+            showHistory();
+        });
+        QObject::connect(osd, &QCheckBox::toggled, reading, &QLabel::setVisible);
+        QObject::connect(mode, &QComboBox::currentIndexChanged, window, [this] {
+            stop("已停止接收");
+            resetMode();
+        });
+        QObject::connect(filter, &QComboBox::currentIndexChanged, window, [this] { showHistory(); });
+        QObject::connect(importData, &QPushButton::clicked, window, [this] { loadCapture(); });
+        QObject::connect(load, &QPushButton::clicked, window, [this] { loadTemplate(); });
+        QObject::connect(save, &QPushButton::clicked, window, [this] { saveTemplate(); });
+        resetMode();
+        showHistory();
+    }
+
+    bool local() const { return mode->currentIndex() == 1; }
+    void refresh() {
+        address->setEnabled(!local() && !listening);
+        port->setEnabled(!local() && !listening);
+        receive->setEnabled(!local());
+        receive->setText(ui::text(listening ? "停止接收" : "只读接收"));
+        importData->setEnabled(local());
+        table->setEditTriggers(local() ? QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed
+                                       : QAbstractItemView::NoEditTriggers);
+        for (int i = 0; i < rows; ++i)
+            table->cellWidget(i, 2)->setEnabled(local() && !listening);
+    }
+    void resetMode() {
+        partial.clear();
+        reading->setText("—");
+        status->setText(ui::text(local() ? "本机模拟，未联网" : "未连接"));
+        notice->setText(
+            ui::text(local() ? "模拟发送仅记录本机字节。导入接收数据可检查离线读数。"
+                             : "仅接收设备主动上报的数据，不发送测距命令。要试填命令，请切到本机模拟。"));
+        refresh();
+    }
+    void append(const Record &record) {
+        if (filter->currentIndex() != All && filter->currentIndex() != record.kind)
+            return;
+        QTextCursor cursor(log->document());
+        cursor.movePosition(QTextCursor::End);
+        cursor.insertBlock();
+        QTextCharFormat format;
+        if (record.kind == Local)
+            format.setForeground(QColor("#ca8b26"));
+        if (record.kind == Input)
+            format.setForeground(QColor("#2199bb"));
+        cursor.insertText(record.text, format);
+        log->verticalScrollBar()->setValue(log->verticalScrollBar()->maximum());
+    }
+    void showHistory() {
+        log->clear();
+        log->setPlainText(ui::text("数据日志"));
+        for (const auto &record : std::as_const(history))
+            append(record);
+    }
+    void record(Kind kind, const QString &text, bool network = false) {
+        const QString source = ui::text(local() && !network ? "本机模拟" : "设备只读");
+        history.append({kind, QTime::currentTime().toString("HH:mm:ss.zzz") + "  " + source + "  " + text});
+        if (history.size() >= maxLog) {
+            const auto evicted = history.takeFirst();
+            if (filter->currentIndex() == All || filter->currentIndex() == evicted.kind) {
+                QTextCursor cursor(log->document()->findBlockByNumber(1));
+                cursor.select(QTextCursor::BlockUnderCursor);
+                cursor.removeSelectedText();
+            }
+        }
+        append(history.constLast());
+    }
+    void setState(const QString &s) {
+        status->setText(ui::text(s));
+        record(State, status->text());
+    }
+    void stop(const QString &message) {
+        if (!listening)
+            return;
+        listening = false;
+        timeout.stop();
+        freshness.stop();
+        socket.abort();
+        partial.clear();
+        reading->setText("—");
+        refresh();
+        status->setText(ui::text(message));
+        record(State, status->text(), true);
+    }
+    void start() {
+        if (local() || listening)
+            return;
+        const auto ip = address->text().trimmed();
+        if (boundAddress.isEmpty() || ip != boundAddress)
+            return setState("请先在网络设置中核对测距设备的 IPv4 地址。");
+        listening = true;
+        refresh();
+        setState("正在连接服务器");
+        timeout.start(8000);
+        socket.connectToHost(QHostAddress(boundAddress), quint16(port->value()), QIODevice::ReadOnly);
+    }
+    void simulate(int row) {
+        // The editor is never coupled to the network socket. Its only sink is an in-memory buffer.
+        if (!local() || listening)
+            return;
+        table->selectRow(row);
+        const auto hex = compactHex(table->item(row, 1)->text());
+        if (hex.isEmpty())
+            return setState("请输入 1 至 512 字节的十六进制命令，每字节两位。");
+        QBuffer sink;
+        sink.open(QIODevice::WriteOnly);
+        sink.write(QByteArray::fromHex(hex.toLatin1()));
+        const auto label = table->item(row, 0)->text().simplified();
+        record(Local, ui::text("模拟发送") + " #" + QString::number(row + 1) + " " + label + "  " +
+                          asHex(sink.data()));
+        status->setText(ui::text("已模拟发送，未联网"));
+    }
+    void ingest(const QByteArray &data) {
+        if (data.isEmpty())
+            return;
+        for (qsizetype pos = 0; pos < data.size(); pos += 256)
+            record(Input, "RX  " + asHex(data.mid(pos, 256)));
+        partial += data;
+        static const QByteArray prefix = QByteArray::fromHex("55aa");
+        qsizetype pos = 0;
+        QString result;
+        QStringList readings;
+        auto flushReadings = [&] {
+            if (!readings.isEmpty())
+                record(Input, ui::text("解析结果") + "  " + readings.join("  ·  "));
+            readings.clear();
+        };
+        while (pos < partial.size()) {
+            const auto offset = partial.indexOf(prefix, pos);
+            if (offset < 0) {
+                pos = partial.size() - (partial.endsWith(char(0x55)) ? 1 : 0);
+                break;
+            }
+            if (partial.size() - offset < 8) {
+                pos = offset;
+                break;
+            }
+            const auto *frame = reinterpret_cast<const uchar *>(partial.constData() + offset);
+            quint8 sum = 0;
+            for (int i = 0; i < 7; ++i)
+                sum += frame[i];
+            pos = offset + 8;
+            if (frame[7] != sum) {
+                result = "CR";
+                pos = offset + 1;
+            } else if ((frame[2] != 0x88 && frame[2] != 0x89) || frame[3] > 1) {
+                result = ui::text("未知响应");
+            } else if (!frame[3]) {
+                result = "Err";
+            } else {
+                result = QString::number(qFromBigEndian<quint16>(frame + 5) / 10.0, 'f', 1) + " m";
+            }
+            readings << result;
+            if (readings.size() >= 16)
+                flushReadings();
+        }
+        partial.remove(0, pos);
+        flushReadings();
+        if (result.isEmpty())
+            return;
+        reading->setText(result);
+        if (listening) {
+            freshness.start(10000);
+            status->setText(ui::text("已连接到服务器"));
+        }
+    }
+    void loadCapture() {
+        if (!local())
+            return;
+        const auto path = QFileDialog::getOpenFileName(window, ui::text("导入接收数据"), {}, "*.bin *.dat");
+        if (path.isEmpty() || !local())
+            return;
+        reading->setText("—");
+        partial.clear();
+        QFile input(path);
+        if (!QFileInfo(path).isFile() || !input.open(QIODevice::ReadOnly) || input.size() < 1 ||
+            input.size() > maxFile)
+            return setState("请选择 1 至 65536 字节的原始二进制数据。");
+        const auto bytes = input.read(maxFile + 1);
+        if (bytes.size() != input.size() || bytes.size() > maxFile)
+            return setState("读取文件失败");
+        ingest(bytes);
+        setState(reading->text() == "—" ? "文件中没有完整测距响应" : "已读取本机文件，未联网");
+        partial.clear();
+    }
+    void loadTemplate() {
+        const auto path = QFileDialog::getOpenFileName(window, ui::text("载入模板"), {}, "*.ini");
+        if (path.isEmpty())
+            return;
+        const QFileInfo file(path);
+        if (!file.isFile() || !file.isReadable() || file.size() > maxFile)
+            return record(State, ui::text("读取模板失败"));
+        QSettings ini(path, QSettings::IniFormat);
+        ini.beginGroup("LaserRanging");
+        QStringList fields;
+        bool found = false;
+        for (int i = 0; i < rows; ++i) {
+            auto name = ini.value(key(i, 0)).toString();
+            auto raw = ini.value(key(i, 1)).toString().trimmed();
+            if (name.size() > 128 || raw.size() > maxHex * 3 || (!raw.isEmpty() && compactHex(raw).isEmpty()))
+                return record(State, ui::text("模板格式有误，原内容未修改。"));
+            fields << name << raw;
+            found |= ini.contains(key(i, 0)) || ini.contains(key(i, 1));
+        }
+        if (!found || ini.status() != QSettings::NoError)
+            return record(State, ui::text("模板格式有误，原内容未修改。"));
+        for (int i = 0; i < fields.size(); ++i)
+            table->item(i / 2, i % 2)->setText(fields[i]);
+        record(State, ui::text("已载入本机模板"));
+    }
+    void saveTemplate() {
+        auto path = QFileDialog::getSaveFileName(window, ui::text("保存模板"), {}, "*.ini");
+        if (path.isEmpty())
+            return;
+        if (QFileInfo(path).suffix().isEmpty()) {
+            path += ".ini";
+            if (QFileInfo::exists(path))
+                return record(State, ui::text("保存模板失败"));
+        }
+        QTemporaryDir tmp;
+        if (!tmp.isValid())
+            return record(State, ui::text("保存模板失败"));
+        QSettings ini(tmp.filePath("orders.ini"), QSettings::IniFormat);
+        ini.beginGroup("LaserRanging");
+        for (int i = 0; i < rows; ++i) {
+            const auto value = table->item(i, 1)->text().trimmed();
+            if (!value.isEmpty() && compactHex(value).isEmpty())
+                return record(State, ui::text("模板格式有误，原内容未修改。"));
+            ini.setValue(key(i, 0), table->item(i, 0)->text());
+            ini.setValue(key(i, 1), value);
+        }
+        ini.sync();
+        QFile input(ini.fileName());
+        QSaveFile output(path);
+        if (ini.status() != QSettings::NoError || !input.open(QIODevice::ReadOnly) ||
+            QFileInfo(path).isSymLink() || !output.open(QIODevice::WriteOnly) ||
+            output.write(input.readAll()) != input.size() || !output.commit())
+            return record(State, ui::text("保存模板失败"));
+        record(State, ui::text("已保存本机模板"));
+    }
+};
+
+RangingDialog::RangingDialog(const QString &cameraIp, const QString &rangingIp, QWidget *parent)
+    : QDialog(parent), d(std::make_unique<Impl>(this, cameraIp, rangingIp)) {
+}
+RangingDialog::~RangingDialog() {
+    d->stop("已停止接收");
+}
+void RangingDialog::hideEvent(QHideEvent *event) {
+    d->stop("已停止接收");
+    QDialog::hideEvent(event);
+}

@@ -1,5 +1,6 @@
 #include "NetworkSettings.h"
 #include "DeviceWire.h"
+#include "RangingDialog.h"
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHostAddress>
@@ -13,7 +14,7 @@
 
 namespace {
 // The original external-network flag came from a local device record. This app also accepts
-// a bare IP, so require a directly attached IPv4 network for either address change.
+// a bare IP, so require a directly attached IPv4 network when changing a network endpoint.
 bool directlyAttached(const QString &address) {
     const QHostAddress target(address);
     if (target.protocol() != QAbstractSocket::IPv4Protocol)
@@ -62,7 +63,7 @@ QStringList segments(const QByteArray &data) {
     return parts;
 }
 
-// The main client's two network setters both preserve the fourth field from 0B13.
+// All four fixed-width address setters retain the fourth field read with 0B13.
 // Unlike the 48M panel, all four addresses have zero-padded decimal octets.
 QByteArray complete(const QStringList &parts) {
     QByteArray output;
@@ -101,6 +102,43 @@ QLabel *message(const QString &text) {
 }
 } // namespace
 
+int NetworkSettings::readbackCode(int code) {
+    switch (code) {
+    case 0x0B30:
+        return 0x0B29;
+    case 0x0B32:
+        return 0x0B31;
+    case 0x0B39:
+        return 0x0B38;
+    default:
+        return 0;
+    }
+}
+QString NetworkSettings::peripheralName(int query) {
+    switch (query) {
+    case 0x0B29:
+        return "串口服务器地址";
+    case 0x0B31:
+        return "激光测距 IP 地址";
+    case 0x0B38:
+        return "激光补光 IP 地址";
+    default:
+        return {};
+    }
+}
+QString NetworkSettings::addressFor(int query) const {
+    switch (query) {
+    case 0x0B29:
+        return serialAddress;
+    case 0x0B31:
+        return rangeAddress;
+    case 0x0B38:
+        return lightAddress;
+    default:
+        return {};
+    }
+}
+
 NetworkSettings::NetworkSettings(QWidget *parent) : QWidget(parent) {
     setObjectName("networkSettings");
     auto *body = new QVBoxLayout(this);
@@ -112,7 +150,7 @@ NetworkSettings::NetworkSettings(QWidget *parent) : QWidget(parent) {
             if (code)
                 apply(code);
             else if (available && dispatch) {
-                result("正在读取设备网络和串口服务器地址…");
+                result("正在读取设备、串口服务器、测距和补光地址…");
                 dispatch(0, {});
             }
         });
@@ -144,6 +182,35 @@ NetworkSettings::NetworkSettings(QWidget *parent) : QWidget(parent) {
     row->addWidget(server = edit("Server"), 1);
     row->addWidget(writeServer = button("更新串口服务器…", "WriteServer", 0x0B30));
     body->addWidget(serial);
+    auto *accessories = new QGroupBox("外设网络");
+    auto *fields = new QGridLayout(accessories);
+    lightUpdate = button("更新…", "UpdateLight", 0x0B39);
+    lightUpdate->setObjectName("btnLaserFillLight");
+    lightUpdate->setAccessibleName("更新激光补光 IP 地址");
+    rangeUpdate = button("更新…", "UpdateRange", 0x0B32);
+    rangeUpdate->setObjectName("btnAI_LaserRanging");
+    rangeUpdate->setAccessibleName("更新激光测距 IP 地址");
+    fields->addWidget(new QLabel(peripheralName(0x0B38)), 0, 0);
+    fields->addWidget(lightIp = edit("LightIp"), 0, 1);
+    fields->addWidget(lightUpdate, 0, 2);
+    fields->addWidget(new QLabel(peripheralName(0x0B31)), 1, 0);
+    fields->addWidget(rangeIp = edit("RangeIp"), 1, 1);
+    fields->addWidget(rangeUpdate, 1, 2);
+    openRanging = new QPushButton("激光测距…");
+    openRanging->setObjectName("btnAILaserRangingTest");
+    openRanging->setToolTip("使用设备读回的地址查看测距数据。打开窗口不会自动连接。");
+    fields->addWidget(openRanging, 1, 3);
+    fields->setColumnStretch(1, 1);
+    connect(openRanging, &QPushButton::clicked, this, [this] {
+        if (!isVisible() || !available || !signedIn || target.isEmpty() || addresses.value(0) != target)
+            return;
+        if (rangeAddress.isEmpty() || rangeAddress == "0.0.0.0" || rangeAddress == target ||
+            rangeAddress != dotted(rangeIp->text()))
+            return result("请先读取并核对测距地址。尚未提交的地址不会用于连接。");
+        RangingDialog dialog(target, rangeAddress, this);
+        dialog.exec();
+    });
+    body->addWidget(accessories);
     auto *video = new QGroupBox("设备拉流地址");
     auto *form = new QGridLayout(video);
     form->addWidget(stream = edit("Stream"), 0, 0);
@@ -153,7 +220,7 @@ NetworkSettings::NetworkSettings(QWidget *parent) : QWidget(parent) {
     body->addWidget(video);
     body->addWidget(reply = message({}));
     reply->setObjectName("networkResult");
-    for (auto *field : {ip, mask, gateway, server, stream})
+    for (auto *field : {ip, mask, gateway, server, stream, rangeIp, lightIp})
         connect(field, &QLineEdit::textChanged, this, [this] { ++revision; });
     body->addStretch();
     reset();
@@ -164,16 +231,23 @@ void NetworkSettings::reset() {
     signedIn = available = direct = false;
     addresses.clear();
     serialAddress.clear();
+    rangeAddress.clear();
+    lightAddress.clear();
+    if (auto *dialog = findChild<RangingDialog *>())
+        dialog->reject();
     target.clear();
-    for (auto *field : {ip, mask, gateway, server, stream})
+    for (auto *field : {ip, mask, gateway, server, stream, rangeIp, lightIp})
         field->clear();
     result({});
     refresh();
 }
 
 void NetworkSettings::updateAccess(const QString &host, bool authenticated, bool idle) {
-    if (host != target || authenticated != signedIn)
+    if (host != target || authenticated != signedIn) {
         ++revision;
+        if (auto *dialog = findChild<RangingDialog *>())
+            dialog->reject();
+    }
     if (host != target) {
         direct = directlyAttached(host);
         stream->clear();
@@ -197,6 +271,20 @@ void NetworkSettings::updateReading(int code, const QByteArray &data) {
         server->setText(serialAddress);
         result(serialAddress.isEmpty() ? "未取得有效的串口服务器地址，请重新读取。"
                                        : "已读取串口服务器地址。");
+    } else if (code == 0x0B31 || code == 0x0B38) {
+        auto &saved = code == 0x0B31 ? rangeAddress : lightAddress;
+        saved = fields.size() == 1 ? fields.first() : QString();
+        (code == 0x0B31 ? rangeIp : lightIp)->setText(saved);
+        if (code == 0x0B31) {
+            if (auto *dialog = findChild<RangingDialog *>())
+                dialog->reject();
+        }
+        QStringList missing;
+        for (int query : {0x0B29, 0x0B31, 0x0B38})
+            if (addressFor(query).isEmpty())
+                missing << peripheralName(query);
+        result(missing.isEmpty() ? "已读取串口服务器、测距和补光地址。"
+                                 : "未取得有效读数　" + missing.join("、"));
     }
     refresh();
 }
@@ -213,6 +301,12 @@ void NetworkSettings::refresh() {
     writeDevice->setEnabled(complete);
     writeServer->setEnabled(complete && !serialAddress.isEmpty());
     writeStream->setEnabled(editable);
+    rangeUpdate->setEnabled(complete && !rangeAddress.isEmpty());
+    lightUpdate->setEnabled(complete && !lightAddress.isEmpty());
+    rangeIp->setReadOnly(!rangeUpdate->isEnabled());
+    lightIp->setReadOnly(!lightUpdate->isEnabled());
+    openRanging->setEnabled(editable && !rangeAddress.isEmpty() && rangeAddress != "0.0.0.0" &&
+                            rangeAddress != target);
     for (auto *field : {ip, mask, gateway})
         field->setReadOnly(!complete);
     server->setReadOnly(!writeServer->isEnabled());
@@ -225,9 +319,9 @@ void NetworkSettings::refresh() {
     else if (!matched)
         access->setText("网络回包缺失或与当前 IP 不符，禁止修改。先读取网络参数。");
     else if (!direct)
-        access->setText("设备不在本机直连子网，不能更新 IP 或串口服务器。");
+        access->setText("设备不在本机直连子网，不能更新设备或外设地址。");
     else if (addresses.size() != 4)
-        access->setText("设备未返回完整的四段网络参数，不能更新 IP 或串口服务器。");
+        access->setText("设备未返回完整的四段网络参数，不能更新设备或外设地址。");
     else
         access->setText("当前设备   " + target +
                         (serialAddress.isEmpty() ? "    请读取串口服务器地址。" : ""));
@@ -236,6 +330,7 @@ void NetworkSettings::refresh() {
 void NetworkSettings::apply(int code) {
     if (!dispatch || !available || !signedIn || target.isEmpty() || addresses.value(0) != target)
         return;
+    const int query = readbackCode(code);
     const bool loopback = QHostAddress(target).isLoopback();
     QByteArray payload;
     QString detail;
@@ -263,23 +358,25 @@ void NetworkSettings::apply(int code) {
                 QString(
                     "新设备地址   %1\n子网掩码   %2\n默认网关   %3\n更新后连接将断开，请按新地址重新连接。")
                     .arg(parts[0], parts[1], parts[2]);
-        } else if (code == 0x0B30 && !serialAddress.isEmpty()) {
-            parts[0] = dotted(server->text());
-            detail = "串口服务器地址   " + serialAddress + " → " + parts[0] +
+        } else if (query && !addressFor(query).isEmpty()) {
+            auto *field = query == 0x0B29 ? server : query == 0x0B31 ? rangeIp : lightIp;
+            parts[0] = dotted(field->text());
+            detail = peripheralName(query) + "   " + addressFor(query) + " → " + parts[0] +
                      "\n将保留设备返回的掩码、网关和第四段。";
         } else
             return;
         const auto issue = validate(parts, loopback);
         if (!issue.isEmpty())
             return result(issue);
-        if (code == 0x0B30) {
+        if (query) {
             const quint32 subnet = QHostAddress(parts.at(1)).toIPv4Address();
             if ((QHostAddress(target).toIPv4Address() & subnet) !=
                     (QHostAddress(parts[0]).toIPv4Address() & subnet) ||
                 parts[0] == target)
-                return result("串口服务器应与当前设备同子网，并使用不同的 IP。");
+                return result(query == 0x0B29 ? "串口服务器应与当前设备同子网，并使用不同的 IP。"
+                                              : "外设应与当前设备同子网，并使用不同的 IP。");
         }
-        if ((code == 0x0B30 && serialAddress == parts[0]) || (code == 0x0B14 && addresses == parts))
+        if ((query && addressFor(query) == parts[0]) || (code == 0x0B14 && addresses == parts))
             return result("参数没有变化。");
         payload = complete(parts);
     }

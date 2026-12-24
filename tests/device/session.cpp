@@ -1660,7 +1660,12 @@ bool networkEditorChecks() {
          *url = edit("Stream");
     auto *report = panel->findChild<QLabel *>("networkResult");
     CHECK_NET(read && address && serial && stream && ip && mask && gw && srv && url && report);
-    for (auto *key : {read, address, serial, stream})
+    auto *range = edit("RangeIp"), *light = edit("LightIp");
+    auto *open = panel->findChild<QPushButton *>("btnAILaserRangingTest"),
+         *writeRange = panel->findChild<QPushButton *>("btnAI_LaserRanging"),
+         *writeLight = panel->findChild<QPushButton *>("btnLaserFillLight");
+    CHECK_NET(range && light && open && writeRange && writeLight);
+    for (auto *key : {read, address, serial, stream, open, writeRange, writeLight})
         CHECK_NET(!key->isEnabled() && key->isVisible() &&
                   panel->rect().contains(key->mapTo(panel, key->rect().center())));
     QList<bool> ends;
@@ -1721,6 +1726,12 @@ bool networkEditorChecks() {
         if (!expect(0x0B29))
             return false;
         send(0x0B29, current);
+        if (!expect(0x0B31))
+            return false;
+        send(0x0B31, fields({"127.0.0.6"}));
+        if (!expect(0x0B38))
+            return false;
+        send(0x0B38, fields({"127.0.0.7"}));
         return waitFor([&] { return read->isEnabled(); });
     };
     auto confirm = [&](QPushButton *key, bool allow, bool interrupt = false) {
@@ -1740,6 +1751,7 @@ bool networkEditorChecks() {
     };
     CHECK_NET(start(false, "2.1.3.9") && reread(network) && !page.showThresholdDetails(host));
     CHECK_NET(!serial->isEnabled() && !address->isEnabled() && !stream->isEnabled());
+    CHECK_NET(!open->isEnabled() && !writeRange->isEnabled() && !writeLight->isEnabled());
     auto *image = page.findChild<QToolButton *>("deviceImageConfig");
     auto *apply = page.findChild<QPushButton *>("deviceWriteItem");
     auto *progress = page.findChild<QLabel *>("deviceEncodingStatus");
@@ -1840,7 +1852,67 @@ bool networkEditorChecks() {
         CHECK_NET(srv->text() == (match ? "127.0.0.9" : "127.0.0.8") &&
                   report->text().contains(match ? "一致" : "不符"));
     }
-    CHECK_NET(restarts.isEmpty());
+    CHECK_NET(range->text() == "127.0.0.6" && light->text() == "127.0.0.7" && open->isEnabled());
+    bool seenDialog = false;
+    QTimer closeDialog;
+    QObject::connect(&closeDialog, &QTimer::timeout, &page, [&] {
+        if (auto *dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            seenDialog = dlg->objectName() == "rangingDialog";
+            dlg->reject();
+        }
+    });
+    closeDialog.start(15);
+    open->click();
+    CHECK_NET(seenDialog && !peer->bytesAvailable());
+    seenDialog = false;
+    range->setText("127.0.0.10");
+    open->click();
+    closeDialog.stop();
+    CHECK_NET(!seenDialog && report->text().contains("核对") && !peer->bytesAvailable());
+    range->setText("127.0.0.6");
+    for (bool isRange : {true, false}) {
+        auto *key = isRange ? writeRange : writeLight;
+        auto *field = isRange ? range : light;
+        int set = isRange ? 0x0B32 : 0x0B39, query = isRange ? 0x0B31 : 0x0B38;
+        const QString old = isRange ? "127.0.0.6" : "127.0.0.7", next = isRange ? "127.0.0.10" : "127.0.0.11";
+        const auto packet = (isRange ? "127.000.000.010" : "127.000.000.011") + suffix;
+        CHECK_NET(key->isEnabled() && field->text() == old && reject(key));
+        for (auto invalid :
+             {"127.0.1.20", "127.0.0.1", "127.0.0.0", "127.0.0.255", "127.0.0.254", "224.0.0.1", "invalid"}) {
+            field->setText(invalid);
+            CHECK_NET(reject(key));
+        }
+        field->setText(next);
+        CHECK_NET(confirm(key, false) && !peer->bytesAvailable());
+        for (auto ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
+            CHECK_NET(confirm(key, true) && expect(set, packet) && !read->isEnabled());
+            send(set, ack);
+            CHECK_NET(waitFor([&] { return read->isEnabled(); }) && !key->isEnabled() &&
+                      report->text().contains("未确认") && !peer->bytesAvailable());
+            CHECK_NET(reread(network));
+            field->setText(next);
+        }
+        for (int mode : {0, 1, 2}) {
+            field->setText(next);
+            mask->setText("255.255.0.0");
+            gw->setText("127.0.0.201");
+            CHECK_NET(confirm(key, true) && expect(set, packet) && !page.canDragVideo());
+            send(set, QByteArray(1, 0));
+            CHECK_NET(expect(query) && !key->isEnabled());
+            send(query, mode == 0 ? QByteArray::fromHex("0f3132372e") : fields({mode == 1 ? old : next}));
+            CHECK_NET(waitFor([&] { return read->isEnabled(); }) && page.canDragVideo());
+            if (!mode) {
+                CHECK_NET(!key->isEnabled() && field->text().isEmpty() && report->text().contains("未确认"));
+                CHECK_NET(reread(network));
+            } else {
+                CHECK_NET(key->isEnabled() && field->text() == (mode == 1 ? old : next) &&
+                          report->text().contains(mode == 1 ? "不符" : "一致"));
+            }
+        }
+    }
+    CHECK_NET(restarts.isEmpty() && reread(network));
+    qInfo() << "PASS peripheral IP controls: cancel, validation, 60-byte requests, bad ack, missing, stale "
+               "and matching readback, passive dialog";
     ip->setText("127.0.0.13");
     CHECK_NET(confirm(address, false) && !peer->bytesAvailable());
     CHECK_NET(confirm(address, true) && expect(0x0B14, "127.000.000.013" + suffix));

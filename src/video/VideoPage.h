@@ -36,8 +36,13 @@ class VideoPage final : public QWidget {
     void setDetections(int channel, const QJsonObject &result);
     void setFullScreenMode(bool on);
     QImage previewFrame(int channel) const;
+    QImage alarmFrame(const QString &ip, int *channel = nullptr) const;
     static int selfTest(const QString &directory, bool allChannels = false);
     static int rtspTest(const QString &directory, quint16 port);
+
+  public slots:
+    void startAlarm();
+    void stopAlarm();
 
   signals:
     void selectedSourceChanged(int channel, const QString &host);
@@ -47,6 +52,7 @@ class VideoPage final : public QWidget {
     void pollSwitching();
     void fullscreenRequested(bool on);
     void showStatistics();
+    void showAlarmImage();
     void activity(const QString &message, int channel = 0);
 
   private:

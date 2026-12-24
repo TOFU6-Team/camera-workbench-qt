@@ -1,4 +1,5 @@
 #include "Workbench.h"
+#include "AlarmQueue.h"
 #include "device/DevicePage.h"
 #include "tofu/Stream.h"
 #include "tofu/TofuPage.h"
@@ -9,6 +10,22 @@ void Workbench::bindAlarmSources() {
     auto *images = video->findChild<QCheckBox *>("videoAlarmPhoto");
     auto *movies = video->findChild<QCheckBox *>("videoAlarmMovie");
     auto *continuous = video->findChild<QCheckBox *>("videoAutoRecord");
+    alarmQueue = new AlarmQueue(alerts, this);
+    connect(alarmQueue, &AlarmQueue::prepend, this,
+            [this](const QString &message) { report(message, true); });
+    connect(alarmQueue, &AlarmQueue::openEvent, this, &Workbench::openAlarmRow);
+    connect(video, &VideoPage::showAlarmImage, alarmQueue, &AlarmQueue::showLatest);
+    connect(style, &QComboBox::currentIndexChanged, alarmQueue, &AlarmQueue::cancelPending);
+    connect(findChild<QComboBox *>("desktop/alarmDisplay"), &QComboBox::currentIndexChanged, alarmQueue,
+            &AlarmQueue::cancelPending);
+    connect(video, &VideoPage::selectedSourceChanged, this,
+            [this, previous = video->selectedChannel(),
+             source = video->selectedHost()](int channel, const QString &host) mutable {
+                if (alarmGap == 0 && (previous != channel || source != host))
+                    alarmQueue->cancelPending();
+                previous = channel;
+                source = host;
+            });
     auto subscribe = [=] {
         const bool enabled = images->isChecked() || (movies->isChecked() && !continuous->isChecked());
         tofu->setAlarmUpload(style->currentIndex() == 1 && enabled);
@@ -23,7 +40,7 @@ void Workbench::bindAlarmSources() {
     });
     connect(tofu, &TofuPage::alarmImage, this, [=](const QString &ip, int port, const QByteArray &jpeg) {
         if (style->currentIndex() == 1 && !ip.isEmpty() && ip == tofu->currentHost() && port > 0 &&
-            !jpeg.isEmpty())
+            port == tofu->connectedPort() && !jpeg.isEmpty())
             handleAlarm(ip, port, jpeg);
     });
 }
@@ -31,7 +48,6 @@ void Workbench::bindAlarmSources() {
 void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &jpeg) {
     const bool upload = dataPort != 0;
     const int channel = eventChannel(ip, dataPort);
-    const bool bound = channel > 0;
     qint64 id = 0;
     QImage thumb;
     if (upload) {
@@ -75,15 +91,21 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
     // An uploaded picture is already the alarm snapshot. Only recording may need the preview.
     video->alarm(ip, !upload);
     signalAlarm();
-    if (alarmGap == 0 && (bound ? channel != video->selectedChannel() : video->selectedHost() != ip))
-        return;
     if (alarmGap > 0 && lastAlarm.isValid() && lastAlarm.elapsed() < 1000 * alarmGap)
         return;
-    lastAlarm.start();
-    report((upload ? QString("设备告警图  ·  ") : QString("设备告警  ·  ")) + ip, true);
-    alerts->item(0, 0)->setData(Qt::UserRole, id);
-    if (!thumb.isNull()) {
-        alerts->item(0, 1)->setIcon(
-            QIcon(QPixmap::fromImage(thumb.scaled(60, 42, Qt::KeepAspectRatio, Qt::SmoothTransformation))));
+    int displayChannel = channel;
+    if (!upload && video->findChild<QCheckBox *>("videoAlarmPhoto")->isChecked()) {
+        int captured = 0;
+        thumb = video->alarmFrame(ip, &captured);
+        if (channel && channel != captured)
+            thumb = {};
+        else if (!thumb.isNull())
+            displayChannel = captured;
     }
+    if (alarmGap == 0 &&
+        (displayChannel ? displayChannel != video->selectedChannel() : video->selectedHost() != ip))
+        return;
+    lastAlarm.start();
+    const auto message = (upload ? QString("设备告警图  ·  ") : QString("设备告警  ·  ")) + ip;
+    alarmQueue->append(message, id, displayChannel, ip, thumb);
 }

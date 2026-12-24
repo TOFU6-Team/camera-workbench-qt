@@ -1,4 +1,5 @@
 // Exercise the real Workbench signal bindings against two loopback TCP peers.
+#include "desk/ConsoleStyle.h"
 #include "desk/Fleet.h"
 #include "desk/Workbench.h"
 #include "device/DeviceWire.h"
@@ -260,9 +261,15 @@ bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
 }
 
 // A one-part 48M JPEG with the same index as the AIInfo payload.
-QByteArray picture() {
+QByteArray picture(const QColor &background = QColor(80, 170, 110)) {
     QImage img(96, 64, QImage::Format_RGB32);
-    img.fill(QColor(80, 170, 110));
+    img.fill(background);
+    QPainter painter(&img);
+    painter.setPen(QPen(QColor("#f6f7ff"), 2));
+    painter.drawRect(18, 14, 59, 35);
+    painter.drawLine(41, 32, 54, 32);
+    painter.drawLine(48, 25, 48, 39);
+    painter.end();
     QBuffer jpeg;
     if (!jpeg.open(QIODevice::WriteOnly) || !img.save(&jpeg, "JPEG") || jpeg.size() > 4096)
         return {};
@@ -291,6 +298,8 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scratch.path());
     app.setOrganizationName("CameraWorkbenchTests");
     app.setApplicationName("PairedSession");
+    app.setStyle(QStyleFactory::create("Fusion"));
+    console::theme();
     QTcpServer control, data;
     for (auto *listener : {&control, &data}) {
         listener->setProxy(QNetworkProxy::NoProxy);
@@ -430,14 +439,17 @@ int main(int argc, char **argv) {
         if (!expect(aux, tofu::request(9, {{"ControlType", "ImageUpload"}, {"Upload", 1}})))
             return fail("JSON alarm subscription");
         const QByteArray jpg = frame.mid(25, frame.size() - 29);
-        QByteArray alarm(15, 0);
-        alarm.replace(0, 3, QByteArray::fromHex("eb9204"));
-        qToBigEndian<quint32>(jpg.size(), alarm.data() + 3);
-        alarm[7] = 33;
-        quint8 sum = 0;
-        for (int i = 0; i < 7; ++i)
-            sum += quint8(alarm[i]);
-        alarm += jpg + char(sum) + QByteArray::fromHex("fb92");
+        const auto packet = [](const QByteArray &image) {
+            QByteArray bytes(15, 0);
+            bytes.replace(0, 3, QByteArray::fromHex("eb9204"));
+            qToBigEndian<quint32>(image.size(), bytes.data() + 3);
+            bytes[7] = 33;
+            quint8 sum = 0;
+            for (int i = 0; i < 7; ++i)
+                sum += quint8(bytes[i]);
+            return bytes + image + char(sum) + QByteArray::fromHex("fb92");
+        };
+        const QByteArray alarm = packet(jpg);
         aux->write(alarm.chopped(1));
         aux->flush();
         QEventLoop pause;
@@ -458,6 +470,93 @@ int main(int argc, char **argv) {
             !check.next() || !check.value(0).toByteArray().contains("Alarm8089"))
             return fail("wrong alarm protocol recorded");
         check.finish();
+        auto button = [&](const QString &id) { return window.findChild<QAbstractButton *>(id); };
+        auto *viewer = window.findChild<QDialog *>("alarmImageWindow");
+        auto *canvas = window.findChild<QWidget *>("alarmImageCanvas");
+        if (!viewer || !canvas || !clickVisible(button("goto视频监控")))
+            return fail("alarm viewer and monitor entry");
+        if (!clickVisible(button("showAlerts")) || !alerts->isVisible())
+            return fail("alarm list tab");
+        if (!clickVisible(button("alarmFollowLatest")) || !viewer->isVisible())
+            return fail("open newest alarm image");
+        auto id = [&](int row) { return alerts->item(row, 0)->data(Qt::UserRole).toLongLong(); };
+        auto shown = [&] { return viewer->property("eventId").toLongLong(); };
+        const auto first = id(0);
+        if (!first || !viewer->property("following").toBool() || shown() != first)
+            return fail("wrong initial alarm image");
+        const auto red = picture(QColor(196, 72, 53));
+        aux->write(packet(red.mid(25, red.size() - 29)));
+        if (!until([&] { return shown() > first; }) || shown() != id(0))
+            return fail("follow incoming image");
+        const auto fixed = shown();
+        const auto snapshot = canvas->grab().toImage();
+        alerts->scrollToTop();
+        QApplication::processEvents();
+        auto *viewport = alerts->viewport();
+        const QPoint local =
+            alerts->visualItemRect(alerts->item(0, 1)).intersected(viewport->rect()).center();
+        if (alerts->itemAt(local) != alerts->item(0, 1))
+            return fail("alarm thumbnail not visible");
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease, QEvent::MouseButtonDblClick,
+                          QEvent::MouseButtonRelease}) {
+            QMouseEvent mouse(type, local, viewport->mapToGlobal(local), Qt::LeftButton,
+                              type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(viewport, &mouse);
+        }
+        if (!viewer->isVisible() || viewer->property("following").toBool() || shown() != fixed)
+            return fail("double-click locks the selected alarm image");
+        aux->write(alarm);
+        if (!until([&] { return id(0) > fixed; }) || shown() != fixed || snapshot != canvas->grab().toImage())
+            return fail("incoming image replaced a pinned image");
+        if (auto path = qEnvironmentVariable("TOFU6_ALARM_TEST"); !path.isEmpty()) {
+            if (!QDir().mkpath(path) || !window.grab().save(path + "/alarm-list.png") ||
+                !viewer->grab().save(path + "/alarm-view.png"))
+                return fail("save alarm viewer evidence");
+        }
+        if (!clickVisible(button("alarmFollowLatest")) || shown() != id(0) ||
+            snapshot == canvas->grab().toImage())
+            return fail("return to newest alarm image");
+        if (!clickVisible(button("alarmOpenEvent")) || viewer->isVisible())
+            return fail("open selected alarm event");
+        auto *journal = window.findChild<QWidget *>("journalEvents");
+        auto *table = journal ? journal->findChild<QTableWidget *>("journalTable") : nullptr;
+        if (!table || !table->isVisible() || table->currentRow() < 0 ||
+            table->item(table->currentRow(), 0)->data(Qt::UserRole).toLongLong() != fixed)
+            return fail("wrong selected event after live updates");
+        if (!clickVisible(button("goto视频监控")) || !clickVisible(button("showMessages")))
+            return fail("return from alert to monitor messages");
+        qInfo()
+            << "PASS visible alarm list, image follow, thumbnail double-click, pinned pixels and event id";
+        auto stored = [&]() -> qint64 {
+            QSqlQuery query(store.db);
+            return query.exec("SELECT COUNT(*) FROM event WHERE kind='告警'") && query.next()
+                       ? query.value(0).toLongLong()
+                       : -1;
+        };
+        const auto before = stored(), newest = id(0);
+        // Simulate a single decoder callback burst so the six-entry queue is
+        // tested independently of the TCP stack's choice of packet splits.
+        tofuPage->alarmImage("127.0.0.2", profile.data, jpg);
+        tofuPage->alarmImage(profile.ip, profile.control, jpg);
+        tofuPage->alarmImage(profile.ip, profile.data, QByteArray("bad"));
+        if (before < 0 || stored() != before)
+            return fail("stale or malformed upload");
+        for (int i = 0; i < 8; ++i)
+            tofuPage->alarmImage(profile.ip, profile.data, jpg);
+        if (stored() != before + 8 || id(0) != newest || !until([&] { return id(0) == newest + 8; }) ||
+            id(5) != newest + 3 || id(6) != newest || viewer->isVisible())
+            return fail("display queue overflow affected alarm storage or ordering");
+        display->setCurrentIndex(display->findData(5));
+        tofuPage->alarmImage(profile.ip, profile.data, jpg);
+        tofuPage->alarmImage(profile.ip, profile.data, jpg);
+        if (!until([&] { return id(0) == newest + 9; }) || stored() != before + 10)
+            return fail("display interval blocked stored event");
+        display->setCurrentIndex(display->findData(0));
+        tofuPage->alarmImage(profile.ip, profile.data, jpg);
+        if (stored() != before + 11 || id(0) != newest + 9)
+            return fail("unbound upload at current channel only");
+        qInfo() << "PASS alarm source guard, queue overflow, independent storage and display throttling";
         style->setCurrentIndex(0);
         save->click();
         display->setCurrentIndex(display->findData(0));
@@ -653,6 +752,28 @@ int main(int argc, char **argv) {
         return fail("joined 8888 alarm channel");
     check.finish();
     qInfo() << "PASS event channel follows joined control and AIInfo session, standalone remains unknown";
+    {
+        auto *alerts = window.findChild<QTableWidget *>("monitorAlarms");
+        auto *style = window.findChild<QComboBox *>("desktop/imageAlarmStyle");
+        const auto jpeg = frame.mid(25, frame.size() - 29);
+        style->setCurrentIndex(1);
+        const auto last = alerts->item(0, 0)->data(Qt::UserRole);
+        tofuPage->alarmImage(profile.ip, profile.data, jpeg);
+        video->selectChannel(channel == 1 ? 2 : 1);
+        tofuPage->alarmImage(profile.ip, profile.data, jpeg);
+        QEventLoop loop;
+        QTimer::singleShot(35, &loop, &QEventLoop::quit);
+        loop.exec();
+        if (alerts->item(0, 0)->data(Qt::UserRole) != last)
+            return fail("current-channel change did not discard stale display");
+        video->selectChannel(channel);
+        tofuPage->alarmImage(profile.ip, profile.data, jpeg);
+        if (!until([&] { return alerts->item(0, 0)->data(Qt::UserRole) != last; }) ||
+            alerts->item(0, 1)->icon().isNull())
+            return fail("current-channel image missing after reselection");
+        style->setCurrentIndex(0);
+        qInfo() << "PASS current channel rejects stale images and resumes on reselection";
+    }
     video->showStatistics();
     if (!clickVisible(window.findChild<QPushButton *>("statisticsReadDevice")))
         return fail("statistics device action");

@@ -103,11 +103,12 @@ void Workbench::monitorPreferences(QFormLayout *form) {
                 n = initial;
         }
         for (int v : options) {
-            const auto text = v == 10000            ? tr("禁用")
-                              : v == -1             ? tr("全部显示")
-                              : sound               ? tr("%1 次").arg(v)
-                              : v == 60 || v == 120 ? tr("%1 分钟").arg(v / 60)
-                                                    : tr("%1 秒").arg(v);
+            const auto text = v == 10000 ? tr("禁用")
+                              : v == -1  ? tr("全部显示")
+                              : sound    ? tr("%1 次").arg(v)
+                              : key != "desktop/alarmDisplay" && (v == 60 || v == 120)
+                                  ? tr("%1 分钟").arg(v / 60)
+                                  : tr("%1 秒").arg(v);
             box->addItem(text, v);
         }
         box->setCurrentIndex(box->findData(n));

@@ -713,44 +713,14 @@ QPointF Atlas::project(double lat, double lon) {
 QPointF Atlas::unproject(QPointF p) {
     return {p.x() * 360 - 180, std::atan(std::sinh((1 - 2 * p.y()) * pi)) * 180 / pi};
 }
-namespace {
-QString tileDirectory(const QString &base) {
-    if (base.isEmpty() || !QDir::isAbsolutePath(base))
-        return {};
-    for (const auto *sub : {"MultiDevApp/maparcgis/tiles", "maparcgis/tiles", "tiles", "."}) {
-        QDir dir(QDir(base).filePath(sub));
-        if (!dir.exists())
-            continue;
-        for (int z = 0; z <= 20; ++z)
-            if (QFileInfo(dir.filePath(QString::number(z))).isDir())
-                return dir.canonicalPath();
-    }
-    return {};
-}
-QString localMap() {
-    const auto selected = tileDirectory(QSettings().value("map/path").toString());
-    if (!selected.isEmpty())
-        return selected;
-    if (QStandardPaths::isTestModeEnabled())
-        return {};
-    QDir bin(QCoreApplication::applicationDirPath());
-    // On macOS the executable lives three levels below the folder that contains the app.
-    for (int i = 0; i <= 3; ++i) {
-        for (const auto *sub : {"MultiDevApp/maparcgis/tiles", "maparcgis/tiles"}) {
-            auto found = tileDirectory(bin.filePath(sub));
-            if (!found.isEmpty())
-                return found;
-        }
-        if (!bin.cdUp())
-            break;
-    }
-    return {};
-}
-} // namespace
+#include "map/MapSources.h"
+#include "Language.h"
 
 class TileCanvas final : public QWidget {
   public:
-    QString root;
+    maps::Catalog catalog;
+    int core = 0, style = -1;
+    QString root, labels, layerNote;
     QList<Profile> devices;
     int zoom = 3;
     QPointF center = {.5, .5}, last;
@@ -785,12 +755,17 @@ class TileCanvas final : public QWidget {
         else
             view(homeCenter, homeZoom);
     }
-    void load(const QString &path) {
-        root = path;
+    void load(int selectedCore, int selectedStyle) {
+        core = selectedCore;
+        style = selectedStyle;
+        const auto layers = catalog.layers(core, style);
+        root = layers.base;
+        labels = layers.labels;
+        layerNote = layers.note;
         const bool customZoom = QSettings().contains("map/zoomControls");
         if (!customZoom)
             zoomControls->setChecked(true);
-        setProperty("tileRoot", path);
+        setProperty("tileRoot", root);
         sparseLevels.clear();
         cache.clear();
         unavailable.clear();
@@ -799,17 +774,16 @@ class TileCanvas final : public QWidget {
         homeZoom = 3;
         minZoom = 2;
         maxZoom = nativeZoom = 20;
-        if (root.isEmpty())
-            return home();
         QDir base(root);
         QList<int> levels;
-        for (int i = 0; i <= 20; ++i)
-            if (QFileInfo(base.filePath(QString::number(i))).isDir())
-                levels << i;
-        if (levels.isEmpty())
-            return home();
-        minZoom = qMin(minZoom, levels.first());
-        nativeZoom = levels.last();
+        if (!root.isEmpty())
+            for (int i = 0; i <= 20; ++i)
+                if (QFileInfo(base.filePath(QString::number(i))).isDir())
+                    levels << i;
+        if (!levels.isEmpty()) {
+            minZoom = qMin(minZoom, levels.first());
+            nativeZoom = levels.last();
+        }
         // A single tile in a regional overview produces an isolated square.
         // Detect it by coverage, independent of the region and file extension.
         for (int z : levels) {
@@ -823,8 +797,8 @@ class TileCanvas final : public QWidget {
                 sparseLevels.insert(z);
         }
         maxZoom = qMax(world.lastLevel() + 2, qMin(20, nativeZoom + 4));
-        const auto ini = base.absoluteFilePath("../../config/video_system.ini");
-        if (base.dirName() == "tiles" && QFileInfo::exists(ini)) {
+        const auto ini = catalog.config();
+        if (!ini.isEmpty()) {
             QSettings config(ini, QSettings::IniFormat);
             if (!customZoom)
                 zoomControls->setChecked(config.value("MapConfig/MapZoomControlShow", 1).toInt() != 0);
@@ -837,6 +811,8 @@ class TileCanvas final : public QWidget {
                 return home();
             }
         }
+        if (levels.isEmpty())
+            return home();
         // A bare XYZ directory may contain only a small, regional subset of the world.
         auto median = [](const QDir &dir, bool folders) {
             QList<int> numbers;
@@ -871,16 +847,31 @@ class TileCanvas final : public QWidget {
             return pix;
         if (unavailable.contains(key))
             return nullptr;
-        for (auto ext : {".jpg", ".png", ".jpeg"}) {
-            const auto path = QDir(root).filePath(key + ext);
-            if (!QFileInfo(path).isFile())
-                continue;
-            QImageReader reader(path);
-            reader.setScaledSize({256, 256});
-            const auto image = reader.read();
-            if (image.isNull())
-                continue;
-            cache.insert(key, new QPixmap(QPixmap::fromImage(image)));
+        auto decode = [&key](const QString &dir) -> QPixmap {
+            for (auto ext : {".jpg", ".png", ".jpeg"}) {
+                const auto path = QDir(dir).filePath(key + ext);
+                if (!QFileInfo(path).isFile())
+                    continue;
+                QImageReader reader(path);
+                reader.setScaledSize({256, 256});
+                const auto image = reader.read();
+                if (!image.isNull())
+                    return QPixmap::fromImage(image);
+            }
+            return {};
+        };
+        auto tile = decode(root);
+        if (!tile.isNull()) {
+            // Compose matching XYZ tiles before parent cropping. Never place a label
+            // over a different map, a missing tile, or an unrelated zoom level.
+            if (!labels.isEmpty()) {
+                const auto names = decode(labels);
+                if (!names.isNull()) {
+                    QPainter painter(&tile);
+                    painter.drawPixmap(0, 0, names);
+                }
+            }
+            cache.insert(key, new QPixmap(std::move(tile)));
             return cache.object(key);
         }
         unavailable.insert(key, new bool(true));
@@ -1062,6 +1053,8 @@ class TileCanvas final : public QWidget {
         }
         if (online.active())
             explanation = online.credit + (anyLocal || anyWorld ? "\n正在加载，暂用离线影像补齐。" : "");
+        else if (imagery && !layerNote.isEmpty())
+            explanation = ui::text(layerNote) + (explanation.isEmpty() ? QString() : "\n" + explanation);
         if (coverage && lastSummary != title + explanation) {
             lastSummary = title + explanation;
             coverage(title, explanation);
@@ -1226,7 +1219,7 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     form->addRow("目标经度", lon);
     form->addRow("目标纬度", lat);
     auto *layer = new QLabel;
-    form->addRow("地图类型", layer);
+    layer->setObjectName("mapLayerStatus");
     auto *level = new QSpinBox;
     level->setObjectName("mapZoom");
     level->setKeyboardTracking(false);
@@ -1236,6 +1229,22 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     list->setPlaceholderText("请选择设备");
     list->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     form->addRow("选择设备", list);
+    auto *style = new QComboBox;
+    style->setObjectName("cboxMapStyle");
+    style->addItems({"街道图", "卫星图", "混合图"});
+    form->insertRow(2, "地图类型", style);
+    auto *engineLabel = new QLabel("地图内核");
+    auto *engine = new QComboBox;
+    engine->setObjectName("mapCoreChoice");
+    engine->setToolTip("切换离线地图目录。在线地图仅使用本次确认的地址。");
+    engine->addItem("天地图", maps::Tiandi);
+    engine->addItem("谷歌地图", maps::Google);
+    engine->addItem("ArcGis", maps::ArcGis);
+    const int saved = QSettings().value("map/core", maps::ArcGis).toInt();
+    currentCore = maps::supported(saved) ? saved : maps::Tiandi;
+    engine->setCurrentIndex(engine->findData(currentCore));
+    bar->insertWidget(bar->indexOf(showZoom), engineLabel);
+    bar->insertWidget(bar->indexOf(showZoom), engine);
     auto *nearby = new QLineEdit;
     nearby->setObjectName("mapNearestName");
     nearby->setReadOnly(true);
@@ -1263,11 +1272,12 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     for (auto *b : {go, display, position, write, open, feed, find, reset, reload})
         v->addWidget(b);
     v->addStretch();
+    v->addWidget(layer);
     auto *credit = new QLabel;
     credit->setObjectName("mapCoverage");
     credit->setWordWrap(true);
     credit->setTextFormat(Qt::PlainText);
-    credit->setStyleSheet("color:#c5d6e1;font-size:12px");
+    credit->setStyleSheet("font-size:12px");
     v->addWidget(credit);
     canvas->coverage = [layer, credit](const QString &title, const QString &note) {
         layer->setText(title);
@@ -1308,15 +1318,67 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
         connect(photo, &QToolButton::toggled, this, [=](bool selected) {
             if (selected)
                 canvas->online.stop();
-            for (QWidget *control : QList<QWidget *>{canvas, panel, positionStatus, showZoom, devices,
-                                                     snapshot, overview, folder})
+            for (QWidget *control : QList<QWidget *>{canvas, panel, positionStatus, engineLabel, engine,
+                                                     showZoom, devices, snapshot, overview, folder})
                 control->setVisible(!selected);
             imageView->setVisible(selected);
         });
     }
+    auto updateStyle = [=] {
+        const QSignalBlocker guard(style);
+        const bool custom = !canvas->catalog.package && !canvas->catalog.root.isEmpty();
+        const bool network = canvas->online.active();
+        style->setEnabled(canvas->imagery && !network && !custom && !canvas->root.isEmpty());
+        style->setPlaceholderText(ui::text(!canvas->imagery    ? "坐标网格"
+                                           : network || custom ? "自定义 XYZ"
+                                                               : "全球概览"));
+        style->setCurrentIndex(style->isEnabled() ? canvas->style : -1);
+        layer->setToolTip(network ? QString() : canvas->root);
+    };
+    loadSources = [=](bool preserveView) {
+        // An approved online source is independent of the offline folder preference.
+        // Do not restart requests or expose a new location to it on a settings change.
+        if (canvas->online.active())
+            return;
+        const int before = currentCore;
+        if (!preserveView) {
+            pendingLocal = false;
+            canvas->catalog = maps::local();
+            if (!QSettings().contains("map/core"))
+                currentCore = canvas->catalog.initialCore();
+        }
+        int type = canvas->style;
+        if (canvas->core != currentCore || type < 0)
+            type = maps::defaultStyle(currentCore);
+        const auto center = canvas->center;
+        const auto zoom = canvas->zoom;
+        canvas->load(currentCore, type);
+        if (preserveView)
+            canvas->view(center, zoom);
+        updateStyle();
+        if (before != currentCore)
+            emit mapCoreChanged(currentCore);
+    };
+    connect(this, &Atlas::mapCoreChanged, engine, [engine](int core) {
+        const QSignalBlocker guard(engine);
+        engine->setCurrentIndex(engine->findData(core));
+    });
+    connect(engine, &QComboBox::currentIndexChanged, this, [=](int index) {
+        if (index >= 0)
+            setMapCore(engine->itemData(index).toInt());
+    });
+    connect(style, &QComboBox::currentIndexChanged, this, [=](int index) {
+        if (index < 0 || !style->isEnabled() || canvas->online.active())
+            return;
+        canvas->style = index;
+        loadSources(true);
+    });
     auto showLayer = [=](bool images, bool useNetwork = false) {
-        if (!useNetwork)
+        if (!useNetwork) {
             canvas->online.stop();
+            if (!pendingLocal && canvas->core != currentCore)
+                loadSources(true);
+        }
         where->clear();
         failure->hide();
         canvas->imagery = images;
@@ -1324,7 +1386,7 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
         canvas->lastSummary.clear();
         canvas->limitDetail();
         canvas->changed();
-        layer->setToolTip(useNetwork ? QString() : canvas->root);
+        updateStyle();
         (useNetwork ? online : images ? local : grid)->setChecked(true);
         canvas->update();
     };
@@ -1356,7 +1418,7 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
             canvas->update();
             return;
         }
-        canvas->load(localMap());
+        loadSources(false);
         showLayer(true);
     });
     connect(snapshot, &QPushButton::clicked, this, [this, report] {
@@ -1520,23 +1582,48 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
                 emit selected(canvas->devices[i], b == open ? 0 : 2);
         });
     connect(folder, &QPushButton::clicked, this, [this, &s, showLayer] {
-        auto dir = QFileDialog::getExistingDirectory(this, "选择安装目录、maparcgis 或 XYZ 瓦片目录");
+        auto dir = QFileDialog::getExistingDirectory(this, "选择安装目录、地图内核目录或 XYZ 瓦片目录");
         if (dir.isEmpty())
             return;
-        const auto tiles = tileDirectory(dir);
-        if (tiles.isEmpty()) {
+        const auto selected = maps::inspect(dir);
+        if (selected.root.isEmpty()) {
             QMessageBox::warning(this, "离线地图", "没有找到 z/x/y 格式的本地瓦片目录。");
             return;
         }
-        QSettings().setValue("map/path", tiles);
-        canvas->load(tiles);
+        canvas->online.stop();
+        QSettings().setValue("map/path", selected.root);
+        const bool changed = selected.selectedCore && currentCore != selected.selectedCore;
+        if (selected.selectedCore) {
+            currentCore = selected.selectedCore;
+            QSettings().setValue("map/core", currentCore);
+        }
+        canvas->core = currentCore;
+        canvas->style = selected.selectedStyle;
+        loadSources(false);
+        if (changed)
+            emit mapCoreChanged(currentCore);
         showLayer(true);
         s.log("地图", "选择本地瓦片目录");
     });
     // A saved network share or a protected Documents folder may pause directory
     // enumeration. Do not access that folder while the monitor is starting.
-    canvas->load(pendingLocal ? QString{} : localMap());
+    if (pendingLocal)
+        canvas->load(currentCore, maps::defaultStyle(currentCore));
+    else
+        loadSources(false);
     showLayer(true);
+}
+
+void Atlas::setMapCore(int core) {
+    if (!maps::supported(core))
+        return;
+    QSettings().setValue("map/core", core);
+    if (currentCore == core)
+        return;
+    currentCore = core;
+    if (!pendingLocal)
+        loadSources(true);
+    emit mapCoreChanged(core);
 }
 
 void Atlas::setPositionSession(const QString &ip, int port) {
@@ -1560,8 +1647,7 @@ void Atlas::positionResult(const QString &ip, int port, const QString &text, boo
 void Atlas::loadLocalOnce() {
     if (!pendingLocal)
         return;
-    pendingLocal = false;
-    canvas->load(localMap());
+    loadSources(false);
     canvas->update();
 }
 

@@ -37,6 +37,10 @@ QString commandName(int code) {
         return "心跳";
     case 0x0A04:
         return "修改设备密码";
+    case 0x0B32:
+        return "更新激光测距 IP 地址";
+    case 0x0B39:
+        return "更新激光补光 IP 地址";
     case 0x0B33:
         return "屏蔽区";
     case 0x0B36:

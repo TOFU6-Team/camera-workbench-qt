@@ -42,6 +42,18 @@ class Trace final : public QObject {
                     note(b->objectName(), "shown");
             }
             break;
+        case QEvent::StyleChange:
+            if (auto *button = qobject_cast<QAbstractButton *>(o);
+                button && button->objectName() == "btnAlarm" && button->isHidden()) {
+                const QString style = button->styleSheet();
+                if (style.contains("tomato"))
+                    note(button->objectName(), "alarmHighlight");
+                else if (style.contains("palette(text)"))
+                    note(button->objectName(), "alarmNormal");
+                else if (style.contains("QPushButton:pressed"))
+                    note(button->objectName(), "alarmStopped");
+            }
+            break;
         case QEvent::ActionAdded:
             if (auto *action = static_cast<QActionEvent *>(e)->action();
                 action && !action->property("_actionTraced").toBool()) {

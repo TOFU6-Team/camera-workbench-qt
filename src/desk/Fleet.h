@@ -47,6 +47,8 @@ class Atlas final : public QWidget {
   public:
     explicit Atlas(Store &s, bool deferLocal = false, QWidget *imageView = nullptr);
     void enableImageView(bool enabled);
+    int mapCore() const { return currentCore; }
+    void setMapCore(int core);
     void loadLocalOnce();
     void setHome(double longitude, double latitude, int level);
     void resetHome();
@@ -59,8 +61,11 @@ class Atlas final : public QWidget {
   signals:
     void selected(const Profile &profile, int action);
     void positionRequested(const QString &ip, int port, double longitude, double latitude);
+    void mapCoreChanged(int core);
 
   private:
+    int currentCore = 8;
+    std::function<void(bool)> loadSources;
     QString positionHost;
     int positionPort = 0;
     quint64 positionEpoch = 0;

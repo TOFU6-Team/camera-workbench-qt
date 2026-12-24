@@ -142,6 +142,158 @@ bool waitFor(std::function<bool()> ready) {
     return ready();
 }
 
+bool exerciseSources(Store &store, const QDir &out) {
+#define CHECK_SOURCE(expr)                                                                                   \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            qCritical() << "Map source failed" << __LINE__ << #expr;                                         \
+            return false;                                                                                    \
+        }                                                                                                    \
+    } while (0)
+    QTemporaryDir package;
+    CHECK_SOURCE(package.isValid());
+    const auto root = package.filePath("MultiDevApp");
+    CHECK_SOURCE(QDir(root).mkpath("config"));
+    const QPointF at = Atlas::unproject(QPointF(tileX + .5, tileY + .5) / 4096.);
+    QSettings config(root + "/config/video_system.ini", QSettings::IniFormat);
+    config.setValue("MapConfig/MapCore", 4);
+    config.setValue("MapConfig/MapZoom", 12);
+    config.setValue("MapConfig/MapCenter", QString("%1,%2").arg(at.x(), 0, 'f', 8).arg(at.y(), 0, 'f', 8));
+    config.sync();
+    auto tile = [&](const QString &name, QColor color, bool label = false) {
+        QImage image(256, 256, QImage::Format_ARGB32);
+        if (label) {
+            image.fill(Qt::transparent);
+            QPainter p(&image);
+            p.fillRect(128, 0, 128, 256, color);
+        } else
+            image.fill(color);
+        return writeTile(root + "/" + name, 12, tileX, tileY, image);
+    };
+    CHECK_SOURCE(tile("maparcgis/tiles", blocks[0]) && tile("mapgoogle/tiles", blocks[1]) &&
+                 tile("maptian/tiles_vec_w", blocks[2]) && tile("maptian/tiles_cva_w", blocks[3], true));
+    QSettings settings;
+    settings.remove("map");
+    // A legacy ArcGIS tile path must retain access to sibling sources without being rewritten.
+    const auto legacy = root + "/maparcgis/tiles";
+    settings.setValue("map/path", legacy);
+    {
+        Atlas deferred(store, true);
+        QList<int> changes;
+        QObject::connect(&deferred, &Atlas::mapCoreChanged, &deferred, [&](int core) { changes << core; });
+        auto *canvas = deferred.findChild<QWidget *>("offlineMap");
+        CHECK_SOURCE(canvas && deferred.mapCore() == 8 && canvas->property("tileRoot").toString().isEmpty());
+        deferred.loadLocalOnce();
+        CHECK_SOURCE(deferred.mapCore() == 4 && changes == QList<int>{4} && !settings.contains("map/core"));
+        deferred.setMapCore(7);
+        CHECK_SOURCE(deferred.mapCore() == 4 && changes.size() == 1 && !settings.contains("map/core"));
+    }
+    {
+        View v(store, out);
+        auto *engine = v.atlas.findChild<QComboBox *>("mapCoreChoice");
+        auto *style = v.atlas.findChild<QComboBox *>("cboxMapStyle");
+        auto *note = v.atlas.findChild<QLabel *>("mapCoverage");
+        auto *refresh = v.atlas.findChild<QAbstractButton *>("mapRefresh");
+        CHECK_SOURCE(engine && style && note && refresh && engine->isVisible() && style->isVisible() &&
+                     engine->count() == 3 && style->count() == 3 && engine->currentData().toInt() == 4 &&
+                     style->currentIndex() == 0 && v.level->value() == 12);
+        auto check = [&](QColor west, QColor east, int zoom = 12) {
+            QApplication::processEvents();
+            auto image = v.map->grab().toImage().scaled(v.map->size());
+            const auto center = image.rect().center();
+            return !image.isNull() && closeColor(image.pixelColor(center + QPoint(-64, 40)), west) &&
+                   closeColor(image.pixelColor(center + QPoint(64, 40)), east) &&
+                   qAbs(v.lon->value() - at.x()) < .00001 && qAbs(v.lat->value() - at.y()) < .00001 &&
+                   v.level->value() == zoom;
+        };
+        CHECK_SOURCE(check(blocks[2], blocks[3]));
+        v.level->setValue(13);
+        CHECK_SOURCE(check(blocks[2], blocks[3], 13)); // Overlay and parent have the same crop.
+        v.level->setValue(12);
+        style->setCurrentIndex(1);
+        CHECK_SOURCE(check(blocks[2], blocks[3]) && note->text().contains("缺少卫星"));
+        CHECK_SOURCE(tile("maptian/tiles_img_w", detail));
+        refresh->click();
+        CHECK_SOURCE(check(detail, detail) && !note->text().contains("缺少卫星"));
+        style->setCurrentIndex(2);
+        CHECK_SOURCE(check(detail, detail) && note->text().contains("缺少影像注记"));
+        CHECK_SOURCE(tile("maptian/tiles_cia_w", blocks[0], true));
+        refresh->click();
+        CHECK_SOURCE(check(detail, blocks[0]));
+        CHECK_SOURCE(v.atlas.grab().save(out.filePath("tiandi-hybrid.png")));
+        style->setCurrentIndex(0);
+        CHECK_SOURCE(check(blocks[2], blocks[3]));
+        engine->setCurrentIndex(1);
+        CHECK_SOURCE(v.atlas.mapCore() == 6 && style->currentIndex() == 0 && check(blocks[1], blocks[1]));
+        style->setCurrentIndex(2);
+        CHECK_SOURCE(check(blocks[1], blocks[1]) && note->text().contains("缺少卫星"));
+        CHECK_SOURCE(tile("mapgoogle/tiles_hybrid", blocks[3]));
+        refresh->click();
+        CHECK_SOURCE(check(blocks[3], blocks[3]) && note->text().contains("共用"));
+        style->setCurrentIndex(1);
+        CHECK_SOURCE(check(blocks[3], blocks[3]) && !note->text().contains("共用"));
+        engine->setCurrentIndex(2);
+        CHECK_SOURCE(v.atlas.mapCore() == 8 && style->currentIndex() == 1 && check(blocks[0], blocks[0]));
+        for (int type : {0, 2}) {
+            style->setCurrentIndex(type);
+            CHECK_SOURCE(check(blocks[0], blocks[0]) && note->text().contains("仅有卫星"));
+        }
+        v.grid->click();
+        CHECK_SOURCE(!style->isEnabled());
+        v.offline->click();
+        CHECK_SOURCE(style->isEnabled() && style->currentIndex() == 2 && check(blocks[0], blocks[0]));
+        CHECK_SOURCE(settings.value("map/core").toInt() == 8 &&
+                     settings.value("map/path").toString() == legacy);
+        CHECK_SOURCE(config.value("MapConfig/MapCore").toInt() == 4);
+    }
+    {
+        View v(store, out);
+        CHECK_SOURCE(v.atlas.mapCore() == 8 &&
+                     v.atlas.findChild<QComboBox *>("cboxMapStyle")->currentIndex() == 1);
+        const auto before = v.map->property("tileRoot").toString();
+        CHECK_SOURCE(before == QDir(legacy).canonicalPath());
+        auto *choose = v.atlas.findChild<QPushButton *>("mapFolder");
+        auto *style = v.atlas.findChild<QComboBox *>("cboxMapStyle");
+        CHECK_SOURCE(choose && style);
+        auto select = [&](const QString &folder, int core, int type) {
+            bool accepted = false;
+            QTimer::singleShot(50, &v.atlas, [&] {
+                auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    qFatal("Map directory chooser missing");
+                dialog->setDirectory(root + "/" + folder);
+                accepted = QMetaObject::invokeMethod(dialog, "accept");
+            });
+            choose->click();
+            return accepted && v.atlas.mapCore() == core && style->currentIndex() == type &&
+                   settings.value("map/core").toInt() == core &&
+                   settings.value("map/path").toString() == QDir(root).canonicalPath();
+        };
+        CHECK_SOURCE(select("mapgoogle/tiles_hybrid", 6, 1));
+        CHECK_SOURCE(select("maptian", 4, 0));
+        CHECK_SOURCE(select("maparcgis/tiles", 8, 1));
+        CHECK_SOURCE(QDir(root + "/mapgoogle").removeRecursively());
+        v.atlas.setMapCore(6);
+        CHECK_SOURCE(v.map->property("tileRoot").toString().isEmpty());
+        CHECK_SOURCE(geographical(v.capture("missing-provider", 3, reported)));
+        CHECK_SOURCE(v.atlas.findChild<QLabel *>("mapCoverage")->text().contains("没有该内核"));
+        v.atlas.setMapCore(8);
+        CHECK_SOURCE(v.map->property("tileRoot").toString() == before);
+    }
+    settings.remove("map");
+    settings.setValue("map/path", package.path());
+    config.setValue("MapConfig/MapCore", 99);
+    config.sync();
+    {
+        View v(store, out);
+        CHECK_SOURCE(v.atlas.mapCore() == 4 && v.map->property("tileRoot").toString() ==
+                                                   QDir(root + "/maptian/tiles_vec_w").canonicalPath());
+    }
+    settings.remove("map");
+    return true;
+#undef CHECK_SOURCE
+}
+
 bool exerciseSidebar(Store &store, const QDir &out, const QString &root) {
     View v(store, out);
     auto button = [&](const QString &title) -> QPushButton * {
@@ -155,7 +307,7 @@ bool exerciseSidebar(Store &store, const QDir &out, const QString &root) {
     auto *open = button("查看设备参数");
     auto *video = button("显示选择设备视频");
     auto *folder = button("打开地图目录…");
-    auto *list = v.atlas.findChild<QComboBox *>();
+    auto *list = v.atlas.findChild<QComboBox *>("mapDevice");
     if (!find || !center || !open || !video || !folder || !list || find->isEnabled() ||
         center->isEnabled() || open->isEnabled() || video->isEnabled())
         return false;
@@ -721,6 +873,13 @@ bool exerciseOnline(Store &store, QDir out) {
         return false;
     v.atlas.grab().save(out.filePath("online-panel.png"));
     auto requests = paths.size();
+    auto *style = v.atlas.findChild<QComboBox *>("cboxMapStyle");
+    if (!style || style->isEnabled())
+        return false;
+    v.atlas.setMapCore(6);
+    QApplication::processEvents();
+    if (!online->isChecked() || credit->text() != "模拟 XYZ" || paths.size() != requests)
+        return false;
     refresh->click();
     if (!waitFor([&] { return paths.size() > requests && credit->text() == "模拟 XYZ"; }))
         return false;
@@ -769,6 +928,7 @@ int main(int argc, char **argv) {
     QStandardPaths::setTestModeEnabled(true);
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, work.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, work.filePath("system"));
     app.setOrganizationName("CameraWorkbenchTests");
     app.setApplicationName("OfflineAtlas");
     Store store(work.filePath("map.sqlite"));
@@ -788,9 +948,13 @@ int main(int argc, char **argv) {
             return 6;
     }
 
+    if (!exerciseSources(store, out))
+        return 19;
+    qInfo() << "PASS MapCore 4/6/8, style 0/1/2, overlays, fallback, refresh, lazy INI and legacy path";
     if (!exerciseOnline(store, out))
         return 15;
     qInfo() << "PASS loopback online XYZ, attribution, refresh, invalid replies, fallback, custom home";
+    settings.remove("map");
     if (!exerciseEditing(work.filePath("edit.sqlite"), out))
         return 17;
     qInfo() << "PASS map controls, local coordinates, concurrent edit, read-only failure, reload, JPEG/PNG and bounds";
@@ -849,11 +1013,25 @@ int main(int argc, char **argv) {
         const auto local = QDir(app.arguments().at(2)).canonicalPath();
         if (local.isEmpty())
             return 13;
+        settings.remove("map");
         settings.setValue("map/path", local);
         View view(store, out);
         for (int z : {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19})
             if (view.capture(QString("local-z%1").arg(z), z, z == 3 ? reported : original).isNull())
                 return 14;
+        // Optional read-only check against the operator's original installation.
+        const QDir package(local);
+        if (package.exists("maparcgis/tiles") && package.exists("maptian/tiles_vec_w") &&
+            package.exists("mapgoogle/tiles")) {
+            for (auto [id, sub] : QList<QPair<int, QString>>{
+                     {4, "maptian/tiles_vec_w"}, {6, "mapgoogle/tiles"}, {8, "maparcgis/tiles"}}) {
+                view.atlas.setMapCore(id);
+                auto image = view.capture(QString("local-core-%1").arg(id), 12, original);
+                if (image.isNull() || view.map->property("tileRoot").toString() != package.filePath(sub))
+                    return 20;
+                qInfo() << "PASS read-only installed map" << id << sub;
+            }
+        }
     }
     qInfo() << "PASS Atlas world coverage, grid labels, sparse tiles, parent crops and child priority";
     return 0;

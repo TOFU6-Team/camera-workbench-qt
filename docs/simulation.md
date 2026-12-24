@@ -12,7 +12,7 @@ cmake -S . -B build-sim -DCMAKE_BUILD_TYPE=Release \
   -DCAMERA_AI_TESTS=ON -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
 cmake --build build-sim --parallel 4
 trace="$(mktemp -d "$PWD/build-sim/ui.XXXXXXXX")"
-TOFU6_UI_TRACE="$trace" CAMERA_UI_OUTPUT="$trace/screens" \
+TOFU6_UI_TRACE="$trace" TOFU6_ALARM_TEST="$trace/alarms" CAMERA_UI_OUTPUT="$trace/screens" \
   ctest --test-dir build-sim -C Release --output-on-failure
 python3 scripts/ui_report.py "$trace" "$trace.tsv" --strict
 ```
@@ -26,7 +26,8 @@ Windows 下使用对应的 Qt SDK 和编译器，把 Python 路径替换为 `.ve
 | 测试程序或 CTest 项 | 验证范围 |
 | --- | --- |
 | device_session | 参数逐项读写、读回不符、取消、控制请求、20 行预置位、变倍、聚焦模式、校准、单次和循环扫描、拼接图定位、扩展方向、网络设置、会话中断 |
-| paired_session、access_options | 接入表单、全自动接入条件、8888 和 8089 联动、登录失败、重启倒计时及取消、两种倍率表传输、吊舱选项、断开及图像缩略图 |
+| ranging | 只读连接、断开、粘包与分包、模拟十行命令、模板保存和载入、清空、窗口缩放。只在本机回环监听 |
+| paired_session、access_options | 接入表单、全自动接入条件、8888 和 8089 联动、登录失败、重启倒计时及取消、两种倍率表传输、吊舱选项、断开、图像缩略图、历史图固定、恢复跟随和突发队列 |
 | lens_table | 五种 TXT 校验、转换及 SQLite 重开，检查非法行、重复、错误类型和已有输出保护 |
 | tofu_buttons、tofu | 48M 手动操作、图像分片与标注、历史统计、时间计划、右键标定、维护与合成文件递送 |
 | admin_review、desktop_review | 前台菜单及设备树、三类档案、用户登录和权限、事件确认、跨页导出、打印预览、统计、连接建立中退出 |
@@ -40,6 +41,7 @@ Windows 下使用对应的 Qt SDK 和编译器，把 Python 路径替换为 `.ve
 
 - 每次测试创建一个新目录，避免把旧版本的点击算进当前版本。默认发布构建关闭 `CAMERA_UI_TRACE`。打开时记录 Qt 控件标识、事件名及进程号，不保存账号、文本框内容或实际设备地址。
 - `clicked` 表示执行了按钮点击，`pressed` 也可用于按住操作，`triggered` 表示执行了菜单动作。自动化既有在控件上发送鼠标事件，也有调用 Qt 控件的 `click()`。同名标识合并统计。仅出现 `shown`、`created`、`offered` 或被程序改为勾选都不计为直接操作。
+- 原版隐藏指示灯 `btnAlarm` 没有点击动作。仅在始终隐藏、视频前端测试观察到高亮、恢复和停闪事件时单列为模拟信号。
 - 用户管理权限 `right5` 只能随管理员身份联动。核验禁用、管理员切换和普通用户权限，不会人为解锁。Qt 文件框自带导航不计入应用按钮。
 - 按钮总数指当前测试生成的不同标识。未命名控件、条件分支、操作系统对话框和原厂程序没有统一分母。不能从数字推导原版覆盖率。结合构建目录 `checks` 下的截图与导出文件、CTest 日志和[逐页核验](review.md)判断操作结果。
 - 固件测试使用生成数据和模拟接收端。打印止于预览，声音使用虚拟输出，地图网络请求发至本机模拟图源。系统启动项、永久删除、账号和设备控制仅在隔离环境验证。没有对真实设备执行升级、重启、改址或运动。
