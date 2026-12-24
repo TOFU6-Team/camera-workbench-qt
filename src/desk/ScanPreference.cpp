@@ -12,7 +12,7 @@ bool enabled() {
 qint64 administrator(const Store &store) {
     if (store.permissions != 127 || store.operatorName.trimmed().isEmpty())
         return 0;
-    QSqlQuery q(store.db);
+    QSqlQuery q(store.accounts());
     q.prepare("SELECT id FROM local_operator WHERE name=? AND active=1 AND rights=127");
     q.addBindValue(store.operatorName);
     return q.exec() && q.next() ? q.value(0).toLongLong() : 0;

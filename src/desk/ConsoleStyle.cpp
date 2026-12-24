@@ -260,17 +260,6 @@ int themeIndex() {
         return 2;
     }
 }
-void information(QWidget *parent, const QString &title, const QString &body) {
-    const int seconds = QSettings().value("desktop/tipSeconds", 3).toInt();
-    if (seconds == 10000)
-        return;
-    QMessageBox box(QMessageBox::Information, title, body, QMessageBox::Ok, parent);
-    box.setTextFormat(Qt::PlainText);
-    if (seconds > 0)
-        QTimer::singleShot(qMin(120, seconds) * 1000, &box, &QDialog::accept);
-    box.exec();
-}
-
 void theme() {
     QPalette p;
     p.setColor(QPalette::Window, QColor("#41464e"));

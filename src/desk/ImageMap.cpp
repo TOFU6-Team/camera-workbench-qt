@@ -390,6 +390,9 @@ void ImageMap::message(const QString &text) {
 }
 
 bool ImageMap::initialize() {
+    // Server tables and cascading keys are installed at workspace creation.
+    if (store.remote())
+        return store.db.isOpen();
     const QStringList schema{
         "CREATE TABLE IF NOT EXISTS image_map(id INTEGER PRIMARY KEY AUTOINCREMENT,"
         "name TEXT NOT NULL UNIQUE COLLATE NOCASE,photo BLOB NOT NULL,thumb BLOB NOT NULL)",
@@ -457,15 +460,20 @@ void ImageMap::importFiles(const QStringList &paths) {
         if (!photo.scaled(168, 116, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(&thumb, "PNG"))
             continue;
         QSqlQuery query(store.db);
-        query.prepare("INSERT OR IGNORE INTO image_map(name,photo,thumb) VALUES(?,?,?)");
+        query.prepare(
+            store.postgres()
+                ? "INSERT INTO image_map(name,photo,thumb) VALUES(?,?,?) ON CONFLICT DO NOTHING RETURNING id"
+            : store.mysql() ? "INSERT INTO image_map(name,photo,thumb) VALUES(?,?,?)"
+                            : "INSERT OR IGNORE INTO image_map(name,photo,thumb) VALUES(?,?,?)");
         query.addBindValue(QFileInfo(path).fileName());
         query.addBindValue(data);
         query.addBindValue(thumb.data());
-        if (!query.exec() || query.numRowsAffected() != 1)
+        if (!query.exec() || (store.postgres() ? !query.next() : query.numRowsAffected() != 1))
             continue;
         ++added;
         if (!first)
-            first = query.lastInsertId().toInt();
+            first = store.postgres() ? query.value(0).toInt() : query.lastInsertId().toInt();
+        query.finish();
     }
     if (first)
         loadList(first);
@@ -574,7 +582,7 @@ void ImageMap::preview(int id) {
         if (p.id != id || !p.enabled || p.toJson() != snapshot.toJson())
             continue;
         const int mode = QSettings().value("desktop/stream", 0).toInt();
-        const bool sub = mode == 2 || (mode != 1 && Access::from(p).sub);
+        const bool sub = mode == 2 || (mode != 1 && Access::from(store, p).sub);
         emit selected(p, sub ? 3 : 2);
         return;
     }
@@ -607,12 +615,18 @@ void ImageMap::setPoint(int id, QPoint pixel) {
         refreshDevices();
         return message("设备档案已改变，请重新选择。");
     }
-    query.prepare("INSERT INTO image_pin(device,image,x,y) SELECT ?,?,?,? WHERE "
-                  "EXISTS(SELECT 1 FROM device WHERE id=?) AND EXISTS(SELECT 1 FROM image_map WHERE id=?) "
-                  "ON CONFLICT(device) DO UPDATE SET "
-                  "image=excluded.image,x=excluded.x,y=excluded.y WHERE image=?");
-    for (int value : {id, mapId, pixel.x(), pixel.y(), id, mapId, old})
-        query.addBindValue(value);
+    if (old) {
+        query.prepare("UPDATE image_pin SET image=?,x=?,y=? WHERE device=? AND image=? "
+                      "AND EXISTS(SELECT 1 FROM image_map WHERE id=?)");
+        for (int value : {mapId, pixel.x(), pixel.y(), id, old, mapId})
+            query.addBindValue(value);
+    } else {
+        query.prepare(
+            "INSERT INTO image_pin(device,image,x,y) SELECT ?,?,?,? WHERE "
+            "EXISTS(SELECT 1 FROM device WHERE id=?) AND EXISTS(SELECT 1 FROM image_map WHERE id=?)");
+        for (int value : {id, mapId, pixel.x(), pixel.y(), id, mapId})
+            query.addBindValue(value);
+    }
     if (!query.exec() || query.numRowsAffected() != 1)
         return message("保存点位失败。");
     refreshDevices();

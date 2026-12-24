@@ -1,4 +1,5 @@
 #include "LensTable.h"
+#include "desk/Language.h"
 
 #include <QDir>
 #include <QFile>
@@ -24,7 +25,7 @@ struct Row {
 };
 
 QString at(int line, const QString &message) {
-    return QString("第 %1 行，%2").arg(line).arg(message);
+    return ui::text("第 %1 行，%2").arg(line).arg(ui::text(message));
 }
 
 QString parse(const QString &input, int type, QList<Row> &entries) {
@@ -85,21 +86,21 @@ QString parse(const QString &input, int type, QList<Row> &entries) {
 
 QString writeTable(QSqlDatabase &db, const QList<Row> &entries, bool zoom) {
     if (!db.open() || !db.transaction())
-        return "无法创建倍率表数据库，" + db.lastError().text();
+        return ui::text("无法创建倍率表数据库，") + db.lastError().text();
     QSqlQuery query(db);
     const auto schema = zoom ? "create table lsp_focus(focus INT PRIMARY KEY NOT NULL, code  TEXT NOT NULL)"
                              : "create table lsp_focus(focus TEXT PRIMARY KEY NOT NULL, code  TEXT NOT NULL)";
     if (!query.exec(schema) || !query.prepare("insert into lsp_focus(focus,code) values(?,?)"))
-        return "创建倍率表失败，" + query.lastError().text();
+        return ui::text("创建倍率表失败，") + query.lastError().text();
     for (const auto &entry : entries) {
         query.bindValue(0, entry.key);
         query.bindValue(1, entry.code);
         if (!query.exec())
-            return at(entry.line, "写入失败，" + query.lastError().text());
+            return at(entry.line, ui::text("写入失败，") + query.lastError().text());
     }
     query.finish();
     if (!db.commit())
-        return "提交倍率表失败，" + db.lastError().text();
+        return ui::text("提交倍率表失败，") + db.lastError().text();
     return {};
 }
 } // namespace
@@ -129,7 +130,7 @@ QString convert(const QString &input, int type, const QString &output, int &rows
     // database only after all query and database handles have been released.
     QTemporaryFile temp(target.absoluteDir().filePath(".lens-XXXXXX"));
     if (!temp.open())
-        return "不能在输出目录创建临时文件，" + temp.errorString();
+        return ui::text("不能在输出目录创建临时文件，") + temp.errorString();
     const auto path = temp.fileName();
     temp.close();
     const auto connection = QUuid::createUuid().toString();
@@ -146,7 +147,7 @@ QString convert(const QString &input, int type, const QString &output, int &rows
     if (!result.isEmpty())
         return result;
     if (!temp.rename(target.absoluteFilePath()))
-        return "保存数据库失败，" + temp.errorString();
+        return ui::text("保存数据库失败，") + temp.errorString();
     temp.setAutoRemove(false);
     rows = int(entries.size());
     return {};

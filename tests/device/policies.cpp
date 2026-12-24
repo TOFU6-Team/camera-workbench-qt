@@ -6,9 +6,12 @@
 #include "desk/ConsoleStyle.h"
 #include "desk/DeskPolicy.h"
 #include "desk/Journal.h"
+#include "desk/TargetDashboard.h"
 #include "desk/Workbench.h"
 #include "device/DevicePage.h"
 #include <QtNetwork>
+#include <QPrintPreviewDialog>
+#include <QPrintPreviewWidget>
 
 namespace {
 void spin(int ms) {
@@ -30,6 +33,149 @@ bool waitUntil(std::function<bool()> done, int ms = 2500) {
             return 1;                                                                                        \
         }                                                                                                    \
     } while (false)
+int checkDashboard(const QString &database, const QDir &output) {
+    Store store(database);
+    const auto today = QDate::currentDate();
+    const auto yesterday = today.addDays(-1);
+    const QString key = "desktop/dashboard";
+    REQUIRE(store.error.isEmpty() && !QSettings().contains(key));
+    QSettings().setValue("stats/label161", "Person");
+    // Each simulated source has one packet. Move its two local timestamps together
+    // so all 24 hour buckets and both sides of midnight are deterministic.
+    for (int day : {0, 1, 2})
+        for (int h = 0; h < 24; ++h) {
+            const auto addr = QString("127.0.%1.%2").arg(day).arg(h + 1);
+            const auto prefix =
+                today.addDays(-day).toString(Qt::ISODate) + " " + QString::number(h).rightJustified(2, '0');
+            const int n = day == 2 ? 1000 : (day ? 24 - h : h + 1);
+            QJsonObject objects;
+            for (int i = 0; i < 4; ++i)
+                objects[QString::number(i)] = QJsonObject{{"Class", 161 + i}, {"Count", n + i + h % 4}};
+            QJsonObject info{
+                {"ControlType", "AIInfo"}, {"WorkMode", 1}, {"ObjectCount", 4}, {"Object", objects}};
+            REQUIRE(store.ingest(addr, info, nullptr, h < 12 ? 1 : 2));
+            QSqlQuery query(store.db);
+            query.prepare("UPDATE event SET stamp=? WHERE source=?");
+            query.addBindValue(prefix + ":30:00");
+            query.addBindValue(addr);
+            REQUIRE(query.exec() && query.numRowsAffected() == 1);
+            query.prepare("UPDATE hourly SET hour=? WHERE source=?");
+            query.addBindValue(prefix);
+            query.addBindValue(addr);
+            REQUIRE(query.exec() && query.numRowsAffected() == 4);
+        }
+    for (bool reopen : {false, true}) {
+        Workbench window(store, 10, true);
+        window.resize(1280, 800);
+        window.show();
+        spin(35);
+        auto click = [&](const char *id) {
+            auto *b = window.findChild<QAbstractButton *>(id);
+            if (!b || !b->isVisible() || !b->isEnabled())
+                return false;
+            b->click();
+            spin(15);
+            return true;
+        };
+        auto *box = window.findChild<QCheckBox *>("ckEnableDashboard");
+        auto *journal = window.findChild<Journal *>("journalEvents");
+        REQUIRE(box && journal && box->isChecked() == reopen);
+        auto *view = journal->findChild<desk::TargetDashboard *>();
+        auto *table = journal->findChild<QTableWidget *>("journalTable");
+        auto *compare = journal->findChild<QCheckBox *>("statisticsCompare");
+        auto *begin = journal->findChild<QDateEdit *>("periodFrom");
+        auto *end = journal->findChild<QDateEdit *>("periodUntil");
+        auto *channel = journal->findChild<QComboBox *>("cboxCh");
+        auto *source = journal->findChild<QLineEdit *>("journalFilter");
+        auto *category = journal->findChild<QComboBox *>("journalCategory");
+        REQUIRE(view && table && compare && begin && end && channel && source && category);
+        if (!reopen)
+            REQUIRE(click("ckEnableDashboard") && QSettings().value(key).toBool());
+        REQUIRE(click("goto视频回放") && click("playbackStats") && journal->isVisible() &&
+                view->isVisible() && compare->isChecked() && !table->isVisible());
+        const auto &data = view->data();
+        REQUIRE(data.query.label == today.toString(Qt::ISODate) &&
+                data.comparison.label == yesterday.toString(Qt::ISODate) && data.query.hours[0] == 10 &&
+                data.query.hours[23] == 114 && data.comparison.hours[0] == 102 &&
+                data.comparison.hours[23] == 22);
+        for (int i = 0; i < 4; ++i)
+            REQUIRE(data.classes[i] == 336 + 24 * i);
+        REQUIRE(view->accessibleDescription().contains("161 Person"));
+        if (reopen) {
+            REQUIRE(click("goto系统设置") && click("goto基本设置") && click("ckEnableDashboard") &&
+                    !QSettings().value(key).toBool() && click("goto视频回放") && click("playbackStats"));
+            REQUIRE(!view->isVisible() && table->isVisible() && table->rowCount() == 28 &&
+                    !compare->isChecked() &&
+                    journal->findChild<QPushButton *>("statisticsXlsx")->isEnabled());
+            break;
+        }
+        REQUIRE(window.grab().save(output.filePath("dashboard.png")));
+        REQUIRE(click("statisticsDetails") && !view->isVisible() && table->isVisible() &&
+                table->rowCount() == 28 && click("eventNext") && table->rowCount() == 20);
+        REQUIRE(click("statisticsDetails") && view->isVisible() && !table->isVisible());
+        begin->setDate(today.addDays(-2));
+        REQUIRE(data.classes[0] == 336 && data.comparison.hours[0] == 4006);
+        REQUIRE(click("statisticsCompare") && data.comparison.label.isEmpty() &&
+                data.classes[0] == 336 * 2 + 24036);
+        begin->setDate(today);
+        REQUIRE(click("statisticsCompare") && data.comparison.label.isEmpty() && data.classes[0] == 336);
+        end->setDate(yesterday);
+        REQUIRE(!view->isVisible());
+        end->setDate(today);
+        channel->setCurrentIndex(channel->findData(2));
+        REQUIRE(view->isVisible() && data.query.hours[0] == 0 && data.query.hours[23] == 114);
+        source->setText("127.0.0.24");
+        REQUIRE(click("eventQuery") && data.classes[0] == 27 && data.classes[3] == 30);
+        // The report must not copy the stale screen if a new count arrives before the file is written.
+        QSqlQuery update(store.db);
+        REQUIRE(update.exec("UPDATE hourly SET amount=48 WHERE source='127.0.0.24' AND class_id=161") &&
+                update.numRowsAffected() == 1 && data.classes[0] == 27);
+        QObject owner;
+        const auto path = output.absoluteFilePath("dashboard.pdf");
+        REQUIRE(!QFileInfo::exists(path) || QFile::remove(path));
+        QTimer::singleShot(100, &owner, [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                dialog->setDirectory(output);
+                dialog->selectFile(path);
+                if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                    edit->setText("dashboard.pdf");
+                if (dialog->selectedFiles().value(0) == path)
+                    static_cast<QDialog *>(dialog)->accept();
+                if (dialog->isVisible())
+                    dialog->reject();
+            }
+        });
+        QFile pdf(path);
+        REQUIRE(click("statisticsPdf") && pdf.open(QIODevice::ReadOnly));
+        const auto bytes = pdf.readAll();
+        REQUIRE(bytes.startsWith("%PDF") && bytes.contains("/Subtype /Image"));
+        int previewPages = 0;
+        QTimer::singleShot(180, &owner, [&] {
+            if (auto *dialog = qobject_cast<QPrintPreviewDialog *>(QApplication::activeModalWidget())) {
+                if (auto *preview = dialog->findChild<QPrintPreviewWidget *>())
+                    previewPages = preview->pageCount();
+                dialog->reject();
+            }
+        });
+        REQUIRE(click("statisticsPrint") && previewPages == 2);
+        REQUIRE(update.exec("UPDATE hourly SET amount=27 WHERE source='127.0.0.24' AND class_id=161") &&
+                update.numRowsAffected() == 1);
+        source->setText("missing");
+        REQUIRE(click("eventQuery") && !data.query.received && data.classes[0] == 0 &&
+                data.query.hours[23] == 0 &&
+                !journal->findChild<QPushButton *>("statisticsXlsx")->isEnabled());
+        REQUIRE(window.grab().save(output.filePath("dashboard-empty.png")));
+        for (auto key : {"逐帧", "告警"}) {
+            category->setCurrentIndex(category->findData(key));
+            REQUIRE(!view->isVisible() && table->isVisible());
+        }
+        category->setCurrentIndex(category->findData("统计"));
+        REQUIRE(view->isVisible() && !data.query.received);
+    }
+    QSettings().remove("stats/label161");
+    qInfo() << "PASS local dashboard, playback entry, persistence, channel, source, date, hourly and details";
+    return 0;
+}
 int checkStitching(const QString &database, const QDir &output) {
     Store store(database);
     const QString key = "desktop/panoramaStitching";
@@ -326,6 +472,7 @@ int main(int argc, char **argv) {
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
     REQUIRE(checkAlarmQueue() == 0);
+    REQUIRE(checkDashboard(folder.filePath("dashboard.sqlite"), QDir(app.arguments().at(1))) == 0);
     REQUIRE(checkStitching(folder.filePath("scan.sqlite"), QDir(app.arguments().at(1))) == 0);
     Store store(folder.filePath("settings.db"));
     REQUIRE(checkInputs(store, folder.path(), app.arguments()[1]) == 0);

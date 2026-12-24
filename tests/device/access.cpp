@@ -62,6 +62,76 @@ bool saveAnonymous(QDialog *dialog) {
     submit->click();
     return dialog->result() == QDialog::Accepted;
 }
+
+// Use isolated Qt SQL connections for the workspace boundary. No server or
+// credential provider is contacted, even when IDs and device addresses match.
+bool attachFixture(Store &store, int port, const QString &host = "127.0.0.1",
+                   const QString &name = ":memory:") {
+    auto fixture = QSqlDatabase::addDatabase("QSQLITE", QUuid::createUuid().toString());
+    fixture.setHostName(host);
+    fixture.setPort(port);
+    fixture.setDatabaseName(name);
+    if (!fixture.open() || !Store::initializeSchema(fixture).isEmpty())
+        return false;
+    store.useWorkspace(fixture);
+    return store.remote();
+}
+
+bool checkWorkspaceAccess(Store &local, const Access &legacy) {
+    const auto profile = legacy.device;
+    const auto oldKey = QSettings().value("access/start").toString();
+    if (oldKey != legacy.identity() || !Access::hasStartup(local, profile.id))
+        return false;
+    QTemporaryDir root;
+    Store remote(":memory:"), alternate(":memory:"), otherHost(":memory:"), otherName(":memory:");
+    if (!attachFixture(remote, 5051) || !attachFixture(alternate, 5052) ||
+        !attachFixture(otherHost, 5051, "127.0.0.2") || !root.isValid() ||
+        !attachFixture(otherName, 5051, "127.0.0.1", root.filePath("separate.sqlite")))
+        return false;
+    auto device = profile;
+    device.id = 0;
+    if (!remote.save(device) || remote.profiles().value(0).id != profile.id)
+        return false;
+    auto plan = Access::from(remote, profile);
+    Access restored;
+    if (plan.startup || !plan.retry || !plan.data || !plan.shared || Access::hasStartup(remote) ||
+        Access::restore(remote, restored))
+        return false;
+    bool clicked = false;
+    QObject task;
+    QTimer::singleShot(10, &task, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        clicked = dialog && saveAnonymous(dialog);
+        if (!clicked && dialog)
+            dialog->reject();
+    });
+    if (!Access::edit(nullptr, remote, plan, true) || !clicked || !plan.startup ||
+        plan.identity() == oldKey || !Access::restore(remote, restored) ||
+        restored.identity() != plan.identity() || restored.data || restored.retry || restored.shared)
+        return false;
+    const auto auth = QString("access/profile-%1/auth").arg(profile.id);
+    QSettings().setValue(auth, true);
+    if (!Access::from(local, profile).needsLogin() || Access::from(remote, profile).needsLogin())
+        return false;
+    QSettings().setValue(auth, false);
+    for (auto *other : {&alternate, &otherHost, &otherName}) {
+        if (Access::hasStartup(*other, profile.id) || !Access::from(*other, profile).retry)
+            return false;
+        Access::forgetProfile(*other, profile);
+        if (!Access::restore(remote, restored) || !Access::restore(local, restored))
+            return false;
+    }
+    // Reopen the same endpoint, then remove its device as the main window does.
+    Store reopened(":memory:");
+    if (!attachFixture(reopened, 5051) || !reopened.save(device) || !Access::restore(reopened, restored) ||
+        restored.identity() != plan.identity())
+        return false;
+    QObject::connect(&reopened, &Store::deviceRemoved, &reopened,
+                     [&](const Profile &p) { Access::forgetProfile(reopened, p); });
+    return reopened.remove(profile.id) && !Access::hasStartup(remote) &&
+           Access::from(remote, profile).retry && Access::restore(local, restored) &&
+           restored.identity() == oldKey && !restored.retry && !restored.shared;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -112,8 +182,11 @@ int main(int argc, char **argv) {
     if (!Access::restore(s, restored) || restored.device.id != a.device.id || restored.data ||
         restored.retry || restored.shared || !restored.video || !restored.control || restored.needsLogin())
         return 4;
+    if (!checkWorkspaceAccess(s, a))
+        return 13;
+    qInfo() << "PASS profile isolation, identical IDs, host, port, database name, auth, reopen and removal";
     s.permissions = 1;
-    Access guest = Access::from(a.device);
+    Access guest = Access::from(s, a.device);
     if (Access::restore(s, guest))
         return 10;
     bool restricted = false;
@@ -146,7 +219,7 @@ int main(int argc, char **argv) {
         return 6;
     if (!s.save(a.device) || !Access::restore(s, restored))
         return 7;
-    Access::forgetStartup();
+    Access::forgetStartup(s);
     if (Access::restore(s, restored))
         return 8;
     qInfo() << "PASS discovery reply validation, persistent access options, startup endpoint checks, "

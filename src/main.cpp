@@ -1,4 +1,5 @@
 #include "desk/Language.h"
+#include "desk/SqlWorkspace.h"
 #include "desk/Operators.h"
 #include "desk/Workbench.h"
 #include "desk/Fleet.h"
@@ -61,6 +62,19 @@ int main(int argc, char **argv) {
         QStandardPaths::setTestModeEnabled(true);
     }
     ui::installLanguage();
+    if (mode == "--check-sql") {
+        QJsonObject result;
+        for (const auto &driver : QSqlDatabase::drivers()) {
+            const auto id = QUuid::createUuid().toString();
+            {
+                auto db = QSqlDatabase::addDatabase(driver, id);
+                result[driver] = db.isValid();
+            }
+            QSqlDatabase::removeDatabase(id);
+        }
+        print(QJsonDocument(result).toJson(QJsonDocument::Compact));
+        return result.value("QSQLITE").toBool() ? 0 : 1;
+    }
     if (mode == "--check-monitor") {
         Store store(sandbox.filePath("monitor.sqlite"));
         Workbench window(store, 0, true);
@@ -184,6 +198,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (!checking && !Operators::login(store))
+        return 0;
+    if (!checking && !workspace::chooseOnStartup(store))
         return 0;
     Workbench window(store, initial, checking);
     if (checking)

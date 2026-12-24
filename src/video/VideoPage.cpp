@@ -312,6 +312,7 @@ class Tile final : public QWidget {
     QTimer reconnect, resume, acquisition, indicator;
     bool blinking = false;
     int lastCaptured = 0, border = 2;
+    bool firstCollection = false;
     int failures = 0;
     bool autoRetry = true;
     bool starting = false, stopping = false;
@@ -928,8 +929,14 @@ struct VideoPage::Impl {
                 if (tile->channel.frameCount() == tile->lastCaptured)
                     return;
                 tile->lastCaptured = tile->channel.frameCount();
-                if (tile->channel.collect(directory("photo")).isEmpty())
+                const auto file = tile->channel.collect(directory("photo"));
+                if (file.isEmpty())
                     stopAcquisition(tile);
+                else if (tile->firstCollection) {
+                    tile->firstCollection = false;
+                    emit page->tipRequested(ui::text("采集数据已保存到文件夹") + '\n' +
+                                            QDir::toNativeSeparators(QFileInfo(file).absolutePath()));
+                }
             });
             tile->select = [this, tile] {
                 finishPatrol();
@@ -1195,10 +1202,15 @@ struct VideoPage::Impl {
                 if (!tile->channel.snapshot(directory("photo")).isEmpty())
                     ++captured;
             }
-            note->setText(QString("全部抓图    已保存 %1 / %2 张").arg(captured).arg(total));
+            note->setText(ui::text("全部抓图    已保存 %1 / %2 张").arg(captured).arg(total));
+            if (captured)
+                emit page->tipRequested(note->text() + '\n' + QDir::toNativeSeparators(directory("photo")));
         });
-        QObject::connect(photo, &QToolButton::clicked, page,
-                         [this] { current().snapshot(directory("photo")); });
+        QObject::connect(photo, &QToolButton::clicked, page, [this] {
+            const auto file = current().snapshot(directory("photo"));
+            if (!file.isEmpty())
+                emit page->tipRequested(ui::text("截图已保存到文件") + '\n' + QDir::toNativeSeparators(file));
+        });
         QObject::connect(rec, &QToolButton::clicked, page, [this] {
             if (current().recording()) {
                 current().stopRecording();
@@ -1445,6 +1457,7 @@ struct VideoPage::Impl {
         const int sec = interval->value();
         QSettings().setValue("video/acquisitionInterval", sec);
         tile->lastCaptured = tile->channel.frameCount();
+        tile->firstCollection = true;
         tile->blinking = false;
         tile->indicator.start(1200);
         tile->acquisition.start(sec * 1000);
@@ -1994,7 +2007,17 @@ bool VideoPage::playStream(const QString &url, const QString &user, const QStrin
     if (!user.isEmpty() || !password.isEmpty())
         source = source.withCredentials(user, password);
     setPlayback(false);
-    return d->launch(source, retry);
+    if (!d->launch(source, retry))
+        return false;
+    // A second view can be intentional. Notify only for the same stream, without displaying credentials.
+    for (const auto *tile : d->tiles) {
+        if (tile->index() + 1 != source.channel && tile->channel.active() &&
+            QUrl(tile->channel.source().location).matches(QUrl(source.location), QUrl::RemoveUserInfo)) {
+            emit tipRequested(ui::text("同一码流已在通道 %1 接入").arg(tile->index() + 1), true);
+            break;
+        }
+    }
+    return true;
 }
 
 bool VideoPage::toggleAcquisition() {

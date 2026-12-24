@@ -1,5 +1,6 @@
 #include "LensTablePage.h"
 #include "LensTable.h"
+#include "desk/ConsoleStyle.h"
 #include <QtSql>
 #include <QtWidgets>
 
@@ -168,6 +169,7 @@ void LensTablePage::pick() {
     if (!problem.isEmpty() || rows < 1) {
         clearFile();
         status->setText(problem.isEmpty() ? "未找到有效数据" : problem);
+        console::showTip(this, status->text());
         return;
     }
     preparedFor = host;

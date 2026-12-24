@@ -1,4 +1,6 @@
 #include "CaptureInput.h"
+#include "ConsoleStyle.h"
+#include "Language.h"
 #include "Store.h"
 #include "device/DeviceWire.h"
 #include "video/VideoPage.h"
@@ -13,6 +15,7 @@ struct Batch {
 };
 struct Outcome {
     int files = 0, copies = 0, failed = 0;
+    QStringList savedChannels;
 };
 bool save(const QString &dir, const QString &name, const QByteArray &data) {
     if (dir.isEmpty() || !QDir::isAbsolutePath(dir) || !QDir().mkpath(dir))
@@ -44,6 +47,7 @@ Outcome writeFrames(const Batch &b) {
             continue;
         }
         ++result.files;
+        result.savedChannels.append(QString("Ch%1").arg(it.key()));
         if (!b.mirror.isEmpty()) {
             if (save(QDir(b.mirror).filePath(date), name, jpg.data()))
                 ++result.copies;
@@ -297,6 +301,8 @@ struct CaptureInput::Controller {
                                  .arg(out.copies)
                                  .arg(out.failed));
             store.log("视频", summary->text());
+            if (!out.savedChannels.isEmpty())
+                console::showTip(owner, ui::text("%1 截图已保存到文件夹").arg(out.savedChannels.join(',')));
         });
         task->setFuture(QtConcurrent::run([batch] { return writeFrames(batch); }));
     }

@@ -8,6 +8,7 @@
 #include "desk/TableOutput.h"
 #include "desk/ConsoleStyle.h"
 #include "journal_actions.h"
+#include "journal_exports.h"
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \
@@ -42,6 +43,7 @@ int main(int argc, char **argv) {
     CHECK(out.mkpath("."));
     CHECK(checkStatisticsActions(temp.path()));
     CHECK(checkJournalChannels(temp.path(), out));
+    CHECK(checkLocalReports(temp.path(), out));
     Store store(temp.filePath("profiles.sqlite"));
     CHECK(store.error.isEmpty());
     Workbench w(store, 0, true);

@@ -23,6 +23,16 @@ class Store : public QObject {
   public:
     explicit Store(const QString &path);
     static QString initializeSchema(QSqlDatabase database);
+    // Login, permissions, and credential references always belong to the local file.
+    QSqlDatabase accounts() const { return remote() ? local : db; }
+    bool remote() const { return local.isValid(); }
+    bool postgres() const { return db.driverName() == "QPSQL"; }
+    bool mysql() const { return db.driverName() == "QMYSQL"; }
+    void useWorkspace(const QSqlDatabase &server) {
+        local = db;
+        db = server;
+    }
+    ~Store() override;
     QString error;
     QSqlDatabase db;
     QList<Profile> profiles() const;
@@ -45,6 +55,7 @@ class Store : public QObject {
     void errorOccurred(const QString &error);
 
   private:
+    QSqlDatabase local;
     bool write(const Profile &p);
     bool fail(const QString &message);
 };

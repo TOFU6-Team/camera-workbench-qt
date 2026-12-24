@@ -203,6 +203,7 @@ void Workbench::monitorPreferences(QFormLayout *form) {
     const auto updateTip = [this, tip] {
         const int seconds = tip->currentData().toInt();
         tipMs = seconds == 10000 ? -1 : seconds * 1000;
+        console::dismissTips(this);
         statusBar()->clearMessage();
     };
     connect(tip, &QComboBox::currentIndexChanged, this, updateTip);

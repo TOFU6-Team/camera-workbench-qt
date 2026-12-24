@@ -341,8 +341,8 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
                         old.ipcType != profile.ipcType || old.scanDirection != profile.scanDirection ||
                         old.main != profile.main || old.sub != profile.sub);
             };
-            if (!profile.enabled && QSettings().value("access/startId").toInt() == profile.id)
-                Access::forgetStartup();
+            if (!profile.enabled && Access::hasStartup(store, profile.id))
+                Access::forgetStartup(store);
             for (auto it = linkedChannels.begin(); it != linkedChannels.end();)
                 if (changed(it->device))
                     it = linkedChannels.erase(it);
@@ -364,7 +364,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         }
     });
     connect(&s, &Store::deviceRemoved, this, [this](const Profile &p) {
-        Access::forgetProfile(p);
+        Access::forgetProfile(store, p);
         for (auto it = linkedChannels.begin(); it != linkedChannels.end();) {
             if (it.value().device.id == p.id)
                 it = linkedChannels.erase(it);
@@ -390,6 +390,13 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     session->setStyleSheet("padding-left:6px;color:#a7d8fa");
     statusBar()->setSizeGripEnabled(false);
     statusBar()->addWidget(session);
+    if (store.remote()) {
+        auto *workspace = new QLabel(ui::text("服务器库"));
+        workspace->setObjectName("activeServer");
+        workspace->setToolTip(ui::text("本次工作库　%1 / %2")
+                                  .arg(store.db.hostName(), store.db.databaseName().toHtmlEscaped()));
+        statusBar()->addWidget(workspace);
+    }
     link = new QCheckBox("登录后联接 8089");
     link->setObjectName("joinData");
     link->setToolTip("手动建立控制会话后联接同一设备的数据口。快速查询不会触发。");
@@ -519,6 +526,12 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         store.log("视频", msg, {}, channel);
         report(msg);
     });
+    connect(video, &VideoPage::tipRequested, this, [this](const QString &message, bool centered) {
+        if (centered)
+            console::information(this, "提示", message);
+        else
+            console::showTip(this, message);
+    });
     connect(tofu, &TofuPage::deviceMessage, this, [this](const QJsonObject &msg) {
         if (msg["ControlType"].toString() == "AIInfo") {
             const auto ip = tofu->currentHost();
@@ -553,8 +566,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             resize(qMin(1600, size.width() - 38), qMin(1020, size.height() - 68));
         }
         store.log("系统", "启动 " + pages.value(initial));
-        if (initial == 0 && store.permissions == 127 &&
-            !QSettings().value("access/start").toString().isEmpty()) {
+        if (initial == 0 && store.permissions == 127 && Access::hasStartup(store)) {
             Access a;
             if (Access::restore(store, a))
                 connectPlan(a);
@@ -600,14 +612,12 @@ QWidget *Workbench::buildDevices() {
     auto *clear = menu->addAction("取消启动自动接入", this, [this] {
         if (store.permissions != 127)
             return;
-        if (!checking && !Access::forgetStartup())
+        if (!checking && !Access::forgetStartup(store))
             return report("已取消自动接入。系统凭据库删除失败，请手动检查。");
         report("已取消下次启动自动接入");
     });
-    connect(menu, &QMenu::aboutToShow, this, [this, clear] {
-        clear->setEnabled(store.permissions == 127 &&
-                          !QSettings().value("access/start").toString().isEmpty());
-    });
+    connect(menu, &QMenu::aboutToShow, this,
+            [this, clear] { clear->setEnabled(store.permissions == 127 && Access::hasStartup(store)); });
     if (!(store.permissions & 16)) {
         for (auto *action : menu->actions())
             if (action->text() != "停止当前通道")
@@ -869,7 +879,7 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
         report("该档案已停用，请先在系统设置中启用");
         return;
     }
-    auto a = Access::from(p);
+    auto a = Access::from(store, p);
     if (stream >= 0) {
         a.sub = stream;
         a.video = true;
@@ -901,8 +911,11 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
             int idx = 1;
             while (idx <= VideoPage::ChannelCount && !video->channelIdle(idx))
                 ++idx;
-            if (idx > VideoPage::ChannelCount)
-                return report("没有空闲通道，请先停止一路视频");
+            if (idx > VideoPage::ChannelCount) {
+                const auto message = ui::text("没有空闲通道，请先停止一路视频");
+                console::information(this, "提示", message);
+                return report(message);
+            }
             video->selectChannel(idx);
         } else if (policy == 2 && !video->channelIdle(video->selectedChannel())) {
             if (!video->replaceable() || !device->canDragVideo() || restart)
@@ -1054,6 +1067,7 @@ void Workbench::route(const Profile &p, int action) {
     constexpr int destinations[]{1, 2, 0, 0, 6, 4};
     if (action < 0 || action >= 6 || !Operators::allowed(store.permissions, destinations[action])) {
         report("当前操作员无此页面权限");
+        statusBar()->showMessage(ui::text("当前操作员无此页面权限"), tipMs < 0 ? 3000 : tipMs);
         return;
     }
     abortRestart();
@@ -1096,8 +1110,7 @@ void Workbench::setPage(int i) {
         return;
     if (!Operators::allowed(store.permissions, i) || (i == 13 && sections[13]->isHidden())) {
         report("当前操作员无此页面权限");
-        if (tipMs >= 0)
-            statusBar()->showMessage("当前操作员无此页面权限", tipMs);
+        statusBar()->showMessage(ui::text("当前操作员无此页面权限"), tipMs < 0 ? 3000 : tipMs);
         return;
     }
     if (immersive && i != page)

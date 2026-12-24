@@ -17,8 +17,26 @@ bool credential(Action mode, const QString &identity, QString &account, QString 
     return vault::access(mode, identity, account, secret);
 }
 
-QString prefix(int id) {
-    return "access/profile-" + QString::number(id) + "/";
+// Preserve both legacy SQLite settings and the existing local credential names.
+// A server profile ID is unique only inside that database.
+QString scope(const Store &store) {
+    if (!store.remote())
+        return {};
+    const auto &db = store.db;
+    const QJsonArray source{db.driverName(), db.hostName().toLower(), db.port(), db.databaseName()};
+    return "workspace-" +
+           QString::fromLatin1(QCryptographicHash::hash(QJsonDocument(source).toJson(QJsonDocument::Compact),
+                                                        QCryptographicHash::Sha256)
+                                   .toHex()) +
+           "/";
+}
+
+QString settingsRoot(const QString &workspace) {
+    return "access/" + workspace;
+}
+
+QString prefix(const QString &workspace, int id) {
+    return settingsRoot(workspace) + "profile-" + QString::number(id) + "/";
 }
 } // namespace
 
@@ -28,22 +46,25 @@ QString Access::url() const {
 QString Access::identity() const {
     auto fields = QJsonArray{device.id, device.ip, device.control, device.data, device.main, device.sub,
                              shared,    sub,       control,        data,        video};
+    if (!workspace.isEmpty())
+        fields.append(workspace);
     return QCryptographicHash::hash(QJsonDocument(fields).toJson(QJsonDocument::Compact),
                                     QCryptographicHash::Sha256)
         .toHex();
 }
 bool Access::needsLogin() const {
-    return device.id && QSettings().value(prefix(device.id) + "auth").toBool();
+    return device.id && QSettings().value(prefix(workspace, device.id) + "auth").toBool();
 }
-Access Access::from(const Profile &p) {
+Access Access::from(const Store &store, const Profile &p) {
     Access a;
+    a.workspace = scope(store);
     a.device = p;
     if (p.kind == "NVR")
         a.control = a.data = false;
     if (!p.id)
         return a;
     QSettings cfg;
-    const QString key = prefix(p.id);
+    const QString key = prefix(a.workspace, p.id);
     a.retry = cfg.value(key + "retry", true).toBool();
     a.control = cfg.value(key + "control", a.control).toBool();
     a.video = cfg.value(key + "video", true).toBool();
@@ -51,43 +72,50 @@ Access Access::from(const Profile &p) {
     a.shared = cfg.value(key + "shared", true).toBool();
     a.sub = cfg.value(key + "sub", false).toBool();
     a.saved = true;
-    a.startup = cfg.value("access/start").toString() == a.identity();
+    a.startup = cfg.value(settingsRoot(a.workspace) + "start").toString() == a.identity();
     return a;
 }
-void Access::forgetProfile(const Profile &p) {
+bool Access::hasStartup(const Store &store, int id) {
+    const auto root = settingsRoot(scope(store));
+    QSettings cfg;
+    return id ? cfg.value(root + "startId").toInt() == id : !cfg.value(root + "start").toString().isEmpty();
+}
+void Access::forgetProfile(const Store &store, const Profile &p) {
     if (!p.id)
         return;
     QSettings cfg;
-    if (from(p).startup || cfg.value("access/startId").toInt() == p.id)
-        forgetStartup();
-    cfg.remove(prefix(p.id).chopped(1));
+    if (from(store, p).startup || hasStartup(store, p.id))
+        forgetStartup(store);
+    cfg.remove(prefix(scope(store), p.id).chopped(1));
 }
-bool Access::forgetStartup() {
+bool Access::forgetStartup(const Store &store) {
+    const auto root = settingsRoot(scope(store));
     bool removed = true;
     QSettings cfg;
-    const auto key = cfg.value("access/start").toString();
-    cfg.remove("access/start");
-    cfg.remove("access/startId");
-    if (!key.isEmpty() && cfg.value("access/keychain").toBool()) {
+    const auto key = cfg.value(root + "start").toString();
+    cfg.remove(root + "start");
+    cfg.remove(root + "startId");
+    if (!key.isEmpty() && cfg.value(root + "keychain").toBool()) {
         QString user, secret;
         removed = credential(Action::Remove, key, user, secret);
     }
-    cfg.remove("access/keychain");
+    cfg.remove(root + "keychain");
     return removed;
 }
 bool Access::restore(Store &store, Access &a) {
+    const auto root = settingsRoot(scope(store));
     if (store.permissions != 127)
         return false;
-    const auto key = QSettings().value("access/start").toString();
+    const auto key = QSettings().value(root + "start").toString();
     if (key.isEmpty())
         return false;
     for (auto &p : store.profiles()) {
-        auto candidate = from(p);
+        auto candidate = from(store, p);
         if (!p.enabled || candidate.identity() != key || !p.validate().isEmpty())
             continue;
         a = candidate;
         if (a.needsLogin()) {
-            if (!QSettings().value("access/keychain").toBool() ||
+            if (!QSettings().value(root + "keychain").toBool() ||
                 !credential(Action::Read, key, a.user, a.secret))
                 return false;
         }
@@ -97,6 +125,10 @@ bool Access::restore(Store &store, Access &a) {
 }
 
 bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
+    const auto workspace = scope(store);
+    const auto root = settingsRoot(workspace);
+    if (plan.device.id && plan.workspace != workspace)
+        return false;
     QDialog dialog(parent);
     dialog.setWindowTitle("设备接入");
     dialog.setObjectName("accessDialog");
@@ -227,6 +259,7 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
             info->setText(why);
         };
         Access a;
+        a.workspace = workspace;
         a.device = p;
         a.device.ip = CameraWire::canonical(ip->text());
         if (a.device.ip != p.ip)
@@ -252,8 +285,7 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         a.startup = boot->isChecked();
         if (store.operatorName != operatorName || (a.startup && (!admin || store.permissions != 127)) ||
             (a.saved && (!canSave || !(store.permissions & 16) ||
-                         (store.permissions != 127 &&
-                          (wasStartup || (p.id && QSettings().value("access/startId").toInt() == p.id))))))
+                         (store.permissions != 127 && (wasStartup || (p.id && hasStartup(store, p.id)))))))
             return fail("当前操作员无权保存此接入设置。请取消并重新打开。");
         if (a.device.ip.isEmpty())
             return fail("请填写单台设备的 IPv4 地址");
@@ -287,8 +319,8 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
                 return fail("档案未能保存");
             QSettings cfg;
             if (wasStartup && !a.startup)
-                forgetStartup();
-            const auto key = prefix(a.device.id);
+                forgetStartup(store);
+            const auto key = prefix(workspace, a.device.id);
             cfg.setValue(key + "retry", a.retry);
             cfg.setValue(key + "control", a.control);
             cfg.setValue(key + "data", a.data);
@@ -299,15 +331,15 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
             if (a.startup) {
                 if (!a.user.isEmpty() && !credential(Action::Store, a.identity(), a.user, a.secret)) {
                     if (wasStartup)
-                        forgetStartup();
+                        forgetStartup(store);
                     a.startup = false;
                     QMessageBox::warning(&dialog, "启动接入", "系统凭据库保存失败。仅连接本次会话。");
                 } else {
-                    if (a.user.isEmpty() || cfg.value("access/start").toString() != a.identity())
-                        forgetStartup();
-                    cfg.setValue("access/start", a.identity());
-                    cfg.setValue("access/startId", a.device.id);
-                    cfg.setValue("access/keychain", !a.user.isEmpty());
+                    if (a.user.isEmpty() || cfg.value(root + "start").toString() != a.identity())
+                        forgetStartup(store);
+                    cfg.setValue(root + "start", a.identity());
+                    cfg.setValue(root + "startId", a.device.id);
+                    cfg.setValue(root + "keychain", !a.user.isEmpty());
                 }
             }
         }

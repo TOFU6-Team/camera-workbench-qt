@@ -62,7 +62,7 @@ void Workbench::bindDeviceActions() {
         for (const auto &profile : store.profiles()) {
             if (!profile.enabled || profile.id != id)
                 continue;
-            auto plan = Access::from(profile);
+            auto plan = Access::from(store, profile);
             plan.video = true;
             if (!Access::edit(this, store, plan, checking))
                 return;
@@ -105,8 +105,9 @@ void Workbench::bindDeviceActions() {
         video->stopHost(ip);
         if (changedPort) {
             for (const auto &profile : store.profiles()) {
-                if (profile.ip == ip && profile.control == changedPort && Access::from(profile).startup) {
-                    if (!Access::forgetStartup())
+                if (profile.ip == ip && profile.control == changedPort &&
+                    Access::from(store, profile).startup) {
+                    if (!Access::forgetStartup(store))
                         return report("改密已提交。已取消自动接入。系统凭据库删除失败，请手动检查。");
                     break;
                 }

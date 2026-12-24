@@ -143,6 +143,14 @@ Store::Store(const QString &path) {
     error = initializeSchema(db);
 }
 
+Store::~Store() {
+    if (remote()) {
+        const auto id = db.connectionName();
+        db.close();
+        db = QSqlDatabase();
+        QSqlDatabase::removeDatabase(id);
+    }
+}
 QString Store::initializeSchema(QSqlDatabase db) {
     if (!db.transaction())
         return db.lastError().text();
@@ -186,7 +194,7 @@ QString Store::initializeSchema(QSqlDatabase db) {
 QList<Profile> Store::profiles() const {
     QList<Profile> list;
     QSqlQuery q(db);
-    q.exec("SELECT id,profile FROM device ORDER BY name COLLATE NOCASE");
+    q.exec("SELECT id,profile FROM device ORDER BY lower(name),id");
     while (q.next()) {
         auto p = Profile::fromJson(QJsonDocument::fromJson(q.value(1).toByteArray()).object());
         p.id = q.value(0).toInt();
@@ -392,18 +400,26 @@ bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *event
     const auto now = stamp();
     QSqlQuery q(db);
     channel = boundChannel(channel);
-    q.prepare("INSERT INTO event(stamp,source,kind,frame,data,channel) VALUES(?,?,?,?,?,?)");
+    q.prepare(QStringLiteral("INSERT INTO event(stamp,source,kind,frame,data,channel) VALUES(?,?,?,?,?,?)") +
+              (postgres() ? " RETURNING id" : ""));
     for (const auto &v : {now, source, kind, info["Index"].toVariant().toString()})
         q.addBindValue(v);
     q.addBindValue(bytes);
     q.addBindValue(channel);
     if (!q.exec())
         return rollback(q);
-    const auto insertedId = q.lastInsertId().toLongLong();
+    const auto insertedId =
+        postgres() ? (q.next() ? q.value(0).toLongLong() : 0) : q.lastInsertId().toLongLong();
+    if (insertedId <= 0)
+        return rollback(q);
+    q.finish();
     const auto metrics = counts(info, kind == "统计");
     QSqlQuery sum(db);
-    sum.prepare("INSERT INTO hourly(hour,source,kind,class_id,amount,channel) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(hour,source,kind,class_id,channel) DO UPDATE SET amount=amount+excluded.amount");
+    sum.prepare(
+        QStringLiteral("INSERT INTO hourly(hour,source,kind,class_id,amount,channel) VALUES(?,?,?,?,?,?) ") +
+        (mysql() ? "ON DUPLICATE KEY UPDATE amount=amount+VALUES(amount)"
+                 : "ON CONFLICT(hour,source,kind,class_id,channel) DO UPDATE SET "
+                   "amount=hourly.amount+excluded.amount"));
     for (auto it = metrics.begin(); it != metrics.end(); ++it) {
         sum.bindValue(0, now.left(13));
         sum.bindValue(1, source);

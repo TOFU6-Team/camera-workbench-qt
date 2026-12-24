@@ -267,7 +267,8 @@ int main(int argc, char **argv) {
     logs->findChild<QCheckBox *>("useUntil")->click();
     VERIFY(logs->findChild<QDateEdit *>("periodFrom")->isEnabled() &&
            logs->findChild<QDateEdit *>("periodUntil")->isEnabled());
-    logs->findChild<QDateEdit *>("periodFrom")->setDate(QDate::currentDate().addDays(1));
+    logs->findChild<QDateEdit *>("periodFrom")
+        ->setDate(logs->findChild<QDateEdit *>("periodUntil")->date().addDays(1));
     VERIFY(table->rowCount() == 0 && !logs->saveCsv(output.filePath("invalid.csv")));
     logs->findChild<QPushButton *>("journalReset")->click();
     VERIFY(table->rowCount() == 28 &&
@@ -445,7 +446,7 @@ int main(int argc, char **argv) {
     window.findChild<QPushButton *>("stopAll")->click();
     VERIFY(window.findChild<QLabel *>("currentSession")->text() == "未连接设备");
     QSettings cfg;
-    auto previous = Access::from(item);
+    auto previous = Access::from(store, item);
     cfg.setValue("access/start", previous.identity());
     cfg.setValue("access/profile-" + QString::number(item.id) + "/auth", true);
     VERIFY(store.remove(item.id));
@@ -453,7 +454,7 @@ int main(int argc, char **argv) {
     item.kind = "NVR";
     item.name = "测试录像机";
     VERIFY(store.save(item));
-    auto fresh = Access::from(store.profiles().first());
+    auto fresh = Access::from(store, store.profiles().first());
     VERIFY(!fresh.startup && !fresh.needsLogin() && !fresh.control && !fresh.data && fresh.video);
     VERIFY(timelineCapacity(window, store, output) == 0);
     window.close();

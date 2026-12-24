@@ -40,7 +40,7 @@ int Operators::landing(int mask) {
     return -1;
 }
 bool Operators::authenticate(Store &store, const QString &user, const QString &secret) {
-    QSqlQuery q(store.db);
+    QSqlQuery q(store.accounts());
     q.prepare("SELECT name,salt,verifier,rights FROM local_operator WHERE name=? AND active=1");
     q.addBindValue(user.trimmed());
     if (!q.exec())
@@ -142,7 +142,7 @@ Operators::Operators(Store &store) : s(store) {
 void Operators::reload() {
     QSignalBlocker g(table);
     table->setRowCount(0);
-    QSqlQuery q("SELECT id,name,rights,note,active FROM local_operator ORDER BY id", s.db);
+    QSqlQuery q("SELECT id,name,rights,note,active FROM local_operator ORDER BY id", s.accounts());
     while (q.next()) {
         int r = table->rowCount(), bits = q.value(2).toInt();
         table->insertRow(r);
@@ -189,7 +189,7 @@ void Operators::save() {
         status->setText("名称限 1 至 40 个文字、数字或 ._- ，至少选择一个主页面。");
         return;
     }
-    QSqlQuery q(s.db);
+    QSqlQuery q(s.accounts());
     bool fresh = !id;
     if (id) {
         q.prepare("SELECT active,rights FROM local_operator WHERE id=?");
@@ -252,7 +252,7 @@ void Operators::erase(bool all) {
                               all ? "删除全部普通操作员？管理员保留。" : "确认删除选中的本机用户？",
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
-    QSqlQuery q(s.db);
+    QSqlQuery q(s.accounts());
     q.prepare(all ? "DELETE FROM local_operator WHERE rights<>127"
                   : "DELETE FROM local_operator WHERE id=? AND name<>? AND (rights<>127 OR (SELECT count(*) "
                     "FROM local_operator WHERE rights=127 AND active=1)>1)");
@@ -288,7 +288,7 @@ void Operators::output(int mode) {
             status->setText("用户清单导出失败。");
         else
             status->setText("已导出不含密码的清单。");
-    } else if (!tableoutput::write(this, s.db,
+    } else if (!tableoutput::write(this, s.accounts(),
                                    {"本机用户", {"序号", "用户名", "类型", "状态", "模块权限及备注"}}, rows,
                                    mode))
         status->setText("输出失败。");
@@ -306,7 +306,7 @@ void Operators::importList() {
         return;
     }
     const auto array = QJsonDocument::fromJson(input.readAll()).array();
-    if (array.isEmpty() || array.size() > 500 || !s.db.transaction()) {
+    if (array.isEmpty() || array.size() > 500 || !s.accounts().transaction()) {
         status->setText("需提供 1 至 500 条用户记录。");
         return;
     }
@@ -316,21 +316,21 @@ void Operators::importList() {
         int mask = o["rights"].toInt(-1);
         if (mask == owner)
             continue;
-        QSqlQuery q(s.db);
+        QSqlQuery q(s.accounts());
         q.prepare("INSERT INTO local_operator(name,rights,note,active) VALUES(?,?,?,0)");
         q.addBindValue(o["name"].toString());
         q.addBindValue(mask);
         q.addBindValue(o["note"].toString().left(200));
         if (mask < 0 || mask > 127 || (mask & 32) || landing(mask) < 0 || !validName(o["name"].toString()) ||
             !q.exec()) {
-            s.db.rollback();
+            s.accounts().rollback();
             status->setText("格式、权限或重复用户名有误，已取消整批导入。");
             return;
         }
         ++added;
     }
-    if (!s.db.commit()) {
-        s.db.rollback();
+    if (!s.accounts().commit()) {
+        s.accounts().rollback();
         status->setText("导入失败。");
         return;
     }

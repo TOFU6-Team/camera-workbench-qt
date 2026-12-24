@@ -2,7 +2,7 @@
 
 namespace {
 QString loginKey(const Store &store) {
-    const auto db = QFileInfo(store.db.databaseName()).absoluteFilePath().toUtf8();
+    const auto db = QFileInfo(store.accounts().databaseName()).absoluteFilePath().toUtf8();
     return "operator-" +
            QString::fromLatin1(QCryptographicHash::hash(db, QCryptographicHash::Sha256).toHex());
 }
@@ -21,7 +21,7 @@ void Operators::invalidateLogin(Store &store) {
 }
 
 bool Operators::login(Store &store, KeyStore credentials) {
-    QSqlQuery users(store.db);
+    QSqlQuery users(store.accounts());
     if (!users.exec("SELECT name,active FROM local_operator ORDER BY id"))
         return false;
     QStringList choices;

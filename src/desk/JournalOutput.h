@@ -1,0 +1,13 @@
+#pragma once
+#include "LogReport.h"
+#include <functional>
+class QWidget;
+class Store;
+
+namespace journal {
+enum class Output { Print, Pdf, Excel };
+void output(QWidget *owner, Store &store, Output mode, bool original,
+            const std::function<QSqlQuery(bool count)> &select);
+bool allowCount(QWidget *owner, Output mode, qint64 count);
+bool legacyExcel(const QString &path, QSqlQuery rows, const LogReport::Columns &columns);
+} // namespace journal

@@ -53,6 +53,7 @@ class VideoPage final : public QWidget {
     void fullscreenRequested(bool on);
     void showStatistics();
     void showAlarmImage();
+    void tipRequested(const QString &message, bool centered = false);
     void activity(const QString &message, int channel = 0);
 
   private:

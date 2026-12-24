@@ -526,7 +526,7 @@ void Fleet::report(int mode) {
         rows.append({QString::number(p.id), p.name, p.kind, p.ip, details.join("   ")});
     }
     if (!tableoutput::write(
-            this, store.db,
+            this, store.accounts(),
             {"设备档案", {"编号", "名称", "类型", "设备地址", "分组、厂家、型号、状态、端口及备注"}}, rows,
             mode))
         QMessageBox::warning(this, "设备档案", "输出失败，请检查文件和打印设置。");

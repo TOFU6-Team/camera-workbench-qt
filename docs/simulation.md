@@ -21,6 +21,8 @@ Windows 下使用对应的 Qt SDK 和编译器，把 Python 路径替换为 `.ve
 
 只运行基础功能时可以关闭三个扩展测试选项。此时不宜使用 `--strict` 判断整体操作覆盖。单独复查某项时用 `ctest --test-dir build-sim -V -R '^admin_review$'`，将测试名替换为下表中的名称。实际启用的测试清单以 `ctest --test-dir build-sim -N` 为准。
 
+v0.14.0 的 Mac 完整配置列出 40 项，Ubuntu 基础配置列出 27 项。测试总数随平台和构建选项变化。通过数、失败数与跳过项请查看当次 CTest 结果。
+
 ## 核对什么
 
 | 测试程序或 CTest 项 | 验证范围 |
@@ -31,6 +33,8 @@ Windows 下使用对应的 Qt SDK 和编译器，把 Python 路径替换为 `.ve
 | lens_table | 五种 TXT 校验、转换及 SQLite 重开，检查非法行、重复、错误类型和已有输出保护 |
 | tofu_buttons、tofu | 48M 手动操作、图像分片与标注、历史统计、时间计划、右键标定、维护与合成文件递送 |
 | admin_review、desktop_review | 前台菜单及设备树、三类档案、用户登录和权限、事件确认、跨页导出、打印预览、统计、连接建立中退出 |
+| tips | 九档普通提示、计时与手动关闭、禁用后保留确认框、抓图与采集、倍率表和拼接提示 |
+| sql_workspace | 默认检查七个数据库选项、启动选择、返回本机库、取消、无效参数、服务不可用和密码清除。真实服务器实例另测 |
 | discovery_ui、onvif、offline_map | 回环发现、媒体服务、地图切换、坐标、设备标注与瓦片回退 |
 | policies、serial | 临时启动项、过期文件检查与清理、IO 和二维码抓图、四路伪串口 |
 | nvr、video_front、video_extensions、rtsp、video16、video | 录像机取流模板、暂停与继续、布局、通道组、鼠标菜单、拖入和互换通道、分段录像、下载、删除还原及视频解码 |
@@ -45,6 +49,24 @@ Windows 下使用对应的 Qt SDK 和编译器，把 Python 路径替换为 `.ve
 - 用户管理权限 `right5` 只能随管理员身份联动。核验禁用、管理员切换和普通用户权限，不会人为解锁。Qt 文件框自带导航不计入应用按钮。
 - 按钮总数指当前测试生成的不同标识。未命名控件、条件分支、操作系统对话框和原厂程序没有统一分母。不能从数字推导原版覆盖率。结合构建目录 `checks` 下的截图与导出文件、CTest 日志和[逐页核验](review.md)判断操作结果。
 - 固件测试使用生成数据和模拟接收端。打印止于预览，声音使用虚拟输出，地图网络请求发至本机模拟图源。系统启动项、永久删除、账号和设备控制仅在隔离环境验证。没有对真实设备执行升级、重启、改址或运动。
+
+## 0.14 版前台复测
+
+在完成构建后，可集中运行以下测试。默认使用临时配置、本机回环和临时数据库。
+
+```sh
+ctest --test-dir build-sim -C Release --output-on-failure \
+  -R '^(policies|admin_review|desktop_review|tips|sql_workspace|entry_points)$'
+```
+
+| 测试 | 复核方法 |
+| --- | --- |
+| `policies` | 从基本设置开启[仪表盘](operating-options.md#目标统计)，通过回放入口查询三天、两通道的模拟数据。检查双日跳过中间日期、同日不重复、无数据、通道和来源过滤、开关重开。查看 `checks/policies/dashboard.png`、`dashboard-empty.png` 和 `dashboard.pdf`。导出前更新临时库，核对明细与图表使用同一批数据 |
+| `admin_review`、`desktop_review` | [日志报表](local-log-reports.md)从 65 条跨年记录中筛出 63 条，在第 3 页发起全部导出。检查六列画面、含通道的七列报表、完整明细、CSV、XLS、XLSX、PDF、打印预览、取消和数量限制 |
+| `tips` | 查看 `checks/tips`。核对提示替换、倒计时、禁用后仍要求确认，以及 IO 采集部分保存失败。装有 FFmpeg 时还检查合成画面抓图和回环重复开流。详见[普通提示](tips.md) |
+| `entry_points`、`sql_workspace` | 检查本机 SQLite 只读测试、初始化、备份、启动库选择及错误处理。数据库选择界面截图在 `checks/workspace`。默认运行不会连接 PostgreSQL、MySQL 或 ODBC 服务 |
+
+服务器实测独立于上述 CTest。Mac 的 PostgreSQL 18.7、Ubuntu 的 PostgreSQL 14 和 MariaDB 10.6.23 已在回环临时实例上核对初始化、重连、数据写入和查询、账号隔离以及不完整表结构保护。测试会主动修改库结构，只能使用专用可丢弃的空库。四类仅测试连接的入口与驱动要求见[数据库说明](database.md)。
 
 ## 0.8 版新增前台复测
 

@@ -25,5 +25,7 @@ QStringList themeNames();
 int themeIndex();
 void theme();
 void information(QWidget *parent, const QString &title, const QString &body);
+void showTip(QWidget *parent, const QString &body);
+void dismissTips(QWidget *parent);
 QWidget *clockPanel();
 } // namespace console

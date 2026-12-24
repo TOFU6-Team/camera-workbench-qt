@@ -3,6 +3,8 @@
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
 #include "WiperMode.h"
+#include "desk/ConsoleStyle.h"
+#include "desk/Language.h"
 #include <QtWidgets>
 
 using namespace CameraWire;
@@ -467,6 +469,12 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
             "全景图 (*.png *.jpg *.jpeg *.bmp)", nullptr, QFileDialog::DontUseNativeDialog);
         if (file.isEmpty())
             return;
+        if (!QFileInfo::exists(file)) {
+            const auto message = ui::text("找不到所选的拼接图文件。");
+            mosaic->setText(message);
+            console::information(this, "提示", message);
+            return;
+        }
         QImageReader reader(file);
         const auto size = reader.size();
         if (size.isEmpty() || qint64(size.width()) * size.height() > 64000000)

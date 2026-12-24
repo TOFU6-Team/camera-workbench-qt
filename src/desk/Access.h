@@ -11,11 +11,15 @@ struct Access {
     QString url() const;
     QString identity() const;
     bool needsLogin() const;
-    static Access from(const Profile &p);
+    static Access from(const Store &store, const Profile &p);
     static bool edit(QWidget *parent, Store &store, Access &plan, bool test);
     static bool restore(Store &store, Access &plan);
-    static bool forgetStartup();
-    static void forgetProfile(const Profile &p);
+    static bool hasStartup(const Store &store, int id = 0);
+    static bool forgetStartup(const Store &store);
+    static void forgetProfile(const Store &store, const Profile &p);
+
+  private:
+    QString workspace;
 };
 namespace discovery {
 QUrl address(const QByteArray &packet, const QString &sender, const QString &id);

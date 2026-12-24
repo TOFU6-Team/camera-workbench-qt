@@ -289,7 +289,7 @@ QWidget *Workbench::buildPreferences() {
         layout->addRow(bar({a, b}));
     };
     merge(common, clockFlag, fullFlag);
-    desk::loginPreference(common, checking, QFileInfo(store.db.databaseName()).absolutePath());
+    desk::loginPreference(common, checking, QFileInfo(store.accounts().databaseName()).absolutePath());
     auto *idle = new QSpinBox;
     idle->setObjectName("idleFull");
     idle->setRange(0, 86400);
@@ -341,6 +341,10 @@ QWidget *Workbench::buildPreferences() {
     common->addRow("窗口信息", listCapacity(false));
     common->addRow("图文警情", listCapacity(true));
     common->addRow(desk::scanPreference(store, controls));
+    auto *dashboard = toggle(common, "目标统计仪表盘（本机）", "desktop/dashboard", false, [](bool) {});
+    dashboard->setObjectName("ckEnableDashboard");
+    dashboard->setToolTip("从视频回放进入目标统计，查看本机统计图表。关闭后仍可查询明细。");
+    connect(dashboard, &QCheckBox::toggled, events, &Journal::refresh);
     auto *keys = cmd("快捷键设置", "shortcutSettings"), *restart = cmd("软件重启", "appRestart");
     auto *db = cmd("数据库设置", "databaseSettings");
     db->setEnabled(store.permissions == 127);
@@ -677,7 +681,8 @@ QWidget *Workbench::buildPreferences() {
     auto *location = cmd("打开本机数据目录", "openDatabaseFolder");
     runtime->addRow(location);
     connect(location, &QPushButton::clicked, w, [this] {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(store.db.databaseName()).absolutePath()));
+        QDesktopServices::openUrl(
+            QUrl::fromLocalFile(QFileInfo(store.accounts().databaseName()).absolutePath()));
     });
     left->addStretch();
     right->addStretch();

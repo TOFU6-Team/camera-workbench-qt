@@ -54,7 +54,9 @@ bool databaseTest(QDialog &dialog, Store &store, QDir out) {
     };
     CHECK(!present() && answer("databaseInitialize", false) && !present());
     CHECK(answer("databaseInitialize", true) && present() && store.profiles().size() == 1);
-    type->setCurrentIndex(1);
+    auto *files = dialog.findChild<QComboBox *>("databaseFileMode");
+    CHECK(files && type->currentText() == "Sqlite");
+    files->setCurrentIndex(1);
     CHECK(!path->isReadOnly() && path->text().isEmpty());
     const QDir dir(QFileInfo(store.db.databaseName()).dir());
     const QString fresh = dir.filePath("新建.sqlite");

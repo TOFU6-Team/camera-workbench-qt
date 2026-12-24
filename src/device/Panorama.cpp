@@ -1,5 +1,6 @@
 #include "Panorama.h"
 #include "DeviceWire.h"
+#include "desk/ConsoleStyle.h"
 #include "desk/Language.h"
 #include <QtWidgets>
 #include <QtEndian>
@@ -323,6 +324,13 @@ void Panorama::tick() {
     }
     if (state != Sweeping)
         return;
+    // Finish the existing stop path before displaying a non-interactive stitching notice.
+    const auto stitchingFailure = [this](const QString &reason) {
+        QPointer<Panorama> alive(this);
+        stop(reason);
+        if (alive && isVisible() && !running())
+            console::showTip(this, reason);
+    };
     const double change = wrap(heading - lastPan);
     if (change < -.3 || change > qMax(3., rate->value() * 2.5) || std::abs(tilt - pitch->value()) > .5)
         return stop("云台方向或角度变化异常。");
@@ -332,7 +340,7 @@ void Panorama::tick() {
         timeout.restart();
     }
     if (timeout.elapsed() > 3500)
-        return stop("云台未继续转动。");
+        return stitchingFailure("云台未继续转动。");
     const bool done = travel >= scope();
     // Bound every individual move. Between moves, require a stop reply before continuing.
     const bool brake = done || motion.elapsed() >= 1750;
@@ -346,7 +354,7 @@ void Panorama::tick() {
          travel - lastCapture + .001 >= fov->value() * (1 - overlap->value() / 100.)) ||
         done) {
         if (!capture(travel))
-            return stop("画面尺寸变化或重叠不足，无法继续拼接。");
+            return stitchingFailure("画面尺寸变化或重叠不足，无法继续拼接。");
         interval.restart();
         lastCapture = travel;
     }

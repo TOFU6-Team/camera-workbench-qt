@@ -98,7 +98,7 @@ QByteArray text(const QString &value) {
     return out.toHtmlEscaped().toUtf8();
 }
 
-bool parts(Archive &zip) {
+bool parts(Archive &zip, bool localLog) {
     return zip.add("[Content_Types].xml",
                    R"(<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
@@ -112,9 +112,10 @@ bool parts(Archive &zip) {
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>)") &&
            zip.add("xl/workbook.xml",
-                   R"(<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                   QByteArray(R"(<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="明细" sheetId="1" r:id="rId1"/></sheets></workbook>)") &&
+<sheets><sheet name="%S" sheetId="1" r:id="rId1"/></sheets></workbook>)")
+                       .replace("%S", localLog ? "本地日志" : "明细")) &&
            zip.add("xl/_rels/workbook.xml.rels",
                    R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
@@ -143,18 +144,30 @@ bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &field
     const auto &titles = fields.titles;
     const int n = titles.size();
     // SQLite positions a forward-only query at AfterLastRow when the selection is empty.
-    if (n < 5 || n > 8 || !query.isActive() || !query.isSelect() || query.record().count() < n ||
-        query.isValid() || !zip.open() || !parts(zip) || !zip.start("xl/worksheets/sheet1.xml"))
+    if (n < 5 || n > 8 || !query.isActive() || !query.isSelect() ||
+        query.record().count() < (fields.originalLog ? 8 : n) || (fields.originalLog && n != 7) ||
+        query.isValid() || !zip.open() || !parts(zip, fields.originalLog) ||
+        !zip.start("xl/worksheets/sheet1.xml"))
         return false;
     QByteArray data = R"(<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>
 <selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>
-<sheetFormatPr defaultRowHeight="18"/><cols>
-<col min="1" max="1" width="14" customWidth="1"/><col min="2" max="2" width="28" customWidth="1"/>
+<sheetFormatPr defaultRowHeight="18"/><cols>)";
+    if (fields.originalLog) {
+        int at = 0;
+        for (int width : {10, 24, 18, 12, 16, 68, 14}) {
+            const auto id = QByteArray::number(++at);
+            data += "<col min=\"" + id + "\" max=\"" + id + "\" width=\"" + QByteArray::number(width) +
+                    "\" customWidth=\"1\"/>";
+        }
+    } else {
+        data +=
+            R"(<col min="1" max="1" width="14" customWidth="1"/><col min="2" max="2" width="28" customWidth="1"/>
 <col min="3" max="3" width="17" customWidth="1"/><col min="4" max="4" width="25" customWidth="1"/>
 <col min="5" max="5" width="86" customWidth="1"/>)";
-    if (n > 5)
-        data += "<col min=\"6\" max=\"" + QByteArray::number(n) + "\" width=\"18\" customWidth=\"1\"/>";
+        if (n > 5)
+            data += "<col min=\"6\" max=\"" + QByteArray::number(n) + "\" width=\"18\" customWidth=\"1\"/>";
+    }
     data += "</cols><sheetData>";
     int row = 0;
     do {
@@ -164,7 +177,7 @@ bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &field
         const char style = row == 1 ? '1' : row % 2 ? '2' : '0';
         data += "<row r=\"" + index + (row == 1 ? "\" ht=\"26\" customHeight=\"1\">" : "\">");
         for (int column = 0; column < n; ++column) {
-            const QString value = row == 1 ? titles.at(column) : query.value(column).toString();
+            const QString value = row == 1 ? titles.at(column) : fields.value(query, column);
             if (value.size() > 32767)
                 return false;
             data += QByteArray("<c r=\"") + char('A' + column) + index + "\" s=\"" + style +

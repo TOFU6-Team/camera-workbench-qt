@@ -307,6 +307,13 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     EXPECT_CHANNEL(!logsTable->rowCount());
     modules->setCurrentIndex(0);
     EXPECT_CHANNEL(logs.grab().save(out.filePath("journal-channel.png")));
+    auto *outputMode = logs.findChild<QComboBox *>("journalOutputMode");
+    EXPECT_CHANNEL(outputMode && outputMode->currentIndex() == 0 && logsTable->isColumnHidden(4));
+    const auto original = exportFile(logs, "journalXlsx", "journal-original.xlsx");
+    EXPECT_CHANNEL(original.startsWith("PK") && original.contains("A1:G2") && original.contains("本地日志") &&
+                   original.contains("通道二联动") && !original.contains("通道一同址"));
+    outputMode->setCurrentIndex(1);
+    EXPECT_CHANNEL(!logsTable->isColumnHidden(4));
     const auto book = exportFile(logs, "journalXlsx", "journal-channel.xlsx");
     EXPECT_CHANNEL(book.startsWith("PK") && book.contains("A1:H2") && book.contains("值班甲") &&
                    book.contains("设备日志") && book.contains("通道二联动") && !book.contains("通道一同址"));

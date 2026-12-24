@@ -182,6 +182,8 @@ if __name__ == "__main__":
     ap.add_argument("--build", type=Path, default=ROOT / "build")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--preset", action="store_true", help="include local ONNX preset and standalone Python")
+    ap.add_argument("--sql-plugins", type=Path, help="directory of matching Qt MySQL, PostgreSQL and ODBC drivers")
+    ap.add_argument("--sql-root", type=Path, action="append", default=[], help="additional Homebrew package root")
     args = ap.parse_args()
     target = args.output.absolute()
     if sys.platform != "darwin" or target.suffix != ".app" or target.exists() or target.is_symlink():
@@ -192,8 +194,17 @@ if __name__ == "__main__":
         deploy(app, args.build.absolute() / "bin")
         if args.preset:
             include_preset(app / "Contents/Resources")
+        if args.sql_plugins:
+            import macos_sql
+            macos_sql.bundle(app / "Contents", args.sql_plugins, args.sql_root)
         fix_paths(app)
         sign(app)
         check(app, args.preset)
+        if args.sql_plugins:
+            result = json.loads(subprocess.check_output([app / "Contents/MacOS/camera", "--check-sql"],
+                                                        env=dict(PATH="/usr/bin:/bin", QT_QPA_PLATFORM="offscreen"),
+                                                        timeout=20))
+            if not all(result.get(k) for k in ("QSQLITE", "QPSQL", "QODBC", "QMYSQL")):
+                raise RuntimeError(f"SQL driver unavailable: {result}")
         app.rename(target)
     print(target)
