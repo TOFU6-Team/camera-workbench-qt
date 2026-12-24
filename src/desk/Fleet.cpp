@@ -70,7 +70,7 @@ class ProfileDelegate final : public QStyledItemDelegate {
 };
 } // namespace
 
-Fleet::Fleet(Store &s) : store(s) {
+Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
     auto *v = new QVBoxLayout(this);
     auto *tools = new QHBoxLayout;
     search = new QLineEdit;
@@ -123,10 +123,9 @@ Fleet::Fleet(Store &s) : store(s) {
             resetEditor();
     });
     bulk->addStretch();
-    button("批量发现", "fleetBatch", [this] {
-        const auto entries = discovery::chooseSeveral(this);
+    auto importResults = [this](const QList<QUrl> &entries) {
         if (entries.isEmpty())
-            return;
+            return false;
         QSet<QString> seen;
         for (const auto &p : store.profiles())
             seen << p.ip << p.name;
@@ -141,30 +140,41 @@ Fleet::Fleet(Store &s) : store(s) {
             if (p.kind.isEmpty())
                 p.kind = "IPC";
             p.group = "ONVIF";
-            p.note = url.toString(QUrl::RemoveQuery | QUrl::RemoveFragment | QUrl::RemoveUserInfo);
+            p.onvifEndpoint = url.toString(QUrl::FullyEncoded);
             batch << p.toJson();
             hosts << p.ip;
             seen << p.ip;
         }
         if (batch.isEmpty()) {
             hint->setText("所选地址已有同名或同地址档案。");
-            return;
+            return false;
         }
         auto message = QString("将添加 %1 条本机档案，跳过已有地址。请在接入前核对端口和码流。\n%2")
                            .arg(batch.size())
                            .arg(hosts.mid(0, 10).join("  "));
         if (QMessageBox::question(this, "批量添加", message, QMessageBox::Yes | QMessageBox::No,
                                   QMessageBox::No) != QMessageBox::Yes)
-            return;
-        if (!store.importProfiles(batch))
+            return false;
+        if (!store.importProfiles(batch)) {
             QMessageBox::warning(this, "添加失败", store.error);
-        else
-            hint->setText(QString("已添加 %1 条档案，未自动连接。").arg(batch.size()));
+            return false;
+        }
+        hint->setText(QString("已添加 %1 条档案，未自动连接。").arg(batch.size()));
+        return true;
+    };
+    auto *showSearch = new QPushButton("搜索");
+    showSearch->setObjectName("fleetToggleSearch");
+    showSearch->setCheckable(true);
+    bulk->addWidget(showSearch);
+    button("批量发现", "fleetBatch", [this, importResults, discoveryFixture] {
+        importResults(discoveryFixture ? discovery::simulate(this, true, discoveryFixture)
+                                       : discovery::chooseSeveral(this));
     });
-    button("搜索设备", "fleetDiscover", [this] {
+    button("单台选择…", "fleetDiscover", [this, discoveryFixture] {
         if (!canDiscard())
             return;
-        auto endpoint = discovery::choose(this);
+        auto endpoint = discoveryFixture ? discovery::simulate(this, false, discoveryFixture).value(0)
+                                         : discovery::choose(this);
         if (endpoint.isEmpty())
             return;
         tree->clearSelection();
@@ -172,6 +182,7 @@ Fleet::Fleet(Store &s) : store(s) {
         fill({});
         updateActions();
         host->setText(endpoint.host());
+        findChild<QLineEdit *>("fleetOnvifEndpoint")->setText(endpoint.toString(QUrl::FullyEncoded));
         name->setText(endpoint.host());
         name->setFocus();
         hint->setText("已填入发现的地址。核对类型和端口后保存。");
@@ -212,8 +223,24 @@ Fleet::Fleet(Store &s) : store(s) {
     kind->addItems({"IPC", "NVR", "GSS"});
     form->addRow("名称", name);
     form->addRow("类型", kind);
+    ipcType = new QComboBox;
+    ipcType->setObjectName("fleetIpcType");
+    ipcType->addItem("未指定", QString());
+    for (auto name : {"AI-Camera", "Littro-IPC"})
+        ipcType->addItem(name, name);
+    ipcType->setToolTip("请按设备档案选择，匹配的设备类型用于主程序屏蔽区。");
+    form->addRow("设备类型", ipcType);
+    connect(kind, &QComboBox::currentTextChanged, this, [this](const QString &text) {
+        ipcType->setEnabled(text == "IPC");
+        if (text != "IPC")
+            ipcType->setCurrentIndex(0);
+    });
     form->addRow("分组", group);
     form->addRow("IPv4", host);
+    auto *endpoint = new QLineEdit;
+    endpoint->setObjectName("fleetOnvifEndpoint");
+    endpoint->setPlaceholderText("选填");
+    form->addRow("ONVIF 服务", endpoint);
     vendor = new QLineEdit;
     model = new QLineEdit;
     note = new QLineEdit;
@@ -425,6 +452,30 @@ Fleet::Fleet(Store &s) : store(s) {
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
             QMessageBox::warning(this, "导出失败", file.errorString());
     });
+    auto *pane = discovery::embedded(importResults, discoveryFixture);
+    pane->setObjectName("fleetSearchPane");
+    pane->setMinimumHeight(196);
+    pane->setMaximumHeight(252);
+    v->addWidget(pane);
+    auto selectPane = [this, pane, showSearch] {
+        const auto type = filter->currentData().toString();
+        const bool available = type == "IPC" || type == "GSS";
+        showSearch->setVisible(available);
+        const QSignalBlocker block(showSearch);
+        const bool visible = available && QSettings().value("discovery/show" + type, true).toBool();
+        showSearch->setChecked(visible);
+        pane->setVisible(visible);
+    };
+    connect(showSearch, &QPushButton::toggled, this, [this, pane](bool on) {
+        QSettings().setValue("discovery/show" + filter->currentData().toString(), on);
+        pane->setVisible(on);
+    });
+    connect(filter, &QComboBox::currentIndexChanged, this, [pane, selectPane] {
+        pane->hide();
+        pane->findChild<QTableWidget *>("searchResults")->setRowCount(0);
+        selectPane();
+    });
+    selectPane();
     connect(filter, &QComboBox::currentIndexChanged, this, &Fleet::refresh);
     connect(search, &QLineEdit::textChanged, this, &Fleet::refresh);
     connect(&s, &Store::devicesChanged, this, &Fleet::refresh);
@@ -536,10 +587,12 @@ void Fleet::fill(const Profile &p) {
     kind->setCurrentText(type.isEmpty() ? "IPC" : type);
     vendor->setText(p.vendor);
     model->setText(p.model);
+    ipcType->setCurrentIndex(qMax(0, ipcType->findData(p.ipcType)));
     note->setText(p.note);
     enabled->setChecked(p.enabled);
     group->setText(p.group);
     host->setText(p.ip);
+    findChild<QLineEdit *>("fleetOnvifEndpoint")->setText(p.onvifEndpoint);
     port->setValue(p.control);
     data->setValue(p.data);
     primary->setText(p.main);
@@ -557,6 +610,7 @@ Profile Fleet::editor() const {
     Profile p;
     p.id = id;
     p.ip = host->text().trimmed();
+    p.onvifEndpoint = findChild<QLineEdit *>("fleetOnvifEndpoint")->text().trimmed();
     p.name = name->text().trimmed();
     p.group = group->text().trimmed();
     p.vendor = vendor->text().trimmed();
@@ -564,6 +618,8 @@ Profile Fleet::editor() const {
     p.note = note->text().trimmed();
     p.enabled = enabled->isChecked();
     p.kind = kind->currentText();
+    if (p.kind == "IPC")
+        p.ipcType = ipcType->currentData().toString();
     p.control = port->value();
     p.data = data->value();
     p.main = primary->text().trimmed();

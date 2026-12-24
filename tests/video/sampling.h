@@ -1,8 +1,9 @@
 #pragma once
+#include "video/MediaReview.h"
 #include <QTcpServer>
 #include <QTcpSocket>
 
-static bool chooseAcquisition(QWidget *source, bool accept) {
+static bool chooseAcquisition(QWidget *source, bool accept, VideoPage *monitor = nullptr) {
     bool shown = false;
     QTimer response;
     response.setSingleShot(true);
@@ -20,7 +21,98 @@ static bool chooseAcquisition(QWidget *source, bool accept) {
             ->click();
     });
     response.start(100);
-    return context(source, "videoAcquisition") && shown;
+    return (monitor ? monitor->toggleAcquisition() : context(source, "videoAcquisition")) && shown;
+}
+
+static QStringList collectedImages(const QString &directory) {
+    const QDir base(directory);
+    QDirIterator it(directory, {"*.jpg"}, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    QStringList paths;
+    while (it.hasNext())
+        paths.append(base.relativeFilePath(it.next()));
+    paths.sort();
+    return paths;
+}
+
+static bool collectionName(const QString &path, int channel) {
+    const auto filename = QFileInfo(path).fileName();
+    const auto prefix = QString("Ch%1_").arg(channel);
+    const QString format = "yyyy-MM-dd-HH-mm-ss";
+    const auto stamp = QDateTime::fromString(filename.mid(prefix.size(), format.size()), format);
+    return stamp.isValid() &&
+           path == QString("%1/Ch%2/collect/Ch%2_%3.jpg")
+                       .arg(stamp.toString("yyyy-MM-dd"), QString::number(channel), stamp.toString(format));
+}
+
+static int checkCollectionFiles() {
+    QTemporaryDir tmp, outside;
+    REQUIRE(tmp.isValid() && outside.isValid());
+    media::Channel source;
+    REQUIRE(source.collect(tmp.path()).isEmpty());
+    REQUIRE(source.start({media::Source::Demo, {}, 12}, media::tool("ffmpeg")));
+    REQUIRE(waitFor([&] { return source.ready(); }));
+    const auto root = tmp.filePath("photos");
+    const auto first = source.collect(root);
+    REQUIRE(collectionName(QDir(root).relativeFilePath(first), 12));
+    REQUIRE(QImage(first).size() == QSize(640, 360));
+    // Keep an altered first capture to detect overwrite, even when the next
+    // request still holds the same JPEG data. A second boundary is harmless.
+    QFile original(first);
+    REQUIRE(original.open(QIODevice::Append) && original.write("retain") == 6);
+    original.close();
+    QStringList images{first};
+    bool collision = false;
+    for (int i = 0; i < 3 && !collision; ++i) {
+        const auto file = source.collect(root);
+        REQUIRE(!images.contains(file) && QImage(file).size() == QSize(640, 360));
+        images.append(file);
+        collision = QFileInfo(file).completeBaseName().count('_') == 2;
+    }
+    REQUIRE(collision && original.open(QIODevice::ReadOnly) && original.readAll().endsWith("retain"));
+    original.close();
+#ifndef Q_OS_WIN
+    // Qt on Windows creates .lnk files here rather than POSIX directory links.
+    const auto date = QDate::currentDate().toString("yyyy-MM-dd");
+    const auto alias = tmp.filePath("root-alias");
+    REQUIRE(QFile::link(outside.path(), alias) && source.collect(alias).isEmpty());
+    for (const auto &part : {date, date + "/Ch12", date + "/Ch12/collect"}) {
+        const auto link = tmp.filePath("nested/" + part);
+        REQUIRE(QDir().mkpath(QFileInfo(link).absolutePath()));
+        REQUIRE(QFile::link(outside.path(), link) && source.collect(tmp.filePath("nested")).isEmpty());
+        REQUIRE(QFile::remove(link));
+    }
+    REQUIRE(QDir(outside.path()).isEmpty());
+    const auto other = QDir(root).filePath(date + "/Ch13");
+    REQUIRE(QDir().mkpath(other));
+    REQUIRE(QFile::copy(first, outside.filePath("Ch13_outside.jpg")));
+    REQUIRE(QFile::link(outside.path(), other + "/collect"));
+    REQUIRE(QFile::link(first, QFileInfo(first).dir().filePath("Ch12_link.jpg")));
+#endif
+    source.stop();
+    source.waitForStop(2000);
+    media::Review review;
+    review.resize(1000, 600);
+    review.setFolder(root);
+    review.show();
+    auto *kind = review.findChild<QComboBox *>("playbackKind");
+    auto *channel = review.findChild<QComboBox *>("playbackChannel");
+    auto *table = review.findChild<QTableWidget *>();
+    REQUIRE(kind && channel && table);
+    kind->setCurrentIndex(kind->findData(2));
+    review.refresh();
+    REQUIRE(table->rowCount() == images.size());
+    channel->setCurrentIndex(12);
+    REQUIRE(table->rowCount() == images.size());
+    for (int row = 0; row < table->rowCount(); ++row) {
+        REQUIRE(images.contains(table->item(row, 0)->data(Qt::UserRole).toString()));
+        table->setCurrentCell(row, 0);
+        REQUIRE(waitFor([&] { return review.previewFrame().size() == QSize(640, 360); }));
+    }
+    channel->setCurrentIndex(13);
+    REQUIRE(!table->rowCount() && review.previewFrame().isNull());
+    kind->setCurrentIndex(kind->findData(0));
+    qInfo() << "PASS collect paths, same-second collision, image decode, channel filter and playback";
+    return 0;
 }
 
 // Use the actual context menu, dialog and a private screenshot directory.
@@ -29,7 +121,8 @@ static int checkSamplingControls() {
     REQUIRE(tmp.isValid());
     QSettings().clear();
     QSettings().setValue("video/folder", tmp.path());
-    const auto files = [&] { return QDir(tmp.path()).entryList({"*.jpg"}, QDir::Files, QDir::Name); };
+    REQUIRE(checkCollectionFiles() == 0);
+    const auto files = [&] { return collectedImages(tmp.path()); };
     VideoPage page;
     page.resize(810, 540);
     page.show();
@@ -182,18 +275,30 @@ static int checkSamplingControls() {
     combo("videoMode")->setCurrentIndex(3);
     button("videoStart")->click();
     REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull(); }));
+    REQUIRE(chooseAcquisition(tile(1), false, &page));
     REQUIRE(chooseAcquisition(tile(1), false));
     REQUIRE(!QSettings().contains("video/acquisitionInterval") && files().isEmpty());
+    QElapsedTimer captureClock;
+    captureClock.start();
     REQUIRE(chooseAcquisition(tile(1), true));
+    REQUIRE(files().isEmpty());
     REQUIRE(waitFor([&] { return files().size() == 1; }, 2300));
-    REQUIRE(files().first().startsWith("CH01-"));
+    const auto firstCaptureMs = captureClock.elapsed();
+    REQUIRE(firstCaptureMs >= 1000);
+    REQUIRE(collectionName(files().first(), 1));
     dragTo(tile(1), centerOf(tile(4)));
     REQUIRE(waitFor([&] { return files().size() == 2; }, 2200));
-    REQUIRE(files().last().startsWith("CH04-"));
+    REQUIRE(collectionName(files().last(), 4));
+    REQUIRE(captureClock.elapsed() >= 2000);
+    qInfo() << "PASS delayed sampling from menu open (ms)" << firstCaptureMs << captureClock.elapsed();
     REQUIRE(context(tile(4), "videoAcquisition"));
     for (const auto &path : files())
         REQUIRE(QImage(tmp.filePath(path)).size() == QSize(640, 360));
     spin(1150);
+    REQUIRE(files().size() == 2);
+    REQUIRE(chooseAcquisition(tile(4), true, &page));
+    page.stopAcquisition();
+    spin(1100);
     REQUIRE(files().size() == 2);
     REQUIRE(chooseAcquisition(tile(4), true));
     page.setPlayback(true);

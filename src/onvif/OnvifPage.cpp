@@ -1,5 +1,6 @@
 #include "OnvifPage.h"
 #include "Soap.h"
+#include "desk/Store.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -46,6 +47,10 @@ struct OnvifPage::Impl {
         port->setValue(80);
         secure = new QCheckBox("HTTPS");
         path = new QLineEdit("/onvif/device_service");
+        host->setObjectName("onvifHost");
+        path->setObjectName("onvifPath");
+        port->setObjectName("onvifPort");
+        secure->setObjectName("onvifHttps");
         otherPort = new QCheckBox("允许同 IP 媒体服务使用其他端口");
         username = new QLineEdit;
         username->setPlaceholderText("ONVIF 用户名，可选");
@@ -388,6 +393,16 @@ void OnvifPage::setEndpoint(const QUrl &url) {
     d->secure->setChecked(url.scheme() == "https");
     d->port->setValue(url.port(d->secure->isChecked() ? 443 : 80));
     d->path->setText(url.path().isEmpty() ? "/onvif/device_service" : url.path());
+}
+void OnvifPage::setProfileEndpoint(const QString &ip, const QString &endpoint) {
+    // Filling a profile never starts a request or reuses another profile's media policy.
+    d->otherPort->setChecked(false);
+    if (Profile::validOnvif(ip, endpoint))
+        return setEndpoint(QUrl(endpoint, QUrl::StrictMode));
+    QUrl standard;
+    standard.setScheme("http");
+    standard.setHost(ip);
+    setEndpoint(standard);
 }
 void OnvifPage::setHost(const QString &ip) {
     d->host->setText(ip);

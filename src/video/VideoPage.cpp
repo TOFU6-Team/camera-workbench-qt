@@ -174,6 +174,10 @@ class Tile final : public QWidget {
         queued.setSingleShot(true);
         queued.setTimerType(Qt::PreciseTimer);
         acquisition.setTimerType(Qt::PreciseTimer);
+        connect(&indicator, &QTimer::timeout, this, [this] {
+            blinking = !blinking;
+            update();
+        });
         expiry.setSingleShot(true);
         connect(&expiry, &QTimer::timeout, this, &Tile::clearResults);
         connect(&channel, &Channel::frame, this, [this](const QImage &image) {
@@ -222,6 +226,7 @@ class Tile final : public QWidget {
     void stop(Source pending = {}) {
         cancelDrag();
         acquisition.stop();
+        indicator.stop();
         resume.stop();
         pausedSource = pending;
         QScopedValueRollback<bool> guard(stopping, true);
@@ -297,7 +302,8 @@ class Tile final : public QWidget {
     Source retrySource, pausedSource, queuedSource;
     QElapsedTimer lastImage;
     QTimer queued;
-    QTimer reconnect, resume, acquisition;
+    QTimer reconnect, resume, acquisition, indicator;
+    bool blinking = false;
     int lastCaptured = 0, border = 2;
     int failures = 0;
     bool autoRetry = true;
@@ -347,11 +353,12 @@ class Tile final : public QWidget {
             }
         }
         if (acquisition.isActive()) {
+            const auto light = blinking ? QColor("#ffb454") : QColor("#70edb4");
             if (width() >= 120 && height() >= 60)
                 badge(painter, QPoint(5, height() - painter.fontMetrics().height() - 12),
-                      QString("采集 · %1 秒").arg(acquisition.interval() / 1000), QColor("#70edb4"));
+                      QString("采集 · %1 秒").arg(acquisition.interval() / 1000), light);
             else
-                painter.fillRect(width() - 12, 5, 7, 7, QColor("#70edb4"));
+                painter.fillRect(width() - 12, 5, 7, 7, light);
         }
         if (highlighted || (selected && border > 0)) {
             const int line = highlighted ? 2 : border;
@@ -902,7 +909,7 @@ struct VideoPage::Impl {
                 if (tile->channel.frameCount() == tile->lastCaptured)
                     return;
                 tile->lastCaptured = tile->channel.frameCount();
-                if (tile->channel.snapshot(directory("photo")).isEmpty())
+                if (tile->channel.collect(directory("photo")).isEmpty())
                     stopAcquisition(tile);
             });
             tile->select = [this, tile] {
@@ -951,10 +958,8 @@ struct VideoPage::Impl {
                     running ? "停止数据采集" : "数据采集…", page, [this, tile, generation, running] {
                         if (tile->generation != generation || tile != tiles[selected()])
                             return;
-                        if (running)
-                            stopAcquisition(tile);
-                        else
-                            startAcquisition(tile);
+                        if (running == tile->acquisition.isActive())
+                            page->toggleAcquisition();
                     });
                 collect->setObjectName("videoAcquisition");
                 collect->setEnabled(running || tile->channel.ready());
@@ -993,7 +998,7 @@ struct VideoPage::Impl {
                                  const QString text = QString("通道 %1    %2").arg(i + 1).arg(s);
                                  if (err || i == selected())
                                      note->setText(text);
-                                 emit page->activity(text);
+                                 emit page->activity(text, i + 1);
                                  update();
                              });
             QObject::connect(&tile->channel, &Channel::frame, page, [this, tile] {
@@ -1010,7 +1015,7 @@ struct VideoPage::Impl {
                 if (!tile->retrySource.location.isEmpty() && tile->channel.retryAllowed()) {
                     const int delay = qMin(30, 3 << qMin(4, tile->failures++));
                     tile->scheduleRetry(delay);
-                    emit page->activity(QString("通道 %1 断开，%2 秒后重连").arg(i + 1).arg(delay));
+                    emit page->activity(QString("通道 %1 断开，%2 秒后重连").arg(i + 1).arg(delay), i + 1);
                 } else
                     tile->retrySource = {};
                 if (!tile->stopping && i == selected())
@@ -1032,7 +1037,8 @@ struct VideoPage::Impl {
                 const int i = tile->index();
                 note->setText("已保存    " + QDir::toNativeSeparators(file));
                 emit page->activity(
-                    QString("通道 %1 已保存%2").arg(i + 1).arg(file.endsWith(".jpg") ? "截图" : "录像"));
+                    QString("通道 %1 已保存%2").arg(i + 1).arg(file.endsWith(".jpg") ? "截图" : "录像"),
+                    i + 1);
                 update();
             });
         }
@@ -1179,7 +1185,7 @@ struct VideoPage::Impl {
                 current().stopRecording();
             } else if (current().record(directory("video"))) {
                 note->setText("正在录制。实时源会使用第二条视频连接。");
-                emit page->activity(QString("通道 %1 开始录像").arg(selected() + 1));
+                emit page->activity(QString("通道 %1 开始录像").arg(selected() + 1), selected() + 1);
             }
             update();
         });
@@ -1251,7 +1257,8 @@ struct VideoPage::Impl {
             // Channel::ended uses the existing retry policy, preserving cancellation and credentials.
             tile->channel.stop();
             emit page->activity(
-                QString("通道 %1 巡检发现 10 秒没有新画面，已请求重连").arg(tile->index() + 1));
+                QString("通道 %1 巡检发现 10 秒没有新画面，已请求重连").arg(tile->index() + 1),
+                tile->index() + 1);
         }
     }
     void batchPreview() {
@@ -1381,8 +1388,9 @@ struct VideoPage::Impl {
         if (!tile->acquisition.isActive())
             return;
         tile->acquisition.stop();
+        tile->indicator.stop();
         tile->update();
-        emit page->activity(QString("通道 %1 已停止数据采集").arg(tile->index() + 1));
+        emit page->activity(QString("通道 %1 已停止数据采集").arg(tile->index() + 1), tile->index() + 1);
     }
     void startAcquisition(Tile *tile) {
         if (!tile->channel.ready() || !tile->isVisible() || tile->acquisition.isActive())
@@ -1418,10 +1426,13 @@ struct VideoPage::Impl {
         const int sec = interval->value();
         QSettings().setValue("video/acquisitionInterval", sec);
         tile->lastCaptured = tile->channel.frameCount();
+        tile->blinking = false;
+        tile->indicator.start(1200);
         tile->acquisition.start(sec * 1000);
         tile->update();
         emit page->activity(
-            QString("通道 %1 已开始数据采集，每 %2 秒保存一帧").arg(tile->index() + 1).arg(sec));
+            QString("通道 %1 已开始数据采集，每 %2 秒保存一帧").arg(tile->index() + 1).arg(sec),
+            tile->index() + 1);
     }
     bool canDrop(Tile *tile) const {
         return !stoppingAll && !tile->paused() && !tile->queued.isActive() && !settings->isVisible() &&
@@ -1512,7 +1523,8 @@ struct VideoPage::Impl {
         if (tile->channel.record(directory("video"), false, seconds))
             emit page->activity(QString("通道 %1 开始自动录像，每 %2 分钟分段")
                                     .arg(tile->channel.source().channel)
-                                    .arg(seconds / 60));
+                                    .arg(seconds / 60),
+                                tile->index() + 1);
         update();
     }
 
@@ -1957,6 +1969,21 @@ bool VideoPage::playStream(const QString &url, const QString &user, const QStrin
     return d->launch(source, retry);
 }
 
+bool VideoPage::toggleAcquisition() {
+    auto *tile = d->tiles[d->selected()];
+    if (tile->acquisition.isActive())
+        d->stopAcquisition(tile);
+    else if (tile->channel.ready() && tile->isVisible())
+        d->startAcquisition(tile);
+    else
+        return false;
+    return true;
+}
+
+void VideoPage::stopAcquisition() {
+    d->stopAcquisition(d->tiles[d->selected()]);
+}
+
 void VideoPage::stopCurrent() {
     d->tiles[d->selected()]->stop();
     d->selectedChanged();
@@ -2064,10 +2091,10 @@ void VideoPage::alarm(const QString &ip, bool capturePreview) {
         if (action.started) {
             const QString text = QString("通道 %1 已启动告警短录，%2 秒后结束").arg(i + 1).arg(seconds);
             d->note->setText(text);
-            emit activity(text);
+            emit activity(text, i + 1);
         }
         if (!action.photo.isEmpty())
-            emit activity(QString("通道 %1 已执行告警抓图").arg(i + 1));
+            emit activity(QString("通道 %1 已执行告警抓图").arg(i + 1), i + 1);
     }
     d->update();
 }

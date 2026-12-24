@@ -1,6 +1,7 @@
 #include "desk/ConsoleStyle.h"
 #include "desk/Access.h"
 #include "desk/Fleet.h"
+#include "onvif/OnvifPage.h"
 #include <QtNetwork>
 #include <QtWidgets>
 
@@ -242,6 +243,171 @@ bool exercise(QDialog *dialog, Simulator &s, bool multi, const QString &dir) {
     ASSERT_OK(tap("Pick"));
     return true;
 }
+bool profileEndpoints(const QString &dbPath) {
+    Store store(dbPath);
+    ASSERT_OK(store.error.isEmpty());
+    Profile profile;
+    profile.name = "device";
+    profile.kind = "IPC";
+    profile.ip = "127.0.0.1";
+    ASSERT_OK(profile.validate().isEmpty() && !profile.toJson().contains("onvifEndpoint"));
+    for (const auto *value :
+         {"http://user:pass@127.0.0.1/device", "https://user@127.0.0.1/", "https://127.0.0.2/device",
+          "http://127.0.0.1:0/device", "http://127.0.0.1/path?key=example", "http://127.0.0.1/path#fragment",
+          "http://127.0.0.1//bad", "http://127.0.0.1/%0a", "rtsp://127.0.0.1/device"}) {
+        profile.onvifEndpoint = value;
+        ASSERT_OK(!profile.validate().isEmpty() && !store.importProfiles({profile.toJson()}));
+    }
+    auto malformed = profile.toJson();
+    malformed.insert("onvifEndpoint", 80);
+    ASSERT_OK(!store.importProfiles({malformed}) && store.profiles().isEmpty());
+    QTcpServer observer;
+    observer.setProxy(QNetworkProxy::NoProxy);
+    ASSERT_OK(observer.listen(QHostAddress::LocalHost, 0));
+    profile.onvifEndpoint = QString("https://127.0.0.1:%1/custom/service").arg(observer.serverPort());
+    ASSERT_OK(store.importProfiles({profile.toJson()}));
+    const auto saved = store.profiles().value(0);
+    ASSERT_OK(saved.onvifEndpoint == profile.onvifEndpoint);
+    OnvifPage page;
+    auto *host = page.findChild<QLineEdit *>("onvifHost");
+    auto *path = page.findChild<QLineEdit *>("onvifPath");
+    auto *port = page.findChild<QSpinBox *>("onvifPort");
+    auto *secure = page.findChild<QCheckBox *>("onvifHttps");
+    ASSERT_OK(host && path && port && secure);
+    page.setProfileEndpoint(saved.ip, saved.onvifEndpoint);
+    page.show();
+    spin(100);
+    ASSERT_OK(host->text() == saved.ip && path->text() == "/custom/service");
+    ASSERT_OK(port->value() == observer.serverPort() && secure->isChecked() &&
+              !observer.hasPendingConnections());
+    for (const auto &endpoint : {saved.onvifEndpoint, QString()}) {
+        page.setProfileEndpoint("127.0.0.2", endpoint);
+        ASSERT_OK(host->text() == "127.0.0.2" && path->text() == "/onvif/device_service");
+        ASSERT_OK(port->value() == 80 && !secure->isChecked());
+    }
+    qInfo() << "PASS ONVIF profile fields, import validation, no automatic requests and reset";
+    return true;
+}
+
+bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
+    ASSERT_OK(profileEndpoints(dbPath + ".endpoints"));
+    Store store(dbPath);
+    ASSERT_OK(store.error.isEmpty());
+    QSettings().remove("discovery/showIPC");
+    QSettings().remove("discovery/showGSS");
+    s.silent = false;
+    {
+        Fleet fleet(store, s.server.localPort());
+        fleet.resize(1130, 794);
+        fleet.setKindFilter("IPC");
+        fleet.show();
+        spin(50);
+        auto *toggle = fleet.findChild<QPushButton *>("fleetToggleSearch");
+        auto *pane = fleet.findChild<QWidget *>("fleetSearchPane");
+        auto *results = pane->findChild<QTableWidget *>("searchResults");
+        auto *ip = pane->findChild<QLineEdit *>("searchDeviceIP");
+        auto *type = fleet.findChild<QComboBox *>("fleetIpcType");
+        auto btn = [&](const QString &name) { return pane->findChild<QPushButton *>("search" + name); };
+        ASSERT_OK(type && ip && toggle && results && toggle->isChecked() && pane->isVisible());
+        ASSERT_OK(!btn("AddCurrent")->isEnabled() && !btn("AddChecked")->isEnabled());
+        QTimer::singleShot(50, &fleet, [] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *rows = dialog->findChild<QTableWidget *>("searchResults");
+            dialog->findChild<QLineEdit *>("searchDeviceIP")->setText("127.0.0.1");
+            dialog->findChild<QPushButton *>("searchOne")->click();
+            if (!waitUntil([&] { return rows->rowCount() == 1; }))
+                return dialog->reject();
+            dialog->findChild<QPushButton *>("searchPick")->click();
+        });
+        fleet.findChild<QPushButton *>("fleetDiscover")->click();
+        auto *service = fleet.findChild<QLineEdit *>("fleetOnvifEndpoint");
+        ASSERT_OK(service && service->text() == "http://127.0.0.1:8000/onvif/device_service");
+        ASSERT_OK(store.profiles().isEmpty());
+        fleet.findChild<QPushButton *>("fleetUndo")->click();
+        ASSERT_OK(service->text().isEmpty());
+        ip->setText("127.0.0.1");
+        btn("One")->click();
+        ASSERT_OK(waitUntil([&] { return results->rowCount() == 1; }));
+        ASSERT_OK(results->item(0, 1)->text() == "127.0.0.1");
+        btn("Stop")->click();
+        // The second row only exercises UI selection. The UDP fixture is always bound to 127.0.0.1.
+        results->insertRow(1);
+        auto *cell = new QTableWidgetItem;
+        cell->setCheckState(Qt::Unchecked);
+        results->setItem(1, 0, cell);
+        results->setItem(1, 1, new QTableWidgetItem("127.0.0.2"));
+        results->setItem(1, 2, new QTableWidgetItem("http://127.0.0.2/onvif/device_service"));
+        auto accept = [&](QString id, bool yes) {
+            bool asked = false;
+            QTimer timer;
+            timer.setSingleShot(true);
+            QObject::connect(&timer, &QTimer::timeout, [&] {
+                auto *message = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!message)
+                    return;
+                asked = message->defaultButton() == message->button(QMessageBox::No);
+                message->button(yes ? QMessageBox::Yes : QMessageBox::No)->click();
+            });
+            timer.start(50);
+            btn(id)->click();
+            return asked;
+        };
+        ASSERT_OK(accept("AddCurrent", false) && store.profiles().isEmpty() && results->currentRow() == 0);
+        ASSERT_OK(accept("AddCurrent", true) && store.profiles().size() == 1 && results->currentRow() == 1);
+        btn("Mark")->click();
+        ASSERT_OK(btn("AddChecked")->isEnabled() && cell->checkState() == Qt::Checked);
+        btn("Unmark")->click();
+        ASSERT_OK(!btn("AddChecked")->isEnabled());
+        cell->setCheckState(Qt::Checked);
+        ASSERT_OK(accept("AddChecked", true) && store.profiles().size() == 2);
+        btn("AddChecked")->click();
+        ASSERT_OK(store.profiles().size() == 2);
+        auto *tree = fleet.findChild<QTreeWidget *>("fleetTree");
+        auto *first = tree->topLevelItem(0)->child(0);
+        tree->setCurrentItem(first);
+        spin(50);
+        ASSERT_OK(type->isEnabled() && type->currentIndex() == 0);
+        type->setCurrentIndex(1);
+        auto *save = fleet.findChild<QPushButton *>("fleetSave");
+        ASSERT_OK(save && save->isEnabled());
+        save->click();
+        spin(50);
+        ASSERT_OK(store.profiles().first().ipcType == "AI-Camera");
+        const auto endpoint = store.profiles().first().onvifEndpoint;
+        ASSERT_OK(endpoint == "http://127.0.0.1:8000/onvif/device_service");
+        ASSERT_OK(fleet.findChild<QLineEdit *>("fleetOnvifEndpoint")->text() == endpoint);
+        ASSERT_OK(store.profiles().last().onvifEndpoint == "http://127.0.0.2/onvif/device_service");
+        ASSERT_OK(fleet.grab().save(out + "/inline-ipc.png"));
+        toggle->click();
+        ASSERT_OK(pane->isHidden() && !QSettings().value("discovery/showIPC").toBool());
+        fleet.setKindFilter("GSS");
+        ASSERT_OK(pane->isVisible() && toggle->isChecked());
+        toggle->click();
+        ASSERT_OK(pane->isHidden() && !toggle->isChecked());
+        toggle->click();
+        ASSERT_OK(pane->isVisible() && !results->rowCount());
+        btn("All")->click();
+        ASSERT_OK(waitUntil([&] { return results->rowCount() == 1; }));
+        ASSERT_OK(fleet.grab().save(out + "/inline-gss.png"));
+        fleet.setKindFilter("NVR");
+        ASSERT_OK(toggle->isHidden() && pane->isHidden() && !results->rowCount());
+        const auto seen = s.ids.size();
+        spin(570);
+        ASSERT_OK(s.ids.size() == seen);
+    }
+    Fleet restored(store, s.server.localPort());
+    restored.show();
+    restored.setKindFilter("IPC");
+    ASSERT_OK(restored.findChild<QWidget *>("fleetSearchPane")->isHidden());
+    restored.setKindFilter("GSS");
+    ASSERT_OK(restored.findChild<QWidget *>("fleetSearchPane")->isVisible());
+    qInfo() << "PASS embedded IPC and GSS search, UDP loopback, current and checked rows, duplicates, "
+               "cancel, restart, device type";
+    return true;
+}
+
 } // namespace
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
@@ -319,6 +485,8 @@ int main(int argc, char **argv) {
     if (!discovery::simulate(nullptr, false, s.server.localPort()).isEmpty())
         return 4;
     spin(100);
+    if (!embeddedSearch(s, tmp.filePath("inline.sqlite"), app.arguments()[1]))
+        return 6;
     qInfo() << "Discovery passed: four templates, one address, invalid, filter, deduplication, select, "
                "cancel, stop";
     return 0;

@@ -2323,6 +2323,9 @@ void TofuPage::setPort(int port) {
 QString TofuPage::currentHost() const {
     return d->requested ? d->hostName : d->host->text().trimmed();
 }
+int TofuPage::connectedPort() const {
+    return d->requested ? d->activePort : 0;
+}
 void TofuPage::connectDevice(const QString &ip, int port) {
     d->begin(ip, port);
 }

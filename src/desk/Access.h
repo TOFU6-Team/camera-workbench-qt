@@ -1,6 +1,7 @@
 #pragma once
 #include "Store.h"
 #include <QWidget>
+#include <functional>
 
 struct Access {
     Profile device;
@@ -19,6 +20,8 @@ struct Access {
 namespace discovery {
 QUrl address(const QByteArray &packet, const QString &sender, const QString &id);
 QUrl choose(QWidget *parent);
+using Import = std::function<bool(const QList<QUrl> &)>;
+QWidget *embedded(Import add, quint16 loopbackPort = 0);
 QList<QUrl> chooseSeveral(QWidget *parent);
 QList<QUrl> simulate(QWidget *parent, bool multiple, quint16 loopbackPort);
 } // namespace discovery

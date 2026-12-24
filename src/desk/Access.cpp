@@ -217,6 +217,8 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         Access a;
         a.device = p;
         a.device.ip = CameraWire::canonical(ip->text());
+        if (a.device.ip != p.ip)
+            a.device.onvifEndpoint.clear();
         a.device.control = cp->value();
         a.device.data = dp->value();
         a.device.main = main->text().trimmed();
@@ -353,118 +355,62 @@ static QByteArray probeMessage(const QString &id, int variant) {
         .toUtf8();
 }
 
-static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixturePort = 0) {
-    QDialog dialog(parent);
-    dialog.setObjectName("discoveryDialog");
-    dialog.setWindowTitle("搜索设备 · ONVIF");
-    dialog.resize(695, 450);
-    QVBoxLayout layout(&dialog);
-    auto *settings = new QWidget;
-    layout.addWidget(settings);
-    auto *head = new QGridLayout(settings);
-    head->setContentsMargins(0, 0, 0, 0);
-    QDialogButtonBox buttons(QDialogButtonBox::Cancel);
-    QComboBox adapters;
-    adapters.setObjectName("searchLocalIP");
-    if (fixturePort)
-        adapters.addItem("模拟网卡 · 127.0.0.1", "127.0.0.1");
-    else
-        for (auto nic : QNetworkInterface::allInterfaces()) {
-            if (!(nic.flags() & QNetworkInterface::IsRunning) ||
-                (nic.flags() & QNetworkInterface::IsLoopBack))
-                continue;
-            for (auto entry : nic.addressEntries()) {
-                if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol)
-                    continue;
-                const QString ip = entry.ip().toString();
-                adapters.addItem(nic.humanReadableName() + "  ·  " + ip, ip);
-                adapters.setItemData(adapters.count() - 1, nic.index(), Qt::UserRole + 1);
-            }
-        }
+namespace {
+class SearchPane final : public QWidget {
+    QVBoxLayout layout{this};
+    QDialogButtonBox buttons{QDialogButtonBox::Cancel};
+    QWidget *settings = new QWidget;
     QSettings prefs;
-    const int saved = adapters.findData(prefs.value("discovery/local"));
-    if (saved >= 0)
-        adapters.setCurrentIndex(saved);
-    QLineEdit target(prefs.value("discovery/address").toString());
-    target.setPlaceholderText("输入单台设备的 IPv4");
-    target.setObjectName("searchDeviceIP");
-    QComboBox filter;
-    filter.setEditable(true);
-    filter.setObjectName("searchFilter");
-    filter.addItems({"none", ":80", ":8000", ":2000", ".1."});
-    filter.setCurrentText(prefs.value("discovery/filter", "none").toString());
-    filter.setToolTip("none 不过滤。按原版约定，:80 仅匹配不带端口号的地址。其余按地址片段筛选。");
+    QComboBox adapters, filter;
+    QLineEdit target;
     QSpinBox interval;
-    interval.setObjectName("searchInterval");
-    interval.setRange(100, 3000);
-    interval.setSuffix(" 毫秒");
-    interval.setValue(prefs.value("discovery/interval", 500).toInt());
-    QCheckBox clean("搜索前清空");
-    clean.setObjectName("searchClear");
-    clean.setChecked(prefs.value("discovery/clear", true).toBool());
-    QPushButton scan("搜索全部"), one("搜索单个"), cancel("停止搜索");
-    scan.setObjectName("searchAll");
-    one.setObjectName("searchOne");
-    cancel.setObjectName("searchStop");
-    scan.setAutoDefault(false);
-    one.setAutoDefault(false);
-    cancel.setAutoDefault(false);
-    head->addWidget(new QLabel("本地网卡"), 0, 0);
-    head->addWidget(&adapters, 0, 1, 1, 3);
-    head->addWidget(&scan, 0, 4);
-    head->addWidget(new QLabel("设备地址"), 1, 0);
-    head->addWidget(&target, 1, 1, 1, 3);
-    head->addWidget(&one, 1, 4);
-    head->addWidget(new QLabel("地址过滤"), 2, 0);
-    head->addWidget(&filter, 2, 1);
-    head->addWidget(new QLabel("发送间隔"), 2, 2);
-    head->addWidget(&interval, 2, 3);
-    head->addWidget(&clean, 2, 4);
-    settings->setEnabled(adapters.count() > 0);
-    QTableWidget matches(0, 2);
-    matches.setObjectName("searchResults");
-    matches.setHorizontalHeaderLabels({"设备 IP", "ONVIF 服务"});
-    matches.horizontalHeader()->setStretchLastSection(true);
-    matches.setColumnWidth(0, 150);
-    matches.setSelectionBehavior(QAbstractItemView::SelectRows);
-    // A single endpoint picker may never silently discard additional targets.
-    // Batch discovery retains Ctrl/Shift and Select All in either single-row policy.
-    const bool toggleRows = multiple && prefs.value("desktop/tablePolicy").toInt() == 2;
-    matches.setSelectionMode(!multiple ? QAbstractItemView::SingleSelection
-                             : toggleRows ? QAbstractItemView::MultiSelection
-                                          : QAbstractItemView::ExtendedSelection);
-    if (toggleRows)
-        matches.setToolTip("单击选择或取消一行，点“添加选中”后核对设备。");
-    matches.setEditTriggers(QAbstractItemView::NoEditTriggers);
-    layout.addWidget(&matches);
-    QLabel note(adapters.count()
-                    ? "搜索单个仅联系所填地址。搜索全部会在选定网卡发送四次发现请求，不发送账号。"
-                    : "没有可用网卡，请返回手动输入 IP。");
-    note.setWordWrap(true);
-    note.setObjectName("searchStatus");
-    layout.addWidget(&note);
-    buttons.button(QDialogButtonBox::Cancel)->setText("取消");
-    buttons.button(QDialogButtonBox::Cancel)->setObjectName("searchCancel");
-    buttons.addButton(&cancel, QDialogButtonBox::ActionRole);
-    cancel.setEnabled(false);
-    auto *pick = buttons.addButton(multiple ? "添加选中" : "选择设备", QDialogButtonBox::AcceptRole);
-    pick->setObjectName("searchPick");
-    if (multiple) {
-        auto *all = buttons.addButton("全选", QDialogButtonBox::ActionRole);
-        all->setObjectName("searchSelectAll");
-        QObject::connect(all, &QPushButton::clicked, &matches, &QTableWidget::selectAll);
-    }
-    pick->setEnabled(false);
-    layout.addWidget(&buttons);
+    QCheckBox clean{"搜索前清空"};
+    QPushButton scan{"搜索全部"}, one{"搜索单个"}, cancel{"停止搜索"};
+    QTableWidget matches;
+    QLabel note;
+    QPushButton *pick = nullptr, *marked = nullptr;
     QUdpSocket socket;
-    socket.setProxy(QNetworkProxy::NoProxy);
     QTimer timer, period;
-    timer.setSingleShot(true);
     QSet<QString> ids, ips;
     QHostAddress destination;
     int sent = 0;
     bool single = false;
-    auto finish = [&](const QString &why) {
+    const bool inlineMode;
+    const quint16 fixturePort;
+    discovery::Import add;
+    void resetList() {
+        matches.setRowCount(0);
+        ips.clear();
+        pick->setEnabled(false);
+        if (marked)
+            marked->setEnabled(false);
+    }
+    void updateMarked() {
+        for (int row = 0; row < matches.rowCount(); ++row)
+            if (matches.item(row, 0)->checkState() == Qt::Checked) {
+                marked->setEnabled(true);
+                return;
+            }
+        marked->setEnabled(false);
+    }
+    void choose(bool checked) {
+        QList<QUrl> selected;
+        const int focus = matches.currentRow();
+        for (int row = 0; row < matches.rowCount(); ++row) {
+            const auto *item = matches.item(row, 0);
+            if (inlineMode ? (checked ? item->checkState() == Qt::Checked : row == focus)
+                           : item->isSelected())
+                selected << QUrl(matches.item(row, inlineMode ? 2 : 1)->text());
+        }
+        if (!selected.isEmpty() && add(selected) && inlineMode && !checked && focus + 1 < matches.rowCount())
+            matches.setCurrentCell(focus + 1, 1);
+    }
+    void hideEvent(QHideEvent *event) override {
+        if (timer.isActive())
+            finish("已停止搜索，保留本次结果。");
+        QWidget::hideEvent(event);
+    }
+    void finish(const QString &why) {
         period.stop();
         timer.stop();
         socket.close();
@@ -475,8 +421,8 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixture
                          ? (ips.isEmpty() ? "没有收到匹配的设备应答。可修改过滤条件或网卡。"
                                           : QString("列表中共 %1 台设备，选择后核对地址。").arg(ips.size()))
                          : why);
-    };
-    auto send = [&] {
+    }
+    void send() {
         if (sent >= 4 || !timer.isActive())
             return;
         const QString id = "uuid:" + QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -490,8 +436,8 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixture
         if (sent == 4)
             period.stop();
         note.setText(single ? "等待指定设备应答…" : QString("已发送 %1 / 4 次发现请求，等待应答…").arg(sent));
-    };
-    auto start = [&](bool justOne) {
+    }
+    void start(bool justOne) {
         const QString ip = target.text().trimmed();
         if (justOne &&
             (ip.isEmpty() || CameraWire::canonical(ip) != ip || (fixturePort && ip != "127.0.0.1"))) {
@@ -527,9 +473,7 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixture
         single = justOne;
         sent = 0;
         if (single || clean.isChecked()) {
-            matches.setRowCount(0);
-            ips.clear();
-            pick->setEnabled(false);
+            resetList();
         }
         destination = fixturePort ? QHostAddress(QHostAddress::LocalHost)
                                   : QHostAddress(single ? ip : "239.255.255.250");
@@ -539,57 +483,234 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixture
         if (!single)
             period.start(interval.value());
         send();
-    };
-    QObject::connect(&one, &QPushButton::clicked, &dialog, [&] { start(true); });
-    QObject::connect(&target, &QLineEdit::returnPressed, &dialog, [&] { start(true); });
-    QObject::connect(&scan, &QPushButton::clicked, &dialog, [&] { start(false); });
-    QObject::connect(&timer, &QTimer::timeout, &dialog, [&] { finish({}); });
-    QObject::connect(&period, &QTimer::timeout, &dialog, send);
-    QObject::connect(&cancel, &QPushButton::clicked, &dialog, [&] { finish("已停止搜索，保留本次结果。"); });
-    QObject::connect(&matches, &QTableWidget::itemSelectionChanged, &dialog,
-                     [&] { pick->setEnabled(!matches.selectedItems().isEmpty()); });
-    QObject::connect(&socket, &QUdpSocket::readyRead, &dialog, [&] {
-        while (socket.hasPendingDatagrams()) {
-            const auto datagram = socket.receiveDatagram(65535);
-            const auto ip = datagram.senderAddress().toString();
-            if (!timer.isActive() || (single && datagram.senderAddress() != destination) ||
-                ips.contains(ip) || ips.size() >= 256)
-                continue;
-            QUrl url;
-            for (const auto &id : std::as_const(ids)) {
-                url = discovery::address(datagram.data(), ip, id);
-                if (!url.isEmpty())
-                    break;
-            }
-            const auto mask = filter.currentText().trimmed();
-            if (url.isEmpty() ||
-                (mask == ":80" ? url.port() != -1
-                               : !mask.isEmpty() && mask != "none" && !url.toString().contains(mask)))
-                continue;
-            ips.insert(ip);
-            int row = matches.rowCount();
-            matches.insertRow(row);
-            matches.setItem(row, 0, new QTableWidgetItem(ip));
-            matches.setItem(row, 1, new QTableWidgetItem(url.toString(QUrl::FullyEncoded)));
-            if (!row)
-                matches.setCurrentCell(0, 0);
-        }
-    });
-    QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    QObject::connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    QObject::connect(&matches, &QTableWidget::cellDoubleClicked, &dialog, [&](int row, int column) {
-        if (toggleRows)
-            matches.setCurrentCell(row, column, QItemSelectionModel::Select | QItemSelectionModel::Rows);
-        if (matches.item(row, 0)->isSelected())
-            dialog.accept();
-    });
-    QList<QUrl> result;
-    if (dialog.exec() == QDialog::Accepted) {
-        for (int row = 0; row < matches.rowCount(); ++row)
-            if (matches.item(row, 0)->isSelected())
-                result << QUrl(matches.item(row, 1)->text());
     }
-    return result;
+
+  public:
+    SearchPane(QDialog *dialog, bool multiple, quint16 port, discovery::Import onAdd)
+        : matches(0, dialog ? 2 : 3), inlineMode(!dialog), fixturePort(port), add(std::move(onAdd)) {
+        layout.setContentsMargins(0, 0, 0, 0);
+        layout.setSpacing(4);
+        socket.setProxy(QNetworkProxy::NoProxy);
+        timer.setSingleShot(true);
+        auto *head = new QGridLayout(settings);
+        head->setContentsMargins(0, 0, 0, 0);
+        adapters.setObjectName("searchLocalIP");
+        if (fixturePort)
+            adapters.addItem("模拟网卡 · 127.0.0.1", "127.0.0.1");
+        else
+            for (auto nic : QNetworkInterface::allInterfaces()) {
+                if (!(nic.flags() & QNetworkInterface::IsRunning) ||
+                    (nic.flags() & QNetworkInterface::IsLoopBack))
+                    continue;
+                for (auto entry : nic.addressEntries()) {
+                    if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol)
+                        continue;
+                    const QString ip = entry.ip().toString();
+                    adapters.addItem(nic.humanReadableName() + "  ·  " + ip, ip);
+                    adapters.setItemData(adapters.count() - 1, nic.index(), Qt::UserRole + 1);
+                }
+            }
+        const int saved = adapters.findData(prefs.value("discovery/local"));
+        if (saved >= 0)
+            adapters.setCurrentIndex(saved);
+        target.setText(prefs.value("discovery/address").toString());
+        target.setPlaceholderText("输入单台设备的 IPv4");
+        target.setObjectName("searchDeviceIP");
+        filter.setEditable(true);
+        filter.setObjectName("searchFilter");
+        filter.addItems({"none", ":80", ":8000", ":2000", ".1."});
+        filter.setCurrentText(prefs.value("discovery/filter", "none").toString());
+        filter.setToolTip("none 不过滤。按原版约定，:80 仅匹配不带端口号的地址。其余按地址片段筛选。");
+        interval.setObjectName("searchInterval");
+        interval.setRange(100, 3000);
+        interval.setSuffix(" 毫秒");
+        interval.setValue(prefs.value("discovery/interval", 500).toInt());
+        clean.setObjectName("searchClear");
+        clean.setChecked(prefs.value("discovery/clear", true).toBool());
+        scan.setObjectName("searchAll");
+        one.setObjectName("searchOne");
+        cancel.setObjectName("searchStop");
+        scan.setAutoDefault(false);
+        one.setAutoDefault(false);
+        cancel.setAutoDefault(false);
+        if (inlineMode) {
+            head->setVerticalSpacing(4);
+            head->addWidget(&adapters, 0, 0, 1, 2);
+            head->addWidget(&scan, 0, 2);
+            head->addWidget(&target, 1, 0, 1, 2);
+            head->addWidget(&one, 1, 2);
+            head->addWidget(new QLabel("地址过滤"), 2, 0);
+            head->addWidget(&filter, 2, 1, 1, 2);
+            head->addWidget(new QLabel("发送间隔"), 3, 0);
+            head->addWidget(&interval, 3, 1);
+            head->addWidget(&clean, 3, 2);
+        } else {
+            head->addWidget(new QLabel("本地网卡"), 0, 0);
+            head->addWidget(&adapters, 0, 1, 1, 3);
+            head->addWidget(&scan, 0, 4);
+            head->addWidget(new QLabel("设备地址"), 1, 0);
+            head->addWidget(&target, 1, 1, 1, 3);
+            head->addWidget(&one, 1, 4);
+            head->addWidget(new QLabel("地址过滤"), 2, 0);
+            head->addWidget(&filter, 2, 1);
+            head->addWidget(new QLabel("发送间隔"), 2, 2);
+            head->addWidget(&interval, 2, 3);
+            head->addWidget(&clean, 2, 4);
+        }
+        settings->setEnabled(adapters.count() > 0);
+        matches.setObjectName("searchResults");
+        matches.setHorizontalHeaderLabels(inlineMode ? QStringList{"选择", "设备 IP", "ONVIF 服务"}
+                                                     : QStringList{"设备 IP", "ONVIF 服务"});
+        matches.horizontalHeader()->setStretchLastSection(true);
+        matches.setColumnWidth(0, inlineMode ? 60 : 150);
+        if (inlineMode)
+            matches.setColumnWidth(1, 135);
+        matches.setSelectionBehavior(QAbstractItemView::SelectRows);
+        // A single endpoint picker may never silently discard additional targets.
+        // Batch discovery retains Ctrl/Shift and Select All in either single-row policy.
+        const bool toggleRows = multiple && prefs.value("desktop/tablePolicy").toInt() == 2;
+        matches.setSelectionMode(!multiple    ? QAbstractItemView::SingleSelection
+                                 : toggleRows ? QAbstractItemView::MultiSelection
+                                              : QAbstractItemView::ExtendedSelection);
+        if (toggleRows)
+            matches.setToolTip("单击选择或取消一行，点“添加选中”后核对设备。");
+        matches.setEditTriggers(QAbstractItemView::NoEditTriggers);
+        if (inlineMode) {
+            auto *body = new QHBoxLayout;
+            body->addWidget(&matches, 1);
+            body->addWidget(settings);
+            layout.addLayout(body, 1);
+        } else {
+            layout.addWidget(settings);
+            layout.addWidget(&matches);
+        }
+        note.setText(adapters.count()
+                         ? "搜索单个仅联系所填地址。搜索全部会在选定网卡发送四次发现请求，不发送账号。"
+                         : "没有可用网卡，请返回手动输入 IP。");
+        note.setWordWrap(true);
+        note.setObjectName("searchStatus");
+        layout.addWidget(&note);
+        buttons.button(QDialogButtonBox::Cancel)->setText("取消");
+        buttons.button(QDialogButtonBox::Cancel)->setObjectName("searchCancel");
+        buttons.addButton(&cancel, QDialogButtonBox::ActionRole);
+        cancel.setEnabled(false);
+        pick = buttons.addButton(multiple ? "添加选中" : "选择设备", QDialogButtonBox::AcceptRole);
+        pick->setObjectName("searchPick");
+        if (inlineMode) {
+            buttons.button(QDialogButtonBox::Cancel)->hide();
+            pick->setText("添加当前");
+            pick->setObjectName("searchAddCurrent");
+            auto *mark = buttons.addButton("全选", QDialogButtonBox::ActionRole);
+            mark->setObjectName("searchMark");
+            auto *clear = buttons.addButton("取消全选", QDialogButtonBox::ActionRole);
+            clear->setObjectName("searchUnmark");
+            marked = buttons.addButton("添加选中", QDialogButtonBox::ActionRole);
+            marked->setObjectName("searchAddChecked");
+            marked->setEnabled(false);
+            auto markRows = [this](Qt::CheckState state) {
+                for (int i = 0; i < matches.rowCount(); ++i)
+                    matches.item(i, 0)->setCheckState(state);
+            };
+            connect(mark, &QPushButton::clicked, this, [=] { markRows(Qt::Checked); });
+            connect(clear, &QPushButton::clicked, this, [=] { markRows(Qt::Unchecked); });
+            connect(&matches, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *cell) {
+                if (cell->column() == 0)
+                    updateMarked();
+            });
+            connect(marked, &QPushButton::clicked, this, [this] { choose(true); });
+            connect(&matches, &QTableWidget::currentCellChanged, this,
+                    [this] { pick->setEnabled(matches.currentRow() >= 0); });
+        } else if (multiple) {
+            auto *all = buttons.addButton("全选", QDialogButtonBox::ActionRole);
+            all->setObjectName("searchSelectAll");
+            QObject::connect(all, &QPushButton::clicked, &matches, &QTableWidget::selectAll);
+        }
+        pick->setEnabled(false);
+        layout.addWidget(&buttons);
+        QObject::connect(&one, &QPushButton::clicked, this, [this] { start(true); });
+        QObject::connect(&target, &QLineEdit::returnPressed, this, [this] { start(true); });
+        QObject::connect(&scan, &QPushButton::clicked, this, [this] { start(false); });
+        QObject::connect(&timer, &QTimer::timeout, this, [this] { finish({}); });
+        QObject::connect(&period, &QTimer::timeout, this, [this] { send(); });
+        QObject::connect(&cancel, &QPushButton::clicked, this,
+                         [this] { finish("已停止搜索，保留本次结果。"); });
+        QObject::connect(&matches, &QTableWidget::itemSelectionChanged, this, [this] {
+            pick->setEnabled(inlineMode ? matches.currentRow() >= 0 : !matches.selectedItems().isEmpty());
+        });
+        QObject::connect(&socket, &QUdpSocket::readyRead, this, [this] {
+            while (socket.hasPendingDatagrams()) {
+                const auto datagram = socket.receiveDatagram(65535);
+                const auto ip = datagram.senderAddress().toString();
+                if (!timer.isActive() || (single && datagram.senderAddress() != destination) ||
+                    ips.contains(ip) || ips.size() >= 256)
+                    continue;
+                QUrl url;
+                for (const auto &id : std::as_const(ids)) {
+                    url = discovery::address(datagram.data(), ip, id);
+                    if (!url.isEmpty())
+                        break;
+                }
+                const auto mask = filter.currentText().trimmed();
+                if (url.isEmpty() ||
+                    (mask == ":80" ? url.port() != -1
+                                   : !mask.isEmpty() && mask != "none" && !url.toString().contains(mask)))
+                    continue;
+                ips.insert(ip);
+                int row = matches.rowCount();
+                matches.insertRow(row);
+                if (inlineMode) {
+                    auto *check = new QTableWidgetItem;
+                    check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+                    check->setCheckState(Qt::Unchecked);
+                    matches.setItem(row, 0, check);
+                }
+                matches.setItem(row, inlineMode ? 1 : 0, new QTableWidgetItem(ip));
+                matches.setItem(row, inlineMode ? 2 : 1,
+                                new QTableWidgetItem(url.toString(QUrl::FullyEncoded)));
+                if (!row)
+                    matches.setCurrentCell(0, 0);
+            }
+        });
+
+        connect(matches.model(), &QAbstractItemModel::rowsRemoved, this, [this] {
+            if (!matches.rowCount()) {
+                ips.clear();
+                pick->setEnabled(false);
+                if (marked)
+                    marked->setEnabled(false);
+            }
+        });
+        connect(&buttons, &QDialogButtonBox::accepted, this, [this] { choose(false); });
+        if (dialog)
+            connect(&buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        connect(&matches, &QTableWidget::cellDoubleClicked, this, [this, toggleRows](int row, int column) {
+            if (inlineMode && column == 0)
+                return;
+            if (toggleRows)
+                matches.setCurrentCell(row, column, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            if (matches.item(row, 0)->isSelected())
+                choose(false);
+        });
+    }
+};
+} // namespace
+QWidget *discovery::embedded(Import add, quint16 loopbackPort) {
+    return new SearchPane(nullptr, false, loopbackPort, std::move(add));
+}
+
+static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixturePort = 0) {
+    QDialog dialog(parent);
+    dialog.setObjectName("discoveryDialog");
+    dialog.setWindowTitle("搜索设备 · ONVIF");
+    dialog.resize(695, 450);
+    QVBoxLayout layout(&dialog);
+    QList<QUrl> result;
+    layout.addWidget(new SearchPane(&dialog, multiple, fixturePort, [&](const QList<QUrl> &selection) {
+        result = selection;
+        dialog.accept();
+        return true;
+    }));
+    return dialog.exec() == QDialog::Accepted ? result : QList<QUrl>{};
 }
 QList<QUrl> discovery::simulate(QWidget *parent, bool multiple, quint16 port) {
     return port ? findEndpoints(parent, multiple, port) : QList<QUrl>{};

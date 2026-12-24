@@ -1,8 +1,70 @@
 #include "Store.h"
+#include "video/VideoPage.h"
 #include <QHostAddress>
 #include <cmath>
 
+namespace {
+int boundChannel(int channel) {
+    return channel > 0 && channel <= VideoPage::ChannelCount ? channel : 0;
+}
+
+// SQLite cannot extend a primary key with ALTER COLUMN. Rebuild the v0.10 hourly
+// table in the caller's schema transaction. Never repartition old totals by IP.
+QString migrateChannelColumns(QSqlDatabase db) {
+    QSqlQuery q(db);
+    for (const auto &name : {QStringLiteral("diary"), QStringLiteral("event")}) {
+        if (!db.record(name).contains("channel") &&
+            !q.exec("ALTER TABLE " + name + " ADD COLUMN channel INTEGER NOT NULL DEFAULT 0"))
+            return q.lastError().text();
+    }
+    // Do not infer an identity from a bracketed prefix in historical free text.
+    if (!db.record("diary").contains("operator_name") &&
+        !q.exec("ALTER TABLE diary ADD COLUMN operator_name TEXT"))
+        return q.lastError().text();
+    const auto fields = db.record("hourly");
+    if (fields.contains("channel"))
+        return {};
+    if (fields.count() != 5)
+        return "小时统计表结构无法识别，已撤回升级。";
+    QStringList restore;
+    if (!q.exec("SELECT sql FROM sqlite_master WHERE tbl_name='hourly' "
+                "AND type IN ('index','trigger') AND sql IS NOT NULL"))
+        return q.lastError().text();
+    while (q.next())
+        restore.append(q.value(0).toString());
+    q.finish();
+    const QStringList steps = {
+        "CREATE TABLE hourly_channel_upgrade(hour TEXT,source TEXT,kind TEXT,class_id INTEGER,"
+        "amount INTEGER NOT NULL,channel INTEGER NOT NULL DEFAULT 0,"
+        "PRIMARY KEY(hour,source,kind,class_id,channel))",
+        "INSERT INTO hourly_channel_upgrade(hour,source,kind,class_id,amount) "
+        "SELECT hour,source,kind,class_id,amount FROM hourly",
+        "DROP TABLE hourly", "ALTER TABLE hourly_channel_upgrade RENAME TO hourly"};
+    for (const auto &step : steps + restore)
+        if (!q.exec(step))
+            return q.lastError().text();
+    return {};
+}
+} // namespace
+
+bool Profile::validOnvif(const QString &ip, const QString &endpoint) {
+    const QHostAddress address(ip);
+    const QUrl url(endpoint, QUrl::StrictMode);
+    const auto path = url.path();
+    return address.protocol() == QAbstractSocket::IPv4Protocol && address.toString() == ip &&
+           (address.toIPv4Address() >> 24) > 0 && address.toIPv4Address() < 0xe0000000u &&
+           endpoint.size() <= 2048 && url.isValid() && url.host() == ip && url.port(80) > 0 &&
+           (url.scheme() == "http" || url.scheme() == "https") && url.userInfo().isEmpty() &&
+           !url.authority().contains('@') && !url.hasQuery() && !url.hasFragment() &&
+           !path.startsWith("//") && !path.contains('?') && !path.contains('#') &&
+           !path.contains(QRegularExpression("[\\x00-\\x1f\\x7f]"));
+}
+
 QString Profile::validate() const {
+    if (!onvifEndpoint.isEmpty() && !validOnvif(ip, onvifEndpoint))
+        return "ONVIF 服务须为本设备的 HTTP 或 HTTPS 地址，不能包含账号、密码、查询参数或片段。";
+    if (!ipcType.isEmpty() && ipcType != "AI-Camera" && ipcType != "Littro-IPC")
+        return "请选择有效的摄像机类型。";
     if (name.trimmed().isEmpty() || name.size() > 80 || group.size() > 80 || vendor.size() > 100 ||
         model.size() > 100 || note.size() > 512 || !QStringList{"IPC", "NVR", "GSS"}.contains(kind))
         return "请检查设备名称、分组和类型。";
@@ -27,15 +89,23 @@ QString Profile::validate() const {
     return {};
 }
 QJsonObject Profile::toJson() const {
-    return {{"name", name}, {"ip", ip},           {"type", kind},       {"group", group},   {"main", main},
-            {"sub", sub},   {"control", control}, {"data", data},       {"vendor", vendor}, {"model", model},
-            {"note", note}, {"enabled", enabled}, {"located", located}, {"lat", lat},       {"lon", lon}};
+    QJsonObject profile{{"name", name},       {"ip", ip},       {"type", kind},       {"group", group},
+                        {"main", main},       {"sub", sub},     {"control", control}, {"data", data},
+                        {"vendor", vendor},   {"model", model}, {"note", note},       {"enabled", enabled},
+                        {"located", located}, {"lat", lat},     {"lon", lon}};
+    if (!ipcType.isEmpty())
+        profile.insert("ipcType", ipcType);
+    if (!onvifEndpoint.isEmpty())
+        profile.insert("onvifEndpoint", onvifEndpoint);
+    return profile;
 }
 Profile Profile::fromJson(const QJsonObject &o) {
     Profile p;
     p.name = o["name"].toString().trimmed();
     p.ip = o["ip"].toString().trimmed();
     p.kind = o["type"].toString("IPC");
+    p.ipcType = o["ipcType"].toString();
+    p.onvifEndpoint = o["onvifEndpoint"].toString().trimmed();
     p.group = o["group"].toString();
     p.main = o["main"].toString().trimmed();
     p.sub = o["sub"].toString().trimmed();
@@ -77,12 +147,12 @@ QString Store::initializeSchema(QSqlDatabase db) {
         "CREATE TABLE IF NOT EXISTS device (id INTEGER PRIMARY KEY, name TEXT NOT NULL "
         "UNIQUE, profile TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS diary (id INTEGER PRIMARY KEY, stamp TEXT, module "
-        "TEXT, source TEXT, note TEXT)",
+        "TEXT, source TEXT, note TEXT, channel INTEGER NOT NULL DEFAULT 0, operator_name TEXT)",
         "CREATE TABLE IF NOT EXISTS event (id INTEGER PRIMARY KEY, stamp TEXT, source "
-        "TEXT, kind TEXT, frame TEXT, data BLOB, ack INTEGER DEFAULT 0)",
+        "TEXT, kind TEXT, frame TEXT, data BLOB, ack INTEGER DEFAULT 0, channel INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS hourly (hour TEXT,source TEXT,kind TEXT,class_id "
-        "INTEGER,amount INTEGER NOT NULL,"
-        "PRIMARY KEY(hour,source,kind,class_id))",
+        "INTEGER,amount INTEGER NOT NULL,channel INTEGER NOT NULL DEFAULT 0,"
+        "PRIMARY KEY(hour,source,kind,class_id,channel))",
         "CREATE INDEX IF NOT EXISTS event_idx ON event(stamp, source)",
         "CREATE INDEX IF NOT EXISTS event_kind_stamp ON event(kind, stamp)",
         "CREATE INDEX IF NOT EXISTS diary_idx ON diary(stamp)"};
@@ -92,6 +162,14 @@ QString Store::initializeSchema(QSqlDatabase db) {
             db.rollback();
             return message;
         }
+    }
+    const auto migration = migrateChannelColumns(db);
+    if (!migration.isEmpty() ||
+        !q.exec("CREATE INDEX IF NOT EXISTS event_channel_idx ON event(kind,channel,stamp)") ||
+        !q.exec("CREATE INDEX IF NOT EXISTS diary_channel_idx ON diary(channel,stamp)")) {
+        const auto message = migration.isEmpty() ? q.lastError().text() : migration;
+        db.rollback();
+        return message;
     }
     if (db.commit())
         return {};
@@ -152,7 +230,8 @@ bool Store::importProfiles(const QJsonArray &list) {
         };
         if (!v.isObject())
             return reject("JSON 对象");
-        for (auto key : {"name", "ip", "group", "type", "main", "sub", "vendor", "model", "note"})
+        for (auto key : {"name", "ip", "group", "type", "main", "sub", "vendor", "model", "note", "ipcType",
+                         "onvifEndpoint"})
             if (o.contains(key) && !o.value(key).isString())
                 return reject(key);
         for (auto key : {"control", "data"})
@@ -233,13 +312,15 @@ bool Store::removeBatch(const QList<Profile> &expected) {
 static QString stamp() {
     return QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss.zzz");
 }
-void Store::log(const QString &area, const QString &text, const QString &device) {
+void Store::log(const QString &area, const QString &text, const QString &device, int channel) {
     QSqlQuery q(db);
-    q.prepare("INSERT INTO diary(stamp,module,source,note) VALUES(?,?,?,?)");
+    q.prepare("INSERT INTO diary(stamp,module,source,note,channel,operator_name) VALUES(?,?,?,?,?,?)");
     q.addBindValue(stamp());
     q.addBindValue(area);
     q.addBindValue(device.isNull() ? QStringLiteral("") : device);
-    q.addBindValue((operatorName.isEmpty() ? text : "[" + operatorName + "] " + text).left(1024));
+    q.addBindValue(text.left(1024));
+    q.addBindValue(boundChannel(channel));
+    q.addBindValue(operatorName);
     if (!q.exec()) {
         fail(q.lastError().text());
         return;
@@ -262,7 +343,7 @@ QMap<int, qint64> Store::counts(const QJsonObject &info, bool stats) {
     return result;
 }
 
-bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *eventId) {
+bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *eventId, int channel) {
     if (eventId)
         *eventId = 0;
     const QString type = info["ControlType"].toString();
@@ -302,23 +383,26 @@ bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *event
     };
     const auto now = stamp();
     QSqlQuery q(db);
-    q.prepare("INSERT INTO event(stamp,source,kind,frame,data) VALUES(?,?,?,?,?)");
+    channel = boundChannel(channel);
+    q.prepare("INSERT INTO event(stamp,source,kind,frame,data,channel) VALUES(?,?,?,?,?,?)");
     for (const auto &v : {now, source, kind, info["Index"].toVariant().toString()})
         q.addBindValue(v);
     q.addBindValue(bytes);
+    q.addBindValue(channel);
     if (!q.exec())
         return rollback(q);
     const auto insertedId = q.lastInsertId().toLongLong();
     const auto metrics = counts(info, kind == "统计");
     QSqlQuery sum(db);
-    sum.prepare("INSERT INTO hourly(hour,source,kind,class_id,amount) VALUES(?,?,?,?,?) "
-                "ON CONFLICT(hour,source,kind,class_id) DO UPDATE SET amount=amount+excluded.amount");
+    sum.prepare("INSERT INTO hourly(hour,source,kind,class_id,amount,channel) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(hour,source,kind,class_id,channel) DO UPDATE SET amount=amount+excluded.amount");
     for (auto it = metrics.begin(); it != metrics.end(); ++it) {
         sum.bindValue(0, now.left(13));
         sum.bindValue(1, source);
         sum.bindValue(2, kind);
         sum.bindValue(3, it.key());
         sum.bindValue(4, it.value());
+        sum.bindValue(5, channel);
         if (!sum.exec())
             return rollback(sum);
     }
@@ -331,9 +415,9 @@ bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *event
     emit appended();
     return true;
 }
-qint64 Store::alarm(const QString &ip) {
+qint64 Store::alarm(const QString &ip, int channel) {
     qint64 id = 0;
-    if (ingest(ip, {{"ControlType", "Alarm8888"}, {"Command", "0C 01"}}, &id))
-        log("告警", "收到 0C 01 通知", ip);
+    if (ingest(ip, {{"ControlType", "Alarm8888"}, {"Command", "0C 01"}}, &id, channel))
+        log("告警", "收到 0C 01 通知", ip, channel);
     return id;
 }

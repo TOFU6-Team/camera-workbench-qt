@@ -100,7 +100,11 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
     auto *close = action("关闭", "Close");
     body->addLayout(buttons);
     connect(current, &QPushButton::clicked, this, [this] {
-        const double heading = wrap(reverse->isChecked() ? -pan : pan);
+        // DbData::getAddrPtzDir uses a 35999 endpoint for positive readings.
+        int raw = qRound(pan * 100);
+        if (reverse->isChecked())
+            raw = raw > 0 ? 35999 - raw : -raw;
+        const double heading = wrap(raw / 100.);
         if (!poseTime.isValid() || poseTime.elapsed() > 1500 || heading < -179 || tilt < -179)
             return status->setText("请等待有效的姿态上报。");
         yaw->setValue(heading);

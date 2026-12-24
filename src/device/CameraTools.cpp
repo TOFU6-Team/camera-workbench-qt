@@ -61,6 +61,8 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
 
     presets = new QTableWidget(20, 5);
     presets->setObjectName("monitorPresets");
+    presets->installEventFilter(this);
+    presets->setToolTip("选中表格后按 F1–F4 调用前四行。已分配的页面快捷键优先。");
     presets->setHorizontalHeaderLabels({"编号", "名称", "运动", "添加", "删除"});
     presets->verticalHeader()->hide();
     presets->verticalHeader()->setDefaultSectionSize(27);
@@ -83,6 +85,8 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
             auto *b = key(QStringList{"▶", "+", "×"}[col - 2],
                           QString("cameraPreset%1Row%2").arg(col - 2).arg(row));
             b->setToolTip(title + "设备预置位");
+            if (col == 2 && row < 4)
+                b->setToolTip(QString("表格内按 F%1 调用此行，发送前需确认。").arg(row + 1));
             b->setAccessibleName(title + "第 " + QString::number(row + 1) + " 行预置位");
             presets->setCellWidget(row, col, b);
             connect(b, &QPushButton::clicked, this, [this, row, col, title] {
@@ -93,9 +97,15 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
                 const QString impact = col == 2   ? "云台可能立即转动，请确认范围内没有障碍。"
                                        : col == 3 ? "将覆盖该编号原有位置。"
                                                   : "将清除设备保存的位置。";
-                if (command.isEmpty() || !confirm(description + "\n" + impact))
+                const QString name = presets->item(row, 1)->text();
+                const auto prompt = QString("%1 · %2\n%3").arg(description, name, impact);
+                if (command.isEmpty() || !confirm(prompt) || presets->item(row, 1)->text() != name ||
+                    !presets->isVisible() || presets->item(row, 0)->text().toInt() != number)
                     return;
                 label = description;
+                presetRow = row;
+                presetNumber = number;
+                presetColumn = col;
                 active = Preset;
                 dispatch(0x0D0C, command);
             });
@@ -122,6 +132,7 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
         item->setToolTip(value);
         QSettings().setValue(rootKey(address) + QString("preset/%1/%2").arg(item->row()).arg(item->column()),
                              value);
+        showPresetMark(item->row());
     });
 
     scanner = new Panorama(owner, mosaic);
@@ -238,6 +249,45 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     updateButtons();
 }
 
+bool CameraTools::eventFilter(QObject *target, QEvent *event) {
+    if (target != presets || event->type() != QEvent::KeyPress || !presets->hasFocus() ||
+        !presets->isEnabled() || !presets->isVisible() || QApplication::activeModalWidget())
+        return false;
+    auto *keyEvent = static_cast<QKeyEvent *>(event);
+    if (keyEvent->modifiers() != Qt::NoModifier || keyEvent->key() < Qt::Key_F1 ||
+        keyEvent->key() > Qt::Key_F4)
+        return false;
+    // Keep navigation and user-bound shortcuts ahead of the table defaults.
+    const QKeySequence sequence(keyEvent->key());
+    for (auto *shortcut : presets->window()->findChildren<QShortcut *>())
+        if (shortcut->isEnabled() && shortcut->keys().contains(sequence))
+            return false;
+    if (!keyEvent->isAutoRepeat() && enabled && !busy()) {
+        const int row = keyEvent->key() - Qt::Key_F1;
+        if (auto *go = qobject_cast<QPushButton *>(presets->cellWidget(row, 2))) {
+            presets->scrollToItem(presets->item(row, 0));
+            go->click();
+        }
+    }
+    return true;
+}
+
+QString CameraTools::presetMark(int number) const {
+    return rootKey(address) + QString("presetAck/%1/%2").arg(ptzId).arg(number);
+}
+
+void CameraTools::showPresetMark(int row) {
+    const QSignalBlocker guard(presets);
+    const int number = presets->item(row, 0)->text().toInt();
+    const bool set = !address.isEmpty() && ptzId >= 0 && QSettings().value(presetMark(number)).toBool();
+    for (int col : {0, 1}) {
+        auto *item = presets->item(row, col);
+        item->setForeground(set ? QBrush(Qt::red) : QBrush());
+        item->setToolTip(set ? QString("%1\n本机收到过设置应答，未读回设备位置。").arg(item->text())
+                             : item->text());
+    }
+}
+
 void CameraTools::restoreRows() {
     const QSignalBlocker guard(presets);
     QSettings settings;
@@ -252,6 +302,7 @@ void CameraTools::restoreRows() {
             item->setToolTip(text);
             presets->setItem(row, col, item);
         }
+        showPresetMark(row);
     }
     confirmedSpeed = qBound(0, settings.value(rootKey(address) + "zoomSpeed", 1).toInt(), 3);
     const QSignalBlocker block(zoom);
@@ -366,6 +417,16 @@ bool CameraTools::receive(int code, const QByteArray &data, const QString &error
     } else if (active == Scan) {
         scanner->acknowledge();
     } else {
+        // This is a local acknowledgement history, never a position readback.
+        if (active == Preset && presetColumn != 2 && !data.isEmpty() && data.front() == 0 && presetRow >= 0 &&
+            presets->item(presetRow, 0)->text().toInt() == presetNumber) {
+            const auto key = presetMark(presetNumber);
+            if (presetColumn == 3)
+                QSettings().setValue(key, true);
+            else
+                QSettings().remove(key);
+            showPresetMark(presetRow);
+        }
         if (active == Speed) {
             confirmedSpeed = zoom->value();
             QSettings().setValue(rootKey(address) + "zoomSpeed", confirmedSpeed);

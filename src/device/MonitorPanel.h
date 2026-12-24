@@ -18,6 +18,7 @@ class MonitorPanel final : public QScrollArea {
     explicit MonitorPanel(QWidget *parent);
     void present(const QString &address, bool matched, bool busy, bool loggedIn, int algorithm,
                  const QMap<int, QByteArray> &readings, int changed);
+    void setIgnoreAccess(bool enabled);
     void showStatus(const QString &text);
     void showWarning(const QString &text);
     QSpinBox *velocity, *addressId, *cameraId;
@@ -25,6 +26,7 @@ class MonitorPanel final : public QScrollArea {
 
   signals:
     void refresh();
+    void acquisitionRequested();
     void modify(int code, const QList<int> &values);
     void moveLens(int direction);
     void releaseLens();
@@ -33,6 +35,7 @@ class MonitorPanel final : public QScrollArea {
     void regions();
     void fenceRequested();
     void drawFenceRequested();
+    void ignoreRequested(bool clear);
     void referenceRequested(bool reset);
 
   protected:
@@ -49,11 +52,12 @@ class MonitorPanel final : public QScrollArea {
     QComboBox *mode, *picture;
     QCheckBox *categories[4];
     QSpinBox *wiper;
-    QPushButton *wiperOn, *wiperOff;
+    QPushButton *wiperOn, *wiperOff, *drawIgnore, *clearIgnore;
     QButtonGroup *gate;
     QWidget *disc;
     QPushButton *summary, *query, *fence, *drawFence, *writeMode, *writeClasses, *writePicture, *writeWiper;
     QPushButton *zoomIn, *zoomOut, *focusIn, *focusOut, *reference, *resetReference;
     QString previousAddress;
+    int reportedMode = -1;
     bool wasMatched = false;
 };

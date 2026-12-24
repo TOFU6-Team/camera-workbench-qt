@@ -16,6 +16,7 @@ class TofuPage final : public QWidget {
     void showShieldControls();
     void controlReading(const QString &ip, int code, const QByteArray &payload);
     QString currentHost() const;
+    int connectedPort() const;
     bool hasPreview() const;
     QImage previewFrame(QString *frameId = nullptr) const;
     void connectDevice(const QString &ip, int port = 8089);

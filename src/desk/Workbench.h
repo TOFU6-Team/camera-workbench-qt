@@ -84,6 +84,7 @@ class Workbench final : public QMainWindow {
     void openData(const QString &ip, bool authorized);
     void unbind();
     void cancelAccess();
+    int eventChannel(const QString &ip, int dataPort = 0) const;
     void displayTarget();
     void lookup();
 };

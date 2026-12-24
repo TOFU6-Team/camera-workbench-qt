@@ -35,6 +35,7 @@ class CameraTools final : public QObject {
     void activity(const QString &message);
 
   private:
+    bool eventFilter(QObject *target, QEvent *event) override;
     enum Operation { Idle, Preset, Calibrate, Query, Speed, Scan, Wiper, FocusMode, PodSetting };
     void makePodDialog();
     bool confirm(const QString &message);
@@ -43,6 +44,8 @@ class CameraTools final : public QObject {
     void updateButtons();
     void calibrationStep();
     void restoreRows();
+    void showPresetMark(int row);
+    QString presetMark(int number) const;
     QWidget *panel;
     QTableWidget *presets, *queryTable;
     QLabel *zoomLabel;
@@ -58,6 +61,7 @@ class CameraTools final : public QObject {
     Operation active = Idle;
     QString address, label;
     int ptzId = -1, lensId = -1, pending = 0, step = 0, confirmedSpeed = 1;
+    int presetRow = -1, presetNumber = 0, presetColumn = 0;
     quint64 revision = 0;
     bool enabled = false;
 };

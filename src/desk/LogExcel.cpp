@@ -140,9 +140,11 @@ bool parts(Archive &zip) {
 
 bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &fields) {
     Archive zip(file);
+    const auto &titles = fields.titles;
+    const int n = titles.size();
     // SQLite positions a forward-only query at AfterLastRow when the selection is empty.
-    if (!query.isActive() || !query.isSelect() || query.record().count() < 5 || query.isValid() ||
-        !zip.open() || !parts(zip) || !zip.start("xl/worksheets/sheet1.xml"))
+    if (n < 5 || n > 8 || !query.isActive() || !query.isSelect() || query.record().count() < n ||
+        query.isValid() || !zip.open() || !parts(zip) || !zip.start("xl/worksheets/sheet1.xml"))
         return false;
     QByteArray data = R"(<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>
@@ -150,10 +152,10 @@ bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &field
 <sheetFormatPr defaultRowHeight="18"/><cols>
 <col min="1" max="1" width="14" customWidth="1"/><col min="2" max="2" width="28" customWidth="1"/>
 <col min="3" max="3" width="17" customWidth="1"/><col min="4" max="4" width="25" customWidth="1"/>
-<col min="5" max="5" width="86" customWidth="1"/></cols><sheetData>)";
-    const auto &titles = fields.titles;
-    if (titles.size() != 5)
-        return false;
+<col min="5" max="5" width="86" customWidth="1"/>)";
+    if (n > 5)
+        data += "<col min=\"6\" max=\"" + QByteArray::number(n) + "\" width=\"18\" customWidth=\"1\"/>";
+    data += "</cols><sheetData>";
     int row = 0;
     do {
         if (++row > 1048576)
@@ -161,7 +163,7 @@ bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &field
         const auto index = QByteArray::number(row);
         const char style = row == 1 ? '1' : row % 2 ? '2' : '0';
         data += "<row r=\"" + index + (row == 1 ? "\" ht=\"26\" customHeight=\"1\">" : "\">");
-        for (int column = 0; column < 5; ++column) {
+        for (int column = 0; column < n; ++column) {
             const QString value = row == 1 ? titles.at(column) : query.value(column).toString();
             if (value.size() > 32767)
                 return false;
@@ -175,6 +177,7 @@ bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &field
             data.clear();
         }
     } while (query.next());
-    data += "</sheetData><autoFilter ref=\"A1:E" + QByteArray::number(row) + "\"/></worksheet>";
+    data += QByteArray("</sheetData><autoFilter ref=\"A1:") + char('A' + n - 1) + QByteArray::number(row) +
+            "\"/></worksheet>";
     return !query.lastError().isValid() && zip.write(data) && zip.finish() && zip.commit();
 }

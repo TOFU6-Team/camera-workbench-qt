@@ -9,7 +9,8 @@ static bool checkStatisticsActions(const QString &root) {
                   "('2026-01-01 00:00','10.0.0.1','统计'),('2026-01-02 23:59','10.0.0.1','统计'),"
                   "('2026-01-03 00:00','10.0.0.1','统计'),('2026-01-02 11:30','10.0.0.10','统计'),"
                   "('2026-01-01 00:00','10.0.0.1','告警'),('2026-01-01 00:00','10.0.0.1','逐帧')") ||
-        !sql.exec("INSERT INTO hourly SELECT substr(stamp,1,13),source,kind,161,3 FROM event "
+        !sql.exec("INSERT INTO hourly(hour,source,kind,class_id,amount) SELECT "
+                  "substr(stamp,1,13),source,kind,161,3 FROM event "
                   "WHERE kind!='告警'"))
         return false;
     auto value = [&](const QString &query) {
@@ -92,4 +93,368 @@ static bool checkStatisticsActions(const QString &root) {
         return false;
     page.showAlarm();
     return !del->isVisible() && !clear->isVisible() && intact(0);
+}
+
+// A real 0.10 schema, including rows that do not have a verifiable channel.
+static bool checkJournalChannels(const QString &root, const QDir &out) {
+#define EXPECT_CHANNEL(expr)                                                                                 \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            qCritical() << "Channel check" << __LINE__ << #expr;                                             \
+            return false;                                                                                    \
+        }                                                                                                    \
+    } while (0)
+    const QString path = QDir(root).filePath("legacy.sqlite");
+    const auto connection = QUuid::createUuid().toString();
+    {
+        auto old = QSqlDatabase::addDatabase("QSQLITE", connection);
+        old.setDatabaseName(path);
+        EXPECT_CHANNEL(old.open());
+        QSqlQuery q(old);
+        EXPECT_CHANNEL(q.exec(
+            "CREATE TABLE diary(id INTEGER PRIMARY KEY,stamp TEXT,module TEXT,source TEXT,note TEXT)"));
+        EXPECT_CHANNEL(
+            q.exec("CREATE TABLE event(id INTEGER PRIMARY KEY,stamp TEXT,source TEXT,kind TEXT,frame TEXT,"
+                   "data BLOB,ack INTEGER DEFAULT 0)"));
+        EXPECT_CHANNEL(q.exec("CREATE TABLE hourly(hour TEXT,source TEXT,kind TEXT,class_id INTEGER,"
+                              "amount INTEGER NOT NULL,PRIMARY KEY(hour,source,kind,class_id))"));
+        EXPECT_CHANNEL(q.exec("CREATE INDEX legacy_source ON hourly(source)"));
+        EXPECT_CHANNEL(q.exec("CREATE TRIGGER legacy_trigger BEFORE UPDATE ON hourly BEGIN SELECT 1; END"));
+        EXPECT_CHANNEL(
+            q.exec("INSERT INTO diary VALUES(48,datetime('now','localtime'),'系统','127.0.0.1','旧日志')"));
+        EXPECT_CHANNEL(q.exec("INSERT INTO event VALUES(11,datetime('now','localtime'),'127.0.0.1','统计',"
+                              "'123',x'7b7d',1)"));
+        EXPECT_CHANNEL(q.exec("INSERT INTO hourly VALUES(strftime('%Y-%m-%d %H','now','localtime'),"
+                              "'127.0.0.1','统计',161,71)"));
+        // Force a migration error after adding columns. The old schema and contents must survive.
+        EXPECT_CHANNEL(q.exec("CREATE TABLE hourly_channel_upgrade(dummy INTEGER)"));
+        EXPECT_CHANNEL(!Store::initializeSchema(old).isEmpty() && !old.record("event").contains("channel") &&
+                       !old.record("diary").contains("channel") && !old.record("hourly").contains("channel"));
+        EXPECT_CHANNEL(q.exec("DROP TABLE hourly_channel_upgrade"));
+    }
+    QSqlDatabase::removeDatabase(connection);
+    Store store(path);
+    EXPECT_CHANNEL(store.error.isEmpty() && Store::initializeSchema(store.db).isEmpty());
+    auto value = [&](const QString &query) -> qint64 {
+        QSqlQuery sql(store.db);
+        return sql.exec(query) && sql.next() ? sql.value(0).toLongLong() : -1;
+    };
+    EXPECT_CHANNEL(
+        value("SELECT amount FROM hourly WHERE channel=0") == 71 &&
+        value("SELECT id FROM event WHERE channel=0 AND frame='123' AND data=x'7b7d' AND ack=1") == 11 &&
+        value("SELECT id FROM diary WHERE channel=0 AND operator_name IS NULL AND note='旧日志'") == 48 &&
+        value("SELECT count(*) FROM sqlite_master WHERE name IN ('legacy_source','legacy_trigger')") == 2);
+    Profile profile;
+    profile.name = "测试档案";
+    profile.ip = "127.0.0.1";
+    profile.kind = "IPC";
+    profile.data = 18089;
+    EXPECT_CHANNEL(!profile.toJson().contains("ipcType") && profile.toJson()["data"].toInt() == 18089);
+    for (const auto *kind : {"AI-Camera", "Littro-IPC"}) {
+        profile.ipcType = kind;
+        const auto roundTrip = Profile::fromJson(profile.toJson());
+        EXPECT_CHANNEL(roundTrip.ipcType == kind && roundTrip.data == 18089 &&
+                       roundTrip.validate().isEmpty());
+    }
+    profile.ipcType = "unknown";
+    EXPECT_CHANNEL(!profile.validate().isEmpty());
+    const QString first = "127.0.0.1", second = "127.0.0.10";
+    auto receive = [&](const QString &ip, int channel, int amount) {
+        // The reported Channel in this fixture is deliberately unrelated to the local binding.
+        QJsonObject msg{{"ControlType", "AIInfo"},
+                        {"WorkMode", 1},
+                        {"Channel", 55},
+                        {"ObjectCount", 1},
+                        {"Object", QJsonObject{{"0", QJsonObject{{"Class", 161}, {"Count", amount}}}}}};
+        return store.ingest(ip, msg, nullptr, channel);
+    };
+    EXPECT_CHANNEL(receive(first, 1, 3) && receive(first, 1, 4) && receive(first, 2, 13) &&
+                   receive(second, 2, 23) && receive(first, 64, 33) && receive(first, 65, 1));
+    EXPECT_CHANNEL(value("SELECT sum(amount) FROM hourly WHERE channel=1") == 7 &&
+                   value("SELECT sum(amount) FROM hourly WHERE channel=0") == 72 &&
+                   value("SELECT sum(amount) FROM hourly WHERE channel=2") == 36 &&
+                   value("SELECT count(*) FROM event WHERE channel=55") == 0);
+    auto exportFile = [&](Journal &page, const QString &button, const QString &name) {
+        auto *b = page.findChild<QPushButton *>(button);
+        if (!b || !b->isEnabled() || !b->isVisible())
+            return QByteArray{};
+        QFile file(QDir(root).filePath(name));
+        QObject guard;
+        QTimer::singleShot(65, &guard, [&] {
+            auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                qFatal("Expected a journal export dialog");
+            dialog->setDirectory(root);
+            dialog->selectFile(file.fileName());
+            if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                edit->setText(file.fileName());
+            QMetaObject::invokeMethod(dialog, "accept");
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        b->click();
+        if (!file.open(QIODevice::ReadOnly))
+            return QByteArray{};
+        const auto bytes = file.readAll();
+        QSaveFile copy(out.filePath(name));
+        if (!copy.open(QIODevice::WriteOnly) || copy.write(bytes) != bytes.size() || !copy.commit())
+            return QByteArray{};
+        return bytes;
+    };
+    Journal page(store, false);
+    page.resize(1060, 650);
+    page.showStatistics();
+    page.show();
+    QApplication::processEvents();
+    auto *ch = page.findChild<QComboBox *>("cboxCh");
+    auto *table = page.findChild<QTableWidget *>("journalTable");
+    auto *address = page.findChild<QLineEdit *>("journalFilter");
+    auto *erase = page.findChild<QPushButton *>("statisticsDelete");
+    auto *search = page.findChild<QPushButton *>("eventQuery");
+    EXPECT_CHANNEL(ch && table && address && erase && search && ch->isVisible() && ch->count() == 66 &&
+                   ch->currentData().toInt() == -1 && table->rowCount() == 7);
+    ch->setCurrentIndex(ch->findData(0));
+    EXPECT_CHANNEL(table->rowCount() == 2 && table->item(0, 5)->text() == "未绑定通道");
+    ch->setCurrentIndex(ch->findData(64));
+    EXPECT_CHANNEL(table->rowCount() == 1 && table->item(0, 5)->text() == "通道 64");
+    ch->setCurrentIndex(ch->findData(2));
+    address->setText(second);
+    search->click();
+    EXPECT_CHANNEL(table->rowCount() == 1 && table->item(0, 1)->text() == second);
+    address->setText(first);
+    search->click();
+    EXPECT_CHANNEL(table->rowCount() == 2 && page.grab().save(out.filePath("statistics-channel.png")));
+    const auto counts = exportFile(page, "statisticsXlsx", "statistics-channel.xlsx");
+    EXPECT_CHANNEL(counts.startsWith("PK") && counts.contains("设备通道") && counts.contains("A1:F3") &&
+                   counts.contains(">13</t>") && counts.contains(">23</t>") && !counts.contains(">33</t>"));
+    EXPECT_CHANNEL(exportFile(page, "statisticsPdf", "statistics-channel.pdf").startsWith("%PDF"));
+    const auto csv = exportFile(page, "eventCsv", "statistics-channel.csv");
+    EXPECT_CHANNEL(csv.contains("设备通道") && csv.count("AIInfo") == 2 && csv.count(",\"2\"\r\n") == 2);
+    auto confirm = [&](std::function<void()> pending) {
+        bool seen = false;
+        QObject guard;
+        QTimer::singleShot(10, &guard, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                qFatal("Expected a statistics confirmation");
+            seen = box->text().contains("通道 2") && box->text().contains("来源完全匹配 " + first) &&
+                   box->defaultButton() == box->button(QMessageBox::No);
+            if (pending)
+                pending();
+            box->button(QMessageBox::Yes)->click();
+        });
+        erase->click();
+        return seen;
+    };
+    EXPECT_CHANNEL(confirm([&] { ch->setCurrentIndex(1); }) && value("SELECT count(*) FROM event") == 7);
+    ch->setCurrentIndex(2);
+    EXPECT_CHANNEL(confirm([&] { receive(first, 2, 99); }) && value("SELECT count(*) FROM event") == 8);
+    EXPECT_CHANNEL(confirm({}) && value("SELECT count(*) FROM event") == 6 &&
+                   value("SELECT sum(amount) FROM hourly WHERE channel=2") == 23 &&
+                   value("SELECT sum(amount) FROM hourly WHERE channel=1") == 7 &&
+                   value("SELECT sum(amount) FROM hourly WHERE channel=0") == 72);
+    const auto alarm = store.alarm(first, 64);
+    page.showAlarm(alarm);
+    EXPECT_CHANNEL(alarm && ch->currentData() == -1 && table->rowCount() == 1 &&
+                   table->item(0, 5)->text() == "通道 64");
+    page.findChild<QPushButton *>("acknowledgeAlarm")->click();
+    EXPECT_CHANNEL(value("SELECT count(*) FROM diary WHERE channel=64 AND module='告警'") == 2);
+    page.hide();
+    store.operatorName = "值班甲";
+    store.log("设备控制", "通道二联动", first, 2);
+    store.operatorName.clear();
+    store.log("设备控制", "通道一同址", first, 1);
+    store.log("视频", "通道二预览", first, 2);
+    Journal logs(store, true);
+    logs.resize(1024, 630);
+    logs.show();
+    QApplication::processEvents();
+    auto *useChannel = logs.findChild<QCheckBox *>("ckLogCh");
+    auto *useType = logs.findChild<QCheckBox *>("ckLogType");
+    auto *channels = logs.findChild<QComboBox *>("cboxLogCh");
+    auto *types = logs.findChild<QComboBox *>("cboxLogType");
+    auto *modules = logs.findChild<QComboBox *>("journalCategory");
+    auto *logsTable = logs.findChild<QTableWidget *>("journalTable");
+    EXPECT_CHANNEL(useChannel && useType && channels && types && modules && logsTable &&
+                   types->count() == 4 && useChannel->isVisible() && useType->isVisible() &&
+                   !channels->isEnabled() && !types->isEnabled() && logsTable->rowCount() == 7);
+    auto *filter = logs.findChild<QLineEdit *>("journalFilter");
+    EXPECT_CHANNEL(filter && logsTable->columnCount() == 7);
+    filter->setText("值班甲");
+    filter->returnPressed();
+    EXPECT_CHANNEL(logsTable->rowCount() == 1 && logsTable->item(0, 6)->text() == "值班甲" &&
+                   logsTable->item(0, 3)->text() == "通道二联动");
+    filter->clear();
+    useType->click();
+    EXPECT_CHANNEL(types->isEnabled());
+    const QList<int> expected{2, 2, 2, 1};
+    for (int i = 0; i < 4; ++i) {
+        types->setCurrentIndex(i);
+        EXPECT_CHANNEL(logsTable->rowCount() == expected[i] &&
+                       logsTable->item(0, 5)->text() == types->currentText());
+    }
+    types->setCurrentIndex(1);
+    useChannel->click();
+    EXPECT_CHANNEL(channels->isEnabled() && logsTable->rowCount() == 1 &&
+                   logsTable->item(0, 3)->text() == "通道一同址");
+    channels->setCurrentIndex(channels->findData(2));
+    EXPECT_CHANNEL(logsTable->rowCount() == 1 && logsTable->item(0, 3)->text() == "通道二联动");
+    modules->setCurrentIndex(modules->findData("视频"));
+    EXPECT_CHANNEL(!logsTable->rowCount());
+    modules->setCurrentIndex(0);
+    EXPECT_CHANNEL(logs.grab().save(out.filePath("journal-channel.png")));
+    const auto book = exportFile(logs, "journalXlsx", "journal-channel.xlsx");
+    EXPECT_CHANNEL(book.startsWith("PK") && book.contains("A1:H2") && book.contains("值班甲") &&
+                   book.contains("设备日志") && book.contains("通道二联动") && !book.contains("通道一同址"));
+    EXPECT_CHANNEL(exportFile(logs, "journalPdf", "journal-channel.pdf").startsWith("%PDF"));
+    const auto logCsv = exportFile(logs, "journalCsv", "journal-channel.csv");
+    EXPECT_CHANNEL(logCsv.contains("通道二联动") && logCsv.contains(",\"2\",\"设备日志\"") &&
+                   !logCsv.contains("通道二预览"));
+    useType->click();
+    EXPECT_CHANNEL(logsTable->rowCount() == 3 && !types->isEnabled());
+    useChannel->click();
+    EXPECT_CHANNEL(logsTable->rowCount() == 7 && !channels->isEnabled());
+    useChannel->click();
+    useType->click();
+    EXPECT_CHANNEL(logsTable->rowCount() == 1);
+    auto clearLogs = [&](bool changed) {
+        QObject guard;
+        QTimer::singleShot(10, &guard, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                qFatal("Expected log deletion confirmation");
+            if (changed)
+                channels->setCurrentIndex(channels->findData(1));
+            box->button(QMessageBox::Yes)->click();
+        });
+        logs.findChild<QPushButton *>("journalClear")->click();
+    };
+    clearLogs(true);
+    EXPECT_CHANNEL(value("SELECT count(*) FROM diary") == 7);
+    channels->setCurrentIndex(channels->findData(2));
+    clearLogs(false);
+    EXPECT_CHANNEL(!logsTable->rowCount() && value("SELECT count(*) FROM diary WHERE channel=1") == 1 &&
+                   value("SELECT count(*) FROM diary WHERE channel=2 AND module='视频'") == 1);
+    logs.findChild<QPushButton *>("journalReset")->click();
+    EXPECT_CHANNEL(!useChannel->isChecked() && !useType->isChecked() && logsTable->rowCount() == 6);
+    auto *byDate = logs.findChild<QPushButton *>("journalDeleteRange");
+    auto *clearAll = logs.findChild<QPushButton *>("journalClearAll");
+    EXPECT_CHANNEL(byDate && clearAll && byDate->isVisible() && clearAll->isVisible());
+    QSqlQuery history(store.db);
+    EXPECT_CHANNEL(history.exec("INSERT INTO diary(stamp,module,source,note,channel) VALUES"
+                                "('2024-02-28 23:59','系统','','保留首日前',0),"
+                                "('2024-02-29 00:00','视频','','范围首日',2),"
+                                "('2024-03-01 23:59:59.999','设备控制','','范围末日',1),"
+                                "('2024-03-02 00:00','告警','','保留末日后',3)"));
+    const auto inRange = [&] { return value("SELECT count(*) FROM diary WHERE note LIKE '范围%'"); };
+    filter->setText("不可见测试范围");
+    filter->returnPressed();
+    EXPECT_CHANNEL(!logsTable->rowCount());
+    auto eraseHistory = [&](bool all, bool acceptPicker, bool acceptDelete,
+                            std::function<void()> action = {}) {
+        bool picked = false, confirmed = false;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *dlg = QApplication::activeModalWidget();
+            if (!dlg)
+                return;
+            if (dlg->objectName() == "journalDateDialog") {
+                auto *start = dlg->findChild<QDateEdit *>("journalDateFrom");
+                auto *end = dlg->findChild<QDateEdit *>("journalDateUntil");
+                auto *ok = dlg->findChild<QPushButton *>("journalDateAccept");
+                auto *cancel = dlg->findChild<QPushButton *>("journalDateCancel");
+                if (!start || !end || !ok || !cancel)
+                    qFatal("Missing date picker controls");
+                end->setDate(QDate(2024, 3, 1));
+                start->setDate(QDate(2024, 3, 2));
+                const bool blocked = !ok->isEnabled();
+                start->setDate(QDate(2024, 2, 29));
+                picked = blocked && ok->isEnabled() && dlg->grab().save(out.filePath("journal-dates.png"));
+                (acceptPicker ? ok : cancel)->click();
+                return;
+            }
+            auto *box = qobject_cast<QMessageBox *>(dlg);
+            if (!box)
+                qFatal("Unexpected log deletion dialog");
+            confirmed =
+                box->defaultButton() == box->button(QMessageBox::No) &&
+                box->text().contains("忽略当前筛选") &&
+                (all ? box->text().contains("所有日期")
+                     : (box->text().contains("2024-02-29 至 2024-03-01") && box->text().contains("共 2 条")));
+            if (action)
+                action();
+            box->button(acceptDelete ? QMessageBox::Yes : QMessageBox::No)->click();
+        });
+        timer.start(20);
+        (all ? clearAll : byDate)->click();
+        return picked == !all && confirmed == (all || acceptPicker);
+    };
+    EXPECT_CHANNEL(eraseHistory(false, false, false) && eraseHistory(false, true, false) && inRange() == 2);
+    EXPECT_CHANNEL(eraseHistory(false, true, true, [&] { store.permissions = 8; }) && inRange() == 2);
+    store.permissions = 127;
+    EXPECT_CHANNEL(history.exec("CREATE TRIGGER block_dates BEFORE DELETE ON diary BEGIN "
+                                "SELECT RAISE(ABORT,'reject'); END") &&
+                   eraseHistory(false, true, true) && inRange() == 2 &&
+                   history.exec("DROP TRIGGER block_dates"));
+    EXPECT_CHANNEL(eraseHistory(false, true, true) && inRange() == 0 &&
+                   value("SELECT count(*) FROM diary WHERE note LIKE '保留%'") == 2);
+    const auto remaining = value("SELECT count(*) FROM diary");
+    EXPECT_CHANNEL(eraseHistory(true, false, false) && remaining == value("SELECT count(*) FROM diary"));
+    EXPECT_CHANNEL(eraseHistory(true, false, true, [&] { store.log("系统", "临时追加"); }) &&
+                   remaining + 1 == value("SELECT count(*) FROM diary"));
+    EXPECT_CHANNEL(eraseHistory(true, false, true) && value("SELECT count(*) FROM diary") == 1 &&
+                   value("SELECT count(*) FROM diary WHERE module='用户操作' AND note LIKE '%所有日期%'") ==
+                       1 &&
+                   value("SELECT count(*) FROM event WHERE kind='告警'") == 1);
+    qInfo() << "PASS independent log dates, range boundaries, rollback, permissions, concurrent insert and "
+               "clear all";
+    logs.hide();
+    QSqlQuery q(store.db);
+    EXPECT_CHANNEL(q.exec("INSERT INTO event(stamp,source,kind,channel) VALUES"
+                          "('2025-12-30 10:00','127.0.0.1','统计',4),"
+                          "('2025-12-31 09:00','127.0.0.1','统计',4),"
+                          "('2026-01-01 10:00','127.0.0.1','统计',4)"));
+    EXPECT_CHANNEL(q.exec("INSERT INTO hourly(hour,source,kind,class_id,amount,channel) "
+                          "SELECT substr(stamp,1,13),source,kind,161,"
+                          "CASE substr(stamp,1,10) WHEN '2025-12-30' THEN 21 WHEN '2025-12-31' THEN 97 "
+                          "ELSE 38 END,channel FROM event WHERE channel=4"));
+    EXPECT_CHANNEL(q.exec(
+        R"(UPDATE event SET data='{"ControlType":"AIInfo","WorkMode":1,"ObjectCount":1,"Object":{"0":{"Class":161,"Count":' ||
+                             CASE substr(stamp,1,10) WHEN '2025-12-30' THEN 21 WHEN '2025-12-31' THEN 97
+                             ELSE 38 END || '}}}' WHERE channel=4)"));
+    page.showStatistics();
+    page.show();
+    ch->setCurrentIndex(4);
+    auto *start = page.findChild<QDateEdit *>("periodFrom");
+    auto *end = page.findChild<QDateEdit *>("periodUntil");
+    auto *compare = page.findChild<QCheckBox *>("statisticsCompare");
+    start->setDate(QDate(2025, 12, 30));
+    end->setDate(QDate(2026, 1, 1));
+    EXPECT_CHANNEL(compare && compare->isVisible() && !compare->isChecked() && table->rowCount() == 3);
+    compare->click();
+    QApplication::processEvents();
+    EXPECT_CHANNEL(table->rowCount() == 2 && page.grab().save(out.filePath("statistics-compare.png")));
+    const auto report = exportFile(page, "statisticsXlsx", "statistics-compare.xlsx");
+    EXPECT_CHANNEL(report.contains("2025-12-30") && report.contains("2026-01-01") &&
+                   !report.contains("2025-12-31") && !report.contains(">97</t>"));
+    end->setDate(start->date());
+    EXPECT_CHANNEL(table->rowCount() == 1);
+    end->setDate(QDate(2026, 1, 1));
+    bool twoDays = false;
+    QTimer::singleShot(10, &page, [&] {
+        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        if (!box)
+            qFatal("Expected two-day confirmation");
+        twoDays = box->text().contains("仅 2025-12-30 和 2026-01-01 两日") && box->text().contains("通道 4");
+        box->button(QMessageBox::Yes)->click();
+    });
+    erase->click();
+    EXPECT_CHANNEL(twoDays && !table->rowCount() &&
+                   value("SELECT sum(amount) FROM hourly WHERE channel=4") == 97);
+    compare->click();
+    EXPECT_CHANNEL(table->rowCount() == 1 && table->item(0, 0)->text().startsWith("2025-12-31"));
+    qInfo() << "PASS channel migration, rollback, same-address channels, precise deletion, four log types "
+               "and reports";
+    return true;
+#undef EXPECT_CHANNEL
 }

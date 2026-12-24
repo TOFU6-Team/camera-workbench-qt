@@ -597,6 +597,53 @@ QString Channel::snapshot(const QString &directory, bool fromAlarm) {
     return file.fileName();
 }
 
+QString Channel::collect(const QString &directory) {
+    if (!ready() || current.channel < 1 || current.channel > 64)
+        return {};
+    auto fail = [this] {
+        emit status("抓图失败，请检查磁盘和目录权限", true);
+        return QString();
+    };
+    const QFileInfo root(QDir::cleanPath(directory));
+    if (directory.trimmed().isEmpty() || !root.isAbsolute() || root.isSymLink() || root.isJunction() ||
+        !QDir().mkpath(root.absoluteFilePath()))
+        return fail();
+    const auto stamp = QDateTime::currentDateTime();
+    const auto channel = QString("Ch%1").arg(current.channel);
+    QDir folder(root.absoluteFilePath());
+    // Only descend through real directories created for this date and channel.
+    // Never follow a pre-existing link into a different media tree.
+    const QStringList parts{stamp.toString("yyyy-MM-dd"), channel, "collect"};
+    for (const auto &part : parts) {
+        const QString parent = folder.canonicalPath();
+        if (parent.isEmpty() || (!folder.exists(part) && !folder.mkdir(part)))
+            return fail();
+        const QFileInfo child(folder.filePath(part));
+        if (!child.isDir() || child.isSymLink() || child.isJunction() ||
+            child.canonicalFilePath() != QDir(parent).filePath(part))
+            return fail();
+        folder.setPath(child.absoluteFilePath());
+    }
+    const QString stem = channel + "_" + stamp.toString("yyyy-MM-dd-HH-mm-ss");
+    QFile file(folder.filePath(stem + ".jpg"));
+    if (!createPrivate(file)) {
+        // Repeated captures within the same second, including a clock rollback.
+        // Both opens are exclusive, so neither replaces an existing capture.
+        if (!QFileInfo::exists(file.fileName()))
+            return fail();
+        file.setFileName(folder.filePath(stem + "_" + QUuid::createUuid().toString(QUuid::Id128) + ".jpg"));
+        if (!createPrivate(file))
+            return fail();
+    }
+    if (file.write(lastFrame) != lastFrame.size() || !file.flush()) {
+        file.remove();
+        return fail();
+    }
+    file.close();
+    emit saved(file.fileName());
+    return file.fileName();
+}
+
 AlarmResult Channel::react(const QString &directory, bool capture, int seconds, const QString &movieFolder,
                            int photoGapSeconds, int movieGapSeconds) {
     AlarmResult action;

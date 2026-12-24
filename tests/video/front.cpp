@@ -203,14 +203,15 @@ int main(int argc, char **argv) {
     REQUIRE(chooseAcquisition(tile, true));
     REQUIRE(waitFor([&] { return page.selectedHost().isEmpty(); }));
     REQUIRE(activity.join(' ').contains("已停止数据采集"));
-    const auto taken = QDir(samples.path()).entryList({"*.jpg"}, QDir::Files);
-    REQUIRE(!taken.isEmpty());
+    const auto taken = collectedImages(samples.path());
+    REQUIRE(!taken.isEmpty() && collectionName(taken.first(), 4));
+    REQUIRE(!QImage(samples.filePath(taken.first())).isNull());
     REQUIRE(page.previewFrame(4).isNull() && activity.join(' ').contains("后重连"));
     REQUIRE(waitFor([&] { return page.selectedHost() == "127.0.0.1"; }, 11000));
     REQUIRE(hosts.count("4/127.0.0.1") == 2);
     REQUIRE(waitFor([&] { return page.selectedHost().isEmpty(); }));
     REQUIRE(!page.channelIdle(4));
-    REQUIRE(taken == QDir(samples.path()).entryList({"*.jpg"}, QDir::Files));
+    REQUIRE(taken == collectedImages(samples.path()));
     QSettings().remove("media/photo");
     const auto beforeStop = hosts.size();
     page.stopHost("127.0.0.2");

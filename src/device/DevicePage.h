@@ -15,6 +15,7 @@ class DevicePage final : public QWidget {
     QWidget *createMonitorPanel(QWidget *parent);
     bool connectFromMonitor(const QString &ip, int port, const QString &user, const QString &password);
     void setMonitorTarget(const QString &ip);
+    void setMonitorDeviceType(const QString &ip, const QString &type, int channel);
     void setMonitorFrameProvider(std::function<QImage(const QString &)> provider);
     bool canDragVideo() const;
     bool showThresholdDetails(const QString &ip);
@@ -30,6 +31,8 @@ class DevicePage final : public QWidget {
   signals:
     void parametersRequested();
     void regionsRequested();
+    void acquisitionRequested(const QString &host);
+    void modeConfirmed(const QString &host);
     void monitorReady(const QString &ip, bool authenticated);
     void monitorEnded(const QString &ip, bool retryable);
     void controlReading(const QString &ip, int code, const QByteArray &payload);

@@ -1,5 +1,6 @@
 #include "LogReport.h"
 #include <QSqlError>
+#include <QSqlRecord>
 #include <QtGui>
 #include <array>
 
@@ -33,10 +34,18 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
     const int bottom = height - 44;
     if (height < 240)
         return false;
-    const std::array<int, 6> columns{0, 74, 279, 390, 543, 1100};
     const auto &titles = fields.titles;
-    if (titles.size() != 5)
+    const int n = titles.size();
+    if (n < 5 || n > 8 || query.record().count() < n)
         return false;
+    // The first five columns stay compatible with device and user exports.
+    std::array<int, 9> columns{0, 74, 279, 390, 543, 1100};
+    if (n == 6)
+        columns = {0, 74, 279, 390, 543, 984, 1100};
+    else if (n == 7)
+        columns = {0, 74, 279, 390, 543, 884, 990, 1100};
+    else if (n == 8)
+        columns = {0, 65, 245, 343, 480, 791, 887, 986, 1100};
     const auto created = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
     int y = 0, page = 0;
     auto font = [&](int px, bool strong = false) {
@@ -59,7 +68,7 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         painter.fillRect(0, 50, 1100, 32, QColor("#286385"));
         painter.setPen(Qt::white);
         font(14, true);
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < n; ++i)
             painter.drawText(QRect(columns[i] + 7, 50, columns[i + 1] - columns[i] - 14, 32),
                              Qt::AlignVCenter, titles[i]);
         painter.setPen(QColor("#466074"));
@@ -78,9 +87,9 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
         font(14);
         const QFontMetricsF fm(painter.font(), &device);
         const int step = qMax(21, qCeil(fm.height()) + 2);
-        std::array<QStringList, 5> lines;
+        std::array<QStringList, 8> lines;
         int total = 1;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < n; i++) {
             for (auto paragraph : query.value(i).toString().split('\n')) {
                 if (paragraph.isEmpty()) {
                     lines[i].append(QString{});
@@ -116,7 +125,7 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns
                 painter.fillRect(0, y, 1100, rowHeight, QColor("#eef4f8"));
             painter.setPen(QColor("#1e3243"));
             font(14);
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < n; ++i)
                 for (int j = 0; j < take; ++j) {
                     auto text = lines[i].value(offset + j);
                     if (offset && !i && !j)

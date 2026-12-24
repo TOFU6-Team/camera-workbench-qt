@@ -1,5 +1,6 @@
 // Offscreen GUI and synthetic local peers. The firmware receiver uses loopback TCP 5555.
 #include "device/DevicePage.h"
+#include "device/DeviceSettings.h"
 #include "device/DeviceWire.h"
 #include "device/Panorama.h"
 #include "desk/ConsoleStyle.h"
@@ -277,6 +278,36 @@ bool monitorChecks() {
         !overview->isEnabled() || !manualUp->isEnabled() || id->value() != 7 || commandBytes())
         return false;
 
+    // Compare the original collection preamble in memory only. Those five frames
+    // would erase existing zones and change the camera. Never attach them to Session.
+    QString acquisitionHost;
+    QByteArray preamble;
+    int modeChanges = 0;
+    QObject::connect(&page, &DevicePage::acquisitionRequested, &page, [&](const QString &host) {
+        acquisitionHost = host;
+        const auto *photo = panel->findChild<QSpinBox *>("monitorCameraId");
+        if (!photo || photo->value() != 3)
+            return;
+        const int addr = photo->value();
+        const auto inner = QByteArray(1, char(addr)) + char(0xff) + char(addr) +
+                           QByteArray::fromHex("12080000") + char(addr + 0x1a);
+        preamble = encode(0x0B16, QByteArray(228, 0)) + encode(0x0B33, QByteArray::fromHex("0dff00")) +
+                   encode(0x0D0C, inner) + encode(0x0B28, pack(0x0B27, {}, {0})) +
+                   encode(0x0B0A, pack(0x0B09, {}, {0, 0, 0, 0, 0}));
+    });
+    QObject::connect(&page, &DevicePage::modeConfirmed, &page,
+                     [&](const QString &host) { modeChanges += host == ip; });
+    mode->setCurrentIndex(mode->findData(7));
+    apply->click();
+    QCoreApplication::processEvents();
+    const auto reference =
+        QByteArray::fromHex("eb900000000b1600e4") + QByteArray(228, 0) +
+        QByteArray::fromHex("f9fa90eb900000000b3300030dff00c9fa90eb900000000d0c000803ff03120800001df1fa90eb90"
+                            "0000000b2800010022fa90eb900000000b0a000900000000000000000008fa90");
+    if (acquisitionHost != ip || mode->currentData().toInt() != 0 || commandBytes() || modeChanges ||
+        preamble != reference)
+        return false;
+    qInfo() << "PASS acquisition entry: in-memory five-frame original preamble, zero writes to camera";
     for (int n : {16, 32, 64, 128}) {
         auto *gate = panel->findChild<QRadioButton *>("monitorGate" + QString::number(n));
         gate->click();
@@ -370,13 +401,25 @@ bool monitorChecks() {
         page.canDragVideo())
         return false;
     mode->setCurrentIndex(mode->findData(3));
-    if (!write(apply, 0x0B0A, "030000000000000000", 0x0B09, "0003") || !page.canDragVideo())
+    if (!write(apply, 0x0B0A, "030000000000000000", 0x0B09, "0003") || modeChanges != 2 ||
+        !page.canDragVideo())
         return false;
     type->click();
     if (!write(button("monitorSetClasses"), 0x0B06, "0400", 0x0B05, "000400") || type->isChecked())
         return false;
     pip->setCurrentIndex(pip->findData(1));
     if (!write(button("monitorSetPip"), 0x0B1B, "01", 0x0B20, "0001") || pip->currentData().toInt() != 1)
+        return false;
+    auto *wiperMode = panel->findChild<QComboBox *>("monitorWiperMode");
+    if (!wiperMode || !wiperMode->isEnabled() || wiperMode->currentData().toInt() != 1)
+        return false;
+    QKeyEvent manualMode(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+    QApplication::sendEvent(wiperMode, &manualMode);
+    if (wiperMode->currentData().toInt() != 0 || rain->value() || commandBytes())
+        return false;
+    QKeyEvent autoMode(QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier);
+    QApplication::sendEvent(wiperMode, &autoMode);
+    if (wiperMode->currentData().toInt() != 1 || rain->value() != 1 || commandBytes())
         return false;
     rain->setValue(2);
     if (!write(button("monitorSetWiper"), 0x0B45, "02", 0x0B44, "0002") || rain->value() != 2)
@@ -594,6 +637,129 @@ bool monitorChecks() {
         peer->write(encode(0x0B17, zones));
         if (!waitFor([&] { return draw->isEnabled(); }) || warning->isVisible())
             return false;
+    }
+    // 8888 ignore areas have neither the 228-byte fence layout nor a demonstrated readback.
+    {
+#define CHECK_IGNORE(expr)                                                                                   \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            qCritical() << "Ignore-area check" << __LINE__ << #expr;                                         \
+            return false;                                                                                    \
+        }                                                                                                    \
+    } while (false)
+        auto *add = button("btnIgnoreArea"), *clear = button("btnClearIgnoreArea");
+        CHECK_IGNORE(add && clear && !add->isEnabled() && !clear->isEnabled());
+        page.setMonitorDeviceType(ip, "IPC", 1);
+        CHECK_IGNORE(!add->isEnabled() && !clear->isEnabled());
+        page.setMonitorDeviceType("127.0.0.2", "AI-Camera", 1);
+        CHECK_IGNORE(!add->isEnabled() && !clear->isEnabled());
+        page.setMonitorDeviceType(ip, "AI-Camera", -1);
+        CHECK_IGNORE(!add->isEnabled() && !clear->isEnabled());
+        page.setMonitorDeviceType(ip, "AI-Camera", 1);
+        CHECK_IGNORE(add->isEnabled() && clear->isEnabled());
+        const auto saved = snapshot;
+        snapshot = {};
+        clear->click();
+        CHECK_IGNORE(warning->text().contains("视频") && !commandBytes());
+        snapshot = saved;
+        for (int test = 0; test < 8; ++test) {
+            const bool drawing = test < 3;
+            bool visited = false, confirmed = false;
+            QByteArray body = QByteArray::fromHex(drawing ? (test == 1 ? "0a0008" : "0a0003") : "0dff00");
+            QTimer answer;
+            QObject::connect(&answer, &QTimer::timeout, &host, [&] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                if (page.canDragVideo())
+                    qFatal("Dragging was enabled during ignore-area confirmation");
+                if (auto *box = qobject_cast<QMessageBox *>(dialog)) {
+                    confirmed = box->text().contains(ip) && box->text().contains("屏蔽区") &&
+                                box->text().contains("无法自动读回");
+                    if (test == 4)
+                        page.setMonitorDeviceType(ip, "Littro-IPC", 2);
+                    box->button(test == 3 ? QMessageBox::Cancel : QMessageBox::Yes)->click();
+                    return;
+                }
+                if (dialog->objectName() != "ignoreEditor" || visited)
+                    return dialog->reject();
+                visited = true;
+                auto key = [&](const char *name) { return dialog->findChild<QPushButton *>(name); };
+                if (test == 0)
+                    return key("fenceCancel")->click();
+                dialog->findChild<QSpinBox *>("fenceWidth")->setValue(1920);
+                dialog->findChild<QSpinBox *>("fenceHeight")->setValue(1080);
+                auto *canvas = dialog->findChild<QWidget *>("fenceCanvas");
+                const QSize fitted = snapshot.size().scaled(canvas->size(), Qt::KeepAspectRatio);
+                const QPoint origin((canvas->width() - fitted.width()) / 2,
+                                    (canvas->height() - fitted.height()) / 2);
+                auto click = [&](QPoint p, bool finish = false) {
+                    const QPoint pos = origin + p;
+                    QMouseEvent event(finish ? QEvent::MouseButtonDblClick : QEvent::MouseButtonPress, pos,
+                                      canvas->mapToGlobal(pos), Qt::LeftButton, Qt::LeftButton,
+                                      Qt::NoModifier);
+                    QApplication::sendEvent(canvas, &event);
+                };
+                click({30, 30});
+                key("fenceUndo")->click();
+                click({40, 30});
+                key("fenceReset")->click();
+                click({30, 30});
+                click({70, 30});
+                click({110, 30});
+                if (key("fenceSave")->isEnabled())
+                    qFatal("Accepted degenerate ignore area");
+                key("fenceReset")->click();
+                for (auto point : {QPoint(30, 30), QPoint(90, 90), QPoint(90, 30), QPoint(30, 90)})
+                    click(point);
+                if (key("fenceSave")->isEnabled())
+                    qFatal("Accepted intersecting ignore area");
+                key("fenceReset")->click();
+                const QList<QPoint> points{{60, 100},  {80, 50},   {160, 40},  {210, 75},
+                                           {220, 130}, {190, 170}, {100, 180}, {70, 165}};
+                for (const auto &p : points.first(test == 1 ? 8 : 3)) {
+                    click(p);
+                    const int x = p.x() * 1920 / fitted.width(), y = p.y() * 1080 / fitted.height();
+                    body += char(x / 256);
+                    body += char(x % 256);
+                    body += char(y / 256);
+                    body += char(y % 256);
+                }
+                if (test == 2) {
+                    click(points[2], true);
+                    return;
+                }
+                click({140, 160}); // Ninth point must never silently displace the first.
+                const auto dir = qEnvironmentVariable("CAMERA_UI_OUTPUT");
+                if (!dir.isEmpty() && !dialog->grab().save(QDir(dir).filePath("ignore-editor.png")))
+                    qFatal("Unable to capture ignore editor");
+                if (!key("fenceSave")->isEnabled())
+                    qFatal("Did not accept a valid eight-point polygon");
+                key("fenceSave")->click();
+            });
+            answer.start(15);
+            (drawing ? add : clear)->click();
+            answer.stop();
+            CHECK_IGNORE(visited == drawing && confirmed == (test != 0));
+            if (test == 0 || test == 3 || test == 4) {
+                CHECK_IGNORE(!commandBytes());
+                continue;
+            }
+            CHECK_IGNORE(expect(0x0B33, body) && !add->isEnabled() && !clear->isEnabled());
+            if (test == 1) {
+                peer->write(encode(0x0B17, QByteArray(229, 0)) + encode(0x0C08, QByteArray(14, 0)));
+                CHECK_IGNORE(!waitFor([&] { return clear->isEnabled(); }, 75));
+            }
+            peer->write(encode(0x0B33, test == 5 ? QByteArray(1, 3) : QByteArray(test == 6 ? 2 : 1, 0)));
+            CHECK_IGNORE(waitFor([&] { return clear->isEnabled(); }) && !commandBytes());
+            CHECK_IGNORE((test == 5 || test == 6) ? warning->text().contains("未确认")
+                                                  : !warning->isVisible());
+        }
+        page.setMonitorDeviceType({}, {}, -1);
+        CHECK_IGNORE(!add->isEnabled() && !clear->isEnabled());
+        qInfo() << "PASS 0B33: both styles, stale channel, cancellation, 3/8 vertices, clear, errors and no "
+                   "readback";
+#undef CHECK_IGNORE
     }
     // Compare fixed wire bytes independently of the production PTZ builder.
     auto *format = page.findChild<QComboBox *>("devicePtzFormat");
@@ -1020,7 +1186,8 @@ bool cameraActionChecks() {
     CHECK_CAMERA(reverse && reverse->isVisible() && reverse->isEnabled() && !reverse->isChecked());
     reverse->click();
     current->click();
-    CHECK_CAMERA(reverse->isChecked() && number("Yaw")->value() == -1 && number("Pitch")->value() == -1);
+    CHECK_CAMERA(reverse->isChecked() && qAbs(number("Yaw")->value() + 1.01) < .0001 &&
+                 number("Pitch")->value() == -1);
     reverse->click();
     current->click();
     CHECK_CAMERA(!reverse->isChecked() && number("Yaw")->value() == 1 && number("Pitch")->value() == -1);
@@ -1487,7 +1654,7 @@ bool networkEditorChecks() {
         key->click();
         return opened;
     };
-    CHECK_NET(start(false) && reread(network) && !page.showThresholdDetails(host));
+    CHECK_NET(start(false, "2.1.3.9") && reread(network) && !page.showThresholdDetails(host));
     CHECK_NET(!serial->isEnabled() && !address->isEnabled() && !stream->isEnabled());
     auto *image = page.findChild<QToolButton *>("deviceImageConfig");
     auto *apply = page.findChild<QPushButton *>("deviceWriteItem");
@@ -1504,6 +1671,16 @@ bool networkEditorChecks() {
         return waitFor([&] { return page.findChild<QComboBox *>("deviceResolution") != nullptr; });
     };
     CHECK_NET(loadEncoding() && !apply->isEnabled());
+    auto *readItem = page.findChild<QPushButton *>("deviceReadItem");
+    CHECK_NET(readItem);
+    for (int row = 0; row < list->count(); ++row)
+        if (list->item(row)->data(Qt::UserRole).toInt() == 0x0B44)
+            list->setCurrentRow(row);
+    readItem->click();
+    CHECK_NET(expect(0x0B44));
+    send(0x0B44, QByteArray::fromHex("0001"));
+    CHECK_NET(waitFor([&] { return list->currentItem()->text().endsWith("✓"); }) && !apply->isEnabled());
+    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 120));
     list->setCurrentRow(5);
     link->click();
     connect->click();
@@ -1625,6 +1802,25 @@ bool networkEditorChecks() {
         return confirm(apply, true) && expect(0x0E0F, expected);
     };
     CHECK_NET(start(true, "2.1.3.9"));
+    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 90)); // Network page only.
+    tabs->setCurrentIndex(1);
+    tabs->setCurrentIndex(0);
+    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 90));
+    tabs->setCurrentIndex(1);
+    QElapsedTimer delay;
+    delay.start();
+    CHECK_NET(expect(0x0B21) && delay.elapsed() >= 45 && !page.canDragVideo());
+    send(0x0B21, QByteArray(25, 0));
+    CHECK_NET(waitFor([&] { return events.contains("图像融合 已读取"); }));
+    tabs->setCurrentIndex(0);
+    tabs->setCurrentIndex(1);
+    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 120));
+    page.stopAll();
+    CHECK_NET(start(true, "2.1.3.9") && expect(0x0B21));
+    send(0x0B21, QByteArray(24, 0));
+    CHECK_NET(waitFor([&] { return page.canDragVideo(); }));
+    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 120));
+    qInfo() << "PASS fusion initial read: 50 ms, visible parameter page, once per authenticated session";
     for (const auto &ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
         CHECK_NET(loadEncoding() && updateEncoding());
         send(0x0E0F, ack);

@@ -18,9 +18,9 @@ QByteArray encodeZone(const QPolygon &points) {
     return bytes;
 }
 
-bool valid(const QPolygon &points) {
+bool valid(const QPolygon &points, int limit = 6) {
     const int n = points.size();
-    if (n < 3 || n > 6)
+    if (n < 3 || n > limit)
         return false;
     for (int i = 0; i < n; ++i) {
         const auto &p = points[i];
@@ -56,7 +56,8 @@ class Canvas final : public QWidget {
     QPolygon original, draft;
     QSize source;
     std::function<void()> changed;
-    int selectionSize = -1;
+    int selectionSize = -1, maxPoints = 6;
+    std::function<void()> complete;
     QPoint anchor{-1, -1}, reference{-1, -1};
     QRect selection;
 
@@ -100,10 +101,18 @@ class Canvas final : public QWidget {
             if (!QRect(QPoint(), source).contains(selection))
                 selection = {};
             changed();
-        } else if (draft.size() < 6 && !draft.contains(point)) {
+        } else if (draft.size() < maxPoints && !draft.contains(point)) {
             draft << point;
             changed();
         }
+    }
+
+    void mouseDoubleClickEvent(QMouseEvent *event) override {
+        if (!complete || event->button() != Qt::LeftButton || mapPoint(event).x() < 0)
+            return QWidget::mouseDoubleClickEvent(event);
+        mousePressEvent(event);
+        if (valid(draft, maxPoints))
+            complete();
     }
 
     void keyPressEvent(QKeyEvent *event) override {
@@ -306,15 +315,18 @@ bool singleFence(const QByteArray &reply, QPolygon &points) {
     return (points.isEmpty() || valid(points)) && reply.mid(1) == encodeZone(points);
 }
 
-QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapshot,
-                     const QPolygon &existing, QString &change) {
+QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapshot, const QPolygon &existing,
+                     QString &change, bool ignore) {
     QDialog dialog(parent);
-    dialog.setWindowTitle("绘制围栏 · " + host);
-    dialog.setObjectName("fenceEditor");
+    dialog.setWindowTitle((ignore ? QString("绘制屏蔽区 · ") : QString("绘制围栏 · ")) + host);
+    dialog.setObjectName(ignore ? "ignoreEditor" : "fenceEditor");
     dialog.resize(700, 520);
     auto *layout = new QVBoxLayout(&dialog);
-    auto *tip = new QLabel("请核对主码流原始尺寸，勿使用裁切或拼接画面。黄色为设备原围栏，青色为草稿。"
-                          "请顺序点选 3–6 个顶点。协议已在模拟设备验证，尚未验证实机。");
+    auto *tip =
+        new QLabel(ignore ? "请输入当前视频未缩放的原始尺寸，顺序点选 3–8 "
+                            "个顶点，双击最后一点或点击应用。此处只显示本次草稿。"
+                          : "请核对主码流原始尺寸，勿使用裁切或拼接画面。黄色为设备原围栏，青色为草稿。"
+                            "请顺序点选 3–6 个顶点。协议已在模拟设备验证，尚未验证实机。");
     tip->setWordWrap(true);
     layout->addWidget(tip);
     auto *line = new QHBoxLayout;
@@ -327,11 +339,15 @@ QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapsho
         line->addWidget(n);
         return n;
     };
-    auto *w = dimension("主码流宽", "fenceWidth");
+    auto *w = dimension(ignore ? "原图宽" : "主码流宽", "fenceWidth");
     auto *h = dimension("高", "fenceHeight");
     line->addStretch();
     layout->addLayout(line);
     auto *canvas = new Canvas(snapshot, existing);
+    if (ignore) {
+        canvas->maxPoints = 8;
+        canvas->complete = [&dialog] { dialog.accept(); };
+    }
     layout->addWidget(canvas, 1);
     auto *status = new QLabel;
     status->setWordWrap(true);
@@ -347,21 +363,26 @@ QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapsho
     };
     auto *undo = button("撤销一点", "fenceUndo");
     auto *reset = button("重新绘制", "fenceReset");
-    auto *clear = button("清除围栏…", "fenceClear");
+    auto *clear = ignore ? nullptr : button("清除围栏…", "fenceClear");
     bar->addStretch();
-    auto *save = button("应用围栏…", "fenceSave");
+    auto *save = button(ignore ? "应用屏蔽区…" : "应用围栏…", "fenceSave");
     auto *cancel = button("取消", "fenceCancel");
     canvas->changed = [=] {
         const bool ready = canvas->fits();
         const auto &points = canvas->draft;
-        status->setText(!ready ? QString("请填写能够容纳原围栏的主码流宽高。")
-                               : points.isEmpty() ? "当前区域    " + describe(existing)
-                               : QString("草稿    %1%2").arg(describe(points),
-                                      valid(points) ? "" : "    不能交叉或连续三点共线"));
+        status->setText(ignore && !ready             ? QString("请填写当前视频的原图宽高。")
+                        : ignore && points.isEmpty() ? QString("请在图像上点选屏蔽区顶点。")
+                        : !ready                     ? QString("请填写能够容纳原围栏的主码流宽高。")
+                        : points.isEmpty()
+                            ? "当前区域    " + describe(existing)
+                            : QString("草稿    %1%2")
+                                  .arg(describe(points),
+                                       valid(points, canvas->maxPoints) ? "" : "    不能交叉或连续三点共线"));
         undo->setEnabled(!points.isEmpty());
         reset->setEnabled(!points.isEmpty());
-        save->setEnabled(ready && points != existing && valid(points));
-        clear->setEnabled(ready && !existing.isEmpty());
+        save->setEnabled(ready && points != existing && valid(points, canvas->maxPoints));
+        if (clear)
+            clear->setEnabled(ready && !existing.isEmpty());
         canvas->update();
     };
     for (auto *input : {w, h})
@@ -380,12 +401,28 @@ QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapsho
         canvas->changed();
     });
     QObject::connect(save, &QPushButton::clicked, &dialog, &QDialog::accept);
-    QObject::connect(clear, &QPushButton::clicked, &dialog, [&] { dialog.done(2); });
+    if (clear)
+        QObject::connect(clear, &QPushButton::clicked, &dialog, [&] { dialog.done(2); });
     QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
     canvas->changed();
     const int result = dialog.exec();
     if (!canvas->fits() || (result != 2 && result != QDialog::Accepted))
         return {};
+    if (ignore) {
+        const auto &points = canvas->draft;
+        if (result != QDialog::Accepted || !valid(points, 8))
+            return {};
+        change = QString("原图  %1 × %2\n屏蔽区  %3").arg(w->value()).arg(h->value()).arg(describe(points));
+        QByteArray payload = QByteArray::fromHex("0A00");
+        payload.append(char(points.size()));
+        for (auto point : points) {
+            payload.append(char(point.x() >> 8));
+            payload.append(char(point.x()));
+            payload.append(char(point.y() >> 8));
+            payload.append(char(point.y()));
+        }
+        return payload;
+    }
     const QPolygon next = result == 2 ? QPolygon{} : canvas->draft;
     if (next == existing || (result != 2 && !valid(next)))
         return {};

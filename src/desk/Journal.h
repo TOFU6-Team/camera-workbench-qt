@@ -20,6 +20,11 @@ class Journal : public QWidget {
     QCheckBox *fromEnabled = nullptr, *untilEnabled = nullptr;
     QLineEdit *source;
     QComboBox *category;
+    QComboBox *channel, *logType = nullptr;
+    QCheckBox *useChannel = nullptr, *useType = nullptr;
+    QCheckBox *compare = nullptr;
+    int selectedChannel() const;
+    bool comparing() const;
     QTableWidget *rows;
     QLabel *summary, *position;
     QPushButton *prev, *next, *first, *last, *jump, *ack = nullptr;
@@ -37,6 +42,7 @@ class Journal : public QWidget {
     void outputStatistics(int mode);
     void deleteStatistics(bool all);
     void deleteLogs(bool filtered);
+    void deleteLogRange(bool all);
     bool validRange() const;
     QSqlQuery query(bool all, bool countOnly = false, qint64 newerThan = 0);
 };

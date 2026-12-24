@@ -5,7 +5,7 @@
 class Fleet final : public QWidget {
     Q_OBJECT
   public:
-    explicit Fleet(Store &s);
+    explicit Fleet(Store &s, quint16 discoveryFixture = 0);
     void setKindFilter(const QString &kind);
     void setTablePolicy(int policy);
   signals:
@@ -20,7 +20,7 @@ class Fleet final : public QWidget {
     void resetEditor();
 
     QTreeWidget *tree;
-    QComboBox *kind, *filter;
+    QComboBox *kind, *filter, *ipcType;
     QPushButton *save, *remove;
     QLabel *hint;
     QJsonObject baseline, record;

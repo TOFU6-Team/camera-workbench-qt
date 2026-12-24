@@ -1,6 +1,6 @@
 # TOFU6指挥系统 · Mac 版首次连接
 
-v0.10.0 本机交付版适用于 Apple 芯片，使用本地签名，未做 Apple 公证。解压后双击「TOFU6指挥系统」。应用内含 Qt、SQLite、FFmpeg、FFprobe、SDL 声音库和三类 ONNX 预设。旧版的设备档案和日志沿用原来的本机数据目录。
+v0.11.0 本机交付版适用于 Apple 芯片，使用本地签名，未做 Apple 公证。解压后双击「TOFU6指挥系统」。应用内含 Qt、SQLite、FFmpeg、FFprobe、SDL 声音库和三类 ONNX 预设。旧版的设备档案和日志沿用原来的本机数据目录。
 
 [页面开关、分屏与数据库设置](navigation.md)列出本版入口。图片地图默认关闭，启用后在电子地图左侧添加底图。主程序维护请先查看[操作范围与模拟验证](review-device.md)。
 

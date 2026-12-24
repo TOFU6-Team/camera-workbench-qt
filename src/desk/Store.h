@@ -9,6 +9,9 @@ struct Profile {
     int control = 8888, data = 8089;
     double lat = 0, lon = 0;
     bool located = false;
+    QString ipcType;
+    QString onvifEndpoint;
+    static bool validOnvif(const QString &ip, const QString &endpoint);
     QString validate() const;
     QJsonObject toJson() const;
     static Profile fromJson(const QJsonObject &obj);
@@ -29,10 +32,11 @@ class Store : public QObject {
     QString operatorName;
     bool verifyOnExit = false;
     int permissions = 127;
-    void log(const QString &area, const QString &text, const QString &device = {});
+    void log(const QString &area, const QString &text, const QString &device = {}, int channel = 0);
     static QMap<int, qint64> counts(const QJsonObject &info, bool stats);
-    bool ingest(const QString &source, const QJsonObject &info, qint64 *eventId = nullptr);
-    qint64 alarm(const QString &ip);
+    // Only the local binding can identify a video channel. A missing binding stays unassigned.
+    bool ingest(const QString &source, const QJsonObject &info, qint64 *eventId = nullptr, int channel = 0);
+    qint64 alarm(const QString &ip, int channel = 0);
   signals:
     void devicesChanged();
     void deviceRemoved(const Profile &device);

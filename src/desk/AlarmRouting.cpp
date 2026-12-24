@@ -30,8 +30,8 @@ void Workbench::bindAlarmSources() {
 
 void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &jpeg) {
     const bool upload = dataPort != 0;
-    const bool bound = upload && joined && current.ip == ip && current.data == dataPort && pairedChannel > 0;
-    const int channel = bound ? pairedChannel : 0;
+    const int channel = eventChannel(ip, dataPort);
+    const bool bound = channel > 0;
     qint64 id = 0;
     QImage thumb;
     if (upload) {
@@ -68,10 +68,10 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
                 report("已保存设备告警图  ·  " + QFileInfo(file).fileName());
             }
         }
-        if (store.ingest(ip, info, &id))
-            store.log("告警", "收到 EB 92 04 设备告警图", ip);
+        if (store.ingest(ip, info, &id, channel))
+            store.log("告警", "收到 EB 92 04 设备告警图", ip, channel);
     } else
-        id = store.alarm(ip);
+        id = store.alarm(ip, channel);
     // An uploaded picture is already the alarm snapshot. Only recording may need the preview.
     video->alarm(ip, !upload);
     signalAlarm();

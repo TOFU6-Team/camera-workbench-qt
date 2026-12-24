@@ -648,21 +648,27 @@ void Review::refresh() {
     QFileInfoList listing;
     for (const auto &root : roots) {
         const QDir base(root);
+        const QFileInfo baseInfo(base.absolutePath());
+        if (baseInfo.isSymLink() || baseInfo.isJunction())
+            continue;
         listing.append(base.entryInfoList(patterns, QDir::Files | QDir::NoSymLinks, QDir::Time));
-        // CaptureInput stores IO/QR snapshots directly under <date>/Ch<n>/click.
-        // Keep the search confined to those paths, including when a custom folder is selected.
+        // Only the click and collect leaves are valid under a custom photo root.
         const auto subdirs = QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks;
         for (const auto &date : base.entryInfoList({"*-*-*"}, subdirs)) {
-            if (!QDate::fromString(date.fileName(), "yyyy-MM-dd").isValid())
+            if (date.isJunction() || !QDate::fromString(date.fileName(), "yyyy-MM-dd").isValid())
                 continue;
             for (const auto &ch : QDir(date.absoluteFilePath()).entryInfoList({"Ch?", "Ch??"}, subdirs)) {
                 const int n = ch.fileName().mid(2).toInt();
-                const QFileInfo capture(QDir(ch.absoluteFilePath()).filePath("click"));
-                if (n < 1 || n > VideoPage::ChannelCount || !capture.isDir() || capture.isSymLink())
+                if (n < 1 || n > VideoPage::ChannelCount || ch.isJunction())
                     continue;
                 const auto name = QString("Ch%1_*.jpg").arg(n);
-                listing.append(QDir(capture.absoluteFilePath())
-                                   .entryInfoList({name, "*_" + name}, QDir::Files | QDir::NoSymLinks));
+                for (const auto &leaf : {"click", "collect"}) {
+                    const QFileInfo capture(QDir(ch.absoluteFilePath()).filePath(leaf));
+                    if (!capture.isDir() || capture.isSymLink() || capture.isJunction())
+                        continue;
+                    listing.append(QDir(capture.absoluteFilePath())
+                                       .entryInfoList({name, "*_" + name}, QDir::Files | QDir::NoSymLinks));
+                }
             }
         }
         // Original installations store media in dedicated date/channel trees.

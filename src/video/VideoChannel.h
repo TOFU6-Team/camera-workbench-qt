@@ -66,6 +66,7 @@ class Channel final : public QObject {
     qint64 recordingMs() const;
     static QString saveAlarmFrame(const QString &directory, int number, const QByteArray &jpeg);
     QString snapshot(const QString &directory, bool fromAlarm = false);
+    QString collect(const QString &directory);
     AlarmResult react(const QString &directory, bool capture, int seconds, const QString &movieFolder = {},
                       int photoGapSeconds = 2, int movieGapSeconds = 3);
     bool automatic() const { return alarmStop.isActive(); }

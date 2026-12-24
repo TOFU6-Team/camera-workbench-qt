@@ -52,7 +52,7 @@ bool Operators::login(Store &store, KeyStore credentials) {
                         !savedSecret.isEmpty();
     auto finish = [&](bool autoLogin) {
         store.verifyOnExit = !autoLogin;
-        store.log("系统", autoLogin ? "本机自动登录" : "本机登录");
+        store.log("用户操作", autoLogin ? "本机自动登录" : "本机登录");
     };
     if (loaded && automatic && authenticate(store, last, savedSecret)) {
         finish(true);
@@ -195,13 +195,29 @@ bool Operators::confirmExit(Store &store, QWidget *parent) {
     layout->addRow(buttons);
     connect(back, &QPushButton::clicked, &box, &QDialog::reject);
     connect(exit, &QPushButton::clicked, &box, [&] {
-        if (authenticate(store, store.operatorName, password->text()))
+        if (password->text().isEmpty()) {
+            feedback->setText("请输入当前操作员的本机密码。");
+            password->setFocus();
+            return;
+        }
+        if (authenticate(store, store.operatorName, password->text())) {
+            store.setProperty("exitErrors", 0);
+            store.log("用户操作", "操作员确认退出");
             return box.accept();
+        }
+        const int failures = store.property("exitErrors").toInt() + 1;
+        store.setProperty("exitErrors", failures % 3);
         feedback->setText("本机密码不正确，请重新输入。");
         password->clear();
         password->setFocus();
         exit->setEnabled(false);
-        QTimer::singleShot(1000, exit, [exit] { exit->setEnabled(true); });
+        if (failures >= 3) {
+            feedback->setText("连续三次验证失败，将关闭退出窗口。指挥系统继续运行。");
+            store.log("用户操作", "退出验证连续三次失败");
+            password->setEnabled(false);
+            QTimer::singleShot(5000, &box, &QDialog::reject);
+        } else
+            QTimer::singleShot(3000, exit, [exit] { exit->setEnabled(true); });
     });
     return box.exec() == QDialog::Accepted;
 }

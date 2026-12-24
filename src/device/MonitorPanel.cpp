@@ -2,6 +2,7 @@
 #include "CameraTools.h"
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
+#include "WiperMode.h"
 #include <QtWidgets>
 
 using namespace CameraWire;
@@ -154,12 +155,19 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     mode->setItemText(mode->findData(5), "框选跟踪");
     mode->addItem("波门跟踪", 5);
     mode->setItemData(mode->count() - 1, true, Qt::UserRole + 1);
+    // The original acquisition entry is a local action, never an AI mode on the wire.
+    mode->addItem("数据采集", 7);
     mode->addItem("动目标跟踪（扩展）", 4);
     mode->setToolTip("设备回报 05 时无法区分框选与波门，默认显示框选。");
     row->addWidget(mode, 3);
     row->addWidget(writeMode = action("应用", "monitorSetAI"), 1);
     connect(writeMode, &QPushButton::clicked, this, [this] {
         const int code = mode->currentData().toInt();
+        if (code == 7) {
+            mode->setCurrentIndex(mode->findData(reportedMode));
+            emit acquisitionRequested();
+            return;
+        }
         const int size = mode->currentData(Qt::UserRole + 1).toBool() ? gate->checkedId() : code == 6 ? 20 : 0;
         emit modify(0x0B09, {code, 0, 0, size, size});
     });
@@ -191,7 +199,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
         row->addWidget(r, 1);
     }
     row = fieldset(upper, "检测区域设置");
-    auto *area = action("屏蔽区域", "monitorRegions");
+    auto *area = action("48M 屏蔽区", "monitorRegions");
     row->addWidget(fence = action("读取围栏", "monitorFence"), 1);
     row->addWidget(drawFence = action("绘制围栏", "monitorDrawFence"), 1);
     drawFence->setToolTip("先读取当前围栏，再点选主码流图像。清除操作也在此处。");
@@ -199,6 +207,15 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     row->addWidget(area, 1);
     connect(fence, &QPushButton::clicked, this, &MonitorPanel::fenceRequested);
     connect(area, &QPushButton::clicked, this, &MonitorPanel::regions);
+    row = new QHBoxLayout;
+    upper->addLayout(row);
+    row->addWidget(drawIgnore = action("绘制屏蔽区", "btnIgnoreArea"));
+    row->addWidget(clearIgnore = action("清空屏蔽区", "btnClearIgnoreArea"));
+    for (auto *key : {drawIgnore, clearIgnore})
+        key->setToolTip(
+            "限 AI-Camera 或 Littro-IPC 的当前视频。请先登录同一设备。此操作没有已验证的读回指令。");
+    connect(drawIgnore, &QPushButton::clicked, this, [this] { emit ignoreRequested(false); });
+    connect(clearIgnore, &QPushButton::clicked, this, [this] { emit ignoreRequested(true); });
     row = new QHBoxLayout;
     upper->addLayout(row);
     row->addWidget(reference = action("基准点校正", "monitorReference"));
@@ -357,7 +374,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     wiperOn->setToolTip("打开雨刷");
     wiperOff->setToolTip("关闭雨刷");
     rain->addWidget(new QLabel("模式"));
-    rain->addWidget(wiper = new QSpinBox, 1);
+    rain->addWidget(new WiperMode(wiper = new QSpinBox), 1);
     wiper->setObjectName("monitorWiper");
     wiper->setRange(0, 255);
     wiper->setToolTip("设备原始参数，须按对应固件确认含义");
@@ -497,6 +514,11 @@ void MonitorPanel::showStatus(const QString &text) {
     info->setToolTip(text);
 }
 
+void MonitorPanel::setIgnoreAccess(bool enabled) {
+    drawIgnore->setEnabled(enabled);
+    clearIgnore->setEnabled(enabled);
+}
+
 void MonitorPanel::present(const QString &address, bool matched, bool busy, bool loggedIn, int algorithm,
                            const QMap<int, QByteArray> &readings, int changed) {
     const bool reset = address != previousAddress || wasMatched != matched || !changed;
@@ -523,11 +545,15 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
     resetReference->setEnabled(matched && loggedIn && !busy);
     for (const auto pair : {qMakePair(0x0B09, mode), qMakePair(0x0B20, picture)}) {
         const auto property = value(pair.first);
+        if (pair.second == mode)
+            reportedMode = property.fields.isEmpty() ? -1 : property.fields.first().value;
         if (reset || changed == pair.first || property.fields.isEmpty())
             pair.second->setCurrentIndex(property.fields.isEmpty()
                                              ? -1
                                              : pair.second->findData(property.fields.first().value));
-        const auto valid = property.writable() && !busy;
+        if (pair.second == mode && reportedMode == 7)
+            mode->setCurrentIndex(-1);
+        const auto valid = property.writable() && !busy && (pair.second != mode || reportedMode != 7);
         pair.second->setEnabled(valid);
         (pair.second == mode ? writeMode : writePicture)->setEnabled(valid);
     }
@@ -550,7 +576,7 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
         wiper->setSpecialValueText(rain.fields.isEmpty() ? "—" : QString());
         wiper->setValue(rain.fields.isEmpty() ? 0 : rain.fields[0].value);
     }
-    wiper->setEnabled(rain.writable() && !busy);
+    WiperMode::setAvailable(wiper, rain.writable() && loggedIn && !busy);
     writeWiper->setEnabled(wiper->isEnabled());
     const bool ptz = matched && !busy && readings.contains(0x0D08);
     disc->setToolTip(ptz ? "普通 Pelco-D · 单次最长两秒" : "需先读取同一设备的云台 ID");

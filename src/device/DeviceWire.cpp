@@ -35,6 +35,8 @@ QString commandName(int code) {
         return "注销";
     case 0x0A03:
         return "心跳";
+    case 0x0B33:
+        return "屏蔽区";
     case 0x0B36:
         return "基准点校正";
     case 0x0B14:
@@ -328,6 +330,8 @@ static QString error(int code, const QByteArray &p) {
     }
     if ((code == 0x0E02 || code == 0x0E03 || code == 0x0D0F || code == 0x0D10) && p.size() != 1)
         return "升级应答长度不符";
+    if (code == 0x0B33 && p.size() != 1)
+        return "屏蔽区应答长度不符";
     if (code == 0x0B14 || code == 0x0E04) {
         // 48M accepts either explicit reply. An absent reply is never an FF status.
         if (p.size() != 1)

@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
     QDir out(app.arguments().at(1));
     CHECK(out.mkpath("."));
     CHECK(checkStatisticsActions(temp.path()));
+    CHECK(checkJournalChannels(temp.path(), out));
     Store store(temp.filePath("profiles.sqlite"));
     CHECK(store.error.isEmpty());
     Workbench w(store, 0, true);
@@ -485,18 +486,36 @@ int main(int argc, char **argv) {
             observed = true;
             if (action == 0)
                 return cancel->click();
-            edit->setText(action == 1 ? QUuid::createUuid().toString() : secret);
+            if (action == 3) {
+                yes->click();
+                observed = box->isVisible() && yes->isEnabled() && edit->isEnabled();
+                cancel->click();
+                return;
+            }
+            edit->setText(action == 2 ? secret : QUuid::createUuid().toString());
             yes->click();
             if (action == 1) {
-                observed = box->isVisible() && edit->text().isEmpty() && !yes->isEnabled();
+                observed =
+                    box->isVisible() && edit->text().isEmpty() && !yes->isEnabled() && edit->isEnabled();
                 cancel->click();
+            } else if (action == 4) {
+                observed =
+                    box->isVisible() && edit->text().isEmpty() && !yes->isEnabled() && !edit->isEnabled();
+                if (!observed)
+                    box->reject();
+                else
+                    QTimer::singleShot(6500, box, &QDialog::reject);
             }
         });
         timer.start(25);
         const bool accepted = Operators::confirmExit(again, nullptr);
         return observed && accepted == (action == 2);
     };
-    CHECK(verifyExit(0) && verifyExit(1) && verifyExit(2));
+    CHECK(verifyExit(0) && verifyExit(1) && verifyExit(3) && verifyExit(1));
+    QElapsedTimer delayed;
+    delayed.start();
+    CHECK(verifyExit(4) && delayed.elapsed() >= 4400 && delayed.elapsed() < 6500 && verifyExit(2));
+    qInfo() << "PASS exit confirmation, empty input, three failures across cancel, timed dismissal and retry";
     QString memoryUser, memoryValue, identifier;
     int writes = 0, reads = 0, removes = 0;
     auto simulated = [&](vault::Action action, const QString &id, QString &user, QString &value) {

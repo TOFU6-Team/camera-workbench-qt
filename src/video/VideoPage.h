@@ -19,6 +19,8 @@ class VideoPage final : public QWidget {
     void setPlayback(bool on);
     bool playStream(const QString &url, const QString &user, const QString &password, bool retry);
     void stopCurrent();
+    bool toggleAcquisition();
+    void stopAcquisition();
     void stopHost(const QString &ip);
     void pauseEncoding(const QString &ip);
     void resumeEncoding(const QString &ip);
@@ -45,7 +47,7 @@ class VideoPage final : public QWidget {
     void pollSwitching();
     void fullscreenRequested(bool on);
     void showStatistics();
-    void activity(const QString &message);
+    void activity(const QString &message, int channel = 0);
 
   private:
     void closeEvent(QCloseEvent *event) override;

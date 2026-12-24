@@ -389,8 +389,9 @@ int main(int argc, char **argv) {
     if (!until([&] { return state(auxState, "业务帧"); }))
         return fail("AIInfo");
     QSqlQuery check(store.db);
-    if (!check.exec("SELECT source,frame FROM event WHERE kind='逐帧'") || !check.next() ||
-        check.value(0).toString() != profile.ip || check.value(1).toString() != "73" || check.next())
+    if (!check.exec("SELECT source,frame,channel FROM event WHERE kind='逐帧'") || !check.next() ||
+        check.value(0).toString() != profile.ip || check.value(1).toString() != "73" ||
+        check.value(2).toInt() != 0 || check.next())
         return fail("event persistence");
     check.finish();
     const auto frame = picture();
@@ -616,6 +617,34 @@ int main(int argc, char **argv) {
     };
     if (!joinMonitor())
         return fail("monitor login, control readback or image");
+    Profile denied = store.profiles().first();
+    denied.ip = "127.0.0.2";
+    const int oldMask = store.permissions;
+    store.permissions = 1;
+    for (int destination : {0, 1, 4, 5})
+        fleet->selected(denied, destination);
+    store.permissions = oldMask;
+    QCoreApplication::processEvents();
+    if (!apply->isEnabled() || !preview->isVisible() || !tofuPage->hasPreview() ||
+        peer->state() != QTcpSocket::ConnectedState || aux->state() != QTcpSocket::ConnectedState)
+        return fail("denied page changed the live pairing");
+    qInfo() << "PASS denied page leaves control, preview and data connection intact";
+    aux->write(tofu::request(5, info));
+    if (!until([&] {
+            QSqlQuery query(store.db);
+            return query.exec("SELECT channel FROM event WHERE kind='逐帧' ORDER BY id DESC LIMIT 1") &&
+                   query.next() && query.value(0).toInt() == channel;
+        }))
+        return fail("joined AIInfo channel");
+    controller->alarm(profile.ip);
+    if (!check.exec("SELECT channel FROM event WHERE kind='告警' ORDER BY id DESC LIMIT 1") ||
+        !check.next() || check.value(0).toInt() != channel)
+        return fail("joined 8888 alarm channel");
+    check.finish();
+    qInfo() << "PASS event channel follows joined control and AIInfo session, standalone remains unknown";
+    aux->write(frame);
+    if (!until([&] { return state(auxState, "已收到图像"); }))
+        return fail("resume preview after event");
     QString frameId;
     if (preview->icon().isNull() || !clickVisible(preview) || !tofuPage->isVisible() ||
         tofuPage->previewFrame(&frameId).size() != QSize(96, 64) || !frameId.startsWith("73 · 设备接收") ||
@@ -733,6 +762,22 @@ int main(int argc, char **argv) {
         return fail("manual reboot reused secret or ignored cancellation");
     qInfo() << "PASS manual restart asks for a new password, cancelling initiates no connection";
     qInfo() << "PASS main-window access dialog, automatic control/data pairing, reconnect and cancellation";
+    fleet->selected(store.profiles().first(), 0);
+    link->setChecked(true);
+    peer = start(open);
+    aux = acceptOne(data);
+    if (!peer || !expect(aux, reads))
+        return fail("profile invalidation setup");
+    Profile changed = store.profiles().first();
+    changed.note = "free text";
+    if (!store.save(changed) || peer->state() != QTcpSocket::ConnectedState ||
+        aux->state() != QTcpSocket::ConnectedState)
+        return fail("note edit closed live pairing");
+    changed.ipcType = "AI-Camera";
+    if (!store.save(changed) || !expect(peer, encode(0x0A02)) || !finished(peer) || !finished(aux) ||
+        control.hasPendingConnections() || data.hasPendingConnections())
+        return fail("device type edit kept old connection");
+    qInfo() << "PASS profile edits disconnect stale sessions, metadata alone preserves pairing";
     window.close();
     qInfo()
         << "PASS paired Workbench query, denial, authenticated join, AIInfo/SQLite, JPEG, unbind, loss, stop";

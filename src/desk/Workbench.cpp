@@ -295,6 +295,14 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
                 bindServices(plan);
         }
     });
+    connect(device, &DevicePage::acquisitionRequested, this, [this](const QString &ip) {
+        if (page != 0 || video->selectedHost() != ip || !video->toggleAcquisition())
+            report("请先打开该设备的视频，等待画面显示后再采集。");
+    });
+    connect(device, &DevicePage::modeConfirmed, this, [this](const QString &ip) {
+        if (video->selectedHost() == ip)
+            video->stopAcquisition();
+    });
     connect(device, &DevicePage::parametersRequested, this, [this] { setPage(1); });
     connect(tofu, &TofuPage::deviceDetailsRequested, this, [this] { setPage(1); });
     connect(device, &DevicePage::regionsRequested, this, [this] {
@@ -320,16 +328,20 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
                 abortRestart();
         }
         for (const auto &profile : store.profiles()) {
-            if (profile.enabled)
-                continue;
-            if (Access::from(profile).startup)
+            const auto changed = [&](const Profile &old) {
+                return old.id == profile.id &&
+                       (!profile.enabled || old.ip != profile.ip || old.control != profile.control ||
+                        old.data != profile.data || old.kind != profile.kind ||
+                        old.ipcType != profile.ipcType || old.main != profile.main || old.sub != profile.sub);
+            };
+            if (!profile.enabled && QSettings().value("access/startId").toInt() == profile.id)
                 Access::forgetStartup();
             for (auto it = linkedChannels.begin(); it != linkedChannels.end();)
-                if (it.value().device.id == profile.id)
+                if (changed(it->device))
                     it = linkedChannels.erase(it);
                 else
                     ++it;
-            if (current.id == profile.id) {
+            if (changed(current) || changed(active.device)) {
                 cancelAccess();
                 authenticatedHost.clear();
                 unbind();
@@ -337,7 +349,10 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
                 tofu->stopAll();
                 current = {};
                 session->setText("未连接设备");
-                report("档案停用，已断开控制及数据会话。正在播放的视频可在通道内单独停止。");
+                displayTarget();
+                report(profile.enabled
+                           ? "接入参数已变更。原控制与数据会话已断开，请核对后重新接入。"
+                           : "档案停用，已断开控制及数据会话。正在播放的视频可在通道内单独停止。");
             }
         }
     });
@@ -486,20 +501,23 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         }
     });
     connect(device, &DevicePage::activity, this, [this](const QString &msg) {
-        store.log("设备控制", msg, current.ip);
+        store.log("设备控制", msg, current.ip, eventChannel(current.ip));
         report(msg);
     });
     bindAlarmSources();
     auto *tablePolicy = findChild<QComboBox *>("desktop/tablePolicy");
     connect(tablePolicy, &QComboBox::currentIndexChanged, fleet, &Fleet::setTablePolicy);
     fleet->setTablePolicy(tablePolicy->currentIndex());
-    connect(video, &VideoPage::activity, this, [this](const QString &msg) {
-        store.log("视频", msg);
+    connect(video, &VideoPage::activity, this, [this](const QString &msg, int channel) {
+        store.log("视频", msg, {}, channel);
         report(msg);
     });
     connect(tofu, &TofuPage::deviceMessage, this, [this](const QJsonObject &msg) {
-        if (msg["ControlType"].toString() == "AIInfo")
-            store.ingest(tofu->currentHost(), msg);
+        if (msg["ControlType"].toString() == "AIInfo") {
+            const auto ip = tofu->currentHost();
+            const int port = tofu->connectedPort();
+            store.ingest(ip, msg, nullptr, port ? eventChannel(ip, port) : 0);
+        }
     });
     connect(onvif, &OnvifPage::streamSelected, this, [this](const QString &url) {
         setPage(0);
@@ -939,7 +957,7 @@ void Workbench::bindServices(const Access &a) {
     tofu->setHost(current.ip);
     tofu->setPort(current.data);
     tofu->setAutoReconnect(a.retry);
-    onvif->setHost(current.ip);
+    onvif->setProfileEndpoint(current.ip, current.onvifEndpoint);
     active = a;
     pairedChannel = video->selectedChannel();
     session->setText(current.ip);
@@ -987,14 +1005,43 @@ void Workbench::cancelAccess() {
     active = Access{};
     pairedChannel = 0;
 }
+// Use the session that received the packet. Selection can move independently,
+// and two saved profiles can share an address.
+int Workbench::eventChannel(const QString &ip, int dataPort) const {
+    if (pairedChannel < 1 || pairedChannel > VideoPage::ChannelCount || ip.isEmpty() || current.ip != ip ||
+        active.device.ip != ip)
+        return 0;
+    if (dataPort)
+        return active.data && current.data == dataPort && active.device.data == dataPort &&
+                       tofu->currentHost() == ip && tofu->connectedPort() == dataPort &&
+                       (!active.control || joined)
+                   ? pairedChannel
+                   : 0;
+    return active.control && monitorSession && current.control == active.device.control ? pairedChannel : 0;
+}
+
 void Workbench::displayTarget() {
     auto ip = video->selectedHost();
     if (ip.isEmpty() && pairedChannel == video->selectedChannel() && active.control && !active.video &&
         video->channelIdle(pairedChannel))
         ip = active.device.ip;
     device->setMonitorTarget(page == 0 ? ip : QString{});
+    const auto ch = video->selectedChannel();
+    const auto plan = linkedChannels.constFind(ch);
+    if (page == 0 && !ip.isEmpty() && ch == pairedChannel && plan != linkedChannels.cend() && plan->control &&
+        plan->video && plan->device.ip == ip && plan->device.kind == "IPC" && plan->device.id > 0 &&
+        plan->device.toJson() == active.device.toJson() && plan->device.id == active.device.id &&
+        video->selectedHost() == ip)
+        device->setMonitorDeviceType(ip, plan->device.ipcType, ch);
+    else
+        device->setMonitorDeviceType({}, {}, -1);
 }
 void Workbench::route(const Profile &p, int action) {
+    constexpr int destinations[]{1, 2, 0, 0, 6, 4};
+    if (action < 0 || action >= 6 || !Operators::allowed(store.permissions, destinations[action])) {
+        report("当前操作员无此页面权限");
+        return;
+    }
     abortRestart();
     if (action == 2 || action == 3) {
         enroll(p, false, action - 2);
@@ -1009,7 +1056,7 @@ void Workbench::route(const Profile &p, int action) {
         return;
     }
     if (action == 5) {
-        onvif->setHost(p.ip);
+        onvif->setProfileEndpoint(p.ip, p.onvifEndpoint);
         setPage(4);
         return;
     }
@@ -1026,7 +1073,7 @@ void Workbench::route(const Profile &p, int action) {
     device->setPort(p.control);
     tofu->setHost(p.ip);
     tofu->setPort(p.data);
-    onvif->setHost(p.ip);
+    onvif->setProfileEndpoint(p.ip, p.onvifEndpoint);
     session->setText(p.ip);
     setPage(action == 1 ? 2 : 1);
 }

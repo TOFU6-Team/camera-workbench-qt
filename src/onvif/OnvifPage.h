@@ -9,6 +9,7 @@ class OnvifPage final : public QWidget {
     explicit OnvifPage(QWidget *parent = nullptr);
     ~OnvifPage() override;
     void setHost(const QString &ip);
+    void setProfileEndpoint(const QString &ip, const QString &endpoint);
     void stopAll();
     void setEndpoint(const QUrl &url);
     static int selfTest();

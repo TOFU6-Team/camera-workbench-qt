@@ -132,6 +132,9 @@ int main(int argc, char **argv) {
     VERIFY(removed > 0 && table->rowCount() == 1 &&
            table->item(0, 0)->data(Qt::UserRole).toLongLong() > removed);
     logs->findChild<QCheckBox *>("useFrom")->click();
+    VERIFY(logs->findChild<QCheckBox *>("useUntil")->isChecked());
+    logs->findChild<QCheckBox *>("useUntil")->click();
+    VERIFY(!logs->findChild<QCheckBox *>("useFrom")->isChecked());
     logs->findChild<QCheckBox *>("useUntil")->click();
     VERIFY(logs->findChild<QDateEdit *>("periodFrom")->isEnabled() &&
            logs->findChild<QDateEdit *>("periodUntil")->isEnabled());
