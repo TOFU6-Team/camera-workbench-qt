@@ -11,6 +11,8 @@
 #include "journal_actions.h"
 #include "journal_sync.h"
 #include "journal_exports.h"
+#include "fleet_csv_actions.h"
+#include "fleet_csv_store.h"
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \
@@ -289,6 +291,9 @@ int main(int argc, char **argv) {
     CHECK(click("serialSave"));
     combo("serialPortA")->setEditText("COM25");
     CHECK(click("serialUndo") && combo("serialPortA")->currentText() == "COM14" && shot("serial"));
+    CHECK(open("摄像机管理"));
+    CHECK(checkFleetStore(store));
+    CHECK(checkFleetCsv(w, store, out));
     int seq = 0;
     for (auto title : QStringList{"录像机管理", "摄像机管理", "广域光电搜索器"}) {
         CHECK(open(title));

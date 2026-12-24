@@ -1583,8 +1583,10 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
         const int query = catalogList->item(i)->data(Qt::UserRole).toInt();
         auto it = std::find_if(cases.cbegin(), cases.cend(), [=](const auto &c) { return c.query == query; });
         if (it == cases.cend()) {
-            if (apply->isEnabled())
+            if (apply->isEnabled()) {
+                qCritical() << "Read-only parameter allowed editing" << hex(query);
                 return false;
+            }
             ++guarded;
             continue;
         }
@@ -1622,8 +1624,6 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
             return std::any_of(events.cbegin(), events.cend(),
                                [&](const QString &event) { return event.contains(s); });
         };
-        if (!waitFor([&] { return step == 1 && saw("已读取") && apply->isEnabled(); }))
-            return false;
         auto field = [&](bool edit) {
             if (c.combo) {
                 for (auto *w : tab->findChildren<QComboBox *>())
@@ -1642,9 +1642,19 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
             }
             return -999;
         };
+        auto fail = [&](const char *stage) {
+            qCritical() << "Setting editor failed" << hex(query) << hex(c.write) << stage << "step" << step
+                        << "field" << field(false) << "target" << c.value << "apply" << apply->isEnabled()
+                        << "read" << read->isEnabled() << "events" << events;
+            return false;
+        };
+        // A read rebuilds the form. The new editors can still be waiting for Qt's queued show event.
+        auto editorReady = [&] { return apply->isEnabled() && field(false) != -999; };
+        if (!waitFor([&] { return step == 1 && saw("已读取") && editorReady(); }))
+            return fail("initial read or editor visibility");
         const auto before = field(false);
         if (before == -999 || before == c.value)
-            return false;
+            return fail("initial value");
         auto submit = [&](bool yes) {
             bool accepted = false;
             QTimer timer;
@@ -1661,8 +1671,10 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
             apply->click();
             return accepted;
         };
-        if (field(true) != c.value || !submit(false) || step != 1 || !submit(true))
-            return false;
+        if (field(true) != c.value || !submit(false) || step != 1)
+            return fail("edit or cancel");
+        if (!submit(true))
+            return fail("first confirmation");
         auto settled = [&](int n, const QString &text) {
             if (!waitFor([&] { return step == n && saw(text); }))
                 return false;
@@ -1679,14 +1691,16 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
                     return false;
                 lifecycle.clear();
             }
-            return apply->isEnabled();
+            return waitFor(editorReady);
         };
         if (!settled(3, "读回与发送值不同") || saw("读回一致") || field(false) != before)
-            return false;
+            return fail("mismatched readback");
         events.clear();
-        if (field(true) != c.value || !submit(true) || !settled(5, "读回一致") || saw("读回与发送值不同") ||
+        if (field(true) != c.value || !submit(true))
+            return fail("second confirmation");
+        if (!settled(5, "读回一致") || saw("读回与发送值不同") ||
             field(false) != (query == 0x0B10 ? 0 : c.value))
-            return false;
+            return fail("matched readback");
         ++checked;
     }
     qInfo() << "Settings editor checks, cancelled, mismatched and matched:" << checked

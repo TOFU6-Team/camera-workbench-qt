@@ -8,6 +8,7 @@ class Fleet final : public QWidget {
     explicit Fleet(Store &s, quint16 discoveryFixture = 0);
     void setKindFilter(const QString &kind);
     void setTablePolicy(int policy);
+    std::function<bool(int)> profileInUse;
   signals:
     void selected(const Profile &profile, int action);
 

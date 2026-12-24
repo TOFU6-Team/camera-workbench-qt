@@ -181,6 +181,14 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     localAI = new LocalAIPage(video, tofu);
     onvif = new OnvifPage;
     fleet = new Fleet(s);
+    fleet->profileInUse = [this](int id) {
+        if (current.id == id || active.device.id == id || (restart && restart->plan.device.id == id))
+            return true;
+        for (auto it = linkedChannels.cbegin(); it != linkedChannels.cend(); ++it)
+            if (it->device.id == id && !video->channelIdle(it.key()))
+                return true;
+        return false;
+    };
     auto *imageMap = new ImageMap(s);
     atlas = new Atlas(s, true, imageMap);
     connect(imageMap, &ImageMap::selected, this, &Workbench::route);

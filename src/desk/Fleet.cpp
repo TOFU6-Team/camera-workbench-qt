@@ -1,4 +1,5 @@
 #include "Fleet.h"
+#include "FleetCsv.h"
 #include "Access.h"
 #include "Language.h"
 #include "Operators.h"
@@ -9,6 +10,94 @@
 #include <cmath>
 
 namespace {
+constexpr qint64 profileFileLimit = 8 * 1024 * 1024;
+
+QString profilePath(QWidget *parent, const QString &kind, bool importing, bool &csv) {
+    const QString title = ui::text(importing ? "导入档案" : "导出当前筛选的设备档案");
+    QFileDialog picker(parent, title);
+    const bool singleKind = !FleetCsv::columns(kind).isEmpty();
+    if (singleKind)
+        picker.setOption(QFileDialog::DontUseNativeDialog);
+    picker.setObjectName(importing ? "fleetImportPicker" : "fleetExportPicker");
+    picker.setFileMode(importing ? QFileDialog::ExistingFile : QFileDialog::AnyFile);
+    picker.setAcceptMode(importing ? QFileDialog::AcceptOpen : QFileDialog::AcceptSave);
+    picker.setLabelText(QFileDialog::LookIn, ui::text("查找位置"));
+    picker.setLabelText(QFileDialog::FileName, ui::text("文件名"));
+    picker.setLabelText(QFileDialog::FileType, ui::text("文件类型"));
+    picker.setLabelText(QFileDialog::Accept, ui::text(importing ? "打开" : "保存"));
+    picker.setLabelText(QFileDialog::Reject, ui::text("取消"));
+    const auto csvFilter = ui::text("原版 %1 CSV (*.csv)").arg(kind);
+    QStringList filters{"JSON (*.json)"};
+    if (singleKind) {
+        filters << csvFilter;
+        // Show the limitations before a CSV is read, even when the user skipped the tooltip.
+        if (auto *grid = qobject_cast<QGridLayout *>(picker.layout())) {
+            auto *notice = new QLabel(csvFilter + "\n" + FleetCsv::describe(kind));
+            notice->setObjectName("fleetCsvNotice");
+            notice->setTextFormat(Qt::PlainText);
+            notice->setWordWrap(true);
+            grid->addWidget(notice, grid->rowCount(), 0, 1, grid->columnCount());
+        }
+    }
+    picker.setNameFilters(filters);
+    if (!importing) {
+        picker.setDefaultSuffix("json");
+        picker.selectFile("devices");
+        auto suffix = [&picker, csvFilter](const QString &filter) {
+            picker.setDefaultSuffix(filter == csvFilter ? "csv" : "json");
+        };
+        QObject::connect(&picker, &QFileDialog::filterSelected, &picker, suffix);
+        // Qt does not emit filterSelected for all changes in its widget-based picker.
+        if (singleKind)
+            for (auto *combo : picker.findChildren<QComboBox *>())
+                if (combo->findText(csvFilter) >= 0)
+                    QObject::connect(combo, &QComboBox::currentTextChanged, &picker, suffix);
+    }
+    if (picker.exec() != QDialog::Accepted)
+        return {};
+    const QString path = picker.selectedFiles().value(0);
+    if (path.isEmpty())
+        return {};
+    csv = filters.size() == 2 && picker.selectedNameFilter() == csvFilter;
+    if (!path.endsWith(csv ? ".csv" : ".json", Qt::CaseInsensitive)) {
+        QMessageBox::warning(parent, title, ui::text("文件扩展名与所选格式不符，请重新选择。"));
+        return {};
+    }
+    return path;
+}
+
+bool confirmProfileCsv(QWidget *parent, const QString &kind, bool importing, int count,
+                       bool *replace = nullptr) {
+    const auto summary = importing ? ui::text("文件含 %1 条 %2 档案，当前搜索词不限制导入。")
+                                   : ui::text("将导出当前筛选的 %1 条 %2 档案。");
+    QMessageBox box(QMessageBox::Question, ui::text(importing ? "导入档案" : "导出档案"),
+                    summary.arg(count).arg(kind) + "\n\n" + FleetCsv::describe(kind),
+                    QMessageBox::Yes | QMessageBox::Cancel, parent);
+    box.setTextFormat(Qt::PlainText);
+    box.setObjectName(importing ? "fleetCsvImportConfirm" : "fleetCsvExportConfirm");
+    box.button(QMessageBox::Yes)->setText(ui::text(importing ? "追加" : "导出"));
+    QPushButton *replaceButton = nullptr;
+    if (replace) {
+        replaceButton = box.addButton(ui::text("整类替换…"), QMessageBox::DestructiveRole);
+        replaceButton->setObjectName("fleetCsvReplace");
+    }
+    box.button(QMessageBox::Cancel)->setText(ui::text("取消"));
+    box.setDefaultButton(QMessageBox::Cancel);
+    const int result = box.exec();
+    if (replaceButton && box.clickedButton() == replaceButton) {
+        *replace = true;
+        return true;
+    }
+    return result == QMessageBox::Yes;
+}
+
+bool sameProfiles(const QList<Profile> &before, const QList<Profile> &after) {
+    return before.size() == after.size() &&
+           std::equal(before.cbegin(), before.cend(), after.cbegin(), [](const Profile &a, const Profile &b) {
+               return a.id == b.id && a.toJson() == b.toJson();
+           });
+}
+
 bool reviewCameras(QWidget *parent, QJsonArray &batch, const QList<bool> &fromDevice) {
     QDialog review(parent);
     review.setObjectName("searchImportReview");
@@ -147,9 +236,19 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
     filter->addItem("广域光电搜索器", "GSS");
     search->setPlaceholderText("按名称、地址或分组搜索");
     auto *create = new QPushButton("新增设备");
-    auto *importer = new QPushButton("导入 JSON");
+    auto *importer = new QPushButton("导入档案");
     auto *exporter = new QPushButton("导出档案");
-    exporter->setToolTip("仅导出当前筛选的设备，包含地址和坐标。");
+    auto describeFiles = [this, importer, exporter] {
+        const auto type = filter->currentData().toString();
+        const auto formats =
+            FleetCsv::columns(type).isEmpty()
+                ? ui::text("全部类型仅支持 JSON。选择设备类别后可以使用原版 CSV。")
+                : ui::text("可选 JSON 或原版 %1 CSV。").arg(type) + "\n" + FleetCsv::describe(type);
+        importer->setToolTip(formats);
+        exporter->setToolTip(ui::text("仅导出当前筛选的设备，包含地址和坐标。") + "\n" + formats);
+    };
+    connect(filter, &QComboBox::currentIndexChanged, this, describeFiles);
+    describeFiles();
     create->setObjectName("fleetNew");
     importer->setObjectName("fleetImport");
     exporter->setObjectName("fleetExport");
@@ -537,16 +636,88 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         const auto inScope = captureScope();
         if (!inScope())
             return;
-        QFile f(QFileDialog::getOpenFileName(this, "导入档案", {}, "JSON (*.json)"));
-        if (f.fileName().isEmpty() || !inScope())
+        const auto type = filter->currentData().toString();
+        const auto entries = visibleRecords();
+        bool csv = false;
+        QList<Profile> allOfKind;
+        if (!type.isEmpty())
+            for (const auto &p : store.profiles())
+                if (p.kind == type)
+                    allOfKind << p;
+        QFile file(profilePath(this, type, true, csv));
+        if (file.fileName().isEmpty() || !inScope())
             return;
-        if (!f.open(QIODevice::ReadOnly) || f.size() > 8 * 1024 * 1024) {
-            QMessageBox::warning(this, "读取失败", "请使用小于 8 MiB 的 JSON 文件。");
+        QByteArray bytes;
+        if (!QFileInfo(file).isFile() || !file.open(QIODevice::ReadOnly) ||
+            (bytes = file.read(profileFileLimit + 1)).size() > profileFileLimit ||
+            file.error() != QFileDevice::NoError) {
+            QMessageBox::warning(this, ui::text("读取失败"),
+                                 ui::text("请选择可读取且不超过 8 MiB 的档案文件。"));
             return;
         }
-        const auto batch = QJsonDocument::fromJson(f.readAll()).array();
+        file.close();
+        QJsonArray batch;
+        bool replace = false;
+        if (csv) {
+            const auto issue = FleetCsv::decode(bytes, type, batch);
+            if (!issue.isEmpty()) {
+                QMessageBox::warning(this, ui::text("未导入任何条目"), issue);
+                return;
+            }
+            if (!confirmProfileCsv(this, type, true, batch.size(),
+                                   allOfKind.isEmpty() ? nullptr : &replace) ||
+                !inScope())
+                return;
+            if (!sameProfiles(entries, visibleRecords())) {
+                hint->setText(ui::text("筛选结果已变化，请重新操作。"));
+                return;
+            }
+        } else {
+            batch = QJsonDocument::fromJson(bytes).array();
+        }
+        if (replace) {
+            auto available = [&] {
+                if (!inScope())
+                    return false;
+                if (std::any_of(allOfKind.cbegin(), allOfKind.cend(),
+                                [this](const auto &p) { return profileInUse && profileInUse(p.id); })) {
+                    hint->setText(ui::text("该类设备正在使用，请断开连接并停止播放后再替换。"));
+                    return false;
+                }
+                return true;
+            };
+            if (!available() || !canDiscard() || !available())
+                return;
+            const auto question =
+                ui::text("将移除全部 %1 档案共 %2 条，包括搜索未显示的 %3 条，再导入 %4 条。")
+                    .arg(type)
+                    .arg(allOfKind.size())
+                    .arg(allOfKind.size() - entries.size())
+                    .arg(batch.size());
+            QMessageBox warning(QMessageBox::Warning, ui::text("确认整类替换"), question,
+                                QMessageBox::Yes | QMessageBox::Cancel, this);
+            warning.setObjectName("fleetCsvReplaceConfirm");
+            warning.setTextFormat(Qt::PlainText);
+            warning.setInformativeText(
+                ui::text("将清除对应启动配置，重新分配编号。历史告警和媒体保留。请先备份，操作无法撤销。"));
+            warning.button(QMessageBox::Yes)->setText(ui::text("确认整类替换"));
+            warning.button(QMessageBox::Cancel)->setText(ui::text("取消"));
+            warning.setDefaultButton(QMessageBox::Cancel);
+            if (warning.exec() != QMessageBox::Yes || !available())
+                return;
+            if (!store.replaceProfiles(type, allOfKind, batch)) {
+                QMessageBox::warning(this, ui::text("未导入任何条目"), ui::text(store.error));
+                return;
+            }
+            resetEditor();
+            hint->setText(ui::text("已替换 %1 类档案，移除 %2 条，导入 %3 条。")
+                              .arg(type)
+                              .arg(allOfKind.size())
+                              .arg(batch.size()));
+            return;
+        }
         if (!store.importProfiles(batch))
-            QMessageBox::warning(this, "未导入任何条目", store.error);
+            QMessageBox::warning(this, ui::text("未导入任何条目"), store.error);
         else
             hint->setText(ui::text("已导入 %1 条档案，当前筛选显示 %2 条。")
                               .arg(batch.size())
@@ -556,18 +727,34 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         const auto inScope = captureScope();
         if (!inScope())
             return;
+        const auto type = filter->currentData().toString();
         const auto entries = visibleRecords();
-        auto path =
-            QFileDialog::getSaveFileName(this, "导出当前筛选的设备档案", "devices.json", "JSON (*.json)");
+        bool csv = false;
+        const auto path = profilePath(this, type, false, csv);
         if (path.isEmpty() || !inScope())
             return;
-        QJsonArray rows;
-        for (const auto &p : entries)
-            rows.append(p.toJson());
+        QByteArray bytes;
+        if (csv) {
+            const auto issue = FleetCsv::encode(entries, type, bytes);
+            if (!issue.isEmpty()) {
+                QMessageBox::warning(this, ui::text("导出失败"), issue);
+                return;
+            }
+            if (!confirmProfileCsv(this, type, false, entries.size()) || !inScope())
+                return;
+            if (!sameProfiles(entries, visibleRecords())) {
+                hint->setText(ui::text("筛选结果已变化，请重新操作。"));
+                return;
+            }
+        } else {
+            QJsonArray rows;
+            for (const auto &p : entries)
+                rows.append(p.toJson());
+            bytes = QJsonDocument(rows).toJson();
+        }
         QSaveFile file(path);
-        auto bytes = QJsonDocument(rows).toJson();
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
-            QMessageBox::warning(this, "导出失败", file.errorString());
+            QMessageBox::warning(this, ui::text("导出失败"), file.errorString());
     });
     auto *pane = discovery::embedded(
         [this, importResults](const QList<QUrl> &entries) {
@@ -1184,22 +1371,23 @@ class TileCanvas final : public QWidget {
                                            : QString("本地影像");
         QString explanation;
         if (imagery && anyWorld) {
-            explanation = "全球概览 · NASA Earth Observatory\nBlue Marble 2004 / 08";
+            explanation = ui::text("全球概览 · NASA Earth Observatory\nBlue Marble 2004 / 08");
             if (!anyLocal && zoom >= world.lastLevel() + 2 && localLevel(center, zoom + 1) < 0)
-                explanation += "\n\n此处缺少更精细的离线影像，可导入当地 XYZ 瓦片。";
+                explanation += ui::text("\n\n此处缺少更精细的离线影像，可导入当地 XYZ 瓦片。");
         }
         if (imagery && enlarged) {
             if (!explanation.isEmpty())
                 explanation += "\n\n";
-            explanation += QString("局部使用第 %1 级影像放大。").arg(lowest);
+            explanation += ui::text("局部使用第 %1 级影像放大。").arg(lowest);
         }
         if (online.active())
-            explanation = online.credit + (anyLocal || anyWorld ? "\n正在加载，暂用离线影像补齐。" : "");
+            explanation = online.credit +
+                          (anyLocal || anyWorld ? ui::text("\n正在加载，暂用离线影像补齐。") : QString());
         else if (imagery && !layerNote.isEmpty())
             explanation = ui::text(layerNote) + (explanation.isEmpty() ? QString() : "\n" + explanation);
         if (coverage && lastSummary != title + explanation) {
             lastSummary = title + explanation;
-            coverage(title, explanation);
+            coverage(ui::text(title), explanation);
         }
         g.setRenderHint(QPainter::Antialiasing);
         for (const auto &p : devices)

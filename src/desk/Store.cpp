@@ -2,6 +2,8 @@
 #include "video/VideoPage.h"
 #include <QHostAddress>
 #include <cmath>
+#include <limits>
+#include <utility>
 
 namespace {
 int boundChannel(int channel) {
@@ -229,6 +231,36 @@ bool Store::save(Profile p) {
     emit devicesChanged();
     return true;
 }
+static QString readProfile(const QJsonValue &v, int row, Profile &profile) {
+    const auto o = v.toObject();
+    auto reject = [&](const QString &column) {
+        return QString("第 %1 条档案的 %2 无效，已取消整批导入。").arg(row).arg(column);
+    };
+    if (!v.isObject())
+        return reject("JSON 对象");
+    for (auto key : {"name", "ip", "group", "type", "main", "sub", "vendor", "model", "note", "ipcType",
+                     "onvifEndpoint"})
+        if (o.contains(key) && !o.value(key).isString())
+            return reject(key);
+    for (auto key : {"control", "data"})
+        if (o.contains(key) && (o.value(key).toInt() < 1 || o.value(key).toInt() > 65535))
+            return reject(key);
+    if (o.contains("scanReversed") && !o["scanReversed"].isBool())
+        return reject("scanReversed");
+    if (o.contains("enabled") && !o["enabled"].isBool())
+        return reject("enabled");
+    if (o.contains("located") && !o.value("located").isBool())
+        return reject("located");
+    for (auto key : {"lat", "lon"})
+        if ((o.contains(key) || o.value("located").toBool()) && !o.value(key).isDouble())
+            return reject(key);
+    profile = Profile::fromJson(o);
+    const QString issue = profile.validate();
+    if (!issue.isEmpty())
+        return QString("第 %1 条档案导入失败。%2").arg(row).arg(issue);
+    return {};
+}
+
 bool Store::importProfiles(const QJsonArray &list) {
     if (list.isEmpty() || list.size() > 2000)
         return fail("请导入 1 至 2000 条设备档案。");
@@ -237,34 +269,11 @@ bool Store::importProfiles(const QJsonArray &list) {
     int row = 0;
     for (const auto &v : list) {
         ++row;
-        const auto o = v.toObject();
-        auto reject = [&](const QString &column) {
-            db.rollback();
-            return fail(QString("第 %1 条档案的 %2 无效，已取消整批导入。").arg(row).arg(column));
-        };
-        if (!v.isObject())
-            return reject("JSON 对象");
-        for (auto key : {"name", "ip", "group", "type", "main", "sub", "vendor", "model", "note", "ipcType",
-                         "onvifEndpoint"})
-            if (o.contains(key) && !o.value(key).isString())
-                return reject(key);
-        for (auto key : {"control", "data"})
-            if (o.contains(key) && (o.value(key).toInt() < 1 || o.value(key).toInt() > 65535))
-                return reject(key);
-        if (o.contains("scanReversed") && !o["scanReversed"].isBool())
-            return reject("scanReversed");
-        if (o.contains("enabled") && !o["enabled"].isBool())
-            return reject("enabled");
-        if (o.contains("located") && !o.value("located").isBool())
-            return reject("located");
-        for (auto key : {"lat", "lon"})
-            if ((o.contains(key) || o.value("located").toBool()) && !o.value(key).isDouble())
-                return reject(key);
-        const auto profile = Profile::fromJson(o);
-        const QString issue = profile.validate();
+        Profile profile;
+        const auto issue = readProfile(v, row, profile);
         if (!issue.isEmpty()) {
             db.rollback();
-            return fail(QString("第 %1 条档案导入失败。%2").arg(row).arg(issue));
+            return fail(issue);
         }
         if (!write(profile)) {
             db.rollback();
@@ -279,6 +288,108 @@ bool Store::importProfiles(const QJsonArray &list) {
     emit devicesChanged();
     return true;
 }
+bool Store::replaceProfiles(const QString &kind, const QList<Profile> &expected, const QJsonArray &batch) {
+    const QString invalid = "替换需要系统设置权限、单一设备类型和 1 至 2000 条有效档案。";
+    const QString changed = "该类别的档案已变化，未执行替换。请重新核对。";
+    const QString failed = "无法替换档案，请检查工作库及设备名称是否重复。";
+    if (!(permissions & 16) || !QStringList{"IPC", "NVR", "GSS"}.contains(kind) || batch.isEmpty() ||
+        batch.size() > 2000)
+        return fail(invalid);
+    QHash<int, QJsonObject> pending;
+    for (const auto &p : expected) {
+        if (p.kind != kind || p.id <= 0 || pending.contains(p.id))
+            return fail(changed);
+        pending.insert(p.id, p.toJson());
+    }
+    QList<Profile> incoming;
+    for (const auto &item : batch) {
+        Profile p;
+        if (item.toObject().value("type").toString() != kind ||
+            !readProfile(item, incoming.size() + 1, p).isEmpty())
+            return fail(invalid);
+        incoming.append(p);
+    }
+
+    // Serialize the snapshot and writes, including inserts which would change category membership.
+    const bool sqlite = db.driverName() == "QSQLITE" ||
+                        (db.driverName() == "QODBC" && db.driver()->property("workspaceSQLite").toBool());
+    if (!db.isOpen() || (!sqlite && !mysql() && !postgres()))
+        return fail(failed);
+    if (mysql() && !QSqlQuery(db).exec("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+        return fail(failed);
+    if (!db.transaction())
+        return fail(failed);
+    QSqlQuery q(db);
+    auto cancel = [&](const QString &message) {
+        q.finish();
+        db.rollback();
+        return fail(message);
+    };
+    if ((sqlite && !q.exec("UPDATE device SET name=name WHERE 1=0")) ||
+        (postgres() && !q.exec("LOCK TABLE device IN SHARE ROW EXCLUSIVE MODE")))
+        return cancel(failed);
+    if (!q.exec(mysql() ? "SELECT id,name,profile FROM device FOR UPDATE"
+                        : "SELECT id,name,profile FROM device"))
+        return cancel(failed);
+    while (q.next()) {
+        const auto obj = QJsonDocument::fromJson(q.value(2).toByteArray()).object();
+        if (!QStringList{"IPC", "NVR", "GSS"}.contains(obj.value("type").toString()))
+            return cancel(changed);
+        if (obj.value("type").toString() != kind)
+            continue;
+        const auto id = q.value(0).toLongLong();
+        if (id < 1 || id > std::numeric_limits<int>::max())
+            return cancel(changed);
+        Profile p;
+        if (!readProfile(obj, 1, p).isEmpty() || q.value(1).toString() != p.name ||
+            pending.take(int(id)) != p.toJson())
+            return cancel(changed);
+    }
+    if (q.lastError().isValid())
+        return cancel(failed);
+    q.finish();
+    if (!pending.isEmpty())
+        return cancel(changed);
+
+    // Keep the old IDs occupied until all inserts have succeeded. SQLite may otherwise
+    // reuse the largest removed ID and inadvertently transfer bindings to a new device.
+    if (!q.prepare("UPDATE device SET name=? WHERE id=? AND name=?"))
+        return cancel(failed);
+    const auto prefix = QUuid::createUuid().toString(QUuid::WithoutBraces) + "-";
+    for (const auto &old : expected) {
+        q.bindValue(0, prefix + QString::number(old.id));
+        q.bindValue(1, old.id);
+        q.bindValue(2, old.name);
+        if (!q.exec() || q.numRowsAffected() != 1)
+            return cancel(changed);
+    }
+    if (!q.prepare("INSERT INTO device(name,profile) VALUES(?,?)"))
+        return cancel(failed);
+    for (const auto &p : std::as_const(incoming)) {
+        q.bindValue(0, p.name);
+        q.bindValue(1, QString::fromUtf8(QJsonDocument(p.toJson()).toJson(QJsonDocument::Compact)));
+        if (!q.exec() || q.numRowsAffected() != 1)
+            return cancel(failed);
+    }
+    if (!q.prepare("DELETE FROM device WHERE id=? AND name=?"))
+        return cancel(failed);
+    for (const auto &old : expected) {
+        q.bindValue(0, old.id);
+        q.bindValue(1, prefix + QString::number(old.id));
+        if (!q.exec() || q.numRowsAffected() != 1)
+            return cancel(changed);
+    }
+    q.finish();
+    if (!db.commit())
+        return cancel(failed);
+    for (const auto &old : expected)
+        emit deviceRemoved(old);
+    log("设备档案",
+        QString("替换 %1 档案，移除 %2 条，导入 %3 条").arg(kind).arg(expected.size()).arg(batch.size()));
+    emit devicesChanged();
+    return true;
+}
+
 bool Store::remove(int id) {
     for (const auto &p : profiles())
         if (p.id == id)

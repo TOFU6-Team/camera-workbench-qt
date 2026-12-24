@@ -43,6 +43,7 @@ class Store : public QObject {
     QList<Profile> profiles() const;
     bool save(Profile p);
     bool importProfiles(const QJsonArray &list);
+    bool replaceProfiles(const QString &kind, const QList<Profile> &expected, const QJsonArray &batch);
     bool remove(int id);
     bool removeBatch(const QList<Profile> &expected);
     QString operatorName;
