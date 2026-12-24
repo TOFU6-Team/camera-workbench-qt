@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "VideoPage.h"
 #include "MediaReview.h"
 #include "VideoChannel.h"
@@ -204,7 +205,7 @@ class Tile final : public QWidget {
     void assign(int n) {
         number = n;
         setObjectName(QString("videoTile%1").arg(n));
-        setAccessibleName(QString("通道 %1").arg(n));
+        setAccessibleName(ui::text("通道 %1").arg(n));
         channel.setChannelNumber(n);
         retrySource.channel = n;
         clearResults();
@@ -319,7 +320,7 @@ class Tile final : public QWidget {
             target.moveCenter(rect().center());
             painter.setRenderHint(QPainter::SmoothPixmapTransform);
             painter.drawImage(target, picture);
-            QString label = QString("通道 %1").arg(number);
+            QString label = ui::text("通道 %1").arg(number);
             if (channel.source().mode == Source::Demo)
                 label += "    合成源";
             if (channel.recording())
@@ -336,7 +337,7 @@ class Tile final : public QWidget {
             font.setPixelSize(qBound(11, qMin(width(), height()) / 8, 21));
             painter.setFont(font);
             painter.drawText(rect(), Qt::AlignCenter,
-                             width() < 60 ? QString::number(number) : QString("通道 %1").arg(number));
+                             width() < 60 ? QString::number(number) : ui::text("通道 %1").arg(number));
             if (!caption.isEmpty() && height() >= 95) {
                 font.setPixelSize(12);
                 painter.setFont(font);
@@ -607,7 +608,7 @@ struct VideoPage::Impl {
         selector = new QComboBox;
         selector->setObjectName("videoSelector");
         for (int i = 1; i <= VideoPage::ChannelCount; ++i)
-            selector->addItem(QString("通道 %1").arg(i));
+            selector->addItem(ui::text("通道 %1").arg(i));
         QSettings saved;
         if (count() == 1) {
             previousSplit = saved.value("video/previousSplit", 4).toInt();
@@ -803,7 +804,7 @@ struct VideoPage::Impl {
         seconds->setValue(15);
         seconds->setSuffix(" 秒");
         seconds->setEnabled(false);
-        alarmPhoto->setToolTip("对同 IP 的实时通道抓图，间隔在基本设置中调整");
+        alarmPhoto->setToolTip("私有协议抓取同 IP 预览帧，JSON 协议保存设备原图。可在基本设置中切换。");
         alarmMovie->setToolTip("重复告警延长自动录像，不改变手动录像的停止时间");
         allPhotos = new QPushButton("全部抓图");
         events->addWidget(alarmPhoto);
@@ -965,7 +966,7 @@ struct VideoPage::Impl {
                     auto *group = menu.addMenu(QString("切换到%1画面").arg(n));
                     const int limit = (n == 4 || n == 6) ? 36 : VideoPage::ChannelCount;
                     auto add = [this, group, n](int base) {
-                        const auto text = QString("通道%1–通道%2").arg(base + 1).arg(base + n);
+                        const auto text = ui::text("通道%1–通道%2").arg(base + 1).arg(base + n);
                         auto *entry = group->addAction(text, page, [this, n, base] { showGroup(n, base); });
                         entry->setObjectName(QString("videoGroup%1From%2").arg(n).arg(base + 1));
                         entry->setCheckable(true);
@@ -2022,8 +2023,12 @@ void VideoPage::openSource(const QString &url) {
     d->showSettings();
 }
 
-void VideoPage::alarm(const QString &ip) {
-    const bool capture = d->alarmPhoto->isChecked();
+QString VideoPage::saveAlarmUpload(int channel, const QByteArray &jpeg) {
+    return media::Channel::saveAlarmFrame(d->directory("alarmPhoto"), channel, jpeg);
+}
+
+void VideoPage::alarm(const QString &ip, bool capturePreview) {
+    const bool capture = capturePreview && d->alarmPhoto->isChecked();
     const int seconds = d->alarmMovie->isChecked() && !d->autoRecord->isChecked() ? d->seconds->value() : 0;
     if (!capture && !seconds)
         return;

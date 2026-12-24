@@ -1,4 +1,5 @@
 #include "TofuPage.h"
+#include "desk/Language.h"
 #include "Stream.h"
 #include "BandSchedule.h"
 #include "MaintenancePanel.h"
@@ -487,6 +488,8 @@ class TofuPage::Impl : public QObject {
     BandSchedule schedule;
     QTimer bandTimer, ackTimer;
     QTimer clock, retry, hold;
+    QTimer alarmSubscription{this};
+    bool alarmUpload = false, uploadStopped = false;
     QElapsedTimer lastRx, lastPulse, poseAt, peerPoseAt, frameAt, selectedAt;
     QTimer delayedTilt;
     int motionRevision = 0;
@@ -1288,8 +1291,13 @@ class TofuPage::Impl : public QObject {
         };
         position->setText(QString("PAN %1    TILT %2    JSON %3    AI %4")
                               .arg(angle("PTZInfoH"), angle("PTZInfoV"),
-                                   !onlineView ? "未连接" : sawMessage ? "已接收" : "等待",
-                                   lastMode < 0 ? "—" : lastMode ? "识别" : "关闭"));
+                                   ui::text(!onlineView  ? "未连接"
+                                            : sawMessage ? "已接收"
+                                                         : "等待"),
+                                   lastMode < 0    ? QString("—")
+                                   : lastMode      ? ui::text("识别")
+                                   : ui::english() ? QString("Off")
+                                                   : QString("关闭")));
         position->setToolTip(position->text());
     }
 
@@ -1344,7 +1352,7 @@ class TofuPage::Impl : public QObject {
         auto add = [this](const QString &field, const QString &title, bool editable = true) {
             const int row = paramTable->rowCount();
             paramTable->insertRow(row);
-            auto *cell = new QTableWidgetItem(title);
+            auto *cell = new QTableWidgetItem(ui::text(title));
             cell->setToolTip(field + (editable ? "  ·  双击修改" : "  ·  只读"));
             cell->setData(Qt::UserRole, field);
             paramTable->setItem(row, 0, cell);
@@ -1597,8 +1605,25 @@ class TofuPage::Impl : public QObject {
             note("命令未能发送");
             return false;
         }
+        if (type == 9 && obj.value("ControlType") == "ImageUpload") {
+            // An explicit 48M menu action takes precedence over a pending automatic request.
+            alarmSubscription.stop();
+            uploadStopped = obj.value("Upload").toInt() == 0;
+        }
         socket.flush();
         return true;
+    }
+    void setAlarmUpload(bool enabled) {
+        if (alarmUpload == enabled)
+            return;
+        alarmUpload = enabled;
+        alarmSubscription.stop();
+        // The monitoring client only sends Upload=1. Stopping the device upload
+        // is a separate, confirmed 48M operation.
+        if (enabled && requested && socket.state() == QAbstractSocket::ConnectedState) {
+            uploadStopped = false;
+            alarmSubscription.start();
+        }
     }
     void release(bool force = false) {
         if (force || moving) {
@@ -1637,6 +1662,15 @@ class TofuPage::Impl : public QObject {
     }
     void initSocket() {
         socket.setReadBufferSize(1048576);
+        alarmSubscription.setObjectName("tofuAlarmSubscription");
+        alarmSubscription.setSingleShot(true);
+        alarmSubscription.setTimerType(Qt::PreciseTimer);
+        alarmSubscription.setInterval(100);
+        connect(&alarmSubscription, &QTimer::timeout, this, [this] {
+            if (alarmUpload && !uploadStopped && requested && onlineView &&
+                socket.state() == QAbstractSocket::ConnectedState)
+                send(9, {{"ControlType", "ImageUpload"}, {"Upload", 1}});
+        });
         positionTimeout.setSingleShot(true);
         positionTimeout.setObjectName("tofuPositionTimeout");
         connect(&positionTimeout, &QTimer::timeout, this, [this] {
@@ -1654,6 +1688,9 @@ class TofuPage::Impl : public QObject {
                 shutdown("已取消重连");
         });
         connect(&socket, &QTcpSocket::connected, this, [this] {
+            uploadStopped = false;
+            if (alarmUpload)
+                alarmSubscription.start();
             if (!pairedHost().isEmpty())
                 emit q->positionSession(pairedHost(), activePort);
             if (deviceHistory) {
@@ -1665,7 +1702,7 @@ class TofuPage::Impl : public QObject {
             channel("TCP 已连接 · 等待协议数据");
             const auto ticket = generation;
             for (int i = 0; i < 3; ++i)
-                QTimer::singleShot(100 + i * 100, this, [this, i, ticket] {
+                QTimer::singleShot((alarmUpload ? 150 : 100) + i * 100, this, [this, i, ticket] {
                     if (requested && generation == ticket)
                         send(i == 0 ? 5 : i == 1 ? 12 : 14);
                 });
@@ -1720,6 +1757,7 @@ class TofuPage::Impl : public QObject {
         link->setText(requested ? "断开" : "连接");
     }
     void shutdown(QString reason = "未连接") {
+        alarmSubscription.stop();
         const bool hadSession = requested;
         requested = false;
         poseAt.invalidate();
@@ -1780,7 +1818,11 @@ class TofuPage::Impl : public QObject {
         parser = Decoder();
         parser.picture = [this](const QString &id, const QByteArray &jpeg) { receivePicture(id, jpeg); };
         parser.snapshot = [this](const QByteArray &jpeg) {
+            const int session = generation;
             receivePicture("snapshot_" + QString::number(shots + 1), jpeg);
+            if (session == generation && alarmUpload && !uploadStopped && requested && onlineView &&
+                socket.state() == QAbstractSocket::ConnectedState)
+                emit q->alarmImage(hostName, activePort, jpeg);
         };
         parser.message = [this](const QString &id, const QJsonObject &obj) { receiveInfo(id, obj); };
         channel("连接中…");
@@ -2242,6 +2284,9 @@ TofuPage::~TofuPage() {
 }
 void TofuPage::setAutoReconnect(bool enabled) {
     d->reconnect->setChecked(enabled);
+}
+void TofuPage::setAlarmUpload(bool enabled) {
+    d->setAlarmUpload(enabled);
 }
 void TofuPage::showShieldControls() {
     d->tabs->setCurrentIndex(0);

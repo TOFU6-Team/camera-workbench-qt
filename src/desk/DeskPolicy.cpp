@@ -95,7 +95,7 @@ bool eligible(const QFileInfo &info, const Plan &p) {
     if (p.days < 1 || !info.isFile() || info.isSymLink())
         return false;
     static const QRegularExpression named(
-        R"(^ALARM-CH(?:0[1-9]|[1-5][0-9]|6[0-4])-(\d{8})-\d{6}-\d{3}-[0-9a-fA-F]{8}\.(jpg|mp4)\z)");
+        R"(^ALARM-CH(?:(?=00-.*\.jpg\z)00|0[1-9]|[1-5][0-9]|6[0-4])-(\d{8})-\d{6}-\d{3}-[0-9a-fA-F]{8}\.(jpg|mp4)\z)");
     const auto m = named.match(info.fileName());
     if (!m.hasMatch())
         return false;

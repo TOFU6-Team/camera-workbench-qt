@@ -552,6 +552,20 @@ qint64 Channel::recordingMs() const {
     return recording() && recordingTime.isValid() ? recordingTime.elapsed() : 0;
 }
 
+QString Channel::saveAlarmFrame(const QString &directory, int number, const QByteArray &jpeg) {
+    if (number < 0 || number > 64 || jpeg.isEmpty())
+        return {};
+    // CH00 is reserved for a standalone data session without a bound video channel.
+    QFile file(newPath(directory, number, "jpg", true));
+    if (!createPrivate(file))
+        return {};
+    if (file.write(jpeg) != jpeg.size() || !file.flush()) {
+        file.remove();
+        return {};
+    }
+    return file.fileName();
+}
+
 QString Channel::snapshot(const QString &directory, bool fromAlarm) {
     if (!ready())
         return {};

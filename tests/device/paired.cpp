@@ -397,6 +397,65 @@ int main(int argc, char **argv) {
     if (frame.isEmpty() || aux->write(frame) != frame.size() ||
         !until([&] { return state(auxState, "已收到图像") && tofuPage->hasPreview(); }))
         return fail("JPEG display");
+    {
+        auto *style = window.findChild<QComboBox *>("desktop/imageAlarmStyle");
+        auto *save = window.findChild<QCheckBox *>("desktop/videoAlarmPhoto");
+        auto *alerts = window.findChild<QTableWidget *>("monitorAlarms");
+        const QString folder = scratch.filePath("alarms");
+        QSettings().setValue("media/alarmPhoto", folder);
+        QSettings().setValue("desktop/alarmPhotoGap", 5);
+        if (!style || !save || !alerts || style->currentIndex() != 0 || save->isChecked())
+            return fail("alarm defaults");
+        int count = alerts->rowCount();
+        auto *controller = window.findChild<DevicePage *>();
+        controller->alarm(profile.ip);
+        if (alerts->rowCount() != ++count)
+            return fail("private alarm notification");
+        style->setCurrentIndex(1);
+        controller->alarm(profile.ip);
+        if (alerts->rowCount() != count)
+            return fail("JSON mode duplicated legacy alarm");
+        save->click();
+        if (!expect(aux, tofu::request(9, {{"ControlType", "ImageUpload"}, {"Upload", 1}})))
+            return fail("JSON alarm subscription");
+        const QByteArray jpg = frame.mid(25, frame.size() - 29);
+        QByteArray alarm(15, 0);
+        alarm.replace(0, 3, QByteArray::fromHex("eb9204"));
+        qToBigEndian<quint32>(jpg.size(), alarm.data() + 3);
+        alarm[7] = 33;
+        quint8 sum = 0;
+        for (int i = 0; i < 7; ++i)
+            sum += quint8(alarm[i]);
+        alarm += jpg + char(sum) + QByteArray::fromHex("fb92");
+        aux->write(alarm.chopped(1));
+        aux->flush();
+        QEventLoop pause;
+        QTimer::singleShot(25, &pause, &QEventLoop::quit);
+        pause.exec();
+        if (QDir(folder).exists() || alerts->rowCount() != count)
+            return fail("incomplete alarm image was used");
+        aux->write(alarm.right(1) + alarm);
+        if (!until([&] { return alerts->rowCount() == count + 2; }))
+            return fail("alarm event routing");
+        const auto files = QDir(folder).entryList({"*.jpg"}, QDir::Files);
+        if (files.size() != 1 || alerts->item(0, 1)->icon().isNull())
+            return fail("alarm image interval and thumbnail");
+        QFile original(QDir(folder).filePath(files.first()));
+        if (!original.open(QIODevice::ReadOnly) || original.readAll() != jpg)
+            return fail("uploaded JPEG was altered");
+        if (!check.exec("SELECT data FROM event WHERE kind='告警' ORDER BY id DESC LIMIT 1") ||
+            !check.next() || !check.value(0).toByteArray().contains("Alarm8089"))
+            return fail("wrong alarm protocol recorded");
+        check.finish();
+        style->setCurrentIndex(0);
+        save->click();
+        QSettings().remove("media/alarmPhoto");
+        QSettings().remove("desktop/alarmPhotoGap");
+        if (aux->bytesAvailable())
+            return fail("unexpected device command on disabling alarm subscription");
+        qInfo() << "PASS 8888 / 8089 alarm separation, subscription, split, JPEG identity, throttle and "
+                   "event source";
+    }
     link->click();
     if (!finished(aux) || !state(auxState, "未连接") || !state(mainState, "已登录") ||
         peer->state() != QAbstractSocket::ConnectedState || tofuPage->hasPreview())

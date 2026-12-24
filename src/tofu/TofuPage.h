@@ -12,6 +12,7 @@ class TofuPage final : public QWidget {
     void setHost(const QString &ip);
     void setPort(int port);
     void setAutoReconnect(bool enabled);
+    void setAlarmUpload(bool enabled);
     void showShieldControls();
     void controlReading(const QString &ip, int code, const QByteArray &payload);
     QString currentHost() const;
@@ -30,6 +31,7 @@ class TofuPage final : public QWidget {
     static QJsonObject unpack(const QString &file, const QString &destination);
   signals:
     void imageReady();
+    void alarmImage(const QString &ip, int dataPort, const QByteArray &jpeg);
     void deviceDetailsRequested();
     void thresholdDetailsRequested(const QString &ip);
     void previewReset();

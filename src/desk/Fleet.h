@@ -7,6 +7,7 @@ class Fleet final : public QWidget {
   public:
     explicit Fleet(Store &s);
     void setKindFilter(const QString &kind);
+    void setTablePolicy(int policy);
   signals:
     void selected(const Profile &profile, int action);
 
@@ -27,6 +28,8 @@ class Fleet final : public QWidget {
     bool dirty() const;
     bool canDiscard();
     int selectedId() const;
+    QSet<int> selectedIds() const;
+    int tablePolicy = 0;
     void updateActions();
     QLineEdit *name, *host, *group, *primary, *secondary;
     QSpinBox *port, *data;

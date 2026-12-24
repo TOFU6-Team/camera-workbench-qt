@@ -191,6 +191,15 @@ void Workbench::monitorPreferences(QFormLayout *form) {
     choice("desktop/openPolicy", "双击接入位置",
            {"当前或空闲通道", "首个空闲通道", "当前通道（替换前确认）"});
     choice("desktop/stream", "双击默认码流", {"按设备档案", "主码流", "子码流"});
+    choice("desktop/language", "语言（重启生效）", {"简体中文", "English"});
+    choice("desktop/tablePolicy", "档案编辑方式", {"保留当前操作", "单选按下编辑", "多选双击编辑"});
+    choice("desktop/imageAlarmStyle", "告警图片协议", {"私有协议 · 视频抓图", "JSON 协议 · 设备上传"});
+    auto *alarmHelp = new QLabel("设备上传需连接数据口并启用告警抓图或告警短录。切回私有协议将停止本机联动，"
+                                 "设备停传请在 48M 菜单确认。");
+    alarmHelp->setWordWrap(true);
+    alarmHelp->setMaximumWidth(400);
+    alarmHelp->setMinimumHeight(54);
+    form->addRow(alarmHelp);
     auto *show = new QCheckBox("显示监控工具栏");
     show->setObjectName("desktop/showTools");
     show->setChecked(settings.value("desktop/showTools", true).toBool());

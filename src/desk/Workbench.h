@@ -59,13 +59,16 @@ class Workbench final : public QMainWindow {
     QList<QShortcut *> navigation;
     int messageLimit = 100, alarmLimit = 100;
     int tipMs = 5000, alarmGap = -1;
-    QElapsedTimer lastAlarm;
+    QElapsedTimer lastAlarm, lastUpload;
+    QString lastUploadSource;
     void monitorPreferences(QFormLayout *form);
     void editShortcuts();
     QWidget *extraClock, *primaryBar;
     QTimer *alarmRepeat;
     int alarmSoundsLeft = 0;
     void signalAlarm();
+    void bindAlarmSources();
+    void handleAlarm(const QString &ip, int dataPort, const QByteArray &jpeg);
     QLabel *subtitle;
     int lastOptions = 10;
     void renderProfiles();

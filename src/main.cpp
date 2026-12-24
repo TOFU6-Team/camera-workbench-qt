@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "desk/Operators.h"
 #include "desk/Workbench.h"
 #include "desk/Fleet.h"
@@ -59,6 +60,7 @@ int main(int argc, char **argv) {
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, sandbox.path());
         QStandardPaths::setTestModeEnabled(true);
     }
+    ui::installLanguage();
     if (mode == "--check-monitor") {
         Store store(sandbox.filePath("monitor.sqlite"));
         Workbench window(store, 0, true);

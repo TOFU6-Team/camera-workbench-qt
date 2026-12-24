@@ -12,7 +12,8 @@ class VideoPage final : public QWidget {
     explicit VideoPage(QWidget *parent = nullptr);
     ~VideoPage() override;
     void stopAll();
-    void alarm(const QString &ip);
+    void alarm(const QString &ip, bool capturePreview = true);
+    QString saveAlarmUpload(int channel, const QByteArray &jpeg);
     void openSource(const QString &url);
     void setPlayback(bool on);
     bool playStream(const QString &url, const QString &user, const QString &password, bool retry);

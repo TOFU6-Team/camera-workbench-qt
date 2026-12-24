@@ -38,6 +38,87 @@ QByteArray read(const QString &path) {
     return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
 }
 
+int checkAlarmImages(const QByteArray &jpg) {
+    QTcpServer server;
+    VERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString ip = "127.0.0.1";
+    const int port = server.serverPort();
+    const auto subscribe = QByteArray::fromHex("ec910900000028") +
+                           R"({"ControlType":"ImageUpload","Upload":1})";
+    const auto reads = tofu::request(5) + tofu::request(12) + tofu::request(14);
+    QByteArray header = QByteArray::fromHex("eb920400000000");
+    qToBigEndian<quint32>(jpg.size(), header.data() + 3);
+    quint8 checksum = 0;
+    for (auto c : header)
+        checksum += quint8(c);
+    // Deliberately non-zero extension bytes are opaque, never a frame ID or part of the sum.
+    const auto image = header + QByteArray::fromHex("123456789abcdef0") + jpg + char(checksum) +
+                       QByteArray::fromHex("fb92");
+    TofuPage service;
+    auto *timer = service.findChild<QTimer *>("tofuAlarmSubscription");
+    auto *times = service.findChild<QTableWidget *>("tofuTimes");
+    VERIFY(timer && timer->interval() == 100 && timer->isSingleShot() && times);
+    service.setAutoReconnect(false);
+    int events = 0;
+    bool matched = true;
+    QObject::connect(&service, &TofuPage::alarmImage, &service,
+                     [&](const QString &peerIp, int dataPort, const QByteArray &bytes) {
+                         matched &= peerIp == ip && dataPort == port && bytes == jpg;
+                         ++events;
+                     });
+    auto take = [](QTcpSocket *peer, const QByteArray &expected) {
+        return until([&] { return peer->bytesAvailable() >= expected.size(); }) &&
+               peer->readAll() == expected;
+    };
+    service.setAlarmUpload(true);
+    VERIFY(!timer->isActive() && !server.hasPendingConnections());
+    service.connectDevice(ip, port);
+    VERIFY(until([&] { return server.hasPendingConnections() && timer->isActive(); }));
+    auto *peer = server.nextPendingConnection();
+    VERIFY(!peer->bytesAvailable());
+    service.setAlarmUpload(true);
+    VERIFY(take(peer, subscribe + reads) && !timer->isActive());
+    peer->write(picture(jpg, 500) + image.chopped(1));
+    VERIFY(until([&] { return times->rowCount() == 1; }) && !events);
+    peer->write(image.right(1) + tofu::request(17) + image);
+    VERIFY(until([&] { return times->rowCount() == 3; }) && events == 2 && matched);
+    service.setAlarmUpload(false);
+    peer->write(image);
+    VERIFY(until([&] { return times->rowCount() == 4; }) && events == 2);
+    service.setAlarmUpload(true);
+    VERIFY(timer->isActive());
+    service.setAlarmUpload(false);
+    wait(160);
+    VERIFY(!timer->isActive() && !peer->bytesAvailable());
+    service.setAlarmUpload(true);
+    VERIFY(take(peer, subscribe));
+    service.setAlarmUpload(true);
+    wait(150);
+    VERIFY(!peer->bytesAvailable());
+    auto corrupt = image;
+    corrupt[corrupt.size() - 3] ^= 1;
+    peer->write(corrupt);
+    VERIFY(until([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) && events == 2);
+    service.connectDevice(ip, port);
+    VERIFY(until([&] { return server.hasPendingConnections() && timer->isActive(); }));
+    peer = server.nextPendingConnection();
+    service.stopAll();
+    VERIFY(!timer->isActive() && until([&] { return peer->state() == QAbstractSocket::UnconnectedState; }));
+    wait(160);
+    VERIFY(!peer->bytesAvailable());
+    service.connectDevice(ip, port);
+    VERIFY(until([&] { return server.hasPendingConnections(); }));
+    peer = server.nextPendingConnection();
+    VERIFY(take(peer, subscribe + reads));
+    const auto stop = tofu::request(9, {{"ControlType", "ImageUpload"}, {"Upload", 0}});
+    VERIFY(service.send8089(9, {{"ControlType", "ImageUpload"}, {"Upload", 0}}) && take(peer, stop));
+    peer->write(image);
+    VERIFY(until([&] { return times->rowCount() == 1; }) && events == 2);
+    service.stopAll();
+    qInfo() << "PASS automatic 100ms ImageUpload, EB9204 split, coalesced, checksum, mute and reconnect";
+    return 0;
+}
+
 // Select an item at its painted position, only in the popup currently on screen.
 bool chooseItem(QMenu *popup, const QString &id) {
     if (popup != QApplication::activePopupWidget() || !popup->isVisible()) {
@@ -1262,6 +1343,7 @@ int main(int argc, char **argv) {
     VERIFY(press("Restart") && !ctrl->bytesAvailable() && state->text().contains("未执行"));
     service.stopAll();
     controller.stopAll();
+    VERIFY(checkAlarmImages(jpg) == 0);
     qInfo() << "PASS 48M real widgets, authenticated control and image peers, network change, restart, reset "
                "and firmware trial";
 }

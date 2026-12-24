@@ -1,4 +1,5 @@
 #include "Operators.h"
+#include "Language.h"
 #include "Workbench.h"
 #include "ConsoleStyle.h"
 #include "ai/LocalAIPage.h"
@@ -190,8 +191,10 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     device->setMonitorFrameProvider([this](const QString &ip) -> QImage {
         return video->selectedHost() == ip ? video->previewFrame(video->selectedChannel()) : QImage();
     });
-    controls->setMinimumWidth(259);
-    controls->setMaximumWidth(325);
+    controls->setMinimumWidth(ui::english() ? 347 : 259);
+    controls->setMaximumWidth(ui::english() ? 386 : 325);
+    if (auto *panel = qobject_cast<QScrollArea *>(controls))
+        panel->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     devices->setMinimumWidth(233);
     devices->setMaximumWidth(330);
     layout->addWidget(devices, 19);
@@ -482,18 +485,10 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         store.log("设备控制", msg, current.ip);
         report(msg);
     });
-    connect(device, &DevicePage::alarm, this, [this](const QString &ip) {
-        const auto id = store.alarm(ip);
-        video->alarm(ip);
-        signalAlarm();
-        if (alarmGap == 0 && video->selectedHost() != ip)
-            return;
-        if (alarmGap > 0 && lastAlarm.isValid() && lastAlarm.elapsed() < 1000 * alarmGap)
-            return;
-        lastAlarm.start();
-        report("设备告警  ·  " + ip, true);
-        alerts->item(0, 0)->setData(Qt::UserRole, id);
-    });
+    bindAlarmSources();
+    auto *tablePolicy = findChild<QComboBox *>("desktop/tablePolicy");
+    connect(tablePolicy, &QComboBox::currentIndexChanged, fleet, &Fleet::setTablePolicy);
+    fleet->setTablePolicy(tablePolicy->currentIndex());
     connect(video, &VideoPage::activity, this, [this](const QString &msg) {
         store.log("视频", msg);
         report(msg);

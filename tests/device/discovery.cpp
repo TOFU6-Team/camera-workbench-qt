@@ -1,5 +1,6 @@
 #include "desk/ConsoleStyle.h"
 #include "desk/Access.h"
+#include "desk/Fleet.h"
 #include <QtNetwork>
 #include <QtWidgets>
 
@@ -23,6 +24,134 @@ bool waitUntil(std::function<bool()> ready, int ms = 3000) {
             return false;                                                                                    \
         }                                                                                                    \
     } while (false)
+void clickCell(QAbstractItemView *view, const QModelIndex &index, bool twice = false) {
+    view->setFocus(Qt::MouseFocusReason);
+    view->scrollTo(index);
+    auto *viewport = view->viewport();
+    const auto point = view->visualRect(index).center();
+    auto event = [&](QEvent::Type type, Qt::MouseButtons held) {
+        QMouseEvent mouse(type, point, viewport->mapToGlobal(point), Qt::LeftButton, held, Qt::NoModifier);
+        QApplication::sendEvent(viewport, &mouse);
+    };
+    event(QEvent::MouseButtonPress, Qt::LeftButton);
+    event(QEvent::MouseButtonRelease, Qt::NoButton);
+    if (twice) {
+        event(QEvent::MouseButtonDblClick, Qt::LeftButton);
+        event(QEvent::MouseButtonRelease, Qt::NoButton);
+    }
+    spin(10);
+}
+bool tablePolicies(const QString &path) {
+    Store store(path);
+    QJsonArray batch;
+    for (int i = 1; i <= 3; ++i) {
+        Profile p;
+        p.kind = i == 3 ? "GSS" : "IPC";
+        p.name = "test-" + QString::number(i);
+        p.ip = "127.0.0." + QString::number(i);
+        p.located = true;
+        p.lon = -81.1234567;
+        batch.append(p.toJson());
+    }
+    ASSERT_OK(store.importProfiles(batch));
+    QSettings().setValue("desktop/tablePolicy", 1);
+    Fleet fleet(store);
+    fleet.resize(1200, 810);
+    fleet.show();
+    spin(40);
+    auto *tree = fleet.findChild<QTreeWidget *>("fleetTree");
+    auto *name = fleet.findChild<QLineEdit *>("fleetName");
+    auto *ip = fleet.findChild<QLineEdit *>("fleetIp");
+    auto *save = fleet.findChild<QPushButton *>("fleetSave");
+    auto *remove = fleet.findChild<QPushButton *>("fleetRemove");
+    auto *undo = fleet.findChild<QPushButton *>("fleetUndo");
+    auto *add = fleet.findChild<QPushButton *>("fleetNew");
+    ASSERT_OK(tree && name && ip && save && remove && undo && add && tree->isVisible() &&
+              tree->selectionMode() == QAbstractItemView::SingleSelection);
+    auto inlineEdit = [&]() -> QLineEdit * {
+        for (auto *line : tree->findChildren<QLineEdit *>("fleetCellEditor"))
+            if (line->isVisible())
+                return line;
+        return nullptr;
+    };
+    auto enter = [&](const QString &value) {
+        auto *line = inlineEdit();
+        if (!line)
+            return false;
+        line->setText(value);
+        QKeyEvent key(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(line, &key);
+        spin(20);
+        return !inlineEdit();
+    };
+    auto row = [&](int i, int column = 0, bool twice = false) {
+        auto *group = tree->topLevelItem(0);
+        if (!group || !group->child(i))
+            return false;
+        clickCell(tree, tree->indexFromItem(group->child(i), column), twice);
+        return true;
+    };
+    auto confirm = [&](std::function<void()> action, bool yes, const QString &label) {
+        QTimer answer;
+        answer.setSingleShot(true);
+        bool seen = false;
+        QObject::connect(&answer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                qFatal("Missing editing confirmation");
+            seen = box->text().contains(label) && box->defaultButton() == box->button(QMessageBox::No);
+            box->button(yes ? QMessageBox::Yes : QMessageBox::No)->click();
+        });
+        answer.start(5);
+        action();
+        return seen;
+    };
+    ASSERT_OK(row(0) && inlineEdit() && name->text() == "test-1");
+    inlineEdit()->setText("draft");
+    ASSERT_OK(confirm([&] { row(1); }, false, "放弃") && name->text() == "draft" &&
+              ip->text() == "127.0.0.1" && store.profiles().first().name == "test-1");
+    ASSERT_OK(confirm([&] { row(1, 1); }, true, "放弃") && name->text() == "test-2" && inlineEdit());
+    inlineEdit()->setText("127.0.0.22");
+    fleet.setTablePolicy(2);
+    ASSERT_OK(!inlineEdit() && ip->text() == "127.0.0.22" && save->isEnabled() && save->isVisible() &&
+              tree->selectionMode() == QAbstractItemView::MultiSelection);
+    save->click();
+    const auto after = store.profiles();
+    ASSERT_OK(after.size() == 3 && after[0].toJson() == batch.first().toObject() &&
+              after[1].ip == "127.0.0.22" && after[1].lon == -81.1234567);
+    ASSERT_OK(row(0) && !inlineEdit() && tree->selectedItems().size() == 2);
+    ASSERT_OK(row(0, 0, true) && inlineEdit() && tree->selectedItems().size() == 2);
+    ASSERT_OK(enter("test-1a") && name->text() == "test-1a" && store.profiles().first().name == "test-1");
+    undo->click();
+    ASSERT_OK(name->text() == "test-1");
+    fleet.setTablePolicy(1);
+    ASSERT_OK(tree->selectedItems().size() == 1 && name->text() == "test-1");
+    fleet.setKindFilter("GSS");
+    ASSERT_OK(row(0, 3) && inlineEdit() && name->text() == "test-3");
+    ASSERT_OK(enter("demo"));
+    save->click();
+    ASSERT_OK(store.profiles().last().vendor == "demo");
+    fleet.setKindFilter({});
+    fleet.setTablePolicy(0);
+    int routed = 0;
+    QObject::connect(&fleet, &Fleet::selected, &fleet, [&](const Profile &p, int action) {
+        if (!action && p.name == "test-2")
+            ++routed;
+    });
+    ASSERT_OK(row(1, 0, true) && routed == 1 && !inlineEdit());
+    fleet.setTablePolicy(2);
+    ASSERT_OK(row(0) && tree->selectedItems().size() == 2 && remove->isEnabled() && remove->isVisible());
+    ASSERT_OK(confirm([&] { remove->click(); }, false, "2 条") && store.profiles().size() == 3);
+    ASSERT_OK(confirm([&] { remove->click(); }, true, "2 条") && store.profiles().size() == 1 &&
+              store.profiles().first().name == "test-3");
+    ASSERT_OK(row(0) && name->text() == "test-3");
+    add->click();
+    ASSERT_OK(name->text().isEmpty() && tree->selectedItems().isEmpty() && !remove->isEnabled());
+    QSettings().remove("desktop/tablePolicy");
+    qInfo() << "PASS IPC and GSS table policies, draft isolation, switching, undo and confirmed batch removal";
+    return true;
+}
+
 struct Simulator {
     QUdpSocket server;
     QSet<QString> ids;
@@ -125,6 +254,8 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
+    if (!tablePolicies(tmp.filePath("table.sqlite")))
+        return 5;
     Simulator s;
     if (!s.server.bind(QHostAddress::LocalHost, 0))
         return 2;
@@ -142,6 +273,43 @@ int main(int argc, char **argv) {
         if (!passed || result != QList<QUrl>{QUrl("http://127.0.0.1:8000/onvif/device_service")})
             return 3;
     }
+    for (int policy : {1, 2}) {
+        QSettings().setValue("desktop/tablePolicy", policy);
+        for (bool batch : {false, true}) {
+            bool ok = false;
+            QTimer::singleShot(30, &app, [&] {
+                auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                if (!dialog)
+                    qFatal("Missing simulated discovery picker");
+                auto *table = dialog->findChild<QTableWidget *>("searchResults");
+                auto *pick = dialog->findChild<QPushButton *>("searchPick");
+                dialog->findChild<QPushButton *>("searchAll")->click();
+                if (!waitUntil([&] { return table->rowCount() == 1; }))
+                    return dialog->reject();
+                dialog->findChild<QPushButton *>("searchStop")->click();
+                // Add a second local fixture row without requiring an OS loopback alias.
+                table->insertRow(1);
+                table->setItem(1, 0, new QTableWidgetItem("127.0.0.2"));
+                table->setItem(1, 1, new QTableWidgetItem("http://127.0.0.2:8000/onvif/device_service"));
+                table->clearSelection();
+                clickCell(table, table->model()->index(0, 0));
+                clickCell(table, table->model()->index(1, 0));
+                ok = table->isVisible() && pick->isVisible() && pick->isEnabled() &&
+                     table->selectionModel()->selectedRows().size() == (batch && policy == 2 ? 2 : 1);
+                if (batch && policy == 1)
+                    dialog->findChild<QPushButton *>("searchSelectAll")->click();
+                if (ok)
+                    pick->click();
+                else
+                    dialog->reject();
+            });
+            const auto found = discovery::simulate(nullptr, batch, s.server.localPort());
+            if (!ok || found.size() != (batch ? 2 : 1) || found.last().host() != "127.0.0.2" ||
+                (batch && found.first().host() != "127.0.0.1"))
+                return 6;
+        }
+    }
+    QSettings().remove("desktop/tablePolicy");
     QTimer::singleShot(25, &app, [&] {
         if (auto *d = QApplication::activeModalWidget()) {
             d->findChild<QPushButton *>("searchAll")->click();

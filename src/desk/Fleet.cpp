@@ -7,6 +7,69 @@
 #include <algorithm>
 #include <cmath>
 
+namespace {
+// Cell edits belong to the current form. Only its Save button writes a profile.
+class ProfileDelegate final : public QStyledItemDelegate {
+  public:
+    using Field = std::function<QWidget *(const QModelIndex &)>;
+    ProfileDelegate(QWidget *parent, Field lookup) : QStyledItemDelegate(parent), field(std::move(lookup)) {}
+
+    QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &, const QModelIndex &index) const override {
+        auto *source = field(index);
+        if (!source)
+            return nullptr;
+        QWidget *editor;
+        if (auto *types = qobject_cast<QComboBox *>(source)) {
+            auto *choice = new QComboBox(parent);
+            for (int i = 0; i < types->count(); ++i)
+                choice->addItem(types->itemText(i));
+            editor = choice;
+        } else
+            editor = new QLineEdit(parent);
+        editor->setObjectName("fleetCellEditor");
+        active = editor;
+        return editor;
+    }
+    void finish() {
+        if (!active || !active->isVisible())
+            return;
+        auto current = active;
+        active.clear();
+        emit commitData(current);
+        if (current)
+            emit closeEditor(current);
+    }
+    void setEditorData(QWidget *editor, const QModelIndex &index) const override {
+        auto *source = field(index);
+        if (auto *types = qobject_cast<QComboBox *>(source))
+            static_cast<QComboBox *>(editor)->setCurrentIndex(types->currentIndex());
+        else if (auto *text = qobject_cast<QLineEdit *>(source)) {
+            auto *line = static_cast<QLineEdit *>(editor);
+            line->setText(text->text());
+            line->selectAll();
+        }
+    }
+    void setModelData(QWidget *editor, QAbstractItemModel *, const QModelIndex &index) const override {
+        auto *source = field(index);
+        if (auto *types = qobject_cast<QComboBox *>(source))
+            types->setCurrentIndex(static_cast<QComboBox *>(editor)->currentIndex());
+        else if (auto *text = qobject_cast<QLineEdit *>(source))
+            text->setText(static_cast<QLineEdit *>(editor)->text());
+    }
+    void initStyleOption(QStyleOptionViewItem *option, const QModelIndex &index) const override {
+        QStyledItemDelegate::initStyleOption(option, index);
+        auto *source = field(index);
+        if (auto *text = qobject_cast<QLineEdit *>(source))
+            option->text = text->text();
+        else if (auto *types = qobject_cast<QComboBox *>(source); types && option->text != "停用")
+            option->text = types->currentText();
+    }
+  private:
+    Field field;
+    mutable QPointer<QWidget> active;
+};
+} // namespace
+
 Fleet::Fleet(Store &s) : store(s) {
     auto *v = new QVBoxLayout(this);
     auto *tools = new QHBoxLayout;
@@ -104,6 +167,7 @@ Fleet::Fleet(Store &s) : store(s) {
         auto endpoint = discovery::choose(this);
         if (endpoint.isEmpty())
             return;
+        tree->clearSelection();
         tree->setCurrentItem(nullptr);
         fill({});
         updateActions();
@@ -175,7 +239,7 @@ Fleet::Fleet(Store &s) : store(s) {
     lon = new QDoubleSpinBox;
     form->addRow("", located);
     for (auto *d : {lat, lon}) {
-        d->setDecimals(6);
+        d->setDecimals(7);
         d->setRange(-180, 180);
         connect(located, &QCheckBox::toggled, d, &QWidget::setEnabled);
     }
@@ -209,7 +273,38 @@ Fleet::Fleet(Store &s) : store(s) {
     scroll->setWidget(formBox);
     split->addWidget(scroll);
     split->setSizes({540, 390});
+    tree->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    tree->setItemDelegate(new ProfileDelegate(tree, [this](const QModelIndex &index) -> QWidget * {
+        if (!tablePolicy || !id || index.siblingAtColumn(0).data(Qt::UserRole).toInt() != id)
+            return nullptr;
+        switch (index.column()) {
+        case 0: return name;
+        case 1: return host;
+        case 2: return kind;
+        case 3: return vendor;
+        case 4: return model;
+        default: return nullptr;
+        }
+    }));
+    for (auto *edit : {name, host, vendor, model})
+        connect(edit, &QLineEdit::textChanged, tree->viewport(), qOverload<>(&QWidget::update));
+    connect(kind, &QComboBox::currentIndexChanged, tree->viewport(), qOverload<>(&QWidget::update));
+    auto editCell = [this](QTreeWidgetItem *item, int column) {
+        if (!item->parent())
+            return;
+        const QPersistentModelIndex index(tree->indexFromItem(item, column));
+        const int target = item->data(0, Qt::UserRole).toInt();
+        if (tablePolicy == 2 && !item->isSelected())
+            tree->setCurrentItem(item, column, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        if (index.isValid() && id == target && selectedId() == target)
+            tree->edit(index);
+    };
+    connect(tree, &QTreeWidget::itemPressed, this, [this, editCell](QTreeWidgetItem *item, int column) {
+        if (tablePolicy == 1)
+            editCell(item, column);
+    });
     connect(tree, &QTreeWidget::itemSelectionChanged, this, [this] {
+        static_cast<ProfileDelegate *>(tree->itemDelegate())->finish();
         const int next = selectedId();
         if (!next) {
             if (!dirty())
@@ -222,7 +317,7 @@ Fleet::Fleet(Store &s) : store(s) {
             tree->clearSelection();
             for (QTreeWidgetItemIterator it(tree); *it; ++it)
                 if (id && (*it)->data(0, Qt::UserRole).toInt() == id)
-                    tree->setCurrentItem(*it);
+                    tree->setCurrentItem(*it, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
             updateActions();
             return;
         }
@@ -234,19 +329,23 @@ Fleet::Fleet(Store &s) : store(s) {
                 }
         updateActions();
     });
-    connect(tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *it, int) {
-        if (it->parent() && it->isSelected() && it->data(0, Qt::UserRole).toInt() == id)
+    connect(tree, &QTreeWidget::itemDoubleClicked, this, [this, editCell](QTreeWidgetItem *it, int column) {
+        if (tablePolicy)
+            editCell(it, column);
+        else if (it->parent() && it->isSelected() && it->data(0, Qt::UserRole).toInt() == id)
             route(0);
     });
     connect(create, &QPushButton::clicked, this, [this] {
         if (!canDiscard())
             return;
+        tree->clearSelection();
         tree->setCurrentItem(nullptr);
         fill({});
         updateActions();
         name->setFocus();
     });
     connect(save, &QPushButton::clicked, this, [this] {
+        static_cast<ProfileDelegate *>(tree->itemDelegate())->finish();
         const auto p = editor();
         if (conflict &&
             QMessageBox::question(this, "档案已更新", "继续保存会覆盖其他页面的修改。确认覆盖？",
@@ -264,16 +363,34 @@ Fleet::Fleet(Store &s) : store(s) {
         refresh();
     });
     connect(remove, &QPushButton::clicked, this, [this] {
+        static_cast<ProfileDelegate *>(tree->itemDelegate())->finish();
         const int target = selectedId();
+        const auto ids = selectedIds();
         const auto before = record;
         if (!target || target != id || conflict)
             return;
+        QList<Profile> entries;
+        QStringList names;
+        for (const auto &p : store.profiles())
+            if (ids.contains(p.id)) {
+                entries << p;
+                names << p.name;
+            }
+        if (entries.size() != ids.size())
+            return refresh();
         auto text = QString("确认移除本机档案「%1」？历史事件将保留。").arg(record.value("name").toString());
+        if (entries.size() > 1)
+            text = QString("确认移除选中的 %1 条本机档案及其启动配置？历史事件将保留。\n%2\n")
+                       .arg(entries.size()).arg(names.mid(0, 10).join("、"));
         if (dirty())
             text += "未保存的修改也将丢弃。";
         if (QMessageBox::question(this, "移除本机档案", text, QMessageBox::Yes | QMessageBox::No,
                                   QMessageBox::No) == QMessageBox::Yes &&
-            target == selectedId() && id == target && record == before && !conflict && store.remove(target)) {
+            target == selectedId() && id == target && record == before && !conflict && ids == selectedIds()) {
+            if (!store.removeBatch(entries)) {
+                QMessageBox::warning(this, "移除失败", store.error);
+                return;
+            }
             fill({});
             updateActions();
         }
@@ -312,6 +429,7 @@ Fleet::Fleet(Store &s) : store(s) {
     connect(search, &QLineEdit::textChanged, this, &Fleet::refresh);
     connect(&s, &Store::devicesChanged, this, &Fleet::refresh);
     fill({});
+    setTablePolicy(QSettings().value("desktop/tablePolicy").toInt());
     refresh();
 }
 QList<Profile> Fleet::visibleRecords() const {
@@ -324,6 +442,7 @@ QList<Profile> Fleet::visibleRecords() const {
     return result;
 }
 void Fleet::resetEditor() {
+    static_cast<ProfileDelegate *>(tree->itemDelegate())->finish();
     auto selected = selectedId();
     for (const auto &p : store.profiles())
         if (p.id == selected) {
@@ -354,26 +473,59 @@ void Fleet::report(int mode) {
 void Fleet::setKindFilter(const QString &type) {
     filter->setCurrentIndex(qMax(0, filter->findData(type)));
 }
+void Fleet::setTablePolicy(int policy) {
+    static_cast<ProfileDelegate *>(tree->itemDelegate())->finish();
+    tablePolicy = policy == 1 || policy == 2 ? policy : 0;
+    const QSignalBlocker guard(tree);
+    const bool many = tablePolicy == 2;
+    tree->setSelectionMode(many ? QAbstractItemView::MultiSelection : QAbstractItemView::SingleSelection);
+    if (!many && tree->selectedItems().size() > 1)
+        tree->clearSelection();
+    for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+        if (!(*it)->parent())
+            continue;
+        (*it)->setFlags((*it)->flags().setFlag(Qt::ItemIsEditable, tablePolicy != 0));
+        if (!many && id && (*it)->data(0, Qt::UserRole).toInt() == id)
+            tree->setCurrentItem(*it, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    }
+    updateActions();
+    tree->viewport()->update();
+}
+QSet<int> Fleet::selectedIds() const {
+    QSet<int> ids;
+    for (const auto *row : tree->selectedItems())
+        if (row->parent())
+            ids.insert(row->data(0, Qt::UserRole).toInt());
+    return ids;
+}
 int Fleet::selectedId() const {
-    auto *row = tree->selectedItems().value(0);
+    auto *row = tree->currentItem();
+    if (!row || !row->isSelected())
+        row = tree->selectedItems().value(0);
     return row ? row->data(0, Qt::UserRole).toInt() : 0;
 }
 bool Fleet::dirty() const {
     return editor().toJson() != baseline;
 }
 bool Fleet::canDiscard() {
+    static_cast<ProfileDelegate *>(tree->itemDelegate())->finish();
     return !dirty() ||
            QMessageBox::question(this, "未保存的修改", "要放弃当前档案的修改吗？",
                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
 }
 void Fleet::updateActions() {
     const bool selected = id && selectedId() == id;
+    const auto count = tree->selectedItems().size();
+    remove->setText(count > 1 ? QString("移除所选 (%1)").arg(count) : QString("移除"));
     remove->setEnabled(selected && !conflict);
     save->setEnabled(!id || selected);
     if (id && !selected)
         hint->setText("已保留编辑内容。请重新选中原档案后再保存。");
     else if (conflict)
         hint->setText("档案已在其他页面更新。已保留本页修改，保存前请核对。");
+    else if (tablePolicy)
+        hint->setText(tablePolicy == 1 ? "按下单元格编辑，点“保存档案”后写入本机。"
+                                      : "单击可多选，双击单元格编辑。保存仅针对右侧档案，移除作用于全部选中行。");
     else
         hint->setText("只保存本机档案，不保存设备口令。带凭据的流地址请在视频页临时使用。");
 }
@@ -435,7 +587,9 @@ void Fleet::route(int action) {
     emit selected(p, action);
 }
 void Fleet::refresh() {
+    static_cast<ProfileDelegate *>(tree->itemDelegate())->finish();
     QSignalBlocker guard(tree);
+    const auto previous = tablePolicy == 2 ? selectedIds() : QSet<int>{};
     const bool keep = dirty();
     const auto type = filter->currentData().toString();
     const auto query = search->text().trimmed();
@@ -455,15 +609,20 @@ void Fleet::refresh() {
         auto *row = new QTreeWidgetItem(
             groups[key], QStringList{p.name, p.ip, p.enabled ? p.kind : QString("停用"), p.vendor, p.model});
         row->setData(0, Qt::UserRole, p.id);
+        row->setFlags(row->flags().setFlag(Qt::ItemIsEditable, tablePolicy != 0));
         row->setToolTip(0, (p.vendor + " " + p.model + " " + p.note).toHtmlEscaped());
         if (id == p.id) {
-            tree->setCurrentItem(row);
+            tree->setCurrentItem(row, 0, QItemSelectionModel::Select | QItemSelectionModel::Rows);
             if (!keep || editor().toJson() == p.toJson())
                 fill(p);
             else
                 conflict = record != p.toJson();
         }
     }
+    if (previous.contains(id) && selectedId() == id)
+        for (QTreeWidgetItemIterator it(tree); *it; ++it)
+            if (previous.contains((*it)->data(0, Qt::UserRole).toInt()))
+                (*it)->setSelected(true);
     if (!selectedId() && !keep)
         fill({});
     updateActions();

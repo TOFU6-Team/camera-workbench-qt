@@ -79,6 +79,8 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         category->addItems({"逐帧", "统计", "告警"});
     from->setObjectName("periodFrom");
     until->setObjectName("periodUntil");
+    for (int i = 0; i < category->count(); ++i)
+        category->setItemData(i, category->itemText(i));
     category->setObjectName("journalCategory");
     source->setObjectName("journalFilter");
     source->setClearButtonEnabled(true);
@@ -258,7 +260,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         foot->addWidget(ack);
         connect(ack, &QPushButton::clicked, this, [this] {
             auto *item = rows->item(rows->currentRow(), 0);
-            if (!item || !item->isSelected() || category->currentText() != "告警")
+            if (!item || !item->isSelected() || category->currentData().toString() != "告警")
                 return;
             QSqlQuery q(store.db);
             q.prepare("UPDATE event SET ack=1 WHERE kind='告警' AND ack=0 AND id=?");
@@ -273,8 +275,8 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
                           rows->item(rows->currentRow(), 1)->text());
             refresh();
         });
-        connect(category, &QComboBox::currentTextChanged, ack,
-                [this](const QString &text) { ack->setVisible(text == "告警"); });
+        connect(category, &QComboBox::currentIndexChanged, ack,
+                [this] { ack->setVisible(category->currentData().toString() == "告警"); });
         ack->hide();
     }
     prev = new QPushButton("上一页");
@@ -338,7 +340,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     });
     connect(source, &QLineEdit::textChanged, this, [this, typing] {
         page = 0;
-        if (statisticsTools && category->currentText() == "统计") {
+        if (statisticsTools && category->currentData().toString() == "统计") {
             statisticsTools->setEnabled(false);
             csvButton->setEnabled(false);
         }
@@ -367,7 +369,7 @@ void Journal::showStatistics() {
     const auto today = QDate::currentDate();
     {
         QSignalBlocker mode(category), start(from), end(until), filter(source);
-        category->setCurrentText("统计");
+        category->setCurrentIndex(category->findData("统计"));
         from->setDate(today.addDays(-1));
         until->setDate(today);
         source->clear();
@@ -381,7 +383,7 @@ void Journal::showAlarm(qint64 id) {
     timer->stop();
     {
         QSignalBlocker b(category), start(from), end(until);
-        category->setCurrentText("告警");
+        category->setCurrentIndex(category->findData("告警"));
         source->clear();
         page = 0;
         if (id) {
@@ -449,7 +451,7 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
     if (newerThan)
         q.addBindValue(newerThan);
     if (!logs || category->currentIndex())
-        q.addBindValue(category->currentText());
+        q.addBindValue(category->currentData().toString());
     if (!source->text().isEmpty()) {
         q.addBindValue(source->text());
         if (logs)
@@ -475,14 +477,15 @@ QSqlQuery Journal::hourly(bool report) {
             q.addBindValue(desk::classLabel(id));
     q.addBindValue(from->date().toString(Qt::ISODate));
     q.addBindValue(until->date().addDays(1).toString(Qt::ISODate));
-    q.addBindValue(category->currentText());
+    q.addBindValue(category->currentData().toString());
     if (!source->text().isEmpty())
         q.addBindValue(source->text());
     q.exec();
     return q;
 }
 void Journal::outputStatistics(int mode) {
-    if (logs || category->currentText() != "统计" || !validRange() || !statisticsTools->isEnabled())
+    if (logs || category->currentData().toString() != "统计" || !validRange() ||
+        !statisticsTools->isEnabled())
         return;
     const LogReport::Columns fields{"目标统计",
                                     {"类别", "接收时段（本机）", "计数", "来源", "类别编号与本机别名"}};
@@ -510,7 +513,8 @@ void Journal::outputStatistics(int mode) {
 }
 void Journal::deleteStatistics(bool all) {
     auto allowed = [this] {
-        return !logs && category->currentText() == "统计" && store.permissions == 127 && validRange();
+        return !logs && category->currentData().toString() == "统计" && store.permissions == 127 &&
+               validRange();
     };
     if (!allowed())
         return;
@@ -586,7 +590,8 @@ void Journal::deleteStatistics(bool all) {
 }
 
 void Journal::refresh() {
-    bool stats = category->currentText() == "统计", alarm = category->currentText() == "告警";
+    bool stats = category->currentData().toString() == "统计",
+         alarm = category->currentData().toString() == "告警";
     if (!logs) {
         for (auto *b : {deleteStats, clearStats}) {
             b->setVisible(stats && store.permissions == 127);
@@ -671,8 +676,10 @@ void Journal::refresh() {
             cells = {q.value(1).toString(), q.value(2).toString(), q.value(3).toString(),
                      q.value(4).toString()};
         else {
-            const auto values =
-                Store::counts(QJsonDocument::fromJson(q.value(4).toByteArray()).object(), stats);
+            const auto details = QJsonDocument::fromJson(q.value(4).toByteArray()).object();
+            const auto values = Store::counts(details, stats);
+            const auto alarmText =
+                details.value("ControlType") == "Alarm8089" ? "EB 92 04 设备告警图" : "0C 01 设备告警";
             QStringList labels;
             for (auto it = values.cbegin(); it != values.cend(); ++it) {
                 if (visible)
@@ -683,7 +690,7 @@ void Journal::refresh() {
                                   .arg(it.value());
             }
             cells = {q.value(1).toString(), q.value(2).toString(), q.value(3).toString(),
-                     alarm ? "0C 01 设备告警" : labels.join("    "),
+                     alarm ? alarmText : labels.join("    "),
                      alarm ? (q.value(5).toBool() ? "已确认" : "待确认") : "—"};
         }
         if (visible) {
@@ -732,7 +739,7 @@ void Journal::showEvent() {
     const bool selected = item && item->isSelected();
     auto *lastCell = rows->item(rows->currentRow(), logs ? 3 : 4);
     if (ack)
-        ack->setEnabled(selected && lastCell && category->currentText() == "告警" &&
+        ack->setEnabled(selected && lastCell && category->currentData().toString() == "告警" &&
                         lastCell->text() == "待确认");
     if (!selected || !lastCell) {
         detail->clear();

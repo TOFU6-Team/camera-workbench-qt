@@ -173,6 +173,8 @@ struct Nvr::Ui {
         QSettings settings;
         vendor = control(new QComboBox, "Vendor", "设备厂家");
         vendor->addItems({"海康", "大华", "宇视", "深广", "泰杰", "其他"});
+        for (int i = 0; i < vendor->count(); ++i)
+            vendor->setItemData(i, vendor->itemText(i));
         vendor->setCurrentIndex(qBound(0, settings.value("nvr/vendor", 0).toInt(), 5));
         kind = control(new QComboBox, "Type", "视频类型");
         kind->addItems({"实时视频", "回放视频"});
@@ -250,7 +252,7 @@ struct Nvr::Ui {
                 return;
             const QString v = ip->itemData(idx).toString();
             for (int i = 0; i < vendor->count(); ++i)
-                if (v.contains(vendor->itemText(i)) ||
+                if (v.contains(vendor->itemData(i).toString()) ||
                     (i == 0 && v.contains("hikvision", Qt::CaseInsensitive)) ||
                     (i == 1 && v.contains("dahua", Qt::CaseInsensitive))) {
                     vendor->setCurrentIndex(i);

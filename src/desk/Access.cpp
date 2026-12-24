@@ -427,8 +427,14 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixture
     matches.horizontalHeader()->setStretchLastSection(true);
     matches.setColumnWidth(0, 150);
     matches.setSelectionBehavior(QAbstractItemView::SelectRows);
-    matches.setSelectionMode(multiple ? QAbstractItemView::ExtendedSelection
-                                      : QAbstractItemView::SingleSelection);
+    // A single endpoint picker may never silently discard additional targets.
+    // Batch discovery retains Ctrl/Shift and Select All in either single-row policy.
+    const bool toggleRows = multiple && prefs.value("desktop/tablePolicy").toInt() == 2;
+    matches.setSelectionMode(!multiple ? QAbstractItemView::SingleSelection
+                             : toggleRows ? QAbstractItemView::MultiSelection
+                                          : QAbstractItemView::ExtendedSelection);
+    if (toggleRows)
+        matches.setToolTip("单击选择或取消一行，点“添加选中”后核对设备。");
     matches.setEditTriggers(QAbstractItemView::NoEditTriggers);
     layout.addWidget(&matches);
     QLabel note(adapters.count()
@@ -571,7 +577,12 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixture
     });
     QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    QObject::connect(&matches, &QTableWidget::cellDoubleClicked, &dialog, &QDialog::accept);
+    QObject::connect(&matches, &QTableWidget::cellDoubleClicked, &dialog, [&](int row, int column) {
+        if (toggleRows)
+            matches.setCurrentCell(row, column, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        if (matches.item(row, 0)->isSelected())
+            dialog.accept();
+    });
     QList<QUrl> result;
     if (dialog.exec() == QDialog::Accepted) {
         for (int row = 0; row < matches.rowCount(); ++row)

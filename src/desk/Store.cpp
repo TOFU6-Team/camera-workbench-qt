@@ -268,7 +268,7 @@ bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *event
             kind = "逐帧";
         else
             return false;
-    } else if (type == "Alarm8888")
+    } else if (type == "Alarm8888" || type == "Alarm8089")
         kind = "告警";
     else
         return false;
