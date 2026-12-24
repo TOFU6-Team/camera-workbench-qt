@@ -2,6 +2,7 @@
 #include <QMap>
 #include <QScrollArea>
 
+class CameraTools;
 class QLabel;
 class QTableWidget;
 class QPushButton;
@@ -15,11 +16,12 @@ class MonitorPanel final : public QScrollArea {
     Q_OBJECT
   public:
     explicit MonitorPanel(QWidget *parent);
-    void present(const QString &address, bool matched, bool busy, int algorithm,
+    void present(const QString &address, bool matched, bool busy, bool loggedIn, int algorithm,
                  const QMap<int, QByteArray> &readings, int changed);
     void showStatus(const QString &text);
     void showWarning(const QString &text);
-    QSpinBox *velocity, *addressId;
+    QSpinBox *velocity, *addressId, *cameraId;
+    CameraTools *tools;
 
   signals:
     void refresh();
@@ -31,6 +33,7 @@ class MonitorPanel final : public QScrollArea {
     void regions();
     void fenceRequested();
     void drawFenceRequested();
+    void referenceRequested(bool reset);
 
   protected:
     bool event(QEvent *event) override;
@@ -46,10 +49,11 @@ class MonitorPanel final : public QScrollArea {
     QComboBox *mode, *picture;
     QCheckBox *categories[4];
     QSpinBox *wiper;
+    QPushButton *wiperOn, *wiperOff;
     QButtonGroup *gate;
     QWidget *disc;
     QPushButton *summary, *query, *fence, *drawFence, *writeMode, *writeClasses, *writePicture, *writeWiper;
-    QPushButton *zoomIn, *zoomOut;
+    QPushButton *zoomIn, *zoomOut, *focusIn, *focusOut, *reference, *resetReference;
     QString previousAddress;
     bool wasMatched = false;
 };

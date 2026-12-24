@@ -1,5 +1,8 @@
 #include "Workbench.h"
 #include "Fleet.h"
+#include "SerialBridge.h"
+#include "DeskPolicy.h"
+#include "CaptureInput.h"
 #include "ai/LocalAIPage.h"
 #include "video/VideoPage.h"
 #include "Operators.h"
@@ -9,6 +12,21 @@
 #include <windows.h>
 #endif
 namespace {
+class FollowEnabled final : public QObject {
+  public:
+    FollowEnabled(QWidget *source, QWidget *mirror) : QObject(mirror), mirror(mirror) {
+        mirror->setEnabled(source->isEnabled());
+        source->installEventFilter(this);
+    }
+
+  private:
+    bool eventFilter(QObject *source, QEvent *event) override {
+        if (event->type() == QEvent::EnabledChange)
+            mirror->setEnabled(static_cast<QWidget *>(source)->isEnabled());
+        return false;
+    }
+    QWidget *mirror;
+};
 QPushButton *cmd(QString caption, QString key) {
     auto *button = new QPushButton(caption);
     button->setObjectName(key);
@@ -128,15 +146,17 @@ QWidget *Workbench::buildSerial() {
     auto *hint = new QLabel;
     hint->setWordWrap(true);
     v->addWidget(hint);
-    auto *info =
-        new QLabel("可保存 A 至 D 四路端口与波特率。仅做本机配置和端口枚举，不会打开串口或向外设发指令。");
+    auto *info = new QLabel(
+        "保存配置后仍需手动打开端口。A、B 接收，C 解析外设帧，D 为转发输出。切换页面时端口保持打开。");
     info->setWordWrap(true);
     v->addWidget(info);
-    v->addStretch();
+    v->addWidget(new SerialBridge(ports, rates, store, w), 1);
     auto refresh = [=] {
         auto list = serialList();
         int absent = 0;
         for (auto *e : ports) {
+            if (!e->isEnabled())
+                continue;
             auto selected = e->currentText().trimmed();
             e->clear();
             e->addItem("");
@@ -150,6 +170,8 @@ QWidget *Workbench::buildSerial() {
     connect(scan, &QPushButton::clicked, w, refresh);
     connect(undo, &QPushButton::clicked, w, [=] {
         for (int i = 0; i < 4; ++i) {
+            if (!ports[i]->isEnabled())
+                continue;
             auto key = QString(QChar('A' + i));
             ports[i]->setEditText(QSettings().value("serial/port" + key).toString());
             rates[i]->setCurrentText(
@@ -164,7 +186,9 @@ QWidget *Workbench::buildSerial() {
             if (path.isEmpty())
                 continue;
             if (used.contains(path) ||
-                !QRegularExpression(R"(^(COM[1-9][0-9]{0,3}|/dev/[\w.+-]+)$)").match(path).hasMatch()) {
+                !QRegularExpression(R"(^(COM[1-9][0-9]{0,3}|/dev/(?:[\w.+-]+|pts/[0-9]+))$)")
+                     .match(path)
+                     .hasMatch()) {
                 hint->setText("请检查端口格式，四路不能重复。");
                 p->setFocus();
                 return;
@@ -247,6 +271,20 @@ QWidget *Workbench::buildPreferences() {
         layout->addRow(bar({a, b}));
     };
     merge(common, clockFlag, fullFlag);
+    desk::loginPreference(common, checking, QFileInfo(store.db.databaseName()).absolutePath());
+    auto *idle = new QSpinBox;
+    idle->setObjectName("idleFull");
+    idle->setRange(0, 86400);
+    idle->setSpecialValueText("关闭");
+    idle->setSuffix(" 秒");
+    idle->setValue(cfg.value("desktop/idle", 0).toInt());
+    common->addRow("监控空闲全屏", idle);
+    connect(idle, &QSpinBox::valueChanged, w,
+            [](int seconds) { QSettings().setValue("desktop/idle", seconds); });
+    new desk::IdleMonitor(this, idle, [this] {
+        if (page == 0 && !immersive)
+            setImmersive(true);
+    });
     auto *limit = new QSpinBox, *alarms = new QSpinBox;
     for (auto *edit : {limit, alarms}) {
         auto key = edit == limit ? "desktop/messages" : "desktop/alarms";
@@ -291,12 +329,66 @@ QWidget *Workbench::buildPreferences() {
     auto *split = video->findChild<QComboBox *>("videoSplit");
     auto *choice = new QComboBox;
     choice->setObjectName("basicSplit");
-    for (int i = 0; i < split->count(); ++i)
-        choice->addItem(split->itemText(i), split->itemData(i));
+    choice->setModel(split->model());
     choice->setCurrentIndex(split->currentIndex());
     connect(choice, &QComboBox::currentIndexChanged, split, &QComboBox::setCurrentIndex);
     connect(split, &QComboBox::currentIndexChanged, choice, &QComboBox::setCurrentIndex);
     vid->addRow("监控分屏", choice);
+    auto *hardware = video->findChild<QComboBox *>("videoHardware");
+    auto *decoder = new QComboBox;
+    decoder->setObjectName("desktop/videoHardware");
+    decoder->setToolTip(hardware->toolTip());
+    decoder->setModel(hardware->model());
+    decoder->setCurrentIndex(hardware->currentIndex());
+    connect(decoder, &QComboBox::currentIndexChanged, hardware, &QComboBox::setCurrentIndex);
+    connect(hardware, &QComboBox::currentIndexChanged, decoder, &QComboBox::setCurrentIndex);
+    vid->addRow("硬件加速", decoder);
+    auto *extra = new QHBoxLayout;
+    for (int n : {25, 36, 64}) {
+        auto key = QString("desktop/layout%1").arg(n);
+        auto *box = new QCheckBox(QString("%1 分屏").arg(n));
+        box->setObjectName(key);
+        box->setChecked(cfg.value(key, false).toBool());
+        extra->addWidget(box);
+        connect(box, &QCheckBox::toggled, w,
+                [this, n](bool enabled) { video->setLayoutEnabled(n, enabled); });
+    }
+    vid->addRow("扩展分屏", extra);
+    const auto mirrorCheck = [this](QString key, QString title) {
+        auto *source = video->findChild<QCheckBox *>(key);
+        auto *other = new QCheckBox(title);
+        other->setObjectName("desktop/" + key);
+        other->setChecked(source->isChecked());
+        other->setToolTip(source->toolTip());
+        new FollowEnabled(source, other);
+        connect(other, &QCheckBox::clicked, source, [source, other](bool on) {
+            if (source->isChecked() != on)
+                source->click();
+            other->setChecked(source->isChecked());
+        });
+        connect(source, &QCheckBox::toggled, other, &QCheckBox::setChecked);
+        return other;
+    };
+    auto *autoSave = mirrorCheck("videoAutoRecord", "自动录像");
+    auto *defaultAudio = mirrorCheck("videoAudioDefault", "新视频源接收音频");
+    vid->addRow(bar({autoSave, defaultAudio}));
+    auto *segment = video->findChild<QComboBox *>("videoSegment");
+    auto *interval = new QComboBox;
+    interval->setObjectName("desktop/videoSegment");
+    interval->setModel(segment->model());
+    interval->setCurrentIndex(segment->currentIndex());
+    connect(interval, &QComboBox::currentIndexChanged, segment, &QComboBox::setCurrentIndex);
+    connect(segment, &QComboBox::currentIndexChanged, interval, &QComboBox::setCurrentIndex);
+    vid->addRow("存储周期", interval);
+    auto *patrol = video->findChild<QSpinBox *>("videoPatrolSeconds");
+    auto *patrolTime = new QSpinBox;
+    patrolTime->setObjectName("desktop/videoPatrolSeconds");
+    patrolTime->setRange(patrol->minimum(), patrol->maximum());
+    patrolTime->setSuffix(" 秒");
+    patrolTime->setValue(patrol->value());
+    connect(patrolTime, &QSpinBox::valueChanged, patrol, &QSpinBox::setValue);
+    connect(patrol, &QSpinBox::valueChanged, patrolTime, &QSpinBox::setValue);
+    vid->addRow("轮巡间隔", patrolTime);
     for (const auto &key : QStringList{"videoAlarmPhoto", "videoAlarmMovie"}) {
         auto *target = video->findChild<QCheckBox *>(key);
         if (!target)
@@ -324,6 +416,28 @@ QWidget *Workbench::buildPreferences() {
             QSettings().setValue("desktop/alarmSeconds", value);
         });
     }
+    for (const auto &key : QStringList{"desktop/alarmPhotoGap", "desktop/alarmMovieGap"}) {
+        auto *gap = new QSpinBox;
+        const bool image = key.endsWith("PhotoGap");
+        gap->setObjectName(key);
+        gap->setRange(0, 3600);
+        gap->setSpecialValueText(image ? "200 毫秒" : "不限制");
+        gap->setSuffix(" 秒");
+        gap->setValue(cfg.value(key, image ? 2 : 3).toInt());
+        vid->addRow(image ? "告警抓图间隔" : "告警短录间隔", gap);
+        connect(gap, &QSpinBox::valueChanged, w, [key](int n) { QSettings().setValue(key, n); });
+    }
+    auto syncRecording = [autoSave, interval, record, w] {
+        bool manual = !autoSave->isChecked();
+        interval->setEnabled(manual);
+        if (record)
+            record->setEnabled(manual);
+        for (const auto &id : QStringList{"alarmDuration", "desktop/alarmMovieGap"})
+            if (auto *spin = w->findChild<QSpinBox *>(id))
+                spin->setEnabled(manual);
+    };
+    connect(autoSave, &QCheckBox::toggled, w, syncRecording);
+    syncRecording();
     auto *paths = panel(left, "保存文件路径");
     QStringList folders{"正常图片", "正常视频", "告警图片", "告警视频"},
         ids{"photo", "video", "alarmPhoto", "alarmVideo"};
@@ -356,6 +470,26 @@ QWidget *Workbench::buildPreferences() {
             field->setToolTip({});
         });
     }
+    right->addWidget(
+        new CaptureInput(store, [this](int ch) { return video->previewFrame(ch); }, checking, w));
+    auto *retention = panel(right, "告警文件管理");
+    desk::retentionPreference(retention, store, checking);
+    auto *names = panel(right, "统计类型显示名称");
+    auto *labels = new QGridLayout;
+    const QStringList hints{"Person", "Car", "Ship", "UAV"};
+    for (int i = 0; i < 4; ++i) {
+        const auto key = QString("stats/label%1").arg(i + 161);
+        auto *text = new QLineEdit(cfg.value(key).toString());
+        text->setObjectName(key);
+        text->setMaxLength(18);
+        text->setPlaceholderText(hints.at(i));
+        labels->addWidget(new QLabel(QString::number(i + 161)), i / 2, (i % 2) * 2);
+        labels->addWidget(text, i / 2, (i % 2) * 2 + 1);
+        connect(text, &QLineEdit::editingFinished, w,
+                [text, key] { QSettings().setValue(key, text->text().trimmed()); });
+    }
+    names->addRow(labels);
+    names->addRow(new QLabel("仅作本机统计别名。留空显示原始编号。"));
     auto *map = panel(right, "地图配置");
     auto *lon = new QDoubleSpinBox, *lat = new QDoubleSpinBox;
     auto *zoom = new QSpinBox;

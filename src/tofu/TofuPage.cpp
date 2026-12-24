@@ -1,6 +1,9 @@
 #include "TofuPage.h"
 #include "Stream.h"
 #include "BandSchedule.h"
+#include "MaintenancePanel.h"
+#include "Alignment.h"
+#include "TargetHistory.h"
 #include "device/DeviceWire.h"
 
 #include <QtWidgets>
@@ -71,6 +74,13 @@ class Canvas : public QGraphicsView {
     QPolygonF drawing;
     bool drawMode = false;
     std::function<void(bool)> drawingChanged;
+    std::function<void(const QPoint &, bool)> choosePoint;
+    QPoint pressed, marked;
+    QString marker;
+    void clearPoint() {
+        marker.clear();
+        viewport()->update();
+    }
     bool displayBoxes = true, displayZones = true, crosshair = true;
     bool tracks = true;
     int category = All;
@@ -88,6 +98,7 @@ class Canvas : public QGraphicsView {
     void clearSelection() {
         // Keep the transform and source geometry while another frame is being decoded.
         previewImage = {};
+        clearPoint();
         targets.clear();
         drawing.clear();
         if (drawMode)
@@ -157,8 +168,10 @@ class Canvas : public QGraphicsView {
         viewport()->update();
     }
     void mousePressEvent(QMouseEvent *e) override {
-        if (!drawMode)
+        if (!drawMode) {
+            pressed = e->pos();
             return QGraphicsView::mousePressEvent(e);
+        }
         if (e->button() == Qt::RightButton) {
             if (!drawing.isEmpty())
                 drawing.removeLast();
@@ -168,6 +181,27 @@ class Canvas : public QGraphicsView {
                 drawing << QPointF(std::floor(p.x()), std::floor(p.y()));
         }
         viewport()->update();
+    }
+    void selectPixel(const QPoint &pos, bool context) {
+        if (!choosePoint || drawMode || previewImage.isNull() || !drawing.isEmpty())
+            return;
+        const auto scenePoint = mapToScene(pos);
+        if (!sceneData.sceneRect().contains(scenePoint))
+            return;
+        auto pixel = QPoint(int(scenePoint.x()), int(scenePoint.y()));
+        if (mapFromScene(sceneData.sceneRect().center()) == pos)
+            pixel = sceneData.sceneRect().center().toPoint();
+        if (QRect(QPoint(), sourceSize).contains(pixel))
+            choosePoint(pixel, context);
+    }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        QGraphicsView::mouseReleaseEvent(e);
+        if (e->button() == Qt::LeftButton && pressed == e->pos())
+            selectPixel(e->pos(), false);
+    }
+    void contextMenuEvent(QContextMenuEvent *e) override {
+        selectPixel(e->pos(), true);
+        e->accept();
     }
     void mouseDoubleClickEvent(QMouseEvent *) override {
         if (drawMode)
@@ -212,6 +246,18 @@ class Canvas : public QGraphicsView {
             p->setPen(QPen(QColor("#ff483c"), 1.5));
             p->drawLine(center - QPointF(19, 0), center + QPointF(19, 0));
             p->drawLine(center - QPointF(0, 19), center + QPointF(0, 19));
+        }
+        if (!marker.isEmpty() && !drawMode) {
+            const auto point = tx.map(QPointF(marked));
+            p->setBrush(Qt::NoBrush);
+            p->setPen(QPen(QColor("#49e2ff"), 2));
+            p->drawRect(QRectF(point.x() - 10, point.y() - 10, 20, 20));
+            const auto width = p->fontMetrics().horizontalAdvance(marker) + 12;
+            QRectF badge(qMax(visible.left(), qMin(point.x() + 12, visible.right() - width)),
+                         qMax(visible.top(), qMin(point.y() - 20, visible.bottom() - 22)), width, 22);
+            p->fillRect(badge, QColor(16, 102, 120, 220));
+            p->setPen(Qt::white);
+            p->drawText(badge, Qt::AlignCenter, marker);
         }
         if (displayZones)
             for (const auto &poly : zones)
@@ -330,6 +376,8 @@ class TofuPage::Impl : public QObject {
                 if (matching)
                     pending = false;
                 canvas->setImage(image, job.size);
+                if (onlineView && !image.isNull())
+                    frameAt.start();
                 refreshDetails();
                 if (image.isNull())
                     detail->setText("无法解码图像");
@@ -346,6 +394,7 @@ class TofuPage::Impl : public QObject {
         q->installEventFilter(this);
         connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
             if (state != Qt::ApplicationActive) {
+                delayedTilt.stop();
                 release();
                 haltBand("窗口失焦，调度已停止");
             }
@@ -377,8 +426,8 @@ class TofuPage::Impl : public QObject {
     QTableWidget *times = new QTableWidget(0, 2);
     QTableWidget *guidance = new QTableWidget(0, 2);
     quint64 guideCount = 0;
-    QList<QLineEdit *> identity;
-    QLabel *readAt = new QLabel;
+    MaintenancePanel *maintenance = nullptr;
+    TargetHistory *deviceHistory = nullptr;
     QLabel *position = new QLabel;
     QWidget *shield = nullptr;
     QScrollArea *controlScroll = new QScrollArea;
@@ -398,7 +447,10 @@ class TofuPage::Impl : public QObject {
     BandSchedule schedule;
     QTimer bandTimer, ackTimer;
     QTimer clock, retry, hold;
-    QElapsedTimer lastRx, lastPulse;
+    QElapsedTimer lastRx, lastPulse, poseAt, peerPoseAt, frameAt, selectedAt;
+    QTimer delayedTilt;
+    int motionRevision = 0;
+    QPointF selectedPose;
     Decoder parser;
     bool requested = false, moving = false;
     bool sawMessage = false, sawPicture = false;
@@ -453,8 +505,10 @@ class TofuPage::Impl : public QObject {
         if (event->type() == QEvent::Hide || event->type() == QEvent::WindowDeactivate ||
             event->type() == QEvent::FocusOut)
             release();
-        if (watched == q && (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide))
+        if (watched == q && (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide)) {
+            delayedTilt.stop();
             haltBand("48M 页面已隐藏或失焦，调度已停止");
+        }
         return QObject::eventFilter(watched, event);
     }
 
@@ -511,7 +565,6 @@ class TofuPage::Impl : public QObject {
         header->addWidget(status, 1);
         status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         status->setTextFormat(Qt::PlainText);
-        connect(host, &QLineEdit::textChanged, this, [this] { clearIdentity(); });
         connect(link, &QPushButton::clicked, this, [this] {
             emit q->manualDataSession();
             if (requested)
@@ -521,14 +574,24 @@ class TofuPage::Impl : public QObject {
         });
         auto *library = new QToolButton;
         auto *menu = new QMenu(library);
+        library->setObjectName("tofuFileMenu");
         library->setMenu(menu);
         library->setText("文件");
         library->setPopupMode(QToolButton::InstantPopup);
-        menu->addAction("打开图像目录…", this, [this] { chooseFolder(); });
-        menu->addAction("导入 8089…", this, [this] { importFile(); });
-        menu->addAction("画面另存为 PNG…", this, [this] { exportPreview(); });
-        menu->addAction("全部 CSV…", this, [this] { exportCsv(); });
-        menu->addAction("引导记录 CSV…", this, [this] { exportGuidance(); });
+        menu->addAction("打开图像目录…", this, [this] { chooseFolder(); })->setObjectName("tofuFileOpen");
+        menu->addAction("导入 8089…", this, [this] { importFile(); })->setObjectName("tofuFileImport");
+        menu->addAction("画面另存为 PNG…", this, [this] { exportPreview(); })->setObjectName("tofuFilePng");
+        menu->addAction("全部 CSV…", this, [this] { exportCsv(); })->setObjectName("tofuFileCsv");
+        menu->addAction("引导记录 CSV…", this, [this] { exportGuidance(); })
+            ->setObjectName("tofuFileGuidance");
+        menu->addAction("设备历史统计…", this, [this] {
+            if (!deviceHistory)
+                deviceHistory = new TargetHistory(q, [this] { return pairedHost(); },
+                                                  [this](const QJsonObject &obj) { return send(0x10, obj); });
+            deviceHistory->bind(pairedHost());
+            deviceHistory->show();
+            deviceHistory->raise();
+        })->setObjectName("tofuFileHistory");
         menu->addSeparator();
         menu->addAction("合成演示", this, [this] {
             emit q->manualDataSession();
@@ -638,7 +701,21 @@ class TofuPage::Impl : public QObject {
         g->addWidget(button("导出全部 CSV…", [this] { exportCsv(); }));
         tabs->setObjectName("tofuPages");
         tabs->addTab(controls(), "控制/参数");
-        tabs->addTab(versions(), "版本/网络");
+        maintenance = new MaintenancePanel(q, [this] {
+            const bool active = requested && onlineView && !bandHost.isEmpty() && bandHost == hostName &&
+                                socket.state() == QAbstractSocket::ConnectedState &&
+                                socket.peerAddress() == QHostAddress(bandHost) && socket.peerPort() == activePort &&
+                                !moving && !schedule.pending() && !schedule.active();
+            const int pair = settings.value("ControlDoubleTofu6").toInt(-1);
+            const int single = settings.value("ControlOneTofu6Dual").toInt(-1);
+            return MaintenancePanel::Session{hostName, generation, bandEpoch, active,
+                                             pair == 1 || (pair == 0 && (single == 0 || single == 1)),
+                                             pair == 1 || (pair == 0 && single == 1)};
+        });
+        connect(host, &QLineEdit::textChanged, maintenance, &MaintenancePanel::clearIdentity);
+        canvas->choosePoint = [this](const QPoint &point, bool menu) { selectPoint(point, menu); };
+        delayedTilt.setSingleShot(true);
+        tabs->addTab(maintenance, "版本/升级");
         tabs->addTab(gallery, "目标");
         tabs->addTab(bandControls(), "波段切换");
         tabs->addTab(parameters(), "明细");
@@ -661,11 +738,14 @@ class TofuPage::Impl : public QObject {
         root->addWidget(split, 1);
     }
 
-    bool bandReady() const {
-        return requested && onlineView && dual && !bandHost.isEmpty() && hostName == bandHost &&
-               socket.state() == QAbstractSocket::ConnectedState &&
-               socket.peerAddress() == QHostAddress(bandHost) && socket.peerPort() == activePort;
+    QString pairedHost() const {
+        if (requested && onlineView && !bandHost.isEmpty() && hostName == bandHost &&
+            socket.state() == QAbstractSocket::ConnectedState &&
+            socket.peerAddress() == QHostAddress(bandHost) && socket.peerPort() == activePort)
+            return bandHost;
+        return {};
     }
+    bool bandReady() const { return dual && !pairedHost().isEmpty(); }
     void refreshBand() {
         const bool enabled = schedule.active();
         const bool idle = !enabled && !schedule.pending();
@@ -687,6 +767,9 @@ class TofuPage::Impl : public QObject {
         refreshBand();
     }
     void resetBand() {
+        if (deviceHistory)
+            deviceHistory->detach();
+        maintenance->lostAuthorization();
         ++bandEpoch;
         bandTimer.stop();
         ackTimer.stop();
@@ -702,6 +785,8 @@ class TofuPage::Impl : public QObject {
             bandHost = hostName;
             bandNote->setText("已绑定 " + bandHost + "，自动切换未启用");
         }
+        if (deviceHistory)
+            deviceHistory->bind(pairedHost());
         refreshBand();
     }
     bool foreground() const {
@@ -818,77 +903,6 @@ class TofuPage::Impl : public QObject {
         return pane;
     }
 
-    void clearIdentity() {
-        for (auto *edit : identity)
-            edit->clear();
-        readAt->setText("等待同一 IP 的控制通道回读");
-    }
-
-    QWidget *versions() {
-        auto *page = new QWidget;
-        auto *layout = new QVBoxLayout(page);
-        const QStringList names{"IP 地址", "子网掩码", "默认网关", "固件版本", "软件版本 / 型号",
-                                "算法版本", "设备名称", "模型选项", "波段"};
-        QFormLayout *form = nullptr;
-        for (int i = 0; i < names.size(); ++i) {
-            if (i == 0 || i == 3) {
-                auto *group = new QGroupBox(!i ? "IP 地址" : "版本信息");
-                form = new QFormLayout(group);
-                form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-                layout->addWidget(group);
-            }
-            auto *edit = new QLineEdit;
-            edit->setReadOnly(true);
-            edit->setPlaceholderText("未回读");
-            form->addRow(names[i], edit);
-            identity << edit;
-        }
-        clearIdentity();
-        readAt->setTextFormat(Qt::PlainText);
-        readAt->setWordWrap(true);
-        layout->addWidget(readAt);
-        layout->addWidget(button("打开设备参数…", [this] { emit q->deviceDetailsRequested(); }));
-        layout->addStretch();
-        auto *scroll = new QScrollArea;
-        scroll->setWidgetResizable(true);
-        scroll->setWidget(page);
-        scroll->setFrameShape(QFrame::NoFrame);
-        return scroll;
-    }
-
-    void controlReading(const QString &ip, int code, const QByteArray &payload) {
-        if (QHostAddress(ip).isNull() || QHostAddress(ip) != QHostAddress(q->currentHost()))
-            return;
-        if (code == 0x0B13) {
-            QStringList parts;
-            for (int pos = 0; pos < payload.size();) {
-                const int n = quint8(payload[pos++]);
-                if (n + pos > payload.size())
-                    return;
-                parts << QString::fromLatin1(payload.mid(pos, n)).trimmed();
-                pos += n;
-            }
-            if (parts.size() < 3)
-                return;
-            for (int i = 0; i < 3; ++i)
-                identity[i]->setText(parts.at(i));
-        } else {
-            auto report = CameraWire::inspect(CameraWire::encode(code, payload));
-            if (report.contains("issue"))
-                return;
-            if (code == 0x0E05) {
-                const auto versions = report.value("versions").toArray();
-                for (int i = 0; i < 4; ++i)
-                    identity[i + 3]->setText(versions.at(i).toString());
-            } else if (code == 0x0B1E) {
-                identity[7]->setText(report.value("modelText").toString());
-                identity[8]->setText(report.value("bandText").toString());
-            } else
-                return;
-        }
-        readAt->setText("上次回读  " + ip + "  " + QTime::currentTime().toString("HH:mm:ss"));
-    }
-
     QWidget *controls() {
         auto *container = new QWidget;
         auto *body = new QVBoxLayout(container);
@@ -936,8 +950,11 @@ class TofuPage::Impl : public QObject {
         arm->setToolTip("确认现场安全后启用。按住移动，松开停止，单次最多 2 秒。");
         connect(arm, &QCheckBox::toggled, pad, &QWidget::setEnabled);
         connect(arm, &QCheckBox::toggled, this, [this](bool enabled) {
-            if (!enabled)
+            if (!enabled) {
+                delayedTilt.stop();
+                canvas->clearPoint();
                 release();
+            }
         });
         connect(&socket, &QTcpSocket::stateChanged, this, [this](QAbstractSocket::SocketState state) {
             const bool online = state == QAbstractSocket::ConnectedState;
@@ -958,6 +975,8 @@ class TofuPage::Impl : public QObject {
             b->setToolTip("按住移动，松开停止，单次最多 2 秒");
             b->installEventFilter(this);
             connect(b, &QPushButton::pressed, this, [this, code] {
+                delayedTilt.stop();
+                canvas->clearPoint();
                 release();
                 const int v = speed->value();
                 moving = send(3, pelco(code, code < 8 ? v : 0, code < 8 ? 0 : v));
@@ -993,6 +1012,9 @@ class TofuPage::Impl : public QObject {
         actions->addWidget(button("雨刷 ＋", [this] { confirm(3, pelco(0x09, 0, 1), "开启雨刷"); }), 2, 0);
         actions->addWidget(button("雨刷 −", [this] { confirm(3, pelco(0x0b, 0, 1), "关闭雨刷"); }), 2, 1);
         horizontal->addLayout(actions, 1);
+        auto *point = button("定位到点击位置", [this] { moveToPoint(); });
+        point->setObjectName("tofuPointPosition");
+        actions->addWidget(point, 3, 0, 1, 2);
         motion->addWidget(pad);
         body->addWidget(group);
 
@@ -1060,6 +1082,7 @@ class TofuPage::Impl : public QObject {
 
         auto *files = new QHBoxLayout;
         auto *menu = new QMenu(upload);
+        upload->setObjectName("tofuUploadMenu");
         upload->setMenu(menu);
         upload->setText("图片上传");
         upload->setPopupMode(QToolButton::InstantPopup);
@@ -1067,7 +1090,7 @@ class TofuPage::Impl : public QObject {
             menu->addAction(i ? "开启上传" : "停止上传", this, [this, i] {
                 confirm(9, {{"ControlType", "ImageUpload"}, {"Upload", i}},
                         i ? "请求设备开启图片上传" : "请求设备停止图片上传");
-            });
+            })->setObjectName(i ? "tofuUploadStart" : "tofuUploadStop");
         files->addWidget(upload);
         files->addWidget(autosave);
         files->addWidget(follow);
@@ -1248,6 +1271,119 @@ class TofuPage::Impl : public QObject {
         return pane;
     }
 
+    bool pointReady(bool calibrate) const {
+        if (!requested || !onlineView || hostName.isEmpty() || hostName != bandHost || moving ||
+            maintenance->busy() || schedule.active() || schedule.pending() ||
+            socket.state() != QAbstractSocket::ConnectedState ||
+            socket.peerAddress() != QHostAddress(hostName) || !arm->isChecked() || canvas->drawMode ||
+            !canvas->drawing.isEmpty() || !follow->isChecked() || canvas->previewImage.isNull() ||
+            canvas->sourceSize != Alignment::sensor || !poseAt.isValid() || poseAt.elapsed() > 5000 ||
+            !frameAt.isValid() || frameAt.elapsed() > 5000)
+            return false;
+        if (calibrate && (!peerPoseAt.isValid() || peerPoseAt.elapsed() > 5000))
+            return false;
+        return Alignment::valid(settings, calibrate);
+    }
+    void selectPoint(const QPoint &point, bool menu) {
+        if (!onlineView)
+            return;
+        if (!pointReady(menu)) {
+            note("请启用云台，并核对联动授权、原生 48M 图像、跟随与镜头位姿");
+            return;
+        }
+        const auto pos = Alignment::pose(settings, point);
+        if (!menu) {
+            canvas->marked = point;
+            canvas->marker = QString("tofu7 (%1, %2)").arg(pos.x(), 0, 'f', 2).arg(pos.y(), 0, 'f', 2);
+            canvas->viewport()->update();
+            selectedAt.start();
+            selectedPose = pos;
+            QTimer::singleShot(10020, this, [this] {
+                if (selectedAt.isValid() && selectedAt.elapsed() >= 10000)
+                    canvas->clearPoint();
+            });
+            note("已选择参考点。核对后可点“定位到点击位置”");
+            return;
+        }
+        const auto session = generation, epoch = bandEpoch;
+        const auto original = settings;
+        const bool infrared = dual || settings.value("ControlOneTofu6Dual").toInt() == 1;
+        QMenu choices(canvas);
+        const QStringList names{"可见光_低倍率标定", "可见光_高倍率标定", "红外_低倍率标定",
+                                "红外_高倍率标定"};
+        for (int i = 0; i < (infrared ? 4 : 2); ++i) {
+            auto *action = choices.addAction(names[i]);
+            action->setObjectName("tofuAlignment" + QString::number(i));
+            connect(
+                action, &QAction::triggered, this,
+                [this, i, session, epoch, original, point, name = names[i]] {
+                    if (session != generation || epoch != bandEpoch || !pointReady(true))
+                        return;
+                    const auto update = Alignment::offsets(original, point, i % 2, i >= 2);
+                    QStringList detail;
+                    for (auto it = update.constBegin(); it != update.constEnd(); ++it)
+                        if (it.key() != "ControlType")
+                            detail << QString("%1  %2°").arg(it.key()).arg(it.value().toDouble(), 0, 'f', 1);
+                    if (QMessageBox::question(
+                            q, name, hostName + "\n本次会覆盖本组镜头偏移。\n" + detail.join('\n'),
+                            QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+                        return;
+                    if (session != generation || epoch != bandEpoch || !pointReady(true) ||
+                        update != Alignment::offsets(settings, point, i % 2, i >= 2)) {
+                        note("设备或姿态已变化，已取消标定");
+                        return;
+                    }
+                    if (!send(13, update))
+                        return;
+                    note("已提交标定参数，等待读回");
+                    QTimer::singleShot(450, this, [this, session, epoch] {
+                        if (session == generation && epoch == bandEpoch && requested)
+                            send(12);
+                    });
+                });
+        }
+        choices.exec(canvas->viewport()->mapToGlobal(canvas->mapFromScene(point)));
+    }
+    void moveToPoint() {
+        auto valid = [this] {
+            return pointReady(false) && !canvas->marker.isEmpty() && selectedAt.isValid() &&
+                   selectedAt.elapsed() < 10000 && Alignment::pose(settings, canvas->marked) == selectedPose;
+        };
+        if (!valid()) {
+            note("请先在实时原图上点选位置，位姿变化后需重新点选");
+            return;
+        }
+        const int session = generation, epoch = bandEpoch, revision = motionRevision;
+        const auto target = selectedPose;
+        const QString text = QString("%1\n将转至水平 %2°、垂直 %3°。请确认设备周围无遮挡且允许移动。")
+                                 .arg(hostName)
+                                 .arg(target.x(), 0, 'f', 2)
+                                 .arg(target.y(), 0, 'f', 2);
+        if (QMessageBox::question(q, "定位到点击位置", text, QMessageBox::Yes | QMessageBox::Cancel,
+                                  QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+        if (!valid() || session != generation || epoch != bandEpoch || revision != motionRevision ||
+            target != selectedPose) {
+            note("参考点已失效，未发送定位请求");
+            return;
+        }
+        const int pan = qRound(target.x() * 100);
+        const int tilt = 36000 - qRound(target.y() * 100);
+        const int encodedTilt = target.y() < 0 ? tilt - 36000 : tilt;
+        canvas->clearPoint();
+        if (!send(3, pelco(0x4B, pan >> 8, pan & 255)))
+            return;
+        disconnect(&delayedTilt, nullptr, this, nullptr);
+        connect(&delayedTilt, &QTimer::timeout, this, [this, session, epoch, revision, encodedTilt] {
+            if (session != generation || epoch != bandEpoch || revision != motionRevision ||
+                !pointReady(false) || !q->isVisible() || tabs->currentIndex() != 0)
+                return;
+            if (send(3, pelco(0x4D, encodedTilt >> 8, encodedTilt & 255)))
+                note("已发送双轴定位请求，请核对设备实际姿态");
+        });
+        delayedTilt.start(100);
+    }
+
     void note(const QString &text) {
         status->setText(text);
         status->setToolTip(text);
@@ -1270,6 +1406,10 @@ class TofuPage::Impl : public QObject {
         return true;
     }
     void release(bool force = false) {
+        if (force || moving) {
+            ++motionRevision;
+            delayedTilt.stop();
+        }
         if (!moving && !force)
             return;
         hold.stop();
@@ -1310,6 +1450,10 @@ class TofuPage::Impl : public QObject {
                 shutdown("已取消重连");
         });
         connect(&socket, &QTcpSocket::connected, this, [this] {
+            if (deviceHistory) {
+                deviceHistory->detach(true);
+                deviceHistory->bind(pairedHost());
+            }
             lastRx.start();
             lastPulse.start();
             channel("TCP 已连接 · 等待协议数据");
@@ -1372,6 +1516,10 @@ class TofuPage::Impl : public QObject {
     void shutdown(QString reason = "未连接") {
         const bool hadSession = requested;
         requested = false;
+        poseAt.invalidate();
+        peerPoseAt.invalidate();
+        frameAt.invalidate();
+        delayedTilt.stop();
         dual = false;
         resetBand();
         retry.stop();
@@ -1461,8 +1609,13 @@ class TofuPage::Impl : public QObject {
             sawMessage = true;
             refreshPosition();
         }
-        emit q->deviceMessage(obj);
         const auto kind = obj.value("ControlType").toString();
+        if (kind == "TargetCount") {
+            if (deviceHistory)
+                deviceHistory->receive(pairedHost(), obj);
+            return;
+        }
+        emit q->deviceMessage(obj);
         if (kind == "AIInfo") {
             emit q->detection(obj);
             if (id.isEmpty())
@@ -1506,6 +1659,12 @@ class TofuPage::Impl : public QObject {
             }
             canvas->viewport()->update();
         } else if (kind == "ImageSetting" || kind == "48MTofu7Getting" || kind == "ZoomInfo") {
+            if (obj.value("PTZInfoH").isDouble() && obj.value("PTZInfoV").isDouble())
+                poseAt.start();
+            if (obj.value("PTZInfoHTofu6").isDouble() && obj.value("PTZInfoVTofu6").isDouble())
+                peerPoseAt.start();
+            if (kind == "48MTofu7Getting")
+                maintenance->settingsReading(obj);
             if (kind == "48MTofu7Getting" && obj.contains("ControlDoubleTofu6")) {
                 bool nowDual = obj.value("ControlDoubleTofu6").toInt() == 1;
                 if (dual != nowDual) {
@@ -1878,7 +2037,7 @@ void TofuPage::showShieldControls() {
     d->note("在当前画面选择“开始绘制区域”，双击结束。写入需要单独确认。");
 }
 void TofuPage::controlReading(const QString &ip, int code, const QByteArray &payload) {
-    d->controlReading(ip, code, payload);
+    d->maintenance->controlReading(ip, code, payload);
 }
 void TofuPage::setHost(const QString &ip) {
     if (d->requested && QHostAddress(ip) != QHostAddress(d->hostName))
@@ -1905,6 +2064,9 @@ void TofuPage::setBandSession(const QString &ip, bool ready) {
 }
 void TofuPage::bandResult(const QString &ip, int band, bool ok) {
     d->finishBand(ip, band, ok);
+}
+void TofuPage::maintenanceResult(const QString &ip, int code, const QString &issue) {
+    d->maintenance->result(ip, code, issue);
 }
 void TofuPage::stopAll() {
     d->shutdown();
@@ -2196,7 +2358,7 @@ int TofuPage::selfTest(const QString &directory) {
     if (p.tabs->currentIndex() != 0 || !p.shield || p.canvas->drawMode)
         return bad("shield command navigation");
     page.controlReading(other, 0x0E05, CameraWire::example(0x0E05).mid(9, 51));
-    if (!p.identity[5]->text().isEmpty())
+    if (!p.maintenance->field(5).isEmpty())
         return bad("foreign version");
     page.controlReading(ip, 0x0E05, CameraWire::example(0x0E05).mid(9, 51));
     page.controlReading(ip, 0x0B1E, CameraWire::example(0x0B1E).mid(9, 2));
@@ -2205,8 +2367,8 @@ int TofuPage::selfTest(const QString &directory) {
         network.append(char(field.size())).append(field.toLatin1());
     page.controlReading(ip, 0x0B13, network);
     page.controlReading(ip, 0x0B13, network.chopped(1));
-    if (p.identity[0]->text() != ip || p.identity[2]->text() != other ||
-        p.identity[5]->text() != "ALG0003" || p.identity[7]->text() != CameraWire::model(5))
+    if (p.maintenance->field(0) != ip || p.maintenance->field(2) != other ||
+        p.maintenance->field(5) != "ALG0003" || p.maintenance->field(7) != CameraWire::model(5))
         return bad("version and network readback");
     QList<int> writes;
     connect(&page, &TofuPage::bandRequested, &eventLoop,
@@ -2321,7 +2483,7 @@ int TofuPage::selfTest(const QString &directory) {
         return bad("cancel pending redial");
     page.connectDevice(ip, dataServer.serverPort());
     page.setHost(other);
-    if (!p.identity[5]->text().isEmpty() || p.mode->currentIndex() >= 0 || p.arm->isEnabled() ||
+    if (!p.maintenance->field(5).isEmpty() || p.mode->currentIndex() >= 0 || p.arm->isEnabled() ||
         p.times->rowCount() || p.paramTable->item(4, 1)->text() != "—")
         return bad("clear old device feedback");
     if (p.requested || page.currentHost() != other)

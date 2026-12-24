@@ -1,4 +1,5 @@
 #include "Journal.h"
+#include "DeskPolicy.h"
 #include "LogReport.h"
 #include <QPrintPreviewDialog>
 #include <QPrinter>
@@ -6,6 +7,7 @@
 
 class Histogram : public QWidget {
   public:
+    bool statistics = false;
     QMap<int, qint64> totals;
     QList<qint64> hours;
     Histogram() {
@@ -44,7 +46,10 @@ class Histogram : public QWidget {
         for (int i = 0; i < n; i++) {
             int y = 34 + i * ((height() - 34) / n);
             auto value = totals.value(sorted[i]);
-            p.drawText(mid + 18, y + 13, sorted[i] < 0 ? QString("未提供") : QString::number(sorted[i]));
+            const auto name = statistics ? desk::classLabel(sorted[i]) : QString::number(sorted[i]);
+            p.drawText(mid + 18, y + 13,
+                       sorted[i] < 0 ? QString("未提供")
+                                     : fontMetrics().elidedText(name, Qt::ElideRight, 70));
             int amount = int(qMax(1, width() - mid - 176) * double(value) / max);
             p.fillRect(mid + 92, y + 3, amount, 10, QColor(i % 2 ? "#399ad2" : "#47b5a8"));
             p.drawText(mid + 98 + amount, y + 13, QString::number(value));
@@ -78,9 +83,12 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     source->setObjectName("journalFilter");
     source->setClearButtonEnabled(true);
     auto *search = new QPushButton("查询");
-    search->setObjectName("journalQuery");
+    const QString keyPrefix = logs ? "journal" : "event";
+    search->setObjectName(keyPrefix + "Query");
     search->setProperty("primary", true);
     auto *save = new QPushButton("导出 CSV");
+    csvButton = save;
+    save->setObjectName(keyPrefix + "Csv");
     if (logs) {
         auto *side = new QFrame;
         side->setObjectName("side");
@@ -174,6 +182,22 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     summary->setWordWrap(true);
     v->addWidget(summary);
     if (!logs) {
+        statisticsTools = new QWidget;
+        auto *actions = new QHBoxLayout(statisticsTools);
+        actions->setContentsMargins(0, 0, 0, 0);
+        auto *note = new QLabel("统计报表按本机接收小时、来源和类别汇总");
+        note->setWordWrap(true);
+        actions->addWidget(note, 1);
+        auto output = [&](QString label, QString key, int mode) {
+            auto *button = new QPushButton(label);
+            button->setObjectName("statistics" + key);
+            actions->addWidget(button);
+            connect(button, &QPushButton::clicked, this, [this, mode] { outputStatistics(mode); });
+        };
+        output("打印", "Print", 0);
+        output("导出 PDF", "Pdf", 1);
+        output("导出 Excel", "Xlsx", 2);
+        v->addWidget(statisticsTools);
         chart = new Histogram;
         v->addWidget(chart);
     }
@@ -214,6 +238,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     }
     auto *foot = new QHBoxLayout;
     auto *live = new QCheckBox("自动更新");
+    live->setObjectName(keyPrefix + "Live");
     live->setChecked(true);
     foot->addWidget(live);
     if (!logs) {
@@ -247,14 +272,16 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     position = new QLabel;
     position->setObjectName("journalPosition");
     first = new QPushButton("首页");
+    first->setObjectName(keyPrefix + "First");
     last = new QPushButton("末页");
+    last->setObjectName(keyPrefix + "Last");
     destination = new QSpinBox;
     destination->setRange(1, 1);
     destination->setObjectName("journalDestination");
     jump = new QPushButton("跳转");
-    jump->setObjectName("journalJump");
-    next->setObjectName("journalNext");
-    prev->setObjectName("journalPrevious");
+    jump->setObjectName(keyPrefix + "Jump");
+    next->setObjectName(keyPrefix + "Next");
+    prev->setObjectName(keyPrefix + "Previous");
     foot->addStretch();
     foot->addWidget(position);
     for (auto *b : {first, prev, next, last})
@@ -301,6 +328,10 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     });
     connect(source, &QLineEdit::textChanged, this, [this, typing] {
         page = 0;
+        if (statisticsTools && category->currentText() == "统计") {
+            statisticsTools->setEnabled(false);
+            csvButton->setEnabled(false);
+        }
         typing->start(220);
     });
     connect(search, &QPushButton::clicked, this, reset);
@@ -317,6 +348,21 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         if (live->isChecked() && isVisible() && page == 0 && !QApplication::activeModalWidget())
             refresh();
     });
+    refresh();
+}
+void Journal::showStatistics() {
+    if (logs)
+        return;
+    timer->stop();
+    const auto today = QDate::currentDate();
+    {
+        QSignalBlocker mode(category), start(from), end(until), filter(source);
+        category->setCurrentText("统计");
+        from->setDate(today.addDays(-1));
+        until->setDate(today);
+        source->clear();
+        page = 0;
+    }
     refresh();
 }
 void Journal::showAlarm(qint64 id) {
@@ -402,9 +448,63 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
     q.exec();
     return q;
 }
+// Reports retain the date and source. The histogram combines matching hours across days.
+QSqlQuery Journal::hourly(bool report) {
+    QSqlQuery q(store.db);
+    q.setForwardOnly(true);
+    QString sql = report ? "SELECT class_id,hour || ':00',amount,source,"
+                           "CASE class_id WHEN 161 THEN ? WHEN 162 THEN ? WHEN 163 THEN ? WHEN 164 THEN ? END"
+                         : "SELECT substr(hour,12,2),class_id,SUM(amount)";
+    sql += " FROM hourly WHERE hour>=? AND hour<? AND kind=?";
+    if (!source->text().isEmpty())
+        sql += " AND instr(source,?)>0";
+    sql += report ? " ORDER BY hour DESC,source,class_id" : " GROUP BY substr(hour,12,2),class_id";
+    q.prepare(sql);
+    if (report)
+        for (int id = 161; id <= 164; ++id)
+            q.addBindValue(desk::classLabel(id));
+    q.addBindValue(from->date().toString(Qt::ISODate));
+    q.addBindValue(until->date().addDays(1).toString(Qt::ISODate));
+    q.addBindValue(category->currentText());
+    if (!source->text().isEmpty())
+        q.addBindValue(source->text());
+    q.exec();
+    return q;
+}
+void Journal::outputStatistics(int mode) {
+    if (logs || category->currentText() != "统计" || !validRange() || !statisticsTools->isEnabled())
+        return;
+    const LogReport::Columns fields{"目标统计",
+                                    {"类别", "接收时段（本机）", "计数", "来源", "类别编号与本机别名"}};
+    bool ok = true;
+    if (!mode) {
+        QPrinter printer(QPrinter::HighResolution);
+        printer.setPageOrientation(QPageLayout::Landscape);
+        printer.setDocName(fields.name);
+        QPrintPreviewDialog preview(&printer, this);
+        preview.setWindowTitle("打印预览 · 目标统计");
+        connect(&preview, &QPrintPreviewDialog::paintRequested, &preview,
+                [&](QPrinter *target) { ok = LogReport::render(*target, hourly(true), fields); });
+        preview.exec();
+    } else {
+        const bool pdf = mode == 1;
+        const auto file =
+            QFileDialog::getSaveFileName(this, "导出目标统计", pdf ? "目标统计.pdf" : "目标统计.xlsx",
+                                         pdf ? "PDF (*.pdf)" : "Excel (*.xlsx)");
+        if (file.isEmpty())
+            return;
+        ok = pdf ? LogReport::pdf(file, hourly(true), fields) : LogReport::excel(file, hourly(true), fields);
+    }
+    if (!ok)
+        QMessageBox::warning(this, "输出失败", "请检查统计数据、文件路径或打印机状态。");
+}
 void Journal::refresh() {
     bool stats = category->currentText() == "统计", alarm = category->currentText() == "告警";
     if (!logs) {
+        statisticsTools->setVisible(stats);
+        statisticsTools->setEnabled(false);
+        csvButton->setText(stats ? "原始报文 CSV" : "导出 CSV");
+        csvButton->setEnabled(!stats);
         rows->setColumnHidden(2, alarm);
         rows->setColumnHidden(4, !alarm);
         rows->horizontalHeaderItem(3)->setText(alarm ? "告警内容" : "类别编号 × 数量");
@@ -442,24 +542,15 @@ void Journal::refresh() {
     int total = 0;
     qint64 sum = 0;
     if (chart) {
+        chart->statistics = stats;
         chart->setVisible(!alarm);
         chart->totals.clear();
         chart->hours = QList<qint64>(24, 0);
     }
     // Aggregate from the small hourly table. Never reparse a week's worth of frames on a UI refresh.
     if (chart && !alarm) {
-        QSqlQuery daily(store.db);
-        QString sql = "SELECT substr(hour,12,2),class_id,SUM(amount) FROM hourly "
-                      "WHERE hour>=? AND hour<? AND kind=?";
-        if (!source->text().isEmpty())
-            sql += " AND instr(source,?)>0";
-        daily.prepare(sql + " GROUP BY substr(hour,12,2),class_id");
-        daily.addBindValue(from->date().toString(Qt::ISODate));
-        daily.addBindValue(until->date().addDays(1).toString(Qt::ISODate));
-        daily.addBindValue(category->currentText());
-        if (!source->text().isEmpty())
-            daily.addBindValue(source->text());
-        if (!daily.exec()) {
+        auto daily = hourly(false);
+        if (!daily.isActive()) {
             summary->setText(daily.lastError().text());
             return;
         }
@@ -470,6 +561,10 @@ void Journal::refresh() {
                 chart->hours[h] += n;
             chart->totals[daily.value(1).toInt()] += n;
             sum += n;
+        }
+        if (stats) {
+            statisticsTools->setEnabled(!chart->totals.isEmpty() && !daily.lastError().isValid());
+            csvButton->setEnabled(count > 0);
         }
     }
     auto *old = rows->item(rows->currentRow(), 0);
@@ -491,7 +586,9 @@ void Journal::refresh() {
             for (auto it = values.cbegin(); it != values.cend(); ++it) {
                 if (visible)
                     labels << QString("%1 × %2")
-                                  .arg(it.key() < 0 ? "未知" : QString::number(it.key()))
+                                  .arg(it.key() < 0 ? "未知"
+                                       : stats      ? desk::classLabel(it.key())
+                                                    : QString::number(it.key()))
                                   .arg(it.value());
             }
             cells = {q.value(1).toString(), q.value(2).toString(), q.value(3).toString(),

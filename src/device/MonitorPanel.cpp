@@ -1,4 +1,5 @@
 #include "MonitorPanel.h"
+#include "CameraTools.h"
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
 #include <QtWidgets>
@@ -198,6 +199,14 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     row->addWidget(area, 1);
     connect(fence, &QPushButton::clicked, this, &MonitorPanel::fenceRequested);
     connect(area, &QPushButton::clicked, this, &MonitorPanel::regions);
+    row = new QHBoxLayout;
+    upper->addLayout(row);
+    row->addWidget(reference = action("基准点校正", "monitorReference"));
+    row->addWidget(resetReference = action("基准复位", "monitorReferenceReset"));
+    reference->setToolTip("登录后在同一设备的视频上手动选择基准点");
+    resetReference->setToolTip("登录后按原协议发送基准点复位");
+    connect(reference, &QPushButton::clicked, this, [this] { emit referenceRequested(false); });
+    connect(resetReference, &QPushButton::clicked, this, [this] { emit referenceRequested(true); });
     row = fieldset(upper, "画中画模式");
     row->addWidget(picture = options(0x0B20, "monitorPip"), 3);
     row->addWidget(writePicture = action("应用", "monitorSetPip"), 1);
@@ -274,6 +283,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *velocityRow = new QHBoxLayout;
     velocityRow->addWidget(new QLabel("手动速度"));
     auto *slider = new QSlider(Qt::Horizontal);
+    slider->setObjectName("monitorHandSpeed");
     slider->setRange(1, 63);
     slider->setValue(13);
     velocityRow->addWidget(slider, 1);
@@ -289,25 +299,64 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *lens = new QHBoxLayout;
     lens->addWidget(new QLabel("变倍"));
     lens->addWidget(zoomIn = action("+", "monitorZoomIn"));
+    auto *zoomSpeed = new QSlider(Qt::Horizontal);
+    zoomSpeed->setObjectName("monitorZoomSpeed");
+    zoomSpeed->setTracking(false);
+    zoomSpeed->setRange(0, 3);
+    zoomSpeed->setToolTip("变倍速度 0–3，调节后发送至已登录设备");
+    lens->addWidget(zoomSpeed, 1);
+    auto *zoomValue = new QLabel("1");
+    zoomValue->setObjectName("monitorZoomValue");
+    lens->addWidget(zoomValue);
+    connect(zoomSpeed, &QSlider::valueChanged, zoomValue, [zoomValue](int value) {
+        zoomValue->setText(QString::number(value));
+    });
     lens->addWidget(zoomOut = action("−", "monitorZoomOut"));
-    for (auto *key : {zoomIn, zoomOut}) {
+    bottom->addLayout(lens);
+    auto *focus = new QHBoxLayout;
+    focus->addWidget(new QLabel("聚焦"));
+    focus->addWidget(focusIn = action("+", "monitorFocusIn"));
+    focus->addStretch();
+    focus->addWidget(focusOut = action("−", "monitorFocusOut"));
+    bottom->addLayout(focus);
+    for (auto *key : {zoomIn, zoomOut, focusIn, focusOut}) {
         key->setFixedSize(27, 27);
         key->setProperty("round", true);
     }
     press(zoomIn, 32);
     press(zoomOut, 64);
+    press(focusIn, 256);
+    press(focusOut, 128);
     zoomIn->setToolTip("按住拉近，松开停止");
     zoomOut->setToolTip("按住拉远，松开停止");
-    lens->addStretch();
-    lens->addWidget(new QLabel("云台 ID"));
+    focusIn->setToolTip("聚焦 +，松开停止");
+    focusOut->setToolTip("聚焦 −，松开停止");
+    auto *ids = new QHBoxLayout;
+    ids->addWidget(new QLabel("云台 ID"));
     addressId = new QSpinBox;
     addressId->setObjectName("monitorPtzId");
     addressId->setRange(0, 15);
     addressId->setFixedWidth(52);
-    lens->addWidget(addressId);
-    bottom->addLayout(lens);
+    ids->addWidget(addressId);
+    ids->addWidget(new QLabel("镜头 ID"));
+    cameraId = new QSpinBox;
+    cameraId->setObjectName("monitorCameraId");
+    cameraId->setRange(0, 15);
+    cameraId->setFixedWidth(52);
+    cameraId->setReadOnly(true);
+    ids->addWidget(cameraId);
+    bottom->addLayout(ids);
     auto *rain = new QHBoxLayout;
-    rain->addWidget(new QLabel("雨刷模式"));
+    rain->addWidget(new QLabel("雨刷"));
+    rain->addWidget(wiperOn = action("+", "monitorWiperOn"));
+    rain->addWidget(wiperOff = action("−", "monitorWiperOff"));
+    for (auto *key : {wiperOn, wiperOff}) {
+        key->setFixedSize(27, 27);
+        key->setProperty("round", true);
+    }
+    wiperOn->setToolTip("打开雨刷");
+    wiperOff->setToolTip("关闭雨刷");
+    rain->addWidget(new QLabel("模式"));
     rain->addWidget(wiper = new QSpinBox, 1);
     wiper->setObjectName("monitorWiper");
     wiper->setRange(0, 255);
@@ -343,14 +392,21 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     controlLayout->addWidget(readingsTable, 1);
     auto *local = new QWidget;
     stack->addWidget(local);
-    connect(motion, &QPushButton::clicked, stack, [stack] { stack->setCurrentIndex(0); });
+    connect(motion, &QPushButton::clicked, this, [this, stack] {
+        emit releaseLens();
+        stack->setCurrentIndex(0);
+    });
     connect(panorama, &QPushButton::clicked, this, [this, stack] {
         emit releaseLens();
         stack->setCurrentIndex(1);
     });
     auto *view = new QVBoxLayout(local);
     view->setSpacing(4);
-    view->addWidget(new QLabel("本次会话 · 仅本地记录，不控制云台"));
+    mosaic = new QLabel("尚未加载拼接图");
+    tools = new CameraTools(this, bottom, view, mosaic, zoomSpeed, zoomValue);
+    connect(wiperOn, &QPushButton::clicked, this, [this] { tools->setWiper(true); });
+    connect(wiperOff, &QPushButton::clicked, this, [this] { tools->setWiper(false); });
+    view->addWidget(new QLabel("会话记录 · 保存在本地"));
     positions = new QTableWidget(0, 2);
     positions->setObjectName("monitorPositions");
     positions->setHorizontalHeaderLabels({"时间", "上报姿态"});
@@ -382,7 +438,6 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
         positions->resizeRowToContents(0);
         positions->selectRow(0);
     });
-    mosaic = new QLabel("尚未加载拼接图");
     mosaic->setObjectName("monitorMosaic");
     mosaic->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     mosaic->setMinimumHeight(66);
@@ -405,7 +460,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
             return mosaic->setText("拼接图读取失败");
         mosaic->setPixmap(QPixmap::fromImage(image));
     });
-    present({}, false, false, 0, {}, 0);
+    present({}, false, false, false, 0, {}, 0);
 }
 
 void MonitorPanel::resizeEvent(QResizeEvent *event) {
@@ -442,7 +497,7 @@ void MonitorPanel::showStatus(const QString &text) {
     info->setToolTip(text);
 }
 
-void MonitorPanel::present(const QString &address, bool matched, bool busy, int algorithm,
+void MonitorPanel::present(const QString &address, bool matched, bool busy, bool loggedIn, int algorithm,
                            const QMap<int, QByteArray> &readings, int changed) {
     const bool reset = address != previousAddress || wasMatched != matched || !changed;
     if (address != previousAddress || wasMatched != matched) {
@@ -464,6 +519,8 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, int 
     query->setEnabled(matched && !busy);
     fence->setEnabled(matched && !busy);
     drawFence->setEnabled(matched && !busy);
+    reference->setEnabled(matched && loggedIn && !busy);
+    resetReference->setEnabled(matched && loggedIn && !busy);
     for (const auto pair : {qMakePair(0x0B09, mode), qMakePair(0x0B20, picture)}) {
         const auto property = value(pair.first);
         if (reset || changed == pair.first || property.fields.isEmpty())
@@ -498,9 +555,14 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, int 
     const bool ptz = matched && !busy && readings.contains(0x0D08);
     disc->setToolTip(ptz ? "普通 Pelco-D · 单次最长两秒" : "需先读取同一设备的云台 ID");
     addressId->setEnabled(ptz);
+    wiperOn->setEnabled(ptz && loggedIn);
+    wiperOff->setEnabled(ptz && loggedIn);
     disc->setEnabled(ptz);
-    zoomIn->setEnabled(disc->isEnabled());
-    zoomOut->setEnabled(disc->isEnabled());
+    for (auto *key : {zoomIn, zoomOut, focusIn, focusOut})
+        key->setEnabled(ptz);
+    const auto serial = readings.value(0x0D08);
+    cameraId->setSpecialValueText(matched && serial.size() >= 6 ? QString() : "—");
+    cameraId->setValue(matched && serial.size() >= 6 ? quint8(serial.at(5)) >> 4 : 0);
     if (reset || changed == 0x0B1E || changed == 0x0E05 || changed == -1) {
         const auto combo = matched ? readings.value(0x0B1E) : QByteArray();
         const auto version = matched && readings.contains(0x0E05)

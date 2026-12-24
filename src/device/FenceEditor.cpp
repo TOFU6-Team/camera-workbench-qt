@@ -57,7 +57,7 @@ class Canvas final : public QWidget {
     QSize source;
     std::function<void()> changed;
     int selectionSize = -1;
-    QPoint anchor{-1, -1};
+    QPoint anchor{-1, -1}, reference{-1, -1};
     QRect selection;
 
     QRect target() const {
@@ -89,7 +89,11 @@ class Canvas final : public QWidget {
         const auto point = mapPoint(event);
         if (event->button() != Qt::LeftButton || point.x() < 0)
             return;
-        if (selectionSize >= 0) {
+        if (selectionSize == -2) {
+            reference = point;
+            setFocus();
+            changed();
+        } else if (selectionSize >= 0) {
             anchor = point;
             const QPoint pad(selectionSize / 2, selectionSize / 2);
             selection = QRect(point - pad, QSize(selectionSize, selectionSize));
@@ -98,6 +102,23 @@ class Canvas final : public QWidget {
             changed();
         } else if (draft.size() < 6 && !draft.contains(point)) {
             draft << point;
+            changed();
+        }
+    }
+
+    void keyPressEvent(QKeyEvent *event) override {
+        if (selectionSize != -2 || reference.x() < 0)
+            return QWidget::keyPressEvent(event);
+        QPoint delta;
+        switch (event->key()) {
+        case Qt::Key_Up: delta.setY(-1); break;
+        case Qt::Key_Down: delta.setY(1); break;
+        case Qt::Key_Left: delta.setX(-1); break;
+        case Qt::Key_Right: delta.setX(1); break;
+        default: return QWidget::keyPressEvent(event);
+        }
+        if (QRect(QPoint(), source).contains(reference + delta)) {
+            reference += delta;
             changed();
         }
     }
@@ -139,6 +160,14 @@ class Canvas final : public QWidget {
             for (auto point : scaled)
                 paint.drawEllipse(point, 4, 4);
         };
+        if (selectionSize == -2 && reference.x() >= 0) {
+            const QPointF center(area.x() + (reference.x() + .5) * area.width() / source.width(),
+                                 area.y() + (reference.y() + .5) * area.height() / source.height());
+            paint.setPen(QPen(QColor("#28e2e2"), 2));
+            paint.drawEllipse(center, 6, 6);
+            paint.drawLine(center - QPointF(14, 0), center + QPointF(14, 0));
+            paint.drawLine(center - QPointF(0, 14), center + QPointF(0, 14));
+        }
         outline(original, QColor("#ffc457"));
         outline(draft, QColor("#28e2e2"));
         if (!selection.isEmpty())
@@ -146,6 +175,62 @@ class Canvas final : public QWidget {
     }
 };
 } // namespace
+
+bool pickReference(QWidget *parent, const QImage &snapshot, QPoint &reference) {
+    QDialog dialog(parent);
+    dialog.setObjectName("cameraReference");
+    dialog.setWindowTitle("基准点校正");
+    dialog.resize(640, 480);
+    auto *body = new QVBoxLayout(&dialog);
+    auto *tip = new QLabel("核对当前视频的原图宽高，再在未裁切画面上单击。方向键每次微调一个原图像素。");
+    tip->setWordWrap(true);
+    body->addWidget(tip);
+    auto *row = new QHBoxLayout;
+    body->addLayout(row);
+    auto dimension = [&](const QString &title, const QString &key) {
+        auto *s = new QSpinBox;
+        s->setObjectName(key);
+        s->setRange(0, 65535);
+        s->setSpecialValueText("请填写");
+        row->addWidget(new QLabel(title));
+        row->addWidget(s);
+        return s;
+    };
+    auto *w = dimension("原图宽", "referenceWidth");
+    auto *h = dimension("高", "referenceHeight");
+    row->addStretch();
+    auto *canvas = new Canvas(snapshot, {});
+    canvas->setObjectName("referenceCanvas");
+    canvas->selectionSize = -2;
+    canvas->setFocusPolicy(Qt::StrongFocus);
+    body->addWidget(canvas, 1);
+    auto *result = new QLabel;
+    body->addWidget(result);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    body->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    canvas->changed = [=] {
+        const auto point = canvas->reference;
+        const bool valid = point.x() >= 0 && !point.isNull();
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(valid);
+        result->setText(valid ? QString("原图坐标  (%1, %2)").arg(point.x()).arg(point.y())
+                              : QString("请选择基准点。(0, 0) 为复位指令，须单独操作。"));
+        canvas->update();
+    };
+    for (auto *n : {w, h})
+        QObject::connect(n, &QSpinBox::valueChanged, &dialog, [=] {
+            canvas->source = QSize(w->value(), h->value());
+            canvas->reference = {-1, -1};
+            canvas->changed();
+        });
+    canvas->changed();
+    if (dialog.exec() != QDialog::Accepted || canvas->reference.isNull() ||
+        !QRect(QPoint(), canvas->source).contains(canvas->reference))
+        return false;
+    reference = canvas->reference;
+    return true;
+}
 
 bool pickBox(QWidget *parent, const QImage &snapshot, QList<int> &values) {
     QDialog dialog(parent);

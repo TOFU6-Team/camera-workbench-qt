@@ -18,6 +18,7 @@ class VideoPage final : public QWidget {
     void stopCurrent();
     int selectedChannel() const;
     void selectChannel(int channel);
+    void setLayoutEnabled(int count, bool enabled);
     bool channelIdle(int channel) const;
     QString selectedHost() const;
     void setDetections(int channel, const QJsonObject &result);
@@ -28,6 +29,7 @@ class VideoPage final : public QWidget {
 
   signals:
     void selectedSourceChanged(int channel, const QString &host);
+    void pollSwitching();
     void fullscreenRequested(bool on);
     void showStatistics();
     void activity(const QString &message);
@@ -35,6 +37,7 @@ class VideoPage final : public QWidget {
   private:
     void closeEvent(QCloseEvent *event) override;
     void hideEvent(QHideEvent *event) override;
+    void showEvent(QShowEvent *event) override;
     struct Impl;
     std::unique_ptr<Impl> d;
 };

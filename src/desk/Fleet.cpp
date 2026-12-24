@@ -169,6 +169,7 @@ Fleet::Fleet(Store &s) : store(s) {
     form->addRow("主码流", primary);
     form->addRow("子码流", secondary);
     located = new QCheckBox("在地图上标注");
+    located->setObjectName("fleetLocated");
     lat = new QDoubleSpinBox;
     lon = new QDoubleSpinBox;
     form->addRow("", located);
@@ -892,6 +893,7 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     overview->setObjectName("mapOverview");
     bar->addWidget(overview);
     auto *folder = new QPushButton("打开地图目录…");
+    folder->setObjectName("mapFolder");
     bar->addWidget(folder);
     canvas = new TileCanvas;
     canvas->setMinimumSize(280, 240);
@@ -945,9 +947,13 @@ Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     auto *go = new QPushButton("定位目标坐标");
     go->setObjectName("mapGo");
     auto *display = new QPushButton("居中显示选择设备");
+    display->setObjectName("mapCenter");
     auto *open = new QPushButton("查看设备参数");
+    open->setObjectName("mapControl");
     auto *feed = new QPushButton("显示选择设备视频");
+    feed->setObjectName("mapVideo");
     auto *find = new QPushButton("查找最近设备");
+    find->setObjectName("mapNearest");
     auto *reset = new QPushButton("返回地图中心");
     reset->setObjectName("mapHome");
     auto *reload = new QPushButton("重新刷新地图");

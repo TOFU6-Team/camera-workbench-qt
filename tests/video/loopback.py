@@ -85,6 +85,7 @@ class Session(socketserver.BaseRequestHandler):
         self.started = None
         self.sequence = 1000
         self.channel = None
+        self.audio_channel = None
         self.trace = []
         with self.server.guard:
             self.server.sessions.append(self.trace)
@@ -163,7 +164,11 @@ class Session(socketserver.BaseRequestHandler):
             match = re.search(r"interleaved=(\d+)-(\d+)", transport)
             if not match or "rtp/avp/tcp" not in transport:
                 raise ValueError("requires RTSP over TCP")
-            self.channel = int(match[1])
+            if self.server.scenario == "audio" and "trackID=1" in lines[0]:
+                self.audio_channel = int(match[1])
+                self.trace.append("audio")
+            else:
+                self.channel = int(match[1])
             reply.append("Transport: RTP/AVP/TCP;unicast;" + match[0])
         elif method == "PLAY":
             if self.channel is None:
@@ -189,6 +194,12 @@ class Session(socketserver.BaseRequestHandler):
                                  128, 96 | marker, self.sequence, timestamp, self.ident)
             self.request.sendall(header + part)
             self.sequence = (self.sequence + 1) & 65535
+        if self.audio_channel is not None:
+            # PCMU 0xff represents silence. Send only zeros after decoding.
+            start, end = self.index * 8000 // FPS, (self.index + 1) * 8000 // FPS
+            header = struct.pack("!BBHBBHII", 36, self.audio_channel, 12 + end - start,
+                                 128, 0, 2000 + self.index, 8000 + start, self.ident + 50000)
+            self.request.sendall(header + b"\xff" * (end - start))
         self.index += 1
 
 

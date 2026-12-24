@@ -20,6 +20,9 @@ class DevicePage final : public QWidget {
     void setPort(int port);
     // Invoked by the dual-camera page after explicit operator consent.
     void requestBand(const QString &ip, int band);
+    // The 48M page obtains operator confirmation before dispatching a maintenance command.
+    void requestMaintenance(const QString &ip, int code, const QByteArray &payload);
+    void stopMotion();
     void stopAll();
   signals:
     void parametersRequested();
@@ -30,6 +33,7 @@ class DevicePage final : public QWidget {
     void readyForData(const QString &ip);
     void sessionClosed();
     void bandResult(const QString &ip, int band, bool ok);
+    void maintenanceResult(const QString &ip, int code, const QString &issue);
     void hostChanged(const QString &ip);
     void controlStatus(const QString &ip, int port, const QString &status);
     void activity(const QString &message);

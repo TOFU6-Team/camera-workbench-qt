@@ -9,6 +9,7 @@ class Journal : public QWidget {
     void refresh();
     static QString csv(QString s);
     void showAlarm(qint64 id = 0);
+    void showStatistics();
     bool saveCsv(const QString &file);
 
   private:
@@ -26,9 +27,13 @@ class Journal : public QWidget {
     QPlainTextEdit *detail = nullptr;
     QTimer *timer;
     class Histogram *chart = nullptr;
+    QWidget *statisticsTools = nullptr;
+    QPushButton *csvButton = nullptr;
     void showEvent();
     void exportData();
     void printLogs(bool pdf);
+    QSqlQuery hourly(bool report);
+    void outputStatistics(int mode);
     void deleteLogs(bool filtered);
     bool validRange() const;
     QSqlQuery query(bool all, bool countOnly = false, qint64 newerThan = 0);

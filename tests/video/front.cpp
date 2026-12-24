@@ -26,7 +26,17 @@ bool waitFor(const std::function<bool()> &done, int timeout = 8000) {
     } while (false)
 } // namespace
 
+class FolderVisitor final : public QObject {
+    Q_OBJECT
+  public:
+    QUrl last;
+  public slots:
+    void visit(const QUrl &url) { last = url; }
+};
+#include "front.moc"
+
 #include "review_controls.h"
+#include "extensions.h"
 
 int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -38,6 +48,9 @@ int main(int argc, char **argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, folder.path());
     REQUIRE(folder.isValid());
+    if (argc == 4 && QString::fromLatin1(argv[1]) == "--extensions")
+        return checkExtensionButtons(QString::fromLocal8Bit(argv[2]), QString::fromLatin1(argv[3]),
+                                     QString::fromLatin1(argv[3]) == "--duration");
     REQUIRE(checkReviewControls() == 0);
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--controls")
         return 0;

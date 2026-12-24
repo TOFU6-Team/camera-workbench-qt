@@ -6,6 +6,7 @@
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QStandardPaths>
+#include <QSettings>
 #include <QUrl>
 #include <QHash>
 #include <QRegularExpression>
@@ -119,9 +120,19 @@ QString tool(const QString &name, const QString &preferred) {
     const auto found = QStandardPaths::findExecutable(name);
 #ifdef Q_OS_MACOS
     if (found.isEmpty())
-        return QStandardPaths::findExecutable(name, {"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"});
+        return QStandardPaths::findExecutable(name,
+                                              {"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"});
 #endif
     return found;
+}
+
+QString selectedDecoder() {
+    const auto pref = QSettings().value("video/hardware", "none").toString();
+    return QStringList{"auto",    "videotoolbox", "qsv",   "cuda",  "dxva2",
+                       "d3d11va", "d3d12va",      "vaapi", "vdpau", "vulkan"}
+                   .contains(pref)
+               ? pref
+               : "none";
 }
 
 QString clockText(qint64 ms) {
@@ -183,21 +194,25 @@ bool Source::matchesIPv4(const QString &ip) const {
 QByteArray Source::manifest() const {
     if (mode == Demo || mode == Local)
         return {};
-    QByteArray input = "ffconcat version 1.0\nfile '" + QUrl(location).toEncoded().replace("'", "%27") + "'\n";
+    QByteArray input =
+        "ffconcat version 1.0\nfile '" + QUrl(location).toEncoded().replace("'", "%27") + "'\n";
     if (legacy)
         return mode == Http ? input : QByteArray{};
     if (mode == Http)
         input += "option rw_timeout 6000000\n";
     else {
         input += mode == Udp ? "option rtsp_transport udp\n" : "option rtsp_transport tcp\n";
-        input += "option allowed_media_types video\noption timeout 6000000\n";
+        input += audio ? "option allowed_media_types video+audio\n" : "option allowed_media_types video\n";
+        input += "option timeout 6000000\n";
     }
     return input;
 }
 
-QStringList Source::arguments(bool record) const {
+QStringList Source::arguments(bool record, int segmentSeconds) const {
     QStringList args{"-nostdin", "-hide_banner",    "-loglevel", "error", "-threads",
                      "2",        "-filter_threads", "1"};
+    if (!record && mode != Demo && !hardware.isEmpty() && hardware != "none")
+        args << "-hwaccel" << hardware;
     if (mode == Demo) {
         args << "-re"
              << "-f"
@@ -234,10 +249,15 @@ QStringList Source::arguments(bool record) const {
                  << "pipe:0";
         }
     }
-    args << "-map"
-         << "0:v:0"
-         << "-an"
-         << "-sn"
+    args << "-map" << "0:v:0";
+    if (audio) {
+        args << "-map" << "0:a:0?" << "-map_metadata:s:a" << "-1"
+             << "-c:a" << (record ? "aac" : "pcm_s16le") << "-ar" << "48000" << "-ac" << "2";
+        if (!record && rate != 1.)
+            args << "-af" << "atempo=" + QString::number(rate);
+    } else
+        args << "-an";
+    args << "-sn"
          << "-dn"
          << "-map_metadata"
          << "-1"
@@ -263,15 +283,19 @@ QStringList Source::arguments(bool record) const {
             args << "-c:v"
                  << "copy";
         }
-        args << "-avoid_negative_ts"
-             << "make_zero"
-             << "-movflags"
-             << "+frag_keyframe+empty_moov+default_base_moof"
-             << "-frag_duration"
-             << "750000"
-             << "-f"
-             << "mp4"
-             << "pipe:1";
+        args << "-avoid_negative_ts" << "make_zero";
+        if (segmentSeconds > 0) {
+            // Same pipe for every segment. No extra RTSP sessions at segment boundaries.
+            args << "-f" << "segment" << "-segment_format" << "mp4"
+                 << "-segment_time" << QString::number(segmentSeconds) << "-reset_timestamps" << "1"
+                 << "-segment_format_options"
+                 << "movflags=+frag_keyframe+empty_moov+default_base_moof:frag_duration=750000"
+                 << "-strftime" << "1";
+        } else {
+            args << "-movflags" << "+frag_keyframe+empty_moov+default_base_moof"
+                 << "-frag_duration" << "750000" << "-f" << "mp4";
+        }
+        args << "pipe:1";
     } else {
         args << "-vf"
              << "scale=w=min(1280\\,iw):h=min(720\\,ih):force_original_aspect_ratio=decrease:"
@@ -286,9 +310,7 @@ QStringList Source::arguments(bool record) const {
              << "yuvj420p"
              << "-flush_packets"
              << "1"
-             << "-f"
-             << "image2pipe"
-             << "pipe:1";
+             << "-f" << (audio ? "avi" : "image2pipe") << "pipe:1";
     }
     return args;
 }
@@ -340,7 +362,7 @@ void Channel::launch(QProcess &process, bool recordMode) {
     process.setProcessEnvironment(toolEnvironment());
     if (recordMode)
         process.setStandardErrorFile(QProcess::nullDevice());
-    process.start(executable, current.arguments(recordMode));
+    process.start(executable, current.arguments(recordMode, recordMode ? interval : 0));
     if (process.state() == QProcess::NotRunning)
         return;
     const QByteArray input = current.manifest();
@@ -379,6 +401,9 @@ bool Channel::start(const Source &source, const QString &program) {
     current.legacy = old;
     executable = program;
     frames = 0;
+    movi = false;
+    decoded = 0;
+    sound.stop();
     bytes.clear();
     lastFrame.clear();
     previewTime.invalidate();
@@ -393,7 +418,17 @@ bool Channel::start(const Source &source, const QString &program) {
 void Channel::readPlayerError() {
     // Never forward FFmpeg output to the GUI or journal. It can contain credentials.
     const auto line = diagnosticTail + player.readAllStandardError().toLower();
-    if (stopRequested || permanentError || current.mode == Source::Local || current.mode == Source::Demo)
+    if (stopRequested || permanentError || current.mode == Source::Demo)
+        return;
+    if (!current.hardware.isEmpty() && current.hardware != "none" && current.hardware != "auto" &&
+        (line.contains("no device available") || line.contains("device setup failed") ||
+         line.contains("unrecognized hwaccel") || line.contains("unknown hwaccel") ||
+         line.contains("device creation failed") || line.contains("failed setup for format"))) {
+        permanentError = true;
+        playerError = "硬件解码不可用，请在视频设置中选择软件解码并重试";
+        return;
+    }
+    if (current.mode == Source::Local)
         return;
     // FFmpeg can split a single diagnostic over multiple pipe reads.
     diagnosticTail = line.right(64);
@@ -414,6 +449,41 @@ void Channel::readPlayerError() {
         playerError = "视频连接超时，请检查设备网络和视频端口";
 }
 
+// FFmpeg explicitly emits a non-seekable AVI with stream 00 MJPEG and optional
+// stream 01 PCM. Read its chunk sizes, never search PCM for a JPEG end marker.
+bool Channel::readAvi(QByteArray &latest) {
+    if (!movi) {
+        const auto start = bytes.indexOf(QByteArray::fromHex("4c495354ffffffff6d6f7669"));
+        if (start < 0)
+            return bytes.size() <= 1024 * 1024;
+        if (!bytes.startsWith("RIFF") || bytes.mid(8, 4) != "AVI ")
+            return false;
+        bytes.remove(0, start + 12);
+        movi = true;
+    }
+    while (bytes.size() >= 8) {
+        const auto size = qFromLittleEndian<quint32>(bytes.constData() + 4);
+        if (size > 8 * 1024 * 1024)
+            return false;
+        const auto span = 8u + size + (size & 1);
+        if (bytes.size() < span)
+            break;
+        if (size && bytes.startsWith("00dc"))
+            latest = bytes.mid(8, size);
+        else if (size && bytes.startsWith("01wb")) {
+            if (size % 4)
+                return false;
+            decoded += size;
+            if (!sound.push(bytes.mid(8, size)))
+                emit status("无法打开音频输出设备，请检查扬声器或 FFplay", true);
+            if (stopRequested)
+                return true;
+        }
+        bytes.remove(0, span);
+    }
+    return true;
+}
+
 void Channel::pumpFrames() {
     if (stopRequested) {
         player.readAllStandardOutput();
@@ -424,13 +494,20 @@ void Channel::pumpFrames() {
     const QByteArray eoi = QByteArray::fromHex("ffd9");
     QByteArray latest;
     // Only decode the newest complete frame if multiple frames arrived in one event.
-    for (;;) {
-        const qsizetype marker = bytes.indexOf(eoi, search);
-        if (marker < 0)
-            break;
-        latest = bytes.left(marker + 2);
-        bytes.remove(0, marker + 2);
-        search = 0;
+    if (current.audio) {
+        if (!readAvi(latest)) {
+            shutdown(false, "音视频预览格式无效，请检查 FFmpeg");
+            return;
+        }
+    } else {
+        for (;;) {
+            const qsizetype marker = bytes.indexOf(eoi, search);
+            if (marker < 0)
+                break;
+            latest = bytes.left(marker + 2);
+            bytes.remove(0, marker + 2);
+            search = 0;
+        }
     }
     if (bytes.size() > 8 * 1024 * 1024) {
         shutdown(false, "预览帧过大或流无效");
@@ -480,11 +557,15 @@ QString Channel::snapshot(const QString &directory, bool fromAlarm) {
     return file.fileName();
 }
 
-AlarmResult Channel::react(const QString &directory, bool capture, int seconds, const QString &movieFolder) {
+AlarmResult Channel::react(const QString &directory, bool capture, int seconds, const QString &movieFolder,
+                           int photoGapSeconds, int movieGapSeconds) {
     AlarmResult action;
     if (!ready() || current.mode == Source::Local)
         return action;
-    if (capture && (!alarmPhotoTime.isValid() || alarmPhotoTime.elapsed() >= 2000)) {
+    // The original frame-grab path has a 200 ms minimum even with a zero interval.
+    const qint64 photoGap = qMax(qint64(200), qint64(photoGapSeconds) * 1000);
+    const qint64 movieGap = qMax(qint64(0), qint64(movieGapSeconds) * 1000);
+    if (capture && (!alarmPhotoTime.isValid() || alarmPhotoTime.elapsed() >= photoGap)) {
         alarmPhotoTime.start();
         action.photo = snapshot(directory, true);
     }
@@ -497,7 +578,7 @@ AlarmResult Channel::react(const QString &directory, bool capture, int seconds, 
             alarmStop.start(qMax(delay, alarmStop.remainingTime()));
             action.extended = true;
         }
-    } else if (!alarmMovieTime.isValid() || alarmMovieTime.elapsed() >= 3000) {
+    } else if (!alarmMovieTime.isValid() || alarmMovieTime.elapsed() >= movieGap) {
         alarmMovieTime.start();
         if (record(movieFolder.isEmpty() ? directory : movieFolder, true)) {
             alarmStop.start(delay);
@@ -512,7 +593,7 @@ void Channel::cancelAlarm() {
         stopRecording();
 }
 
-bool Channel::record(const QString &directory, bool fromAlarm) {
+bool Channel::record(const QString &directory, bool fromAlarm, int segmentSeconds) {
     if (!ready() || recording() || current.mode == Source::Local)
         return false;
     movie.clear();
@@ -522,14 +603,58 @@ bool Channel::record(const QString &directory, bool fromAlarm) {
         return false;
     }
     writeError = false;
+    interval = fromAlarm ? 0 : qMax(0, segmentSeconds);
+    segmentFolder = directory;
+    boxHeader.clear();
+    leftInBox = 0;
     recordingTime.start();
     launch(recorder, true);
     return recording();
 }
 
+// Parse only the top-level MP4 boxes produced here. A literal "ftyp" inside
+// camera payload must never be mistaken for the beginning of a new file.
+bool Channel::writeSegments(QByteArrayView chunk) {
+    while (!chunk.empty()) {
+        if (leftInBox == 0) {
+            const auto take = qMin(qsizetype(8) - boxHeader.size(), chunk.size());
+            boxHeader.append(chunk.data(), take);
+            chunk = chunk.sliced(take);
+            if (boxHeader.size() < 8)
+                return true;
+            const auto size = qFromBigEndian<quint32>(boxHeader.constData());
+            if (size < 8)
+                return false;
+            if (boxHeader.endsWith("ftyp") && output.pos()) {
+                finalize();
+                if (movie.isEmpty())
+                    return false;
+                movie.clear();
+                output.setFileName(newPath(segmentFolder, current.channel, "mp4", false));
+                if (!createPrivate(output)) {
+                    emit status("创建新录像分段失败，请检查保存目录", true);
+                    return false;
+                }
+                recordingTime.start();
+            }
+            if (output.write(boxHeader) != boxHeader.size())
+                return false;
+            leftInBox = size - 8;
+            boxHeader.clear();
+        }
+        const auto take = qMin(qsizetype(leftInBox), chunk.size());
+        if (take && output.write(chunk.data(), take) != take)
+            return false;
+        leftInBox -= quint32(take);
+        chunk = chunk.sliced(take);
+    }
+    return true;
+}
+
 void Channel::pumpMovie() {
     const QByteArray chunk = recorder.readAllStandardOutput();
-    if (output.isOpen() && output.write(chunk) != chunk.size()) {
+    if (output.isOpen() && !writeError &&
+        (interval > 0 ? !writeSegments(chunk) : output.write(chunk) != chunk.size())) {
         writeError = true;
         recorder.kill();
     }
@@ -569,6 +694,7 @@ void Channel::shutdown(bool userRequest, const QString &error) {
         return;
     stopRequested = true;
     watchdog.stop();
+    sound.stop();
     stopRecording();
     if (active()) {
         player.terminate();

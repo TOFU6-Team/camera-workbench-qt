@@ -14,6 +14,7 @@ class QSlider;
 class QTableWidget;
 
 namespace media {
+class SoundButton;
 
 class Review final : public QWidget {
     Q_OBJECT
@@ -37,6 +38,8 @@ class Review final : public QWidget {
     void changeRow(int increment);
     void updateTime();
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
     void draw(const QImage &image);
     bool photosOnly() const;
@@ -47,6 +50,7 @@ class Review final : public QWidget {
     void restore();
 
     Channel channel;
+    SoundButton *sound;
     QProcess probe;
     QTimer slides;
     QList<QPair<QString, QString>> moved;

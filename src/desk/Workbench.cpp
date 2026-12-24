@@ -3,6 +3,10 @@
 #include "ConsoleStyle.h"
 #include "ai/LocalAIPage.h"
 #include "Fleet.h"
+#include "SerialBridge.h"
+#include "CaptureInput.h"
+#include "Nvr.h"
+#include "video/MediaReview.h"
 #include "Journal.h"
 #include "device/DevicePage.h"
 #include "tofu/TofuPage.h"
@@ -141,6 +145,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     section(8, console::Target);
     subnav->addStretch();
     auto *back = new QPushButton("返回监控");
+    back->setObjectName("returnHome");
     subnav->addWidget(back);
     connect(back, &QPushButton::clicked, this, [this] { setPage(0); });
     center->addWidget(side);
@@ -215,7 +220,23 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             setPage(0);
     });
     connect(video, &VideoPage::fullscreenRequested, this, &Workbench::setImmersive);
-    connect(video, &VideoPage::showStatistics, this, [this] { setPage(5); });
+    connect(video->findChild<QToolButton *>("playbackNvr"), &QToolButton::clicked, this, [this] {
+        if (page != 9 || !Operators::allowed(store.permissions, 9))
+            return;
+        auto *review = video->findChild<media::Review *>();
+        review->stop();
+        {
+            Nvr dialog(store.profiles(), this);
+            dialog.exec();
+        }
+        review->refresh();
+    });
+    connect(video, &VideoPage::pollSwitching, device, &DevicePage::stopMotion);
+    connect(video, &VideoPage::showStatistics, this, [this] {
+        setPage(5);
+        if (page == 5)
+            events->showStatistics();
+    });
     connect(video, &VideoPage::selectedSourceChanged, this, [this](int ch, const QString &ip) {
         displayTarget();
         if (localAI->runningChannel() &&
@@ -236,6 +257,8 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         tofu->showShieldControls();
     });
     connect(device, &DevicePage::controlReading, tofu, &TofuPage::controlReading);
+    connect(tofu, &TofuPage::maintenanceRequested, device, &DevicePage::requestMaintenance);
+    connect(device, &DevicePage::maintenanceResult, tofu, &TofuPage::maintenanceResult);
     connect(fleet, &Fleet::selected, this, &Workbench::route);
     connect(atlas, &Atlas::selected, this, &Workbench::route);
     connect(&s, &Store::devicesChanged, this, &Workbench::renderProfiles);
@@ -307,6 +330,11 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     halt->setStyleSheet("font-size:12px;padding:2px 9px");
     statusBar()->addPermanentWidget(halt);
     connect(halt, &QPushButton::clicked, this, [this] {
+        for (const auto &id : QStringList{"plcEnabled", "qrEnabled"})
+            if (auto *flag = findChild<QCheckBox *>(id))
+                flag->setChecked(false);
+        if (auto *ports = findChild<SerialBridge *>())
+            ports->closePorts();
         stop();
         report("已停止取流、设备连接、重连与本地识别");
     });
@@ -464,6 +492,7 @@ QWidget *Workbench::buildDevices() {
             connectPlan(a);
     });
     auto *tools = new QToolButton;
+    tools->setObjectName("deviceMenu");
     tools->setIcon(console::symbol(console::Settings));
     tools->setToolTip("设备管理与启动选项");
     tools->setPopupMode(QToolButton::InstantPopup);
@@ -489,6 +518,10 @@ QWidget *Workbench::buildDevices() {
             if (action->text() != "停止当前通道")
                 action->setVisible(false);
     }
+    const QStringList actions = {"deviceManageIpc", "deviceManageNvr", "deviceManageGss",    "deviceOnvif",
+                                 "deviceAI",        "deviceStop",      "deviceForgetStartup"};
+    for (int i = 0; i < actions.size(); ++i)
+        menu->actions().at(i)->setObjectName(actions.at(i));
     tools->setMenu(menu);
     bar->addWidget(tools);
     body->addLayout(bar);
@@ -532,6 +565,10 @@ QWidget *Workbench::buildDevices() {
         options.addAction("设备参数", this, [this, p] { route(p, 0); });
         options.addAction("48M 管理", this, [this, p] { route(p, 1); });
         options.addAction("ONVIF 取流", this, [this, p] { route(p, 5); });
+        const QStringList ids = {"treeMain",   "treeSub",  "",         "treeAccess",
+                                 "treeConfig", "treeTofu", "treeOnvif"};
+        for (int i = 0; i < ids.size(); ++i)
+            options.actions().at(i)->setObjectName(ids.at(i));
         options.exec(tree->viewport()->mapToGlobal(pt));
     });
     auto *buttons = new QGridLayout;
@@ -615,6 +652,7 @@ QWidget *Workbench::buildDevices() {
     auto *group = new QButtonGroup(area);
     for (int i : {1, 0}) {
         auto *b = new QPushButton(i ? "图文警情" : "窗口信息");
+        b->setObjectName(i ? "showAlerts" : "showMessages");
         b->setCheckable(true);
         b->setChecked(!i);
         group->addButton(b, i);
@@ -940,6 +978,8 @@ void Workbench::setImmersive(bool on) {
         setWindowState(windowState().setFlag(Qt::WindowFullScreen, on));
 }
 void Workbench::stop() {
+    if (auto *inputs = findChild<CaptureInput *>())
+        inputs->stop();
     linkedChannels.clear();
     cancelAccess();
     authenticatedHost.clear();
@@ -953,7 +993,16 @@ void Workbench::stop() {
     session->setText("未连接设备");
     displayTarget();
 }
+Workbench::~Workbench() {
+    // Direct destruction can bypass closeEvent. Session shutdown emits synchronous
+    // callbacks that must finish before linkedChannels and active are destroyed.
+    stop();
+    for (auto *child : findChildren<QObject *>())
+        QObject::disconnect(child, nullptr, this, nullptr);
+}
 void Workbench::closeEvent(QCloseEvent *e) {
+    if (auto *ports = findChild<SerialBridge *>())
+        ports->closePorts();
     stop();
     if (!checking) {
         QSettings().setValue("desktop/geometry", saveGeometry());

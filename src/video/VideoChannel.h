@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AudioOutput.h"
 #include <QElapsedTimer>
 #include <QFile>
 #include <QImage>
@@ -11,6 +12,7 @@ namespace media {
 QProcessEnvironment toolEnvironment();
 QString tool(const QString &name, const QString &preferred = {});
 QString clockText(qint64 milliseconds);
+QString selectedDecoder();
 
 struct Source {
     enum Mode { Tcp, Udp, Http, Demo, Local };
@@ -20,10 +22,12 @@ struct Source {
     qint64 offsetMs = 0;
     double rate = 1;
     bool legacy = false;
+    bool audio = false;
+    QString hardware;
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;
     bool matchesIPv4(const QString &ip) const;
-    QStringList arguments(bool record) const;
+    QStringList arguments(bool record, int segmentSeconds = 0) const;
     QByteArray manifest() const;
 };
 
@@ -46,14 +50,21 @@ class Channel final : public QObject {
     bool retryAllowed() const { return !permanentError; }
     bool recording() const { return recorder.state() != QProcess::NotRunning; }
     const Source &source() const { return current; }
+    void setSound(int percent) { sound.setVolume(percent); }
+    int soundLevel() const { return sound.volume(); }
+    bool audioAvailable() const { return sound.available(); }
+    qint64 audioBytes() const { return decoded; }
+    qint64 outputBytes() const { return sound.bytesSubmitted(); }
     int frameCount() const { return frames; }
     qint64 playbackMs() const;
     qint64 recordingMs() const;
     QString snapshot(const QString &directory, bool fromAlarm = false);
-    AlarmResult react(const QString &directory, bool capture, int seconds, const QString &movieFolder = {});
+    AlarmResult react(const QString &directory, bool capture, int seconds, const QString &movieFolder = {},
+                      int photoGapSeconds = 2, int movieGapSeconds = 3);
     bool automatic() const { return alarmStop.isActive(); }
     void cancelAlarm();
-    bool record(const QString &directory, bool fromAlarm = false);
+    bool record(const QString &directory, bool fromAlarm = false, int segmentSeconds = 0);
+    bool continuous() const { return recording() && interval > 0; }
     void stopRecording();
     QString lastMovie() const { return movie; }
     QString writingFile() const { return output.isOpen() ? output.fileName() : QString(); }
@@ -67,12 +78,21 @@ class Channel final : public QObject {
   private:
     void readPlayerError();
     void pumpFrames();
+    bool readAvi(QByteArray &latest);
     void pumpMovie();
     void finalize();
+    bool writeSegments(QByteArrayView chunk);
+    QString segmentFolder;
+    QByteArray boxHeader;
+    quint32 leftInBox = 0;
+    int interval = 0;
     void launch(QProcess &process, bool record);
     void shutdown(bool userRequest, const QString &error = {});
 
     QProcess player, recorder;
+    AudioOutput sound;
+    qint64 decoded = 0;
+    bool movi = false;
     QTimer watchdog, alarmStop;
     QElapsedTimer alarmPhotoTime, alarmMovieTime;
     QElapsedTimer previewTime, recordingTime;

@@ -13,6 +13,14 @@ QString band(int code);
 QStringList labels(int model);
 QByteArray encode(int code, const QByteArray &payload = {});
 QByteArray pelco(int id, int direction, int speed);
+// The tunnel address belongs to the head. The inner lens address is a separate nibble.
+enum class Lens { ZoomIn, ZoomOut, ZoomStop, FocusIn, FocusOut, FocusStop, Speed };
+enum class Preset { Go, Set, Remove };
+QByteArray lensCommand(int ptz, int camera, Lens action, int speed = 0);
+QByteArray wiperCommand(int ptz, bool on);
+QByteArray presetCommand(int ptz, Preset action, int number);
+QByteArray panoramaHeading(int ptz, int hundredths, bool reversed);
+QByteArray scanPosition(int ptz, bool pitch, int hundredths, bool reversed);
 QByteArray fromHex(QString text);
 QByteArray loginPayload(const QString &ip, const QString &user, const QString &password);
 QByteArray example(int code);

@@ -1,4 +1,5 @@
 #include "MediaReview.h"
+#include "SoundButton.h"
 #include "VideoPage.h"
 #include "desk/ConsoleStyle.h"
 
@@ -76,6 +77,8 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     };
     auto *movies = item("本 地 回 放", console::Replay);
     auto *photos = item("图 片 回 放", console::Camera);
+    auto *nvr = item("录像机回放", console::Live);
+    nvr->setObjectName("playbackNvr");
     auto *stats = item("目 标 统 计", console::Target);
     movies->setObjectName("playbackMovies");
     photos->setObjectName("playbackPhotos");
@@ -150,6 +153,22 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     rate->addItems({"0.5×", "1×", "2×"});
     rate->setCurrentIndex(1);
     actions->addWidget(rate);
+    sound = new SoundButton("playback", strip);
+    actions->addWidget(sound);
+    sound->hide();
+    connect(sound, &SoundButton::levelChanged, this,
+            [this](int level) { channel.setSound(isVisible() ? level : 0); });
+    connect(&channel, &Channel::status, this, [this] {
+        sound->setVisible(video);
+        sound->setInfo(!channel.active()           ? "回放未启动"
+                       : !channel.audioAvailable() ? "音频输出不可用"
+                       : channel.audioBytes()      ? "录像包含音轨"
+                                                   : "尚未收到音频");
+    });
+    connect(&channel, &Channel::frame, this, [this] {
+        if (channel.audioAvailable() && channel.audioBytes())
+            sound->setInfo("录像包含音轨");
+    });
     viewer->addWidget(strip);
 
     auto *panel = new QWidget;
@@ -308,7 +327,8 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         exporting = false;
         syncMediaActions();
         const auto result = job->result();
-        notice->setText(QString("已复制 %1 / %2 个，跳过同名或不可用文件").arg(result.first).arg(result.second));
+        notice->setText(
+            QString("已复制 %1 / %2 个，跳过同名或不可用文件").arg(result.first).arg(result.second));
         notice->setToolTip(notice->text());
     });
     connect(save, &QPushButton::clicked, this, [this, job] {
@@ -556,6 +576,7 @@ void Review::clearMedia() {
     position = duration = 0;
     surface->clear();
     video = false;
+    sound->hide();
     toggle->setEnabled(false);
     save->setEnabled(false);
     progress->setEnabled(false);
@@ -575,6 +596,7 @@ void Review::open(const QString &file) {
         files->item(files->currentRow(), 0)->data(Qt::UserRole).toString() != file)
         files->setCurrentCell(-1, -1);
     video = !isPicture(file);
+    sound->setVisible(video);
     toggle->setEnabled(video);
     progress->setEnabled(false);
     current = {};
@@ -616,6 +638,8 @@ void Review::play(qint64 ms) {
                   rate->currentIndex() == 0   ? .5
                   : rate->currentIndex() == 1 ? 1.
                                               : 2.};
+    source.audio = true;
+    source.hardware = selectedDecoder();
     if (channel.start(source, tool("ffmpeg", preferred)))
         toggle->setText("暂停");
 }
@@ -651,8 +675,20 @@ void Review::draw(const QImage &image) {
     if (!image.isNull()) {
         const auto bounds = surface->contentsRect().size();
         const auto target = video ? bounds : image.size().boundedTo(bounds);
-        surface->setPixmap(QPixmap::fromImage(image).scaled(target, Qt::KeepAspectRatio, Qt::FastTransformation));
+        surface->setPixmap(
+            QPixmap::fromImage(image).scaled(target, Qt::KeepAspectRatio, Qt::FastTransformation));
     }
+}
+
+void Review::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    channel.setSound(sound->level());
+}
+
+void Review::hideEvent(QHideEvent *event) {
+    sound->dismiss();
+    channel.setSound(0);
+    QWidget::hideEvent(event);
 }
 
 void Review::resizeEvent(QResizeEvent *event) {

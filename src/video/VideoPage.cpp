@@ -1,6 +1,7 @@
 #include "VideoPage.h"
 #include "MediaReview.h"
 #include "VideoChannel.h"
+#include "SoundButton.h"
 
 #include <QtWidgets>
 #include <functional>
@@ -30,7 +31,7 @@ QList<Cell> cells(int count) {
 }
 
 int gridSide(int n) {
-    return n == 1 ? 1 : n == 4 ? 2 : n == 6 || n == 9 ? 3 : 4;
+    return n == 1 ? 1 : n == 4 ? 2 : n == 6 || n == 9 ? 3 : n == 25 ? 5 : n == 36 ? 6 : n == 64 ? 8 : 4;
 }
 
 // Both pages use the top navigation. A hidden full-width player must not constrain the live view.
@@ -46,7 +47,7 @@ class VideoTabs final : public QTabWidget {
     }
 };
 
-enum Icon { Camera = -1, Record = -2, Full = -3, Stop = -4, Connect = -5 };
+enum Icon { Camera = -1, Record = -2, Full = -3, Stop = -4, Connect = -5, Patrol = -6 };
 
 class GlyphButton final : public QToolButton {
   public:
@@ -56,23 +57,39 @@ class GlyphButton final : public QToolButton {
         setToolTip(name);
         setAutoRaise(true);
         setCursor(Qt::PointingHandCursor);
-        setFixedSize(30, 32);
+        setFixedHeight(32);
+        setMinimumWidth(20);
+        setMaximumWidth(30);
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         setFocusPolicy(Qt::StrongFocus);
     }
+
+    int id() const { return glyph; }
+    QSize sizeHint() const override { return {28, 32}; }
 
   protected:
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         if (underMouse() || hasFocus())
             p.fillRect(rect().adjusted(1, 1, -1, -1), QColor("#555e6c"));
-        QColor ink = !isEnabled() ? QColor("#858c96")
+        QColor ink = !isEnabled()                     ? QColor("#858c96")
                      : glyph == Record && isChecked() ? QColor("#ff827a")
-                     : isChecked() ? QColor("#77d0ef") : QColor("#eef1f5");
-        p.translate(width() / 2 - 10, height() / 2 - 10);
+                     : isChecked()                    ? QColor("#77d0ef")
+                                                      : QColor("#eef1f5");
+        const auto scale = qMin(1., (width() - 2) / 20.);
+        p.translate(width() / 2. - scale * 10, height() / 2. - scale * 10);
+        p.scale(scale, scale);
         p.setPen(QPen(ink, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         if (glyph > 0) {
             const double step = 21.0 / gridSide(glyph);
-            if (glyph == 1) {
+            if (glyph > 16) {
+                QFont label = font();
+                label.setPixelSize(12);
+                label.setBold(true);
+                p.setFont(label);
+                p.drawRect(QRectF(1, 1, 18, 18));
+                p.drawText(QRectF(0, 0, 20, 20), Qt::AlignCenter, QString::number(glyph));
+            } else if (glyph == 1) {
                 p.drawRect(QRectF(1, 1, 18, 18));
                 p.fillRect(QRectF(4, 4, 12, 12), ink);
             } else {
@@ -89,8 +106,8 @@ class GlyphButton final : public QToolButton {
         p.setRenderHint(QPainter::Antialiasing);
         switch (glyph) {
         case Camera:
-            p.drawPolyline(QPolygonF{{1, 17}, {1, 5}, {5, 5}, {7, 2}, {13, 2}, {15, 5}, {19, 5},
-                                     {19, 17}, {1, 17}});
+            p.drawPolyline(
+                QPolygonF{{1, 17}, {1, 5}, {5, 5}, {7, 2}, {13, 2}, {15, 5}, {19, 5}, {19, 17}, {1, 17}});
             p.drawEllipse(QPointF(10, 10.5), 4, 4);
             break;
         case Record:
@@ -115,6 +132,16 @@ class GlyphButton final : public QToolButton {
                 p.rotate(90);
             }
             break;
+        case Patrol:
+            p.drawArc(QRectF(1, 1, 18, 18), 110 * 16, 290 * 16);
+            p.drawPolyline(QPolygonF{{13, 4}, {17, 4}, {18, 0}});
+            p.setBrush(ink);
+            if (isChecked()) {
+                p.drawRect(QRectF(7, 7, 1, 6));
+                p.drawRect(QRectF(12, 7, 1, 6));
+            } else
+                p.drawPolygon(QPolygonF{{8, 6}, {14, 10}, {8, 14}});
+            break;
         case Connect:
             p.drawRect(QRectF(1, 2, 18, 13));
             p.drawPolygon(QPolygonF{{8, 6}, {13, 8.5}, {8, 11}});
@@ -133,7 +160,7 @@ class Tile final : public QWidget {
     explicit Tile(int n, QWidget *parent) : QWidget(parent), number(n) {
         setObjectName(QString("videoTile%1").arg(n));
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
-        setMinimumSize(64, 45);
+        setMinimumSize(24, 18);
         setCursor(Qt::PointingHandCursor);
         setAccessibleName(QString("通道 %1").arg(number));
         setToolTip("单击选择，双击放大或还原，右键打开操作菜单");
@@ -211,8 +238,8 @@ class Tile final : public QWidget {
             result["width"].toInt() != picture.width() || result["height"].toInt() != picture.height())
             return;
         const auto stamp = QDateTime::fromString(result["sampled_at"].toString(), Qt::ISODateWithMs);
-        if (stamp.isValid() && (stamp.toMSecsSinceEpoch() < began ||
-                                stamp.msecsTo(QDateTime::currentDateTimeUtc()) > 1000))
+        if (stamp.isValid() &&
+            (stamp.toMSecsSinceEpoch() < began || stamp.msecsTo(QDateTime::currentDateTimeUtc()) > 1000))
             return;
         overlay = result;
         expiry.start(400);
@@ -244,16 +271,20 @@ class Tile final : public QWidget {
             if (channel.source().mode == Source::Demo)
                 label += "    合成源";
             if (channel.recording())
-                label += (channel.automatic() ? "    告警  " : "    REC  ") + media::clockText(channel.recordingMs());
+                label += (channel.automatic() ? "    告警  " : "    REC  ") +
+                         media::clockText(channel.recordingMs());
+            if (width() < 90 || height() < 45)
+                label = QString::number(number);
             badge(painter, QPoint(5, 5), label, channel.recording() ? QColor("#ff9285") : QColor("#eff6fc"));
             if (!overlay.isEmpty())
                 drawOverlay(painter, target);
         } else {
             painter.setPen(QColor("#fafafa"));
             QFont font = painter.font();
-            font.setPixelSize(qBound(13, qMin(width(), height()) / 8, 21));
+            font.setPixelSize(qBound(11, qMin(width(), height()) / 8, 21));
             painter.setFont(font);
-            painter.drawText(rect(), Qt::AlignCenter, QString("通道 %1").arg(number));
+            painter.drawText(rect(), Qt::AlignCenter,
+                             width() < 60 ? QString::number(number) : QString("通道 %1").arg(number));
             if (!caption.isEmpty() && height() >= 95) {
                 font.setPixelSize(12);
                 painter.setFont(font);
@@ -302,16 +333,19 @@ class Tile final : public QWidget {
             for (const auto &point : points) {
                 const auto xy = point.toArray();
                 if (xy.size() == 2)
-                    rect << QPointF(target.left() + xy[0].toDouble() * sx, target.top() + xy[1].toDouble() * sy);
+                    rect << QPointF(target.left() + xy[0].toDouble() * sx,
+                                    target.top() + xy[1].toDouble() * sy);
             }
             if (rect.size() != 4)
                 continue;
-            const QColor ink = QColor::fromHsv((quint64(result["class_id"].toInt()) * 47 + 164) % 360, 165, 246);
+            const QColor ink =
+                QColor::fromHsv((quint64(result["class_id"].toInt()) * 47 + 164) % 360, 165, 246);
             p.setPen(QPen(ink, 2));
             p.drawPolygon(rect);
             const QString label = result["label"].toString() + " " +
                                   QString::number(qRound(result["score"].toDouble() * 100)) + "%";
-            badge(p, rect.boundingRect().topLeft().toPoint() - QPoint(0, p.fontMetrics().height() + 6), label, ink);
+            badge(p, rect.boundingRect().topLeft().toPoint() - QPoint(0, p.fontMetrics().height() + 6), label,
+                  ink);
         }
         p.restore();
         badge(p, QPoint(5, height() - p.fontMetrics().height() - 11),
@@ -378,12 +412,15 @@ struct VideoPage::Impl {
         QObject::connect(tabs, &QTabWidget::currentChanged, page, [this](int index) {
             tabs->updateGeometry();
             if (index == 1) {
+                finishPatrol();
+                sound->dismiss();
                 settings->reject();
                 for (auto *tile : tiles)
                     tile->clearResults();
                 review->refresh();
             } else
                 review->stop();
+            applyVolume();
         });
 
         settings = new QDialog(page);
@@ -395,15 +432,18 @@ struct VideoPage::Impl {
         options->addLayout(form);
         split = new QComboBox;
         split->setObjectName("videoSplit");
-        for (int count : {1, 4, 6, 8, 9, 13, 16}) {
-            split->addItem(QString("%1 画面").arg(count), count);
+        for (int count : {1, 4, 6, 8, 9, 13, 16, 25, 36, 64}) {
+            const bool enabled =
+                count <= 16 || QSettings().value("desktop/layout" + QString::number(count), false).toBool();
+            if (enabled)
+                split->addItem(QString("%1 画面").arg(count), count);
             auto *btn = new GlyphButton(count, QString("%1 画面").arg(count), strip);
             btn->setCheckable(true);
+            btn->setVisible(enabled);
             tools->addWidget(btn);
             layouts.append(btn);
-            QObject::connect(btn, &QToolButton::clicked, page, [this, count] {
-                showGroup(count, count == 1 ? first : 0);
-            });
+            QObject::connect(btn, &QToolButton::clicked, page,
+                             [this, count] { showGroup(count, count == 1 ? first : 0); });
         }
         const int initial = split->findData(QSettings().value("video/layout", 4).toInt());
         split->setCurrentIndex(initial < 0 ? 1 : initial);
@@ -421,6 +461,19 @@ struct VideoPage::Impl {
         mode->setObjectName("videoMode");
         mode->addItems({"RTSP / TCP", "RTSP / UDP", "HTTP(S)", "合成源"});
         form->addRow("视频源", mode);
+        hardware = new QComboBox;
+        hardware->setObjectName("videoHardware");
+        hardware->setToolTip(
+            "下次预览或回放时生效。列出 FFmpeg 支持的接口，硬件是否可用取决于本机设备与驱动。");
+        hardware->addItem("软件解码", "none");
+        hardware->addItem("自动选择", "auto");
+        for (const auto &id :
+             {"qsv", "cuda", "dxva2", "d3d11va", "videotoolbox", "vaapi", "vdpau", "d3d12va", "vulkan"})
+            hardware->addItem(id, id);
+        hardware->setCurrentIndex(qMax(0, hardware->findData(media::selectedDecoder())));
+        QObject::connect(hardware, &QComboBox::currentIndexChanged, page,
+                         [this] { QSettings().setValue("video/hardware", hardware->currentData()); });
+        form->addRow("硬件解码", hardware);
         location = new QLineEdit;
         location->setObjectName("videoLocation");
         location->setPlaceholderText("输入完整视频地址，连接后清空");
@@ -445,6 +498,41 @@ struct VideoPage::Impl {
         bar->addWidget(retry);
         options->addLayout(bar);
 
+        auto *policies = new QHBoxLayout;
+        options->addLayout(policies);
+        autoRecord = new QCheckBox("自动录像");
+        autoRecord->setObjectName("videoAutoRecord");
+        autoRecord->setToolTip(
+            "立即录制全部已就绪的通道和新接入的通道，优先于告警短录。每路使用额外的取流连接。");
+        autoRecord->setChecked(QSettings().value("video/saveVideoAuto", false).toBool());
+        segment = new QComboBox;
+        segment->setObjectName("videoSegment");
+        for (int minutes : {2, 3, 5, 10})
+            segment->addItem(QString("%1 分钟").arg(minutes), minutes);
+        int interval = segment->findData(QSettings().value("video/saveVideoInterval", 3).toInt());
+        segment->setCurrentIndex(interval < 0 ? 1 : interval);
+        segment->setToolTip("在指定时间后的首个关键帧切换分段");
+        policies->addWidget(autoRecord);
+        policies->addWidget(segment);
+        policies->addStretch();
+        auto *patrolLabel = new QLabel("轮巡间隔");
+        patrolSeconds = new QSpinBox;
+        patrolSeconds->setObjectName("videoPatrolSeconds");
+        patrolSeconds->setRange(1, 3600);
+        patrolSeconds->setSuffix(" 秒");
+        patrolSeconds->setValue(QSettings().value("video/patrolSeconds", 10).toInt());
+        policies->addWidget(patrolLabel);
+        policies->addWidget(patrolSeconds);
+        audioDefault = new QCheckBox("新视频源默认接收音频");
+        audioDefault->setObjectName("videoAudioDefault");
+        audioDefault->setChecked(QSettings().value("video/playAudio", false).toBool());
+        audioDefault->setToolTip("已有单独音频偏好的地址沿用该偏好。静音仅影响播放，启用后录像可包含声音。");
+        auto *audioRow = new QHBoxLayout;
+        audioRow->addWidget(audioDefault);
+        audioRow->addStretch();
+        audioRow->addWidget(new QLabel("轮巡会切换当前通道和关联设备"));
+        options->addLayout(audioRow);
+
         auto *events = new QHBoxLayout;
         options->addLayout(events);
         alarmPhoto = new QCheckBox("告警抓图");
@@ -457,7 +545,7 @@ struct VideoPage::Impl {
         seconds->setValue(15);
         seconds->setSuffix(" 秒");
         seconds->setEnabled(false);
-        alarmPhoto->setToolTip("同 IP 的实时通道每两秒最多抓图一次");
+        alarmPhoto->setToolTip("对同 IP 的实时通道抓图，间隔在基本设置中调整");
         alarmMovie->setToolTip("重复告警延长自动录像，不改变手动录像的停止时间");
         allPhotos = new QPushButton("全部抓图");
         events->addWidget(alarmPhoto);
@@ -472,6 +560,10 @@ struct VideoPage::Impl {
         auto *browse = new QPushButton("打开目录");
         auto *pick = new QPushButton("选择 FFmpeg…");
         auto *stopButton = new QPushButton("全部停止");
+        stopButton->setObjectName("videoStopAll");
+        browse->setObjectName("videoMediaBrowse");
+        pick->setObjectName("videoPick");
+        allPhotos->setObjectName("videoAllPhotos");
         for (auto *button : {choose, browse, pick, stopButton})
             commands->addWidget(button);
         summary = new QLabel;
@@ -482,6 +574,7 @@ struct VideoPage::Impl {
         options->addWidget(note);
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close);
         buttons->button(QDialogButtonBox::Close)->setText("关闭");
+        buttons->button(QDialogButtonBox::Close)->setObjectName("videoCloseSettings");
         QObject::connect(buttons, &QDialogButtonBox::rejected, settings, &QDialog::reject);
         QObject::connect(settings, &QDialog::finished, location, &QLineEdit::clear);
         auto *footer = new QHBoxLayout;
@@ -492,6 +585,15 @@ struct VideoPage::Impl {
             button->setAutoDefault(false);
 
         tools->addStretch();
+        patrol = new GlyphButton(Patrol, "轮巡已接入通道", strip);
+        patrol->setObjectName("videoPatrol");
+        patrol->setCheckable(true);
+        tools->addWidget(patrol);
+        sound = new media::SoundButton("video", strip);
+        tools->addWidget(sound);
+        QObject::connect(sound, &media::SoundButton::levelChanged, page, [this] { applyVolume(); });
+        QObject::connect(sound, &media::SoundButton::channelToggled, page,
+                         [this](bool on) { changeAudio(on); });
         auto *configure = new GlyphButton(Connect, "视频接入与录像设置", strip);
         configure->setObjectName("videoConfigure");
         auto *end = new GlyphButton(Stop, "停止当前通道", strip);
@@ -514,8 +616,12 @@ struct VideoPage::Impl {
         for (int i = 0; i < VideoPage::ChannelCount; ++i) {
             auto *tile = new Tile(i + 1, monitor);
             tiles.append(tile);
-            tile->select = [this, i] { selector->setCurrentIndex(i); };
+            tile->select = [this, i] {
+                finishPatrol();
+                selector->setCurrentIndex(i);
+            };
             tile->maximize = [this] {
+                finishPatrol();
                 if (count() == 1) {
                     showGroup(previousSplit, first);
                     return;
@@ -532,15 +638,21 @@ struct VideoPage::Impl {
                 menu.addAction(zoom || count() == 1 ? "恢复分屏" : "放大画面", page, tile->maximize);
                 menu.addAction("视频接入与录像设置…", page, [this] { showSettings(); });
                 menu.addAction("停止当前通道", stop, &QPushButton::click)->setEnabled(stop->isEnabled());
+                auto *audio = menu.addAction(current().source().audio ? "停止接收本路音频" : "接收本路音频",
+                                             page, [this] { changeAudio(!current().source().audio); });
+                audio->setObjectName("videoSourceAudio");
+                audio->setEnabled(canChangeAudio());
                 menu.addSeparator();
                 menu.addAction("抓图", photo, &QToolButton::click)->setEnabled(photo->isEnabled());
                 menu.addAction(rec->toolTip(), rec, &QToolButton::click)->setEnabled(rec->isEnabled());
                 menu.addAction(full->toolTip(), full, &QToolButton::click);
                 menu.addSeparator();
-                menu.addAction("全部抓图", allPhotos, &QPushButton::click)->setEnabled(allPhotos->isEnabled());
+                menu.addAction("全部抓图", allPhotos, &QPushButton::click)
+                    ->setEnabled(allPhotos->isEnabled());
                 menu.addAction("全部停止", page, &VideoPage::stopAll);
                 menu.addSeparator();
-                for (const int n : {4, 6, 8, 9, 13, 16}) {
+                for (int index = 1; index < split->count(); ++index) {
+                    const int n = split->itemData(index).toInt();
                     auto *group = menu.addMenu(QString("切换到%1画面").arg(n));
                     const int limit = (n == 4 || n == 6) ? 36 : VideoPage::ChannelCount;
                     auto add = [this, group, n](int base) {
@@ -552,6 +664,8 @@ struct VideoPage::Impl {
                     };
                     for (int base = 0; base + n <= limit; base += n)
                         add(base);
+                    if (n == 25 || n == 36)
+                        add(VideoPage::ChannelCount - n);
                     if (n == 13)
                         add(51); // The original last 13-tile page is channels 52–64.
                 }
@@ -565,8 +679,11 @@ struct VideoPage::Impl {
                 update();
             });
             QObject::connect(&tile->channel, &Channel::frame, page, [this, tile, i] {
-                if (tile->channel.frameCount() == 1 && i == selected())
-                    selectedChanged();
+                if (tile->channel.frameCount() == 1) {
+                    beginContinuous(tile);
+                    if (i == selected())
+                        selectedChanged();
+                }
             });
             QObject::connect(&tile->channel, &Channel::ended, page, [this, tile, i] {
                 if (!tile->retrySource.location.isEmpty() && tile->channel.retryAllowed()) {
@@ -602,6 +719,8 @@ struct VideoPage::Impl {
                 showGroup(count(), count() == 1 ? first : 0);
         });
         QObject::connect(selector, &QComboBox::currentIndexChanged, page, [this] {
+            if (!advancing)
+                finishPatrol();
             location->clear();
             if (count() != 1 && !inGroup())
                 zoom = true;
@@ -674,6 +793,43 @@ struct VideoPage::Impl {
             launch(input, retry->isChecked());
         });
         QObject::connect(stop, &QPushButton::clicked, page, &VideoPage::stopCurrent);
+        QObject::connect(autoRecord, &QCheckBox::toggled, page, [this](bool on) {
+            QSettings().setValue("video/saveVideoAuto", on);
+            for (auto *tile : tiles) {
+                if (on)
+                    beginContinuous(tile);
+                else if (tile->channel.continuous())
+                    tile->channel.stopRecording();
+            }
+            update();
+        });
+        QObject::connect(segment, &QComboBox::currentIndexChanged, page,
+                         [this] { QSettings().setValue("video/saveVideoInterval", segment->currentData()); });
+        QObject::connect(audioDefault, &QCheckBox::clicked, page,
+                         [](bool enabled) { QSettings().setValue("video/playAudio", enabled); });
+        patrolTimer.setTimerType(Qt::PreciseTimer);
+        QObject::connect(patrolSeconds, &QSpinBox::valueChanged, page, [this](int seconds) {
+            QSettings().setValue("video/patrolSeconds", seconds);
+            patrolTimer.setInterval(seconds * 1000);
+        });
+        QObject::connect(&patrolTimer, &QTimer::timeout, page, [this] {
+            if (QApplication::mouseButtons() == Qt::NoButton && !QApplication::activeModalWidget() &&
+                !QApplication::activePopupWidget() && page->isVisible())
+                advance();
+        });
+        QObject::connect(patrol, &QToolButton::clicked, page, [this](bool on) {
+            if (!on) {
+                finishPatrol();
+                return;
+            }
+            beforeZoom = zoom;
+            zoom = true;
+            patrolTimer.start(patrolSeconds->value() * 1000);
+            if (!current().ready())
+                advance();
+            else
+                arrange();
+        });
         QObject::connect(alarmMovie, &QCheckBox::toggled, page, [this](bool enabled) {
             seconds->setEnabled(enabled);
             if (!enabled)
@@ -692,7 +848,8 @@ struct VideoPage::Impl {
             }
             note->setText(QString("全部抓图    已保存 %1 / %2 张").arg(captured).arg(total));
         });
-        QObject::connect(photo, &QToolButton::clicked, page, [this] { current().snapshot(directory("photo")); });
+        QObject::connect(photo, &QToolButton::clicked, page,
+                         [this] { current().snapshot(directory("photo")); });
         QObject::connect(rec, &QToolButton::clicked, page, [this] {
             if (current().recording()) {
                 current().stopRecording();
@@ -727,6 +884,7 @@ struct VideoPage::Impl {
                 return;
             }
             preferred = file;
+            probeHardware();
             review->setTool(file);
             note->setText("本次运行将使用所选 FFmpeg");
         });
@@ -740,6 +898,7 @@ struct VideoPage::Impl {
         });
         timer->start(300);
         arrange();
+        applyVolume();
         if (media::tool("ffmpeg").isEmpty())
             note->setText("未找到 FFmpeg，安装后重启或选择本机 FFmpeg。图片仍可浏览。");
     }
@@ -753,7 +912,108 @@ struct VideoPage::Impl {
     int count() const { return split->currentData().toInt(); }
     Channel &current() const { return tiles[selected()]->channel; }
 
+    void beginContinuous(Tile *tile) {
+        if (!autoRecord->isChecked() || !tile->channel.ready() || tile->channel.recording())
+            return;
+        const int seconds = segment->currentData().toInt() * 60;
+        if (tile->channel.record(directory("video"), false, seconds))
+            emit page->activity(QString("通道 %1 开始自动录像，每 %2 分钟分段")
+                                    .arg(tile->channel.source().channel)
+                                    .arg(seconds / 60));
+        update();
+    }
+
+    void applyVolume() {
+        const int level = tabs->currentIndex() == 0 && page->isVisible() ? sound->level() : 0;
+        for (auto *tile : tiles)
+            tile->channel.setSound(level);
+    }
+
+    bool canChangeAudio() const {
+        return current().ready() && current().source().mode != Source::Demo && !current().recording();
+    }
+    QString audioKey(const Source &source) const {
+        const auto identity =
+            QUrl(source.location).toEncoded(QUrl::RemoveUserInfo | QUrl::RemoveQuery | QUrl::RemoveFragment);
+        return "video/audioSources/" +
+               QString::fromLatin1(QCryptographicHash::hash(identity, QCryptographicHash::Sha256).toHex());
+    }
+    void changeAudio(bool enabled) {
+        if (!canChangeAudio())
+            return;
+        finishPatrol();
+        Source source = current().source();
+        source.audio = enabled;
+        if (launch(source, tiles[selected()]->autoRetry, true))
+            QSettings().setValue(audioKey(source), enabled);
+        update();
+    }
+
+    void advance() {
+        for (int step = 1; step < tiles.size(); ++step) {
+            const int next = (selected() + step) % tiles.size();
+            if (!tiles[next]->channel.ready())
+                continue;
+            emit page->pollSwitching();
+            if (!patrolTimer.isActive() || !tiles[next]->channel.ready())
+                return;
+            QScopedValueRollback<bool> guard(advancing, true);
+            selector->setCurrentIndex(next);
+            return;
+        }
+        finishPatrol();
+    }
+    void finishPatrol() {
+        if (!patrolTimer.isActive())
+            return;
+        patrolTimer.stop();
+        patrol->setChecked(false);
+        zoom = beforeZoom;
+        if (!zoom && count() > 1 && !inGroup())
+            first = qMin((selected() / count()) * count(), int(tiles.size()) - count());
+        arrange();
+    }
+
+    void probeHardware() {
+        const auto program = media::tool("ffmpeg", preferred);
+        if (program.isEmpty() || probed == program)
+            return;
+        probed = program;
+        auto *process = new QProcess(page);
+        process->setProcessEnvironment(media::toolEnvironment());
+        process->setStandardErrorFile(QProcess::nullDevice());
+        QObject::connect(process, &QProcess::finished, page, [this, process, program](int code) {
+            process->deleteLater();
+            if (code || probed != program)
+                return;
+            const auto names = QString::fromLatin1(process->readAllStandardOutput())
+                                   .split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+            auto *model = qobject_cast<QStandardItemModel *>(hardware->model());
+            if (!model)
+                return;
+            for (int i = 2; i < hardware->count(); ++i) {
+                const bool present = names.contains(hardware->itemData(i).toString());
+                model->item(i)->setEnabled(present);
+                if (!present && i == hardware->currentIndex()) {
+                    hardware->setCurrentIndex(0);
+                    note->setText("所选 FFmpeg 不含原先的硬件接口，已切换到软件解码");
+                }
+            }
+        });
+        QObject::connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart)
+                process->deleteLater();
+        });
+        QTimer::singleShot(3500, process, [process] {
+            if (process->state() != QProcess::NotRunning)
+                process->kill();
+        });
+        process->start(program, {"-hide_banner", "-hwaccels"});
+    }
+
     void showSettings() {
+        finishPatrol();
+        probeHardware();
         settings->show();
         settings->raise();
         settings->activateWindow();
@@ -768,7 +1028,12 @@ struct VideoPage::Impl {
         awaitingIdle = !tiles[selected()]->idle();
         emit page->selectedSourceChanged(selected() + 1, page->selectedHost());
     }
-    bool launch(const Source &source, bool autoRetry) {
+    bool launch(Source source, bool autoRetry, bool explicitAudio = false) {
+        finishPatrol();
+        source.hardware = media::selectedDecoder();
+        if (!explicitAudio &&
+            (source.mode == Source::Tcp || source.mode == Source::Udp || source.mode == Source::Http))
+            source.audio = QSettings().value(audioKey(source), audioDefault->isChecked()).toBool();
         if (stoppingAll || source.channel != selected() + 1 || !source.valid())
             return fail("视频地址无效，请核对当前通道、协议及完整地址");
         const auto program = media::tool("ffmpeg", preferred);
@@ -807,12 +1072,39 @@ struct VideoPage::Impl {
 
     bool inGroup() const { return selected() >= first && selected() < first + count(); }
 
+    void enableLayout(int n, bool enabled) {
+        if (n != 25 && n != 36 && n != 64)
+            return;
+        QSettings().setValue("desktop/layout" + QString::number(n), enabled);
+        const int row = split->findData(n);
+        if (enabled == (row >= 0))
+            return;
+        if (!enabled && count() == n)
+            showGroup(4, 0);
+        if (!enabled && previousSplit == n)
+            previousSplit = 4;
+        QScopedValueRollback<bool> guard(changingGroup, true);
+        if (enabled) {
+            int pos = 0;
+            while (pos < split->count() && split->itemData(pos).toInt() < n)
+                ++pos;
+            split->insertItem(pos, QString("%1 画面").arg(n), n);
+        } else
+            split->removeItem(row);
+        for (auto *button : layouts)
+            if (button->id() == n)
+                button->setVisible(enabled);
+    }
+
     void showGroup(int n, int base) {
+        if (split->findData(n) < 0)
+            return;
+        finishPatrol();
         // Keep the basic settings split selector in sync without re-entering this slot.
         QScopedValueRollback<bool> guard(changingGroup, true);
         split->setCurrentIndex(split->findData(n));
         zoom = false;
-        first = base;
+        first = qBound(0, base, VideoPage::ChannelCount - n);
         if (n != 1)
             previousSplit = n;
         QSettings().setValue("video/layout", n);
@@ -831,7 +1123,7 @@ struct VideoPage::Impl {
         }
         const int n = zoom ? 1 : count();
         const int side = gridSide(n);
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < 8; ++row) {
             grid->setRowStretch(row, row < side ? 1 : 0);
             grid->setColumnStretch(row, row < side ? 1 : 0);
         }
@@ -842,24 +1134,36 @@ struct VideoPage::Impl {
             tile->show();
         }
         for (int i = 0; i < layouts.size(); ++i)
-            layouts[i]->setChecked(split->itemData(i).toInt() == n);
+            layouts[i]->setChecked(layouts[i]->id() == n);
         update();
     }
 
     void update() {
-        const bool busy = current().active() || current().recording() || tiles[selected()]->reconnect.isActive();
+        const bool busy =
+            current().active() || current().recording() || tiles[selected()]->reconnect.isActive();
         start->setEnabled(!busy);
-        authorized->setEnabled(!busy && (mode->currentIndex() == Source::Tcp ||
-                                        mode->currentIndex() == Source::Udp));
+        authorized->setEnabled(!busy &&
+                               (mode->currentIndex() == Source::Tcp || mode->currentIndex() == Source::Udp));
         mode->setEnabled(!busy);
         retry->setEnabled(mode->currentIndex() != Source::Demo);
         location->setEnabled(!busy && mode->currentIndex() != Source::Demo);
         stop->setEnabled(busy);
         stopGlyph->setEnabled(busy);
         photo->setEnabled(current().ready());
-        rec->setEnabled(current().ready() || current().recording());
+        rec->setEnabled(!current().continuous() && (current().ready() || current().recording()));
         rec->setChecked(current().recording());
-        rec->setToolTip(current().automatic() ? "结束短录" : current().recording() ? "结束录像" : "录像");
+        rec->setToolTip(current().continuous()  ? "自动录像中，请在视频设置中关闭"
+                        : current().automatic() ? "结束短录"
+                        : current().recording() ? "结束录像"
+                                                : "录像");
+        sound->setChannel(canChangeAudio(), current().source().audio && busy, current().recording());
+        sound->setInfo(!current().ready()                        ? "请先接入视频"
+                       : current().source().mode == Source::Demo ? "合成源没有音轨"
+                       : !current().audioAvailable()             ? "音频输出不可用"
+                       : current().recording()                   ? "请结束录像后再切换音轨"
+                       : !current().source().audio               ? "本路未接收音频"
+                       : current().audioBytes()                  ? "已接收本路音频"
+                                                                 : "尚未收到音频");
         int playing = 0, recording = 0, ready = 0;
         for (auto *tile : tiles) {
             if (tile->channel.active())
@@ -871,7 +1175,19 @@ struct VideoPage::Impl {
                 tile->update();
             }
         }
+        autoRecord->setEnabled(autoRecord->isChecked() || recording == 0);
+        segment->setEnabled(!autoRecord->isChecked());
+        alarmMovie->setEnabled(!autoRecord->isChecked());
+        seconds->setEnabled(alarmMovie->isChecked() && !autoRecord->isChecked());
         allPhotos->setEnabled(ready > 0);
+        if (ready < 2)
+            finishPatrol();
+        patrol->setEnabled(ready >= 2);
+        patrol->setToolTip(
+            ready < 2 ? "至少接入两路视频后可轮巡"
+            : patrolTimer.isActive()
+                ? "停止轮巡"
+                : QString("轮巡已接入通道，每 %1 秒切换当前通道和关联设备").arg(patrolSeconds->value()));
         summary->setText(QString("预览 %1  ·  录像 %2").arg(playing).arg(recording));
     }
 
@@ -884,7 +1200,14 @@ struct VideoPage::Impl {
     QComboBox *split, *selector, *mode;
     QLineEdit *location;
     QPushButton *start, *authorized, *stop, *allPhotos;
-    GlyphButton *photo, *rec, *full, *stopGlyph;
+    GlyphButton *photo, *rec, *full, *stopGlyph, *patrol;
+    media::SoundButton *sound;
+    QCheckBox *autoRecord, *audioDefault;
+    QComboBox *segment, *hardware;
+    QString probed;
+    QSpinBox *patrolSeconds;
+    QTimer patrolTimer;
+    bool advancing = false, beforeZoom = false;
     QList<GlyphButton *> layouts;
     QCheckBox *alarmPhoto, *alarmMovie, *retry;
     QSpinBox *seconds;
@@ -906,7 +1229,16 @@ void VideoPage::closeEvent(QCloseEvent *event) {
     QWidget::closeEvent(event);
 }
 
+void VideoPage::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    d->applyVolume();
+}
+
 void VideoPage::hideEvent(QHideEvent *event) {
+    d->finishPatrol();
+    d->sound->dismiss();
+    for (auto *tile : d->tiles)
+        tile->channel.setSound(0);
     for (auto *tile : d->tiles)
         tile->clearResults();
     if (d->settings->isVisible())
@@ -930,6 +1262,10 @@ void VideoPage::setPlayback(bool on) {
 void VideoPage::setFullScreenMode(bool on) {
     d->full->setChecked(on);
     d->full->setToolTip(on ? "退出全屏 (Esc)" : "全屏监控");
+}
+
+void VideoPage::setLayoutEnabled(int count, bool enabled) {
+    d->enableLayout(count, enabled);
 }
 
 void VideoPage::selectChannel(int channel) {
@@ -1002,14 +1338,18 @@ void VideoPage::openSource(const QString &url) {
 
 void VideoPage::alarm(const QString &ip) {
     const bool capture = d->alarmPhoto->isChecked();
-    const int seconds = d->alarmMovie->isChecked() ? d->seconds->value() : 0;
+    const int seconds = d->alarmMovie->isChecked() && !d->autoRecord->isChecked() ? d->seconds->value() : 0;
     if (!capture && !seconds)
         return;
+    const QSettings settings;
+    const int photoGap = settings.value("desktop/alarmPhotoGap", 2).toInt();
+    const int movieGap = settings.value("desktop/alarmMovieGap", 3).toInt();
     for (int i = 0; i < d->tiles.size(); ++i) {
         auto &channel = d->tiles.at(i)->channel;
         if (!channel.ready() || !channel.source().matchesIPv4(ip))
             continue;
-        const auto action = channel.react(d->directory("alarmPhoto"), capture, seconds, d->directory("alarmVideo"));
+        const auto action = channel.react(d->directory("alarmPhoto"), capture, seconds,
+                                          d->directory("alarmVideo"), photoGap, movieGap);
         if (action.started) {
             const QString text = QString("通道 %1 已启动告警短录，%2 秒后结束").arg(i + 1).arg(seconds);
             d->note->setText(text);
@@ -1025,6 +1365,7 @@ void VideoPage::stopAll() {
     if (d->stoppingAll)
         return;
     QScopedValueRollback<bool> guard(d->stoppingAll, true);
+    d->finishPatrol();
     for (auto *tile : d->tiles)
         tile->stop();
     d->selectedChanged();

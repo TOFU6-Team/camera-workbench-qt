@@ -22,6 +22,7 @@ class TofuPage final : public QWidget {
     void setBandSession(const QString &ip, bool ready);
     void bandResult(const QString &ip, int band, bool ok);
     void stopAll();
+    void maintenanceResult(const QString &ip, int code, const QString &issue);
     static int selfTest(const QString &directory);
     static QJsonObject unpack(const QString &file, const QString &destination);
   signals:
@@ -30,6 +31,7 @@ class TofuPage final : public QWidget {
     void previewReset();
     void manualDataSession();
     void dataStatus(const QString &ip, int port, const QString &status);
+    void maintenanceRequested(const QString &ip, int code, const QByteArray &payload);
     void bandRequested(const QString &ip, int band);
     void detection(const QJsonObject &info);
     void deviceMessage(const QJsonObject &message);

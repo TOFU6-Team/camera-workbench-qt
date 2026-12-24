@@ -12,6 +12,8 @@
 
 顶部可切换视频监控、视频回放、电子地图、日志查询和系统设置。首次启动不会扫描或自动连接局域网，不需要厂商二进制、Swift、虚拟机、Docker 或在线账号。三者同名入口均为独立开发的兼容实现。[功能覆盖与差异](docs/coverage.md)列出了支持范围和未完成部分。
 
+0.6 版补充了录像机四画面回放、分段录像与声音、单台发现、设备预置、聚焦、全景扫描、统计报表、串口和 IO 采集等操作。48M 的网络、重启和维护入口会影响设备。首次连接请先验证只读查询。可按[模拟验收说明](docs/simulation.md)用临时数据库、回环设备及合成视频复测。
+
 ## 获取源码
 
 已拿到 Git 快照时，进入文件所在目录，在终端执行以下命令。
@@ -32,7 +34,7 @@ cd camera-dev
 安装 Xcode 命令行工具。使用 Homebrew 时可以按以下方式安装依赖并启动。已经有 Qt SDK 的用户可设置 `Qt6_ROOT` 指向包含 `bin` 与 `lib/cmake/Qt6` 的目录。
 
 ```sh
-brew install cmake qtbase ffmpeg
+brew install cmake qtbase ffmpeg sdl2
 ./run.sh
 ```
 
@@ -44,7 +46,7 @@ brew install cmake qtbase ffmpeg
 
 ```sh
 sudo apt update
-sudo apt install build-essential cmake qt6-base-dev libqt6sql6-sqlite qt6-qpa-plugins libgl-dev libxkbcommon-dev ffmpeg fonts-noto-cjk
+sudo apt install build-essential cmake qt6-base-dev libqt6sql6-sqlite qt6-qpa-plugins libgl-dev libxkbcommon-dev ffmpeg libsdl2-dev fonts-noto-cjk
 ./run.sh
 ```
 
@@ -52,7 +54,7 @@ sudo apt install build-essential cmake qt6-base-dev libqt6sql6-sqlite qt6-qpa-pl
 
 ### Windows x64
 
-安装 Visual Studio 2022 的 C++ 桌面开发组件、CMake 和 Qt 6 的 MSVC 2022 x64 组件。在 x64 Native Tools 命令提示符进入项目，将路径改为本机的 Qt 目录。视频功能还需要将 `ffmpeg.exe` 和 `ffprobe.exe` 所在目录加到 PATH。
+安装 Visual Studio 2022 的 C++ 桌面开发组件、CMake 和 Qt 6 的 MSVC 2022 x64 组件。在 x64 Native Tools 命令提示符进入项目，将路径改为本机的 Qt 目录。视频功能还需要将 `ffmpeg.exe` 和 `ffprobe.exe` 所在目录加到 PATH。声音输出优先使用编译时发现的 SDL2。未找到 SDL2 时，可安装与 FFmpeg 匹配的 `ffplay.exe`。如果使用 SDL2 动态库，请将其一并放到可执行文件目录或 PATH。
 
 ```bat
 set "Qt6_ROOT=C:\Qt\6.8.3\msvc2022_64"
@@ -124,4 +126,4 @@ build/bin/camera unpack ./local/session.bin ./local/frames --json
 - [视频、告警录像及回放](docs/video.md) · [ONVIF](docs/onvif.md)
 - [功能差异与实测范围](docs/coverage.md) · [编译复测与团队协作](CONTRIBUTING.md)
 
-本仓库的原创代码按 [MIT](LICENSE) 许可发布。Qt、FFmpeg、Ultralytics、PyTorch、ONNX Runtime 和其他依赖各自使用自身许可。源码附带 [NASA Earth Observatory 全球概览图](docs/map.md)，不包含厂商代码、安装包、区域地图瓦片、模型权重或用户数据。
+本仓库的原创代码按 [MIT](LICENSE) 许可发布。Qt、FFmpeg、SDL、Ultralytics、PyTorch、ONNX Runtime 和其他依赖各自使用自身许可。源码附带 [NASA Earth Observatory 全球概览图](docs/map.md)，不包含厂商代码、安装包、区域地图瓦片、模型权重或用户数据。

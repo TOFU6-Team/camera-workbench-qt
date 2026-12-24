@@ -1,5 +1,7 @@
 // Exercise the visible management pages with temporary application data only.
 #include "desk/Workbench.h"
+#include <QTcpServer>
+#include <QTcpSocket>
 #include "desk/Operators.h"
 #include "desk/Fleet.h"
 #include "desk/TableOutput.h"
@@ -12,6 +14,14 @@
             return 1;                                                                                        \
         }                                                                                                    \
     } while (false)
+
+class OpenFolderProbe final : public QObject {
+    Q_OBJECT
+  public:
+    QUrl path;
+  public slots:
+    void capture(const QUrl &url) { path = url; }
+};
 
 int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -116,6 +126,17 @@ int main(int argc, char **argv) {
         return !box->isVisible();
     }));
     CHECK(QSettings().value("desktop/key0").toString() == "F8");
+    CHECK(modal("shortcutSettings", [](QDialog *box) {
+        box->findChild<QKeySequenceEdit *>("pageShortcut0")->setKeySequence(QKeySequence("F9"));
+        box->findChild<QPushButton *>("keysCancel")->click();
+        return !box->isVisible();
+    }));
+    CHECK(QSettings().value("desktop/key0").toString() == "F8");
+    OpenFolderProbe probe;
+    QDesktopServices::setUrlHandler("file", &probe, "capture");
+    const bool opened = click("openDatabaseFolder");
+    QDesktopServices::unsetUrlHandler("file");
+    CHECK(opened && probe.path.toLocalFile() == temp.path());
     CHECK(answer("appRestart", QMessageBox::No));
     CHECK(click("homeRead"));
     w.findChild<QDoubleSpinBox *>("homeLongitude")->setValue(119.618);
@@ -126,7 +147,18 @@ int main(int argc, char **argv) {
         CHECK(file(name + "Browse", {}));
         CHECK(click(name + "Reset"));
     }
+    int channel = 0;
     for (auto key : QStringList{"localModel/channel1", "localModel/channel2"}) {
+        ++channel;
+        QFile sample(temp.filePath(channel == 1 ? "choice.onnx" : "choice.pt"));
+        CHECK(sample.open(QIODevice::WriteOnly));
+        sample.close();
+        CHECK(file(key + "Pick", sample.fileName()) && line(key)->text() == sample.fileName());
+        CHECK(click(key + "Open"));
+        CHECK(line("aiModel")->isVisible() && line("aiModel")->text() == sample.fileName() &&
+              combo("aiSource")->currentIndex() == 2 + channel &&
+              combo("aiBackend")->currentData().toString() == (channel == 1 ? "onnx" : "ultralytics"));
+        CHECK(open("基本设置"));
         CHECK(file(key + "Pick", {}));
         CHECK(click(key + "Clear") && !button(key + "Open")->isEnabled());
     }
@@ -142,7 +174,8 @@ int main(int argc, char **argv) {
     int seq = 0;
     for (auto title : QStringList{"录像机管理", "摄像机管理", "广域光电搜索器"}) {
         CHECK(open(title));
-        CHECK(click("fleetNew"));
+        CHECK(click("fleetNew") && click("fleetLocated") && button("fleetLocated")->isChecked());
+        CHECK(click("fleetLocated") && !button("fleetLocated")->isChecked());
         const QString type = QStringList{"NVR", "IPC", "GSS"}[seq++];
         CHECK(combo("fleetKind")->currentText() == type);
         line("fleetName")->setText("本机" + type);
@@ -185,6 +218,139 @@ int main(int argc, char **argv) {
     CHECK(answer("fleetClear", QMessageBox::No) && store.profiles().size() == 3);
     CHECK(answer("fleetClear", QMessageBox::Yes) && store.profiles().size() == 2);
     CHECK(file("fleetImport", saved) && store.profiles().size() == 3);
+    CHECK(open("摄像机管理"));
+    auto *fleet = w.findChild<Fleet *>();
+    auto *tree = fleet->findChild<QTreeWidget *>("fleetTree");
+    auto nodes = tree->findItems("本机IPC", Qt::MatchExactly | Qt::MatchRecursive);
+    CHECK(nodes.size() == 1);
+    tree->setCurrentItem(nodes.first());
+    CHECK(answer("fleetRemove", QMessageBox::No) && store.profiles().size() == 3);
+    CHECK(answer("fleetRemove", QMessageBox::Yes) && store.profiles().size() == 2);
+    Profile ipc;
+    ipc.ip = "127.0.0.1";
+    ipc.kind = "IPC";
+    ipc.name = "临时终端";
+    ipc.located = true;
+    ipc.lon = 119.5;
+    ipc.lat = 29.0;
+    CHECK(store.save(ipc));
+    nodes = tree->findItems(ipc.name, Qt::MatchExactly | Qt::MatchRecursive);
+    CHECK(nodes.size() == 1);
+    tree->setCurrentItem(nodes.first());
+    const auto authKey =
+        "access/profile-" + QString::number(nodes.first()->data(0, Qt::UserRole).toInt()) + "/auth";
+    QSettings().setValue(authKey, true);
+    int routed = -1;
+    auto receiver = QObject::connect(fleet, &Fleet::selected, &w, [&](const Profile &p, int code) {
+        routed = p.name == ipc.name && p.ip == ipc.ip && p.located && p.lon == ipc.lon && p.lat == ipc.lat
+                     ? code
+                     : -1;
+    });
+    for (int code : {0, 1, 4, 5, 2, 3}) {
+        if (!fleet->isVisible())
+            CHECK(open("系统设置") && open("摄像机管理"));
+        if (code == 2 || code == 3) {
+            CHECK(modal("fleetAction" + QString::number(code), [code](QDialog *box) {
+                auto *stream = box->findChild<QComboBox *>("accessStream");
+                return stream && stream->currentIndex() == code - 2 &&
+                       box->findChild<QCheckBox *>("accessVideo")->isChecked();
+            }));
+        } else {
+            CHECK(click("fleetAction" + QString::number(code)));
+        }
+        CHECK(routed == code);
+        if (code == 4) {
+            CHECK(button("goto电子地图")->isChecked());
+            auto *zoom = w.findChild<QSpinBox *>("mapZoom");
+            CHECK(click("mapOverview") && zoom->value() == 3);
+            CHECK(click("mapPlus") && zoom->value() == 4);
+            CHECK(click("mapMinus") && zoom->value() == 3);
+        }
+    }
+    QObject::disconnect(receiver);
+    if (!fleet->isVisible())
+        CHECK(open("系统设置"));
+    CHECK(click("returnHome") && button("goto视频监控")->isChecked());
+    CHECK(click("showAlerts") && w.findChild<QTableWidget *>("monitorAlarms")->isVisible());
+    CHECK(click("showMessages") && w.findChild<QTableWidget *>("monitorMessages")->isVisible());
+    auto *list = w.findChild<QTreeWidget *>("deviceTree");
+    auto *menu = w.findChild<QToolButton *>("deviceMenu");
+    // Exercise both the device menu and the context menu with temporary credentials disabled.
+    auto choose = [&](QString key, bool context = false, int expectedStream = -1) {
+        if (!menu->isVisible() && !open("视频监控"))
+            return false;
+        QObject lifetime;
+        bool activated = false;
+        QEventLoop menuWait;
+        bool accepted = expectedStream < 0;
+        QTimer::singleShot(35, &lifetime, [&] {
+            auto *popup = qobject_cast<QMenu *>(app.activePopupWidget());
+            if (!popup)
+                return;
+            for (auto *a : popup->actions()) {
+                if (a->objectName() != key || !a->isVisible() || !a->isEnabled())
+                    continue;
+                auto pos = popup->actionGeometry(a).center();
+                if (!popup->rect().contains(pos) || popup->actionAt(pos) != a)
+                    break;
+                QObject::connect(a, &QAction::triggered, &lifetime, [&] { activated = true; });
+                if (expectedStream >= 0)
+                    QTimer::singleShot(35, &lifetime, [&] {
+                        auto *d = qobject_cast<QDialog *>(app.activeModalWidget());
+                        if (!d)
+                            return;
+                        auto *box = d->findChild<QComboBox *>("accessStream");
+                        accepted = box && box->currentIndex() == expectedStream;
+                        d->reject();
+                    });
+                for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+                    QMouseEvent event(type, pos, popup->mapToGlobal(pos), Qt::LeftButton,
+                                      type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                                      Qt::NoModifier);
+                    app.sendEvent(popup, &event);
+                }
+                break;
+            }
+            popup->close();
+            menuWait.quit();
+        });
+        qInfo() << "Activate" << key;
+        if (!context)
+            menu->click();
+        else {
+            const auto rows = list->findItems(ipc.name, Qt::MatchContains | Qt::MatchRecursive);
+            if (rows.size() != 1)
+                return false;
+            list->setCurrentItem(rows.first());
+            list->scrollToItem(rows.first());
+            const auto pos = list->visualItemRect(rows.first()).center();
+            QContextMenuEvent event(QContextMenuEvent::Mouse, pos, list->viewport()->mapToGlobal(pos));
+            app.sendEvent(list->viewport(), &event);
+        }
+        app.processEvents();
+        if (!activated && app.activePopupWidget()) {
+            QTimer::singleShot(500, &menuWait, &QEventLoop::quit);
+            menuWait.exec();
+        }
+        qInfo() << key << activated << accepted;
+        return activated && accepted;
+    };
+    CHECK(choose("deviceManageIpc") && button("goto摄像机管理")->isChecked());
+    CHECK(choose("deviceManageNvr") && button("goto录像机管理")->isChecked());
+    CHECK(choose("deviceManageGss") && button("goto广域光电搜索器")->isChecked());
+    CHECK(choose("deviceOnvif") && button("gotoONVIF")->isChecked());
+    CHECK(choose("deviceAI") && line("aiModel")->isVisible());
+    CHECK(choose("deviceStop"));
+    QSettings().setValue("access/start", "simulated");
+    CHECK(choose("deviceForgetStartup"));
+    QSettings().remove("access/start");
+    CHECK(choose("treeMain", true, 0) && choose("treeSub", true, 1) && choose("treeAccess", true, 0));
+    CHECK(choose("treeConfig", true) && button("goto设备参数")->isChecked());
+    CHECK(choose("treeTofu", true) && button("goto48M 管理")->isChecked());
+    CHECK(choose("treeOnvif", true) && button("gotoONVIF")->isChecked());
+    QSettings().remove(authKey);
+    if (!fleet->isVisible())
+        CHECK(open("系统设置"));
     CHECK(open("用户管理") && click("operatorAdd"));
     auto *users = w.findChild<QTableWidget *>("operators");
     auto fillUser = [&](QString name, QString pass) {
@@ -197,6 +363,12 @@ int main(int argc, char **argv) {
     CHECK(click("operatorSave") && !users->rowCount());
     fillUser("维护员", secret);
     CHECK(click("operatorSave") && users->rowCount() == 1);
+    CHECK(click("operatorAdd"));
+    CHECK(!button("right5")->isEnabled());
+    CHECK(click("operatorAdmin") && button("right5")->isChecked() && !button("right5")->isEnabled());
+    CHECK(click("operatorAdmin") && !button("right5")->isChecked() && !button("right5")->isEnabled());
+    for (int i : {2, 3, 4, 6})
+        CHECK(click("right" + QString::number(i)) && !button("right" + QString::number(i))->isChecked());
     CHECK(click("operatorAdd"));
     fillUser("回放员", secret);
     CHECK(click("right1") && click("right0"));
@@ -222,8 +394,67 @@ int main(int argc, char **argv) {
     users->setCurrentCell(0, 0);
     users->selectRow(0);
     CHECK(!button("operatorDelete")->isEnabled());
-    CHECK(open("日志查询") && preview("journalPrint"));
+    CHECK(click("operatorAdd"));
+    fillUser("待删除", secret);
+    CHECK(click("operatorSave") && users->rowCount() == 3);
+    users->setCurrentCell(2, 0);
+    users->selectRow(2);
+    CHECK(answer("operatorDelete", QMessageBox::No) && users->rowCount() == 3);
+    CHECK(answer("operatorDelete", QMessageBox::Yes) && users->rowCount() == 2);
+    auto checkCsv = [&](const QString &prefix) {
+        auto path = temp.filePath(prefix + ".csv");
+        QFile csv(path);
+        if (!click(prefix + "Live") || button(prefix + "Live")->isChecked() || !click(prefix + "Live") ||
+            !file(prefix + "Csv", path) || !csv.open(QIODevice::ReadOnly))
+            return false;
+        const auto bytes = csv.readAll();
+        return bytes.startsWith("\xef\xbb\xbfID,") && bytes.count('\n') > 1;
+    };
+    CHECK(open("目标与告警"));
+    for (int i = 0; i < 32; ++i)
+        CHECK(store.alarm("127.0.0.1") > 0);
+    auto *eventPage = w.findChild<QWidget *>("journalEvents");
+    auto *dest = eventPage->findChild<QSpinBox *>("journalDestination");
+    eventPage->findChild<QComboBox *>("journalCategory")->setCurrentText("告警");
+    CHECK(click("eventQuery") && dest->maximum() == 2);
+    CHECK(click("eventNext") && dest->value() == 2 && click("eventPrevious") && dest->value() == 1);
+    CHECK(click("eventLast") && dest->value() == 2 && click("eventFirst") && dest->value() == 1);
+    dest->setValue(2);
+    CHECK(click("eventJump") && checkCsv("event"));
+    CHECK(open("日志查询") && preview("journalPrint") && checkCsv("journal"));
+    for (auto suffix : {QString("pdf"), QString("xlsx")}) {
+        auto path = temp.filePath("journal." + suffix);
+        CHECK(file(suffix == "pdf" ? "journalPdf" : "journalXlsx", path));
+        QFile journal(path);
+        CHECK(journal.open(QIODevice::ReadOnly) && journal.size() > 1000 &&
+              journal.read(5).startsWith(suffix == "pdf" ? "%PDF" : "PK"));
+    }
     w.close();
+    // A direct teardown while a control request is still pending used to run
+    // DevicePage callbacks after Workbench had already destroyed its state.
+    QTcpServer pending, media;
+    CHECK(pending.listen(QHostAddress::LocalHost) && media.listen(QHostAddress::LocalHost));
+    ipc.name = "退出测试";
+    ipc.control = pending.serverPort();
+    ipc.main = QString("rtsp://127.0.0.1:%1/live").arg(media.serverPort());
+    CHECK(store.save(ipc));
+    {
+        Workbench interrupted(store, 3, true);
+        interrupted.show();
+        app.processEvents();
+        auto *list = interrupted.findChild<QTreeWidget *>("fleetTree");
+        const auto rows = list->findItems(ipc.name, Qt::MatchExactly | Qt::MatchRecursive);
+        CHECK(rows.size() == 1);
+        list->setCurrentItem(rows.first());
+        auto *launch = interrupted.findChild<QAbstractButton *>("fleetAction2");
+        CHECK(launch && launch->isVisible() && launch->isEnabled());
+        launch->click();
+        CHECK(pending.hasPendingConnections() || pending.waitForNewConnection(1500));
+    }
+    auto *client = pending.nextPendingConnection();
+    CHECK(client &&
+          (client->state() == QAbstractSocket::UnconnectedState || client->waitForDisconnected(1500)));
+    app.processEvents();
     Store again(temp.filePath("profiles.sqlite"));
     CHECK(!Operators::authenticate(again, "回放员", "wrong"));
     QTimer::singleShot(25, &app, [&] {
@@ -248,3 +479,5 @@ int main(int argc, char **argv) {
                "serial profiles and preferences";
     return 0;
 }
+
+#include "admin.moc"

@@ -2,6 +2,27 @@
 #include <QPrintPreviewDialog>
 #include "video/VideoChannel.h"
 
+static bool context(QWidget *target, const QString &id) {
+    bool triggered = false;
+    QTimer::singleShot(40, target, [&] {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!menu)
+            return;
+        for (auto *action : menu->findChildren<QAction *>()) {
+            if (action->objectName() == id || action->text() == id) {
+                triggered = action->isEnabled();
+                action->trigger();
+                break;
+            }
+        }
+        menu->close();
+    });
+    const QPoint point(15, 15);
+    QContextMenuEvent e(QContextMenuEvent::Mouse, point, target->mapToGlobal(point));
+    QApplication::sendEvent(target, &e);
+    return triggered;
+}
+
 // All fixture files, exports and reversible removals are confined to a fresh directory.
 static int checkReviewControls() {
     QTemporaryDir root;
@@ -22,29 +43,10 @@ static int checkReviewControls() {
     spin(45);
     auto button = [&](QString id) { return page.findChild<QPushButton *>(id); };
     auto tool = [&](QString id) { return page.findChild<QToolButton *>(id); };
-    auto context = [&](QWidget *target, QString id) {
-        bool triggered = false;
-        QTimer::singleShot(40, target, [&] {
-            auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
-            if (!menu)
-                return;
-            for (auto *action : menu->findChildren<QAction *>()) {
-                if (action->objectName() == id || action->text() == id) {
-                    triggered = action->isEnabled();
-                    action->trigger();
-                    break;
-                }
-            }
-            menu->close();
-        });
-        const QPoint point(15, 15);
-        QContextMenuEvent e(QContextMenuEvent::Mouse, point, target->mapToGlobal(point));
-        QApplication::sendEvent(target, &e);
-        return triggered;
-    };
     int selection = 0;
     auto *split = page.findChild<QComboBox *>("videoSplit");
-    QObject::connect(split, &QComboBox::currentIndexChanged, &page, [&] { selection = split->currentData().toInt(); });
+    QObject::connect(split, &QComboBox::currentIndexChanged, &page,
+                     [&] { selection = split->currentData().toInt(); });
     REQUIRE(context(page.findChild<QWidget *>("videoTile1"), "videoGroup16From49"));
     REQUIRE(selection == 16);
     REQUIRE(page.selectedChannel() == 49 && page.findChild<QWidget *>("videoTile64")->isVisible());
@@ -53,6 +55,63 @@ static int checkReviewControls() {
     REQUIRE(page.selectedChannel() == 64 && page.findChild<QWidget *>("videoTile52")->isVisible());
     tool("videoLayout4")->click();
     REQUIRE(page.selectedChannel() == 1 && selection == 4);
+    REQUIRE(split->count() == 7);
+    for (int count : {64, 36, 25}) {
+        REQUIRE(!tool(QString("videoLayout%1").arg(count))->isVisible());
+        page.setLayoutEnabled(count, true);
+    }
+    REQUIRE(split->count() == 10);
+    const auto tileAt = [&](int channel) {
+        return page.findChild<QWidget *>(QString("videoTile%1").arg(channel));
+    };
+    for (auto size : {QSize(394, 255), QSize(660, 620), QSize(945, 710), QSize(1200, 760)}) {
+        page.resize(size);
+        for (int count : {25, 36, 64, 4}) {
+            auto *layout = tool(QString("videoLayout%1").arg(count));
+            layout->click();
+            spin(45);
+            REQUIRE(page.size() == size && layout->isVisible() && layout->isChecked());
+            QRegion occupied;
+            for (int i = 1; i <= 64; ++i) {
+                auto *tile = tileAt(i);
+                REQUIRE(tile->isVisible() == (i <= count));
+                if (i > count)
+                    continue;
+                QRect rect(tile->mapTo(&page, QPoint()), tile->size());
+                REQUIRE(page.rect().contains(rect) && !occupied.intersects(rect) && !rect.isEmpty());
+                occupied += rect;
+            }
+            for (auto *entry : page.findChild<QWidget *>("videoStrip")->findChildren<QToolButton *>()) {
+                if (!entry->isVisible())
+                    continue;
+                QRect rect(entry->mapTo(&page, QPoint()), entry->size());
+                REQUIRE(page.rect().contains(rect) && !occupied.intersects(rect));
+                occupied += rect;
+            }
+        }
+    }
+    for (int count : {4, 6, 8, 9, 13, 16, 25, 36, 64}) {
+        const int limit = count == 4 || count == 6 ? 36 : 64;
+        QList<int> starts;
+        for (int base = 0; base + count <= limit; base += count)
+            starts << base + 1;
+        if (count == 13 || count == 25 || count == 36)
+            starts << 65 - count;
+        for (int start : starts) {
+            const auto name = QString("videoGroup%1From%2").arg(count).arg(start);
+            REQUIRE(context(tileAt(page.selectedChannel()), name));
+            REQUIRE(split->currentData().toInt() == count);
+            for (int i = 1; i <= 64; ++i)
+                REQUIRE(tileAt(i)->isVisible() == (i >= start && i < start + count));
+        }
+    }
+    page.setLayoutEnabled(64, false);
+    REQUIRE(split->currentData().toInt() == 4 && !tool("videoLayout64")->isVisible());
+    page.setLayoutEnabled(36, false);
+    page.setLayoutEnabled(25, false);
+    REQUIRE(split->count() == 7);
+    page.resize(1024, 565);
+    qInfo() << "PASS all monitor layout groups, 25/36/64 grids, 4 viewports, removal and fallback";
     page.setPlayback(true);
     bool statistics = false;
     QObject::connect(&page, &VideoPage::showStatistics, [&] { statistics = true; });
@@ -64,6 +123,19 @@ static int checkReviewControls() {
     tool("playbackPhotos")->click();
     button("playbackSearch")->click();
     spin(60);
+    REQUIRE(table->rowCount() == 3);
+    QCheckBox *filter = nullptr;
+    for (auto *box : page.findChildren<QCheckBox *>())
+        if (box->text() == "按修改日期筛选")
+            filter = box;
+    REQUIRE(filter && filter->isVisible() && !filter->isChecked());
+    page.findChild<QDateEdit *>("playbackEndDate")->setDate(QDate::currentDate().addDays(-1));
+    REQUIRE(filter->isChecked() && !table->rowCount());
+    filter->click();
+    REQUIRE(!filter->isChecked() && table->rowCount() == 3);
+    filter->click();
+    REQUIRE(filter->isChecked() && !table->rowCount());
+    filter->click();
     REQUIRE(table->rowCount() == 3);
     table->setCurrentCell(0, 0);
     auto original = page.previewFrame(0);
@@ -99,6 +171,11 @@ static int checkReviewControls() {
             static_cast<QDialog *>(dialog)->accept();
         });
     };
+    FolderVisitor filesOpened;
+    QDesktopServices::setUrlHandler("file", &filesOpened, "visit");
+    const auto restoreHandler = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+    button("playbackReveal")->click();
+    REQUIRE(QFileInfo(filesOpened.last.toLocalFile()) == QFileInfo(root.filePath(tree)));
     selectPath(root.filePath("review.pdf"));
     button("playbackPdf")->click();
     QFile pdf(root.filePath("review.pdf"));
@@ -136,7 +213,37 @@ static int checkReviewControls() {
     REQUIRE(!table->rowCount());
     REQUIRE(context(table->viewport(), "撤销上次移入回收站"));
     REQUIRE(table->rowCount() == 3);
+    selectPath(root.filePath("download"));
+    button("playbackFolder")->click();
+    REQUIRE(table->rowCount() == 3);
+    for (int row = 0; row < table->rowCount(); ++row)
+        REQUIRE(QFileInfo(table->item(row, 0)->data(Qt::UserRole).toString()).absoluteDir() ==
+                QDir(root.filePath("download")));
+    filesOpened.last = QUrl();
+    button("playbackReveal")->click();
+    REQUIRE(QFileInfo(filesOpened.last.toLocalFile()) == QFileInfo(root.filePath("download")));
+    REQUIRE(context(table->viewport(), "查询全部保存目录"));
+    REQUIRE(table->rowCount() == 3);
+    REQUIRE(QFileInfo(table->item(0, 0)->data(Qt::UserRole).toString()).absoluteDir() ==
+            QDir(root.filePath(tree)));
+    const auto localImage = root.filePath("download/Ch1_demo2.jpg");
+    selectPath(localImage);
+    button("playbackBrowse")->click();
+    REQUIRE(!page.previewFrame(0).isNull() && page.previewFrame(0) == QImage(localImage));
+    filesOpened.last = QUrl();
+    button("playbackReveal")->click();
+    REQUIRE(QFileInfo(filesOpened.last.toLocalFile()) == QFileInfo(root.filePath("download")));
     page.setPlayback(false);
+    tool("videoConfigure")->click();
+    selectPath(root.path());
+    button("videoChooseFolder")->click();
+    REQUIRE(QFileInfo(QSettings().value("video/folder").toString()) == QFileInfo(root.path()));
+    button("videoMediaBrowse")->click();
+    REQUIRE(QFileInfo(filesOpened.last.toLocalFile()) == QFileInfo(root.path()));
+    selectPath(media::tool("ffmpeg"));
+    button("videoPick")->click();
+    button("videoCloseSettings")->click();
+    REQUIRE(!button("videoCloseSettings")->isVisible());
     const QStringList keys{"photo", "video", "alarmPhoto", "alarmVideo"};
     for (const auto &key : keys)
         QSettings().setValue("media/" + key, root.filePath(key));

@@ -1,7 +1,12 @@
 // Synthetic local server and offscreen GUI. No camera, account, settings file or port reservation needed.
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
+#include "desk/ConsoleStyle.h"
 #include <QApplication>
+#include <QDateTime>
+#include <QScopeGuard>
+#include <algorithm>
+#include <functional>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -17,6 +22,8 @@
 #include <QMouseEvent>
 #include <QRadioButton>
 #include <QSlider>
+#include <QSettings>
+#include <QDoubleSpinBox>
 #include <QtEndian>
 #include <QPushButton>
 #include <QSpinBox>
@@ -29,10 +36,10 @@
 
 using namespace CameraWire;
 namespace {
-template <typename Condition> bool waitFor(Condition condition) {
+template <typename Condition> bool waitFor(Condition condition, int limit = 5000) {
     QElapsedTimer clock;
     clock.start();
-    while (!condition() && clock.elapsed() < 5000) {
+    while (!condition() && clock.elapsed() < limit) {
         QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
         QThread::msleep(5);
     }
@@ -198,7 +205,7 @@ bool monitorChecks() {
     const QList<QPair<int, QByteArray>> reads{
         {0x0B09, QByteArray(2, 0)},                 {0x0B13, QByteArray(1, 9) + ip.toLatin1()},
         {0x0B34, QByteArray(17, 0)},                {0x0B05, QByteArray::fromHex("000500")},
-        {0x0B20, QByteArray::fromHex("0010")},      {0x0D08, QByteArray::fromHex("00010000000700")},
+        {0x0B20, QByteArray::fromHex("0010")},      {0x0D08, QByteArray::fromHex("00010000003700")},
         {0x0B44, QByteArray::fromHex("0001")}};
     for (const auto &read : reads) {
         if (!expect(read.first, read.first == 0x0D08 ? QByteArray(1, 1) : QByteArray()) ||
@@ -230,17 +237,26 @@ bool monitorChecks() {
             return false;
         box->click();
     }
-    auto *speed = panel->findChild<QSlider *>();
+    auto *speed = panel->findChild<QSlider *>("monitorHandSpeed");
     speed->setValue(19);
-    for (int d : {12, 8, 10, 4, 0, 2, 20, 16, 18, 64}) {
+    for (int d : {12, 8, 10, 4, 0, 2, 20, 16, 18}) {
         button(!d ? "motionStop" : d == 64 ? "monitorZoomOut" : "motion" + QString::number(d))->click();
         if (!expect(0x0D0C, pelco(7, d, 19)) || (d && !expect(0x0D0C, pelco(7, 0, 0))))
             return false;
     }
     speed->setValue(13);
-    zoom->click();
-    if (!expect(0x0D0C, pelco(7, 32, 13)) || !expect(0x0D0C, pelco(7, 0, 0)))
-        return false;
+    // Separate route (7) and lens (3), plus distinct release commands for zoom and focus.
+    const QStringList lensKeys{"monitorZoomIn", "monitorZoomOut", "monitorFocusIn", "monitorFocusOut"};
+    const QList<QByteArray> frames{"07ff030020000023", "07ff030040000043", "07ff030100000004", "07ff030080000083"};
+    for (int i = 0; i < lensKeys.size(); ++i) {
+        auto *key = button(lensKeys[i]);
+        if (!key || !key->isEnabled())
+            return false;
+        key->click();
+        if (!expect(0x0D0C, QByteArray::fromHex(frames[i])) ||
+            !expect(0x0D0C, QByteArray::fromHex(i < 2 ? "07ff030060000063" : "07ff030180000084")))
+            return false;
+    }
     QElapsedTimer elapsed;
     elapsed.start();
     QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
@@ -252,7 +268,7 @@ bool monitorChecks() {
     elapsed.restart();
     QMetaObject::invokeMethod(zoom, "pressed", Qt::DirectConnection);
     panel->hide();
-    if (!expect(0x0D0C, pelco(7, 32, 13)) || !expect(0x0D0C, pelco(7, 0, 0)) || elapsed.elapsed() >= 1500)
+    if (!expect(0x0D0C, QByteArray::fromHex("07ff030020000023")) || !expect(0x0D0C, QByteArray::fromHex("07ff030060000063")) || elapsed.elapsed() >= 1500)
         return false;
     panel->show();
     QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
@@ -346,7 +362,11 @@ bool monitorChecks() {
     button("monitorRefresh")->click();
     if (!expect(0x0B1E))
         return false;
-    peer->write(example(0x0B1E));
+    // Exercise the fourth checkbox only after a model that actually advertises four categories.
+    auto *fourth = panel->findChild<QCheckBox *>("monitorClass3");
+    if (!fourth || fourth->isVisible() || fourth->isEnabled())
+        return false;
+    peer->write(encode(0x0B1E, QByteArray::fromHex("0028")));
     for (const auto &read : reads) {
         if (read.first == 0x0B13 || read.first == 0x0B34)
             continue;
@@ -354,7 +374,15 @@ bool monitorChecks() {
             return false;
         peer->write(encode(read.first, read.second));
     }
-    if (!waitFor([&] { return !warning->isVisible() && type->isEnabled() && type->isChecked(); }))
+    if (!waitFor([&] { return !warning->isVisible() && type->isEnabled() && type->isChecked(); }) ||
+        type->text() != "人" || !fourth->isVisible() || !fourth->isEnabled() || fourth->isChecked() ||
+        fourth->text() != "无人机")
+        return false;
+    fourth->click();
+    if (!fourth->isChecked() || !type->isChecked())
+        return false;
+    fourth->click();
+    if (fourth->isChecked() || peer->bytesAvailable())
         return false;
     QImage snapshot(640, 360, QImage::Format_RGB32);
     snapshot.fill(Qt::darkBlue);
@@ -534,10 +562,591 @@ bool monitorChecks() {
     page.stopAll();
     return ended.size() == 4 && !ended.last() && ready.size() == 1 && !up->isEnabled();
 }
+// An authenticated single-camera fixture records and answers the exact serial and maintenance frames.
+bool cameraActionChecks() {
+#define CHECK_CAMERA(expr)                                                                                 \
+    do {                                                                                                   \
+        if (!(expr)) {                                                                                     \
+            qCritical() << "Camera control check failed" << __LINE__ << #expr;                             \
+            return false;                                                                                  \
+        }                                                                                                  \
+    } while (false)
+    QTcpServer server;
+    server.setProxy(QNetworkProxy::NoProxy);
+    CHECK_CAMERA(server.listen(QHostAddress::LocalHost, 0));
+    const QString ip = "127.0.0.1";
+    QTcpSocket *peer = nullptr;
+    QByteArray pending, maintenanceReply(1, 0);
+    QList<QPair<int, QByteArray>> commands;
+    QStringList reports, maintenance;
+    QList<bool> retries;
+    bool reject = false;
+    int pan = 0;
+    DevicePage page;
+    QWidget host;
+    auto *panel = page.createMonitorPanel(&host);
+    panel->resize(275, 850);
+    host.resize(panel->size());
+    host.show();
+    auto button = [&](const QString &key) { return panel->findChild<QPushButton *>(key); };
+    auto *ready = button("cameraPreset0Row0");
+    CHECK_CAMERA(ready && !ready->isEnabled());
+    auto pose = [&] {
+        QByteArray data(14, 0);
+        qToBigEndian<quint16>(100, data.data());
+        qToBigEndian<qint32>(pan, data.data() + 2);
+        qToBigEndian<qint32>(-100, data.data() + 6);
+        peer->write(encode(0x0C08, data));
+    };
+    QObject::connect(&server, &QTcpServer::newConnection, &page, [&] {
+        peer = server.nextPendingConnection();
+        pending.clear();
+        QObject::connect(peer, &QTcpSocket::readyRead, &page, [&, client = peer] {
+            if (client != peer)
+                return;
+            pending += client->readAll();
+            while (pending.size() >= 12) {
+                const int n = number(pending, 7), code = number(pending, 5);
+                if (pending.size() < 12 + n)
+                    return;
+                const auto p = pending.mid(9, n);
+                if (encode(code, p) != pending.left(12 + n))
+                    qFatal("Incorrect packet in camera fixture");
+                pending.remove(0, 12 + n);
+                QByteArray answer(1, 0);
+                if (code == 0x0D0C || code == 0x0D0B || code == 0x0B36) {
+                    commands.append({code, p});
+                    answer = reject ? QByteArray(1, 9) : QByteArray::fromHex("00ab");
+                    reject = false;
+                } else if (code == 0x0B14 || code == 0x0E04 || code == 0x0E02 || code == 0x0E03) {
+                    commands.append({code, p});
+                    if (maintenanceReply.isEmpty())
+                        continue;
+                    answer = maintenanceReply;
+                } else {
+                    for (const auto &cmd : catalog()) {
+                        if (cmd.code != code)
+                            continue;
+                        answer = QByteArray(qMax(1, cmd.length), 0);
+                        if (code == 0x0D08)
+                            answer[5] = 0x11;
+                        if (code == 0x0B13)
+                            answer = QByteArray(1, 9) + ip.toLatin1();
+                        if (code == 0x0B34)
+                            answer = QByteArray(17, 0);
+                    }
+                }
+                client->write(encode(code, answer));
+            }
+        });
+    });
+    QObject::connect(&page, &DevicePage::activity, &page, [&](const QString &s) { reports << s; });
+    QObject::connect(&page, &DevicePage::maintenanceResult, &page,
+                     [&](const QString &, int, const QString &issue) { maintenance << issue; });
+    QObject::connect(&page, &DevicePage::monitorEnded, &page,
+                     [&](const QString &, bool retry) { retries << retry; });
+    auto login = [&] {
+        page.setMonitorTarget(ip);
+        return page.connectFromMonitor(ip, server.serverPort(), "fixture", "fixture") &&
+               waitFor([&] { return ready->isEnabled(); });
+    };
+    auto confirm = [&](QPushButton *control, bool yes = true) {
+        bool answered = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &page, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                answered = true;
+                box->button(yes ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            }
+        });
+        timer.start(20);
+        control->click();
+        return answered;
+    };
+    auto expect = [&](int code, const QByteArray &payload) {
+        if (!waitFor([&] { return !commands.isEmpty(); }, 6500))
+            return false;
+        const auto seen = commands.takeFirst();
+        if (seen.first != code || seen.second != payload) {
+            qCritical() << "Expected" << code << payload.toHex() << "saw" << seen.first << seen.second.toHex();
+            return false;
+        }
+        return true;
+    };
+    auto packet = [](int code, int value) {
+        return QByteArray::fromHex("01ff0100") + char(code) + char(value >> 8) + char(value) +
+               char(1 + code + (value >> 8) + value);
+    };
+    auto idle = [&] { return waitFor([&] { return ready->isEnabled(); }); };
+    auto snapshot = [](QWidget *widget, const QString &label) {
+        const auto dest = qEnvironmentVariable("CAMERA_UI_OUTPUT");
+        if (!dest.isEmpty()) {
+            QDir().mkpath(dest);
+            if (!widget->grab().save(QDir(dest).filePath(label + ".png")))
+                qFatal("Failed to save camera verification image");
+        }
+    };
+    CHECK_CAMERA(login());
+    snapshot(panel, "ptz");
+    auto *slider = panel->findChild<QSlider *>("monitorZoomSpeed");
+    CHECK_CAMERA(slider && slider->value() == 1);
+    for (int n : {0, 1, 2, 3}) {
+        slider->setValue(n);
+        CHECK_CAMERA(expect(0x0D0C, packet(0x25, n)) && idle());
+    }
+    reject = true;
+    slider->setValue(1);
+    CHECK_CAMERA(expect(0x0D0C, packet(0x25, 1)) && idle() && slider->value() == 3);
+    button("cameraDiagnostics")->click();
+    auto *feedback = panel->findChild<QLineEdit *>("cameraQueryResult");
+    QCoreApplication::processEvents();
+    snapshot(feedback->window(), "diagnostics");
+    auto *clearQuery = button("cameraQueryClear");
+    CHECK_CAMERA(feedback->window()->rect().contains(clearQuery->geometry()));
+    for (int i = 0; i < 4; ++i) {
+        button("cameraQuery" + QString::number(i))->click();
+        const auto payload = i == 2 ? QByteArray::fromHex("0181090447ff") : packet(i == 0 ? 0x51 : i == 1 ? 0x53 : 0, 0);
+        CHECK_CAMERA(expect(i == 2 ? 0x0D0B : 0x0D0C, payload));
+        CHECK_CAMERA(idle());
+        CHECK_CAMERA(feedback->text() == "00 AB");
+        button("cameraQueryClear")->click();
+        CHECK_CAMERA(feedback->text().isEmpty());
+    }
+    feedback->window()->close();
+    CHECK_CAMERA(confirm(button("monitorWiperOn")) && expect(0x0D0C, packet(9, 1)) && idle());
+    CHECK_CAMERA(confirm(button("monitorWiperOff")) && expect(0x0D0C, packet(11, 1)) && idle());
+    auto focusMode = [&](bool on, bool yes) {
+        QTimer steps;
+        int stage = 0;
+        QObject::connect(&steps, &QTimer::timeout, &page,[&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box) return;
+            if (!stage) {
+                for (auto *b : box->buttons())
+                    if (b->text() == (on ? "自动聚焦" : "手动聚焦")) {
+                        ++stage;
+                        return b->click();
+                    }
+                return box->reject();
+            }
+            steps.stop();
+            ++stage;
+            box->button(yes ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+        });
+        steps.start(20);
+        button("cameraFocusMode")->click();
+        return stage == 2;
+    };
+    CHECK_CAMERA(focusMode(true,false) && commands.isEmpty());
+    CHECK_CAMERA(focusMode(true,true) && expect(0x0D0C,QByteArray::fromHex("018101043802ff")) && idle());
+    CHECK_CAMERA(focusMode(false,true) && expect(0x0D0C,QByteArray::fromHex("018101043803ff")) && idle());
+    auto *calibrate = button("cameraCalibrate");
+    CHECK_CAMERA(confirm(calibrate, false) && commands.isEmpty());
+    CHECK_CAMERA(confirm(calibrate));
+    CHECK_CAMERA(expect(0x0D0C, packet(7, 101)));
+    calibrate->click();
+    CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && idle());
+    CHECK_CAMERA(confirm(calibrate));
+    CHECK_CAMERA(expect(0x0D0C, packet(7, 101)));
+    QElapsedTimer waiting;
+    waiting.start();
+    page.requestMaintenance(ip, 0x0E04, {});
+    CHECK_CAMERA(!maintenance.isEmpty() && !maintenance.takeFirst().isEmpty());
+    for (auto hex : {"018101043802ff", "01810109832c0201ff", "018101043812ff", "01810104370201ff"}) {
+        CHECK_CAMERA(expect(0x0D0B, QByteArray::fromHex(hex)));
+    }
+    CHECK_CAMERA(waiting.elapsed() >= 10000 && idle());
+    button("monitorPanorama")->click();
+    auto *table = panel->findChild<QTableWidget *>("monitorPresets");
+    snapshot(panel, "presets");
+    CHECK_CAMERA(table && table->rowCount() == 20 && table->item(0, 0)->text() == "100");
+    table->item(2, 0)->setText("100");
+    CHECK_CAMERA(table->item(2, 0)->text() == "2");
+    table->item(2, 0)->setText("513");
+    table->item(2, 1)->setText("West");
+    CHECK_CAMERA(confirm(ready, false) && commands.isEmpty());
+    for (int row = 0; row < 20; ++row) {
+        const int value = row < 2 ? row + 100 : row == 2 ? 513 : row;
+        for (int col : {1, 0, 2}) {
+            auto *b = button(QString("cameraPreset%1Row%2").arg(col).arg(row));
+            table->scrollToItem(table->item(row, 0));
+            CHECK_CAMERA(b && confirm(b));
+            CHECK_CAMERA(expect(0x0D0C, packet(col == 0 ? 7 : col == 1 ? 3 : 5, value)) && idle());
+        }
+    }
+    page.setMonitorTarget("127.0.0.2");
+    CHECK_CAMERA(!ready->isEnabled() && table->item(2, 1)->text() != "West");
+    page.setMonitorTarget(ip);
+    CHECK_CAMERA(idle() && table->item(2, 1)->text() == "West" && slider->value() == 3);
+    page.setMonitorFrameProvider([&](const QString &target) {
+        if (target != ip)
+            return QImage();
+        QImage frame(320, 180, QImage::Format_RGB32);
+        frame.fill(pan ? Qt::blue : Qt::red);
+        return frame;
+    });
+    button("monitorMotion")->click();
+    auto *reference = button("monitorReference");
+    auto *resetReference = button("monitorReferenceReset");
+    CHECK_CAMERA(reference && resetReference && reference->isEnabled());
+    CHECK_CAMERA(confirm(resetReference, false) && commands.isEmpty());
+    QTimer pick;
+    bool selected = false;
+    QObject::connect(&pick, &QTimer::timeout, &page, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        if (auto *msg = qobject_cast<QMessageBox *>(dialog))
+            return msg->button(QMessageBox::Yes)->click();
+        if (dialog->objectName() != "cameraReference")
+            return dialog->reject();
+        auto *canvas = dialog->findChild<QWidget *>("referenceCanvas");
+        const auto fitted = QSize(320, 180).scaled(canvas->size(), Qt::KeepAspectRatio);
+        dialog->findChild<QSpinBox *>("referenceWidth")->setValue(fitted.width());
+        dialog->findChild<QSpinBox *>("referenceHeight")->setValue(fitted.height());
+        const QPoint p(300 + (canvas->width() - fitted.width()) / 2, 90 + (canvas->height() - fitted.height()) / 2);
+        QMouseEvent click(QEvent::MouseButtonPress, p, canvas->mapToGlobal(p), Qt::LeftButton,
+                          Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &click);
+        for (auto key : {Qt::Key_Up, Qt::Key_Left, Qt::Key_Right, Qt::Key_Down, Qt::Key_Right}) {
+            QKeyEvent step(QEvent::KeyPress, key, Qt::NoModifier);
+            QApplication::sendEvent(canvas, &step);
+        }
+        selected = true;
+        dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+    });
+    pick.start(25);
+    reference->click();
+    pick.stop();
+    CHECK_CAMERA(selected && expect(0x0B36, QByteArray::fromHex("012d005a")) && idle());
+    CHECK_CAMERA(confirm(resetReference) && expect(0x0B36, QByteArray(4, 0)) && idle());
+    button("monitorPanorama")->click();
+    button("monitorScan")->click();
+    auto *scanner = panel->findChild<QDialog *>("cameraPanorama");
+    auto *scan = button("scanStart");
+    auto *current = button("scanCurrent");
+    auto number = [&](const QString &id) { return scanner->findChild<QDoubleSpinBox *>("scan" + id); };
+    auto *status = scanner->findChild<QLabel *>("scanStatus");
+    CHECK_CAMERA(scanner->isVisible());
+    scan->click();
+    CHECK_CAMERA(status->text().contains("视场角"));
+    number("Fov")->setValue(2);
+    number("Arc")->setValue(1);
+    number("Rate")->setValue(1);
+    pose();
+    CHECK_CAMERA(waitFor([&] { return current->isEnabled(); }));
+    current->click();
+    CHECK_CAMERA(number("Yaw")->value() == 0 && number("Pitch")->value() == -1);
+    auto start = [&] {
+        pose();
+        if (!waitFor([&] { return current->isEnabled() && scan->isEnabled(); }))
+            return false;
+        return confirm(scan) && expect(0x0D0C, packet(0x4b, 0)) && expect(0x0D0C, packet(0x4d, 100)) &&
+               expect(0x0D0C, packet(2, 8 << 8));
+    };
+    CHECK_CAMERA(start());
+    pan = 100;
+    pose();
+    CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && idle());
+    CHECK_CAMERA(status->text().contains("完成") && button("scanSave")->isEnabled());
+    snapshot(scanner, "panorama");
+    auto *reverse = scanner->findChild<QCheckBox *>("scanReversed");
+    CHECK_CAMERA(reverse && reverse->isVisible() && reverse->isEnabled() && !reverse->isChecked());
+    reverse->click();
+    current->click();
+    CHECK_CAMERA(reverse->isChecked() && number("Yaw")->value() == -1 && number("Pitch")->value() == -1);
+    reverse->click();
+    current->click();
+    CHECK_CAMERA(!reverse->isChecked() && number("Yaw")->value() == 1 && number("Pitch")->value() == -1);
+    number("Yaw")->setValue(0);
+    QTemporaryDir root;
+    const auto file = root.filePath("panorama.png");
+    QTimer::singleShot(60, &page, [file] {
+        auto *chooser = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+        if (!chooser)
+            qFatal("Missing panorama capture save dialog");
+        chooser->findChild<QLineEdit *>("fileNameEdit")->setText(file);
+        QMetaObject::invokeMethod(chooser, "accept");
+    });
+    button("scanSave")->click();
+    const QImage joined(file);
+    CHECK_CAMERA(!joined.isNull() && joined.width() * 9 == joined.height() * 24 &&
+                 joined.pixelColor(0, 10) == QColor(Qt::red) && joined.pixelColor(joined.width() - 1, 10) == QColor(Qt::blue));
+    auto *view = scanner->findChild<QLabel *>("scanPreview");
+    auto *mode = scanner->findChild<QComboBox *>("scanClickMode");
+    CHECK_CAMERA(view && mode && view->isVisible());
+    scanner->resize(710, 740);
+    QApplication::processEvents();
+    auto tap = [&](QPointF at, int choice) {
+        bool seen = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, &page, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                seen = box->text().contains("0.50°");
+                box->button(choice > 0 ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            } else if (auto *d = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                       d && d->objectName() == "panoramaDetail") {
+                seen = choice == -1 && d->windowTitle().contains("0.50°");
+                snapshot(d, "panorama-detail");
+                d->reject();
+            }
+        });
+        timer.start(35);
+        QMouseEvent click(QEvent::MouseButtonPress,at,view->mapToGlobal(at),Qt::LeftButton,
+                          Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(view,&click);
+        return seen;
+    };
+    const auto viewport = view->contentsRect();
+    const auto shown = QStyle::alignedRect(Qt::LeftToRight, Qt::AlignCenter,
+        joined.size().scaled(viewport.size(), Qt::KeepAspectRatio), viewport);
+    const auto mid = QRectF(shown).center();
+    CHECK_CAMERA(tap(mid,-1) && commands.isEmpty());
+    mode->setCurrentIndex(1);
+    CHECK_CAMERA(!shown.contains({0,0}) && !tap({0,0},0) && commands.isEmpty());
+    CHECK_CAMERA(!tap({shown.left()+1.,mid.y()},0) && commands.isEmpty());
+    pose();
+    CHECK_CAMERA(tap(mid,0) && commands.isEmpty());
+    CHECK_CAMERA(tap(mid,1) && expect(0x0D0C,packet(0x4b,50)));
+    pan = 50;
+    pose();
+    CHECK_CAMERA(idle() && status->text().contains("目标方向") && commands.isEmpty());
+    CHECK_CAMERA(CameraWire::panoramaHeading(1, 35950, true) == packet(0x4b,49));
+    CHECK_CAMERA(CameraWire::panoramaHeading(1,0,true) == packet(0x4b,0));
+    CHECK_CAMERA(CameraWire::panoramaHeading(1,36000,false).isEmpty());
+    CHECK_CAMERA(tap(mid,1) && expect(0x0D0C,packet(0x4b,50)));
+    page.stopMotion();
+    CHECK_CAMERA(expect(0x0D0C,packet(0,0)) && idle());
+    // An old preview cannot be used to position another device.
+    page.setMonitorTarget("127.0.0.2");
+    CHECK_CAMERA(!scanner->isVisible() && view->text().contains("等待扫描") && commands.isEmpty());
+    page.setMonitorTarget(ip);
+    button("monitorScan")->click();
+    CHECK_CAMERA(scanner->isVisible() && mode->currentIndex()==0);
+    pan = 0;
+    scanner->findChild<QComboBox *>("scanMode")->setCurrentIndex(1);
+    CHECK_CAMERA(start());
+    pan = 100;
+    pose();
+    CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && expect(0x0D0C, packet(0x4b, 0)) && expect(0x0D0C, packet(0x4d, 100)));
+    pan = 0;
+    pose();
+    CHECK_CAMERA(expect(0x0D0C, packet(2, 8 << 8)));
+    button("scanStop")->click();
+    CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && idle());
+    CHECK_CAMERA(start());
+    page.stopMotion();
+    CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && idle());
+    CHECK_CAMERA(start());
+    CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && idle() && status->text().contains("姿态"));
+    button("scanClose")->click();
+    CHECK_CAMERA(!scanner->isVisible());
+    const QByteArray network = "192.168.000.100255.255.255.000192.168.000.0010.0.0.0";
+    page.requestMaintenance("127.0.0.2", 0x0E04, {});
+    page.requestMaintenance(ip, 0x0B14, network.chopped(1));
+    page.requestMaintenance(ip, 0x0E04, "bad");
+    page.requestMaintenance(ip, 0x0E03, {});
+    CHECK_CAMERA(maintenance.size() == 4 && !maintenance.contains(QString()) && commands.isEmpty());
+    maintenance.clear();
+    const QByteArray startUpdate = QByteArray(1, 9) + "127.0.0.1" + char(8) + "test.dev" + be16(5555);
+    const QByteArray invalidPath = QByteArray(1, 9) + "127.0.0.1" + char(10) + "../bad.dev" + be16(5555);
+    page.requestMaintenance(ip, 0x0E02, invalidPath);
+    page.requestMaintenance(ip, 0x0E02, startUpdate.chopped(1) + char(0));
+    CHECK_CAMERA(maintenance.size() == 2 && !maintenance.contains(QString()) && commands.isEmpty());
+    maintenance.clear();
+    auto acknowledge = [&](int code, const QByteArray &payload, int reply) {
+        maintenanceReply = QByteArray(1, char(reply));
+        page.requestMaintenance(ip, code, payload);
+        return expect(code, payload) && waitFor([&] { return maintenance.size() == 1; }) &&
+               maintenance.takeFirst().isEmpty() == (reply == 0);
+    };
+    CHECK_CAMERA(acknowledge(0x0E02, startUpdate, 255) && idle());
+    CHECK_CAMERA(acknowledge(0x0E02, startUpdate, 0) && !ready->isEnabled());
+    page.requestMaintenance(ip, 0x0E04, {});
+    CHECK_CAMERA(maintenance.size() == 1 && !maintenance.takeFirst().isEmpty());
+    CHECK_CAMERA(acknowledge(0x0E03, {}, 0) && idle());
+    CHECK_CAMERA(acknowledge(0x0E02, startUpdate, 0) && !ready->isEnabled());
+    page.requestMaintenance(ip, 0, {});
+    CHECK_CAMERA(idle());
+    page.requestMaintenance(ip, 0x0E03, {});
+    CHECK_CAMERA(maintenance.size() == 1 && !maintenance.takeFirst().isEmpty());
+    CHECK_CAMERA(acknowledge(0x0E02, startUpdate, 0));
+    maintenanceReply.clear();
+    page.requestMaintenance(ip, 0x0E03, {});
+    CHECK_CAMERA(expect(0x0E03, {}));
+    page.requestMaintenance(ip, 0, {});
+    CHECK_CAMERA(!retries.isEmpty() && !retries.takeFirst() && maintenance.size() == 1 &&
+                 !maintenance.takeFirst().isEmpty() && login());
+    for (int i = 0; i < 4; ++i) {
+        const int code = i == 0 ? 0x0B14 : 0x0E04;
+        const auto payload = i ? QByteArray() : network;
+        maintenanceReply = i == 3 ? QByteArray() : QByteArray(1, char(i == 0 ? 0 : i == 1 ? 255 : 3));
+        page.requestMaintenance(ip, code, payload);
+        CHECK_CAMERA(expect(code, payload) && waitFor([&] { return !retries.isEmpty(); }));
+        CHECK_CAMERA(!retries.takeFirst() && maintenance.size() == 1 && maintenance.takeFirst().isEmpty() == (i < 2));
+        if (i < 3)
+            CHECK_CAMERA(login());
+    }
+    qInfo() << "Camera fixture passed: focus, 4 zoom speeds, wiper, reference, diagnostics, calibration, 60 preset actions,"
+               " panorama, loop, channel change, telemetry loss, IP, firmware handshake and restart";
+    return commands.isEmpty();
+#undef CHECK_CAMERA
+}
+// The mock handles one predetermined query/write pair at a time. These vectors deliberately
+// do not use the production setting encoder to calculate the expected request or reply.
+struct SettingTrial {
+    int query, write, value;
+    bool combo;
+    QByteArray initial, request, result;
+};
+bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogList,
+                         std::function<void(int, const QByteArray &, QTcpSocket *)> &respond) {
+    const QList<SettingTrial> cases{
+        {0x0B1E, 0x0B1F, 8, true, "0025", "08", "0028"},
+        {0x0B09, 0x0B0A, 0, true, "0002", "000000000000000000", "0000"},
+        {0x0B05, 0x0B06, 0, true, "000500", "0400", "000400"},
+        {0x0B34, 0x0B35, 4, false, "0000010000000000000000000000000000", "00040000000000000000000000000000",
+         "0000040000000000000000000000000000"},
+        {0x0B10, 0x0B0F, 1, false, "003230303030313031303030303030", {}, {}},
+        {0x0B0D, 0x0B0E, 1, false, "00000033000000000000000000", "010033000000000000000000",
+         "00010033000000000000000000"},
+        {0x0B11, 0x0B12, 1, false, "000000000000000000000000000000", "0000000100000000000000000000",
+         "000000000100000000000000000000"},
+        {0x0B20, 0x0B1B, 2, true, "0000", "02", "0002"},
+        {0x0B21, 0x0B22, -2, false, "00000000001122334400002710000027100000000000000000",
+         "fffe00001122334400002710000027100000000000000000",
+         "00fffe00001122334400002710000027100000000000000000"},
+        {0x0B23, 0x0B24, 0, true, "0001", "00", "0000"},
+        {0x0B25, 0x0B26, 0, false, "0001", "00", "0000"},
+        {0x0B27, 0x0B28, 0, false, "0001", "00", "0000"},
+        {0x0B40, 0x0B41, 0, true, "0001", "00", "0000"},
+        {0x0B42, 0x0B43, 0, true, "0001", "00", "0000"},
+        {0x0B44, 0x0B45, 2, false, "0001", "02", "0002"},
+        {0x0D08, 0x0D09, 2, false, "00010000000001", "0200000001", "00010200000001"},
+        {0x0E0E, 0x0E0F, 1, true, "00aabbcc00ddee000000110000000000000000",
+         "aabbcc01ddee000000110000000000000000", "00aabbcc01ddee000000110000000000000000"}};
+    auto *read = tab->findChild<QPushButton *>("deviceReadItem");
+    QPushButton *apply = nullptr;
+    for (auto *b : tab->findChildren<QPushButton *>()) {
+        if (b->text() == "确认修改…")
+            apply = b;
+    }
+    if (!read || !apply || !read->isVisible() || !apply->isVisible())
+        return false;
+    int checked = 0, guarded = 0;
+    for (int i = 0; i < catalogList->count(); ++i) {
+        catalogList->setCurrentRow(i);
+        const int query = catalogList->item(i)->data(Qt::UserRole).toInt();
+        auto it = std::find_if(cases.cbegin(), cases.cend(), [=](const auto &c) { return c.query == query; });
+        if (it == cases.cend()) {
+            if (apply->isEnabled())
+                return false;
+            ++guarded;
+            continue;
+        }
+        const auto &c = *it;
+        qInfo() << "Checking setting" << hex(query) << hex(c.write);
+        const auto initial = QByteArray::fromHex(c.initial);
+        auto result = QByteArray::fromHex(c.result);
+        int step = 0;
+        QStringList events;
+        QObject observer;
+        QObject::connect(&page, &DevicePage::activity, &observer, [&](const QString &s) { events << s; });
+        const auto reset = qScopeGuard([&] { respond = {}; });
+        respond = [&](int code, const QByteArray &data, QTcpSocket *peer) {
+            QByteArray response(1, 0);
+            if (step == 1 || step == 3) {
+                if (code != c.write)
+                    qFatal("Unexpected write code %x", code);
+                if (query == 0x0B10) {
+                    const auto t = QDateTime::fromString(QString::fromLatin1(data), "yyyyMMddHHmmss");
+                    if (data.size() != 14 || !t.isValid() || qAbs(t.secsTo(QDateTime::currentDateTime())) > 5)
+                        qFatal("Invalid clock payload");
+                    result = QByteArray(1, 0) + data;
+                } else if (data != QByteArray::fromHex(c.request))
+                    qFatal("Unexpected write body %x %s", code, data.toHex().constData());
+            } else {
+                if (step > 4 || code != query || data != (query == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
+                    qFatal("Unexpected read request %x", code);
+                response = step == 4 ? result : initial;
+            }
+            ++step;
+            peer->write(encode(code, response));
+        };
+        read->click();
+        auto saw = [&](const QString &s) {
+            return std::any_of(events.cbegin(), events.cend(),
+                               [&](const QString &event) { return event.contains(s); });
+        };
+        if (!waitFor([&] { return step == 1 && saw("已读取") && apply->isEnabled(); }))
+            return false;
+        auto field = [&](bool edit) {
+            if (c.combo) {
+                for (auto *w : tab->findChildren<QComboBox *>())
+                    if (w->isEnabled() && w->isVisible()) {
+                        if (edit)
+                            w->setCurrentIndex(w->findData(c.value));
+                        return w->currentData().toInt();
+                    }
+            } else {
+                for (auto *w : tab->findChildren<QSpinBox *>())
+                    if (w->isEnabled() && w->isVisible()) {
+                        if (edit)
+                            w->setValue(c.value);
+                        return w->value();
+                    }
+            }
+            return -999;
+        };
+        const auto before = field(false);
+        if (before == -999 || before == c.value)
+            return false;
+        auto submit = [&](bool yes) {
+            bool accepted = false;
+            QTimer timer;
+            QObject::connect(&timer, &QTimer::timeout, &observer, [&] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                    accepted = box->text().contains(commandName(query));
+                    box->button(yes ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+                }
+            });
+            timer.start(10);
+            apply->click();
+            return accepted;
+        };
+        if (field(true) != c.value || !submit(false) || step != 1 || !submit(true))
+            return false;
+        if (!waitFor([&] { return step == 3 && saw("读回与发送值不同") && apply->isEnabled(); }) ||
+            saw("读回一致") || field(false) != before)
+            return false;
+        events.clear();
+        if (field(true) != c.value || !submit(true) ||
+            !waitFor([&] { return step == 5 && saw("读回一致") && apply->isEnabled(); }) ||
+            saw("读回与发送值不同") || field(false) != (query == 0x0B10 ? 0 : c.value))
+            return false;
+        ++checked;
+    }
+    qInfo() << "Settings editor checks, cancelled, mismatched and matched:" << checked
+            << "read-only:" << guarded;
+    return checked == 17 && guarded == 6;
+}
 } // namespace
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    QTemporaryDir preferences;
+    if (!preferences.isValid())
+        return 99;
+    app.setOrganizationName("device-tests");
+    app.setApplicationName("camera");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
+    app.setStyle(QStyleFactory::create("Fusion"));
+    console::theme();
+    if (!cameraActionChecks())
+        return 16;
     if (!connectionChecks())
         return 14;
     if (!monitorChecks())
@@ -547,12 +1156,13 @@ int main(int argc, char **argv) {
     if (!listener.listen(QHostAddress::LocalHost, 0))
         return 2;
 
+    std::function<void(int, const QByteArray &, QTcpSocket *)> respond;
     int connected = 0, closed = 0, writes = 0, reads = 0, logout = 0, alarms = 0, controls = 0, confirmed = 0;
     int protocol = 1;
     int bandWrites = 0, combination = 0x25;
     QList<int> bandResults;
     QByteArray pending;
-    QList<int> motions;
+    QList<QByteArray> motions;
     DevicePage page;
     page.setHost("127.0.0.1");
     page.setPort(listener.serverPort());
@@ -578,6 +1188,10 @@ int main(int argc, char **argv) {
                 if (encode(code, p) != pending.left(12 + n))
                     qFatal("Invalid outgoing packet");
                 pending.remove(0, 12 + n);
+                if (respond) {
+                    respond(code, p, peer);
+                    continue;
+                }
                 QByteArray answer(1, 0);
                 for (const auto &cmd : catalog())
                     if (cmd.code == code) {
@@ -612,7 +1226,7 @@ int main(int argc, char **argv) {
                 if (code == 0x0A02)
                     ++logout;
                 if (code == 0x0D0C) {
-                    if (motions.isEmpty() || p != pelco(0, motions.takeFirst(), 13))
+                    if (motions.isEmpty() || p != motions.takeFirst())
                         qFatal("Incorrect PTZ action");
                     ++controls;
                 }
@@ -668,6 +1282,8 @@ int main(int argc, char **argv) {
     press("确认修改…");
     if (!waitFor([&] { return confirmed == 1; }))
         return 6;
+    if (!checkSettingEditors(page, tabs->currentWidget(), list, respond))
+        return 17;
     page.requestBand("127.0.0.2", 1); // Wrong IP
     page.requestBand("127.0.0.1", 3); // Unsupported value
     page.requestBand("127.0.0.1", 1);
@@ -686,13 +1302,19 @@ int main(int argc, char **argv) {
     press("读取串口 ID");
     if (!waitFor([&] { return reads == 32 && page.findChild<QPushButton *>("deviceMotion8")->isEnabled(); }))
         return 7;
-    for (int d : {12, 8, 10, 4, 0, 2, 20, 16, 18, 32, 64}) {
-        motions << d;
-        if (d)
-            motions << 0;
+    for (int d : {12, 8, 10, 4, 0, 2, 20, 16, 18, 32, 64, 256, 128}) {
+        if (d == 32 || d == 64)
+            motions << lensCommand(0, 0, d == 32 ? Lens::ZoomIn : Lens::ZoomOut) << lensCommand(0, 0, Lens::ZoomStop);
+        else if (d == 256 || d == 128)
+            motions << lensCommand(0, 0, d == 256 ? Lens::FocusIn : Lens::FocusOut) << lensCommand(0, 0, Lens::FocusStop);
+        else {
+            motions << pelco(0, d, 13);
+            if (d)
+                motions << pelco(0, 0, 0);
+        }
         page.findChild<QPushButton *>("deviceMotion" + QString::number(d))->click();
     }
-    if (!waitFor([&] { return controls == 21; }))
+    if (!waitFor([&] { return controls == 25; }))
         return 7;
     tabs->setCurrentIndex(3);
     for (auto sample : {"0E05 示例", "0B1E 示例"}) {
@@ -707,7 +1329,7 @@ int main(int argc, char **argv) {
     press("断开 / 取消");
     if (!waitFor([&] { return closed == 1; }))
         return 8;
-    if (connected != 1 || writes != 1 || reads != 32 || logout != 1 || alarms != 4 || controls != 21)
+    if (connected != 1 || writes != 1 || reads != 32 || logout != 1 || alarms != 4 || controls != 25)
         return 9;
     return 0;
 }

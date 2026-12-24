@@ -35,6 +35,16 @@ QString commandName(int code) {
         return "注销";
     case 0x0A03:
         return "心跳";
+    case 0x0B36:
+        return "基准点校正";
+    case 0x0B14:
+        return "修改设备网络";
+    case 0x0E04:
+        return "重启设备";
+    case 0x0E02:
+        return "开始固件升级";
+    case 0x0E03:
+        return "结束固件升级";
     case 0x0C01:
         return "设备告警";
     case 0x0C02:
@@ -132,18 +142,62 @@ QByteArray loginPayload(const QString &ip, const QString &user, const QString &p
     return body + QCryptographicHash::hash(password.toLatin1(), QCryptographicHash::Md5).toHex();
 }
 
+static QByteArray pelcoPacket(int route, int device, int first, int second, int hi, int lo) {
+    const int checksum = device + first + second + hi + lo;
+    return QByteArray(1, char(route)) + char(0xff) + char(device) + char(first) + char(second)
+           + char(hi) + char(lo) + char(checksum & 255);
+}
+
 QByteArray pelco(int id, int direction, int speed) {
-    QByteArray inner;
-    inner += char(0xff);
-    inner += char(id);
-    inner += char(0);
-    inner += char(direction);
-    inner += char((direction & 6) ? speed : 0);
-    inner += char((direction & 24) ? speed : 0);
-    quint8 sum = 0;
-    for (int i = 1; i < inner.size(); ++i)
-        sum += quint8(inner.at(i));
-    return QByteArray(1, char(id)) + inner + char(sum);
+    return pelcoPacket(id, id, 0, direction, (direction & 6) ? speed : 0, (direction & 24) ? speed : 0);
+}
+
+QByteArray lensCommand(int ptz, int camera, Lens action, int speed) {
+    if (ptz < 0 || ptz > 15 || camera < 0 || camera > 15 || speed < 0 || speed > 3)
+        return {};
+    switch (action) {
+    case Lens::ZoomIn: return pelcoPacket(ptz, camera, 0, 0x20, 0, 0);
+    case Lens::ZoomOut: return pelcoPacket(ptz, camera, 0, 0x40, 0, 0);
+    case Lens::ZoomStop: return pelcoPacket(ptz, camera, 0, 0x60, 0, 0);
+    case Lens::FocusIn: return pelcoPacket(ptz, camera, 1, 0, 0, 0);
+    case Lens::FocusOut: return pelcoPacket(ptz, camera, 0, 0x80, 0, 0);
+    case Lens::FocusStop: return pelcoPacket(ptz, camera, 1, 0x80, 0, 0);
+    case Lens::Speed: return pelcoPacket(ptz, camera, 0, 0x25, 0, speed);
+    }
+    return {};
+}
+
+QByteArray wiperCommand(int ptz, bool on) {
+    if (ptz < 0 || ptz > 15)
+        return {};
+    return pelcoPacket(ptz, ptz, 0, on ? 9 : 11, 0, 1);
+}
+
+QByteArray presetCommand(int ptz, Preset action, int number) {
+    if (ptz < 0 || ptz > 15 || number < 1 || number > 65535)
+        return {};
+    const int op = action == Preset::Set ? 3 : action == Preset::Remove ? 5 : 7;
+    return pelcoPacket(ptz, ptz, 0, op, number >> 8, number & 255);
+}
+
+QByteArray panoramaHeading(int ptz, int hundredths, bool reversed) {
+    if (ptz < 0 || ptz > 15 || hundredths < 0 || hundredths >= 36000)
+        return {};
+    const int angle = reversed && hundredths ? 35999 - hundredths : hundredths;
+    return pelcoPacket(ptz, ptz, 0, 0x4b, angle >> 8, angle & 255);
+}
+
+QByteArray scanPosition(int ptz, bool pitch, int hundredths, bool reversed) {
+    if (ptz < 0 || ptz > 15 || hundredths < -17900 || hundredths > 18000)
+        return {};
+    int angle = hundredths;
+    if (pitch)
+        angle = hundredths < 0 ? -hundredths : 36000 - hundredths;
+    else if (reversed)
+        angle = hundredths <= 0 ? -hundredths : 35999 - hundredths;
+    else if (angle < 0)
+        angle += 36000;
+    return pelcoPacket(ptz, ptz, 0, pitch ? 0x4d : 0x4b, angle >> 8, angle & 255);
 }
 
 QByteArray fromHex(QString text) {
@@ -229,6 +283,15 @@ static QString error(int code, const QByteArray &p) {
                 return "地址段长度不符";
         }
         return {};
+    }
+    if ((code == 0x0E02 || code == 0x0E03) && p.size() != 1)
+        return "升级应答长度不符";
+    if (code == 0x0B14 || code == 0x0E04) {
+        // 48M accepts either explicit reply. An absent reply is never an FF status.
+        if (p.size() != 1)
+            return "维护应答长度不符";
+        if (quint8(p[0]) == 0xff)
+            return {};
     }
     if (code == 0x0B0A && p.at(0) == 7)
         return {};
@@ -317,6 +380,8 @@ Session::Session(QObject *parent) : QObject(parent) {
     connect(&heartbeat, &QTimer::timeout, this, [this] {
         if (!active || !persistent || (!authenticated && !initialized))
             return;
+        if (current == 0x0E03)
+            return; // The legacy unit may be unavailable to heartbeats during its final upgrade acknowledgement.
         if (missed >= 3) {
             fail("连续三次未收到心跳", true);
             return;
@@ -389,7 +454,7 @@ void Session::next() {
     // Frames already buffered (even partial ones) cannot answer this new request.
     bufferedBeforeRequest = buffer.size();
     emit status(current, "发送 " + commandName(current));
-    timeout.start(current == 0x0A02 ? 500 : 2000);
+    timeout.start(current == 0x0E03 ? 180000 : current == 0x0A02 ? 500 : 2000);
     const auto packet = encode(current, cmd.second);
     if (socket.write(packet) != packet.size())
         fail("发送失败", true);
@@ -533,7 +598,7 @@ void Session::consume() {
         } else if (code && code == current && !predatesRequest)
             resolve(data, problem, frame);
         else if (persistent && (authenticated || initialized) &&
-                 (code == 0x0C01 || code == 0x0C02 || code == 0x0C08 || code == 0x0D0C))
+                 (code == 0x0C01 || code == 0x0C02 || code == 0x0C08 || (code == 0x0D0C && !predatesRequest)))
             emit response(code, data, problem, frame);
     }
 }

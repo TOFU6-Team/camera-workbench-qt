@@ -68,6 +68,28 @@ def deploy(app, build):
     run("macdeployqt", app, "-no-codesign", "-verbose=1",
         f"-executable={binary / 'ffmpeg'}", f"-executable={binary / 'ffprobe'}",
         f"-executable={offscreen}")
+    # SDL2-compat loads SDL3 dynamically. macdeployqt cannot find that dependency via otool.
+    for line in output("otool", "-L", build / "camera").splitlines()[1:]:
+        library = Path(line.strip().split(" (compatibility", 1)[0])
+        if not library.name.startswith("libSDL2") or not library.is_file():
+            continue
+        license_file = library.resolve().parents[1] / "LICENSE.txt"
+        if license_file.is_file():
+            copy(license_file, resources / "Notices/SDL2-LICENSE.txt")
+        if b"@loader_path/libSDL3.dylib" not in library.read_bytes():
+            continue
+        candidates = [library.parent / "libSDL3.dylib", library.parents[2] / "sdl3/lib/libSDL3.dylib",
+                      Path(output("qtpaths", "--query", "QT_INSTALL_PREFIX")).parent / "sdl3/lib/libSDL3.dylib"]
+        sdl3 = next((p.resolve() for p in candidates if p.is_file()), None)
+        if not sdl3:
+            raise SystemExit("SDL2-compat requires the SDL3 runtime")
+        target = contents / "Frameworks/libSDL3.dylib"
+        copy(sdl3, target)
+        run("install_name_tool", "-id", "@loader_path/libSDL3.dylib", target)
+        notice = sdl3.parents[1] / "LICENSE.txt"
+        if notice.exists():
+            copy(notice, resources / "Notices/SDL3-LICENSE.txt")
+        break
     (resources / "qt.conf").write_text("[Paths]\nPlugins = PlugIns\n", encoding="utf8")
     copy(ROOT / "LICENSE", resources / "Notices/Workbench-LICENSE")
     copy(ROOT / "docs/map.md", resources / "Notices/Map.md")

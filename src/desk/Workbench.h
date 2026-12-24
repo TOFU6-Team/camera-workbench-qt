@@ -6,6 +6,7 @@ class Workbench final : public QMainWindow {
     Q_OBJECT
   public:
     Workbench(Store &s, int initial, bool checking = false);
+    ~Workbench() override;
     bool check(const QString &dir);
 
   protected:

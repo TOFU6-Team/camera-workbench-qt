@@ -140,6 +140,74 @@ bool waitFor(std::function<bool()> ready) {
     return ready();
 }
 
+bool exerciseSidebar(Store &store, const QDir &out, const QString &root) {
+    View v(store, out);
+    auto button = [&](const QString &title) -> QPushButton * {
+        for (auto *b : v.atlas.findChildren<QPushButton *>())
+            if (b->text() == title && b->isVisible())
+                return b;
+        return nullptr;
+    };
+    auto *find = button("查找最近设备");
+    auto *center = button("居中显示选择设备");
+    auto *open = button("查看设备参数");
+    auto *video = button("显示选择设备视频");
+    auto *folder = button("打开地图目录…");
+    auto *list = v.atlas.findChild<QComboBox *>();
+    if (!find || !center || !open || !video || !folder || !list || find->isEnabled() ||
+        center->isEnabled() || open->isEnabled() || video->isEnabled())
+        return false;
+    Profile a;
+    a.kind = "IPC";
+    a.name = "East";
+    a.ip = "127.0.0.1";
+    a.lon = 179.9;
+    a.lat = 2;
+    a.located = true;
+    auto b = a;
+    b.name = "West";
+    b.ip = "127.0.0.2";
+    b.lon = -165;
+    if (!store.save(a) || !store.save(b) || list->count() != 2 || !find->isEnabled())
+        return false;
+    // The grid permits level 14 even where the offline imagery has no detail.
+    v.grid->click();
+    // The closest device lies just across the antimeridian.
+    v.atlas.showLocation(-179.9, 2, 8);
+    find->click();
+    if (list->currentText() != a.name || !center->isEnabled() || !open->isEnabled() || !video->isEnabled())
+        return false;
+    center->click();
+    if (v.level->value() != 14 || qAbs(v.lon->value() - a.lon) > .00001 || qAbs(v.lat->value() - a.lat) > .00001)
+        return false;
+    QList<QPair<QString, int>> routes;
+    QObject::connect(&v.atlas, &Atlas::selected, &v.atlas,
+                     [&](const Profile &p, int action) { routes.append({p.ip, action}); });
+    open->click();
+    list->setCurrentIndex(list->findText(b.name));
+    video->click();
+    if (routes != QList<QPair<QString, int>>{{a.ip, 0}, {b.ip, 2}})
+        return false;
+    for (const auto &p : store.profiles())
+        if (!store.remove(p.id))
+            return false;
+    if (find->isEnabled() || open->isEnabled() || video->isEnabled() || center->isEnabled())
+        return false;
+
+    bool selected = false;
+    QTimer::singleShot(50, &v.atlas, [&] {
+        auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            qFatal("Map directory chooser missing");
+        dialog->setDirectory(root);
+        selected = QMetaObject::invokeMethod(dialog, "accept");
+    });
+    folder->click();
+    const auto expected = QDir(root).canonicalPath();
+    return selected && v.offline->isChecked() && QSettings().value("map/path").toString() == expected &&
+           v.map->property("tileRoot").toString() == expected;
+}
+
 bool exerciseOnline(Store &store, QDir out) {
     QTcpServer server;
     if (!server.listen(QHostAddress::LocalHost, 0))
@@ -256,6 +324,7 @@ bool exerciseOnline(Store &store, QDir out) {
 
 int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     if (argc < 2) {
         qWarning() << "Usage: map_test output_directory [local_tiles_directory]";
@@ -295,7 +364,9 @@ int main(int argc, char **argv) {
     image.fill(Qt::red);
     if (!writeTile(root, 3, 5, 3, image))
         return 7;
-    settings.setValue("map/path", root);
+    if (!exerciseSidebar(store, out, root))
+        return 16;
+    qInfo() << "PASS map sidebar, nearest across date line, device/video routing and local tile chooser";
     {
         Atlas deferred(store, true);
         auto *canvas = deferred.findChild<QWidget *>("offlineMap");

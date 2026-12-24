@@ -1,6 +1,70 @@
 #include "desk/Access.h"
 #include <QtWidgets>
 
+namespace {
+bool toggle(QCheckBox *box, bool expected) {
+    if (!box || !box->isVisible() || !box->isEnabled() || box->isChecked() == expected)
+        return false;
+    box->click();
+    return box->isChecked() == expected;
+}
+
+// The native Mac option is deliberately hidden in test mode. Open the actual
+// dialog and cancel the draft without ever submitting credentials.
+bool cancelDraft(QDialog *dialog) {
+    auto *user = dialog->findChild<QLineEdit *>("accessUser");
+    auto *remember = dialog->findChild<QCheckBox *>("accessKeychain");
+    auto *boot = dialog->findChild<QCheckBox *>("accessStartup");
+    auto *buttons = dialog->findChild<QDialogButtonBox *>();
+    auto *cancel = buttons ? buttons->button(QDialogButtonBox::Cancel) : nullptr;
+    if (!user || !remember || !cancel || !cancel->isVisible() || !cancel->isEnabled() ||
+        !toggle(boot, true) || remember->isVisible())
+        return false;
+    user->setText("temporary-user");
+#ifdef Q_OS_MACOS
+    if (!toggle(remember, true) || !toggle(remember, false))
+        return false;
+    user->clear();
+    if (remember->isVisible())
+        return false;
+#else
+    if (remember->isVisible() || boot->isChecked() || boot->isEnabled())
+        return false;
+#endif
+    cancel->click();
+    return !dialog->isVisible() && dialog->result() == QDialog::Rejected;
+}
+
+bool saveAnonymous(QDialog *dialog) {
+    auto box = [dialog](const char *name) { return dialog->findChild<QCheckBox *>(name); };
+    auto *ip = dialog->findChild<QLineEdit *>("accessIp");
+    auto *control = dialog->findChild<QSpinBox *>("accessControlPort");
+    auto *data = dialog->findChild<QSpinBox *>("accessDataPort");
+    auto *stream = dialog->findChild<QComboBox *>("accessStream");
+    auto *submit = dialog->findChild<QPushButton *>("accessConnect");
+    auto *boot = box("accessStartup"), *shared = box("accessShared");
+    if (!ip || !control || !data || !stream || !submit || !submit->isVisible() ||
+        !submit->isEnabled() || !toggle(boot, true) || !toggle(box("accessSave"), false) ||
+        boot->isEnabled() || boot->isChecked() || !toggle(box("accessSave"), true) ||
+        !toggle(boot, true) || !toggle(box("accessRetry"), false) || !toggle(shared, false) ||
+        !toggle(box("accessControl"), false) || control->isEnabled() ||
+        !toggle(box("accessData"), false) || data->isEnabled() || !toggle(box("accessVideo"), false) ||
+        stream->isEnabled() || shared->isEnabled())
+        return false;
+    ip->setText("127.0.0.1");
+    submit->click();
+    bool warning = false;
+    for (auto *label : dialog->findChildren<QLabel *>())
+        warning |= label->isVisible() && label->text() == "至少选择一项接入服务";
+    if (!warning || !dialog->isVisible() || !toggle(box("accessControl"), true) ||
+        !control->isEnabled() || !toggle(box("accessVideo"), true) || !stream->isEnabled() ||
+        !shared->isEnabled() || shared->isChecked())
+        return false;
+    submit->click();
+    return dialog->result() == QDialog::Accepted;
+}
+} // namespace
+
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QTemporaryDir dir;
@@ -25,24 +89,29 @@ int main(int argc, char **argv) {
         return 2;
     Store s(dir.filePath("test.sqlite"));
     Access a;
-    QTimer::singleShot(5, &app, [] {
-        auto *widget = qobject_cast<QDialog *>(QApplication::activeModalWidget());
-        if (!widget)
-            return;
-        widget->findChild<QLineEdit *>("accessIp")->setText("127.0.0.1");
-        widget->findChild<QCheckBox *>("accessStartup")->setChecked(true);
-        widget->findChild<QCheckBox *>("accessData")->setChecked(false);
-        widget->findChild<QCheckBox *>("accessRetry")->setChecked(false);
-        widget->findChild<QPushButton *>("accessConnect")->click();
-        if (!widget->result())
-            widget->reject();
-    });
-    if (!Access::edit(nullptr, s, a, true) || !a.startup || !a.saved || a.data || a.retry ||
+    const auto exercise = [&](bool save) {
+        bool ok = false;
+        QTimer::singleShot(5, &app, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            ok = dialog->objectName() == "accessDialog" && dialog->isVisible() &&
+                 (save ? saveAnonymous(dialog) : cancelDraft(dialog));
+            if (!ok)
+                dialog->reject();
+        });
+        const bool accepted = Access::edit(nullptr, s, a, save);
+        return ok && accepted == save;
+    };
+    if (!exercise(false) || !s.profiles().isEmpty() || !QSettings().allKeys().isEmpty() ||
+        !a.user.isEmpty() || a.saved || a.startup)
+        return 9;
+    if (!exercise(true) || !a.startup || !a.saved || a.data || a.retry || a.shared ||
         a.url() != "rtsp://127.0.0.1:554/live/1" || a.device.control != 8888 || a.device.data != 8089)
         return 3;
     Access restored;
     if (!Access::restore(s, restored) || restored.device.id != a.device.id || restored.data ||
-        restored.retry || !restored.video || !restored.control || restored.needsLogin())
+        restored.retry || restored.shared || !restored.video || !restored.control || restored.needsLogin())
         return 4;
     restored.sub = true;
     if (restored.url() != "rtsp://127.0.0.1:554/live/2")

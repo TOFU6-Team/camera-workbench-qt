@@ -1,4 +1,5 @@
 #include "DevicePage.h"
+#include "CameraTools.h"
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
 #include "FenceEditor.h"
@@ -16,6 +17,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QNetworkInterface>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -51,6 +53,55 @@ QPlainTextEdit *viewer() {
     v->setMaximumBlockCount(400);
     v->setMinimumHeight(70);
     return v;
+}
+bool maintenancePayload(int code, const QByteArray &payload, const QString &target) {
+    if (code == 0x0E02) {
+        if (payload.size() < 16)
+            return false;
+        const int n = quint8(payload[0]);
+        if (n < 7 || n > 15 || payload.size() < n + 4)
+            return false;
+        const auto address = QString::fromLatin1(payload.mid(1, n));
+        const int length = quint8(payload[1 + n]);
+        if (canonical(address) != address || payload.size() != n + length + 4 ||
+            number(payload, payload.size() - 2) != 5555)
+            return false;
+        const QHostAddress local(address);
+        if (local.isLoopback() || QHostAddress(target).isLoopback()) {
+            if (target != "127.0.0.1" || target != address)
+                return false;
+        } else if (!QNetworkInterface::allAddresses().contains(local))
+            return false;
+        const auto file = QString::fromLatin1(payload.mid(n + 2, length));
+        for (const auto ch : file)
+            if (!ch.isPrint() || ch == '/' || ch == '\\' || ch == ':')
+                return false;
+        return file.size() > 4 && !file.startsWith('.') && !file.contains("..") && file.endsWith(".dev", Qt::CaseInsensitive);
+    }
+    if (code == 0x0E04 || code == 0x0E03)
+        return payload.isEmpty();
+    if (code != 0x0B14 || payload.size() != 52 || !payload.endsWith("0.0.0.0"))
+        return false;
+    quint32 ip[3] = {};
+    for (int part = 0; part < 3; ++part) {
+        for (int i = 0; i < 4; ++i) {
+            const int start = part * 15 + i * 4;
+            const auto digits = payload.mid(start, 3);
+            const int octet = digits.toInt();
+            if (digits != QByteArray::number(octet).rightJustified(3, '0') || octet < 0 || octet > 255 ||
+                (i != 3 && payload.at(start + 3) != '.'))
+                return false;
+            ip[part] = (ip[part] << 8) | quint32(octet);
+        }
+    }
+    const quint32 mask = ip[1], hosts = ~mask;
+    if (!mask || hosts < 3 || (hosts & (hosts + 1u)))
+        return false;
+    auto usable = [&](quint32 address) {
+        const quint32 first = address >> 24;
+        return first && first < 224 && first != 127 && (address & hosts) && (address & hosts) != hosts;
+    };
+    return usable(ip[0]) && (!ip[2] || (usable(ip[2]) && ip[2] != ip[0] && (ip[2] & mask) == (ip[0] & mask)));
 }
 } // namespace
 
@@ -146,6 +197,16 @@ class DevicePanel : public QWidget {
                 emit owner->monitorReady(connectedHost, loggedIn);
         });
         connect(&session, &Session::ended, this, [this] {
+            if (firmware) {
+                userStopped = true;
+                firmware = false;
+            }
+            if (pendingMaintenance) {
+                const int command = pendingMaintenance;
+                pendingMaintenance = 0;
+                userStopped = true;
+                emit owner->maintenanceResult(connectedHost, command, "连接已结束，维护操作未确认。请现场核实。");
+            }
             if (moving)
                 warn(0x0D0C, "运动中连接中断，无法确认停止，请现场检查。");
             if (pendingQuery && !pendingBand) {
@@ -215,6 +276,22 @@ class DevicePanel : public QWidget {
             connect(pair.first, &QSpinBox::valueChanged, pair.second, &QSpinBox::setValue);
             connect(pair.second, &QSpinBox::valueChanged, pair.first, &QSpinBox::setValue);
         }
+        auto *tools = monitor->tools;
+        QPointer<DevicePanel> self(this);
+        tools->submit = [self](int code, const QByteArray &data) {
+            return self && self->matches() && self->loggedIn && self->monitor && self->monitor->isVisible() &&
+                   self->cache.contains(0x0D08) && !self->moving && !self->firmware && !self->pendingMaintenance &&
+                   !self->pendingQuery && self->session.idle() && self->session.request(code, data);
+        };
+        tools->image = [self] {
+            return self && self->matches() && self->frameProvider ? self->frameProvider(self->connectedHost) : QImage();
+        };
+        tools->emergencyStop = [self](const QByteArray &data) {
+            return self && self->matches() && self->session.control(data);
+        };
+        connect(tools, &CameraTools::stateChanged, this, [this] { syncMonitor(-1); });
+        connect(tools, &CameraTools::activity, this, &DevicePanel::logLine);
+        connect(ptzId, &QSpinBox::valueChanged, tools, [this] { syncMonitor(-1); });
         connect(monitor, &MonitorPanel::parameters, this, [this] {
             tabs->setCurrentIndex(1);
             emit owner->parametersRequested();
@@ -226,6 +303,7 @@ class DevicePanel : public QWidget {
             emit owner->parametersRequested();
         });
         connect(monitor, &MonitorPanel::regions, owner, &DevicePage::regionsRequested);
+        connect(monitor, &MonitorPanel::referenceRequested, this, &DevicePanel::setReference);
         connect(monitor, &MonitorPanel::drawFenceRequested, this, [this] {
             if (!matches() || moving || pendingQuery || !session.idle())
                 return;
@@ -289,6 +367,43 @@ class DevicePanel : public QWidget {
         return true;
     }
 
+    void requestMaintenance(const QString &ip, int code, const QByteArray &payload) {
+        const auto address = canonical(ip);
+        auto refuse = [&](const QString &reason) {
+            emit owner->maintenanceResult(address.isEmpty() ? ip : address, code, reason);
+        };
+        if (!code && payload.isEmpty()) {
+            if (!address.isEmpty() && address == connectedHost) {
+                if (pendingMaintenance == 0x0E02 || pendingMaintenance == 0x0E03) {
+                    userStopped = true;
+                    session.cancel();
+                } else if (firmware) {
+                    firmware = false;
+                    enableTools(session.ready());
+                }
+            }
+            return;
+        }
+        if (!maintenancePayload(code, payload, address))
+            return refuse("维护命令或网络参数无效，未发送。");
+        if (firmware != (code == 0x0E03))
+            return refuse("升级会话与请求不匹配，未发送。");
+        if (address.isEmpty() || address != connectedHost || !connected || queryOnly || !announced ||
+            !loggedIn || !session.ready() || userStopped)
+            return refuse("请在同一设备上登录并建立持续会话。");
+        if (pendingMaintenance || cameraBusy() || !session.idle() || moving || pendingQuery || (code != 0x0E03 && QApplication::activeModalWidget()))
+            return refuse("当前操作尚未结束，未发送维护指令。");
+        pendingMaintenance = code;
+        if (!session.request(code, payload)) {
+            pendingMaintenance = 0;
+            return refuse("控制会话不可用，未发送维护指令。");
+        }
+        if (pendingMaintenance) {
+            enableTools(false);
+            logLine(commandName(code) + "指令已发送，等待应答。");
+        }
+    }
+
     void requestBand(const QString &ip, int requested) {
         const auto address = canonical(ip);
         const auto refuse = [&](const QString &why) {
@@ -304,7 +419,7 @@ class DevicePanel : public QWidget {
             refuse("波段请求未发送，请先在相同 IP 上登录并建立持续会话。");
             return;
         }
-        if (!session.idle() || moving || pendingQuery || QApplication::activeModalWidget()) {
+        if (firmware || pendingMaintenance || cameraBusy() || !session.idle() || moving || pendingQuery || QApplication::activeModalWidget()) {
             refuse("波段请求未发送，当前操作尚未结束。");
             return;
         }
@@ -326,6 +441,13 @@ class DevicePanel : public QWidget {
         }
         enableTools(true);
         logLine("已请求波段 " + band(requested) + "，等待应答。");
+    }
+
+    void interruptMotion() {
+        ++generation;
+        if (monitor)
+            monitor->tools->cancelConfirmation();
+        stopMotion();
     }
 
     void shutdown() {
@@ -380,7 +502,9 @@ class DevicePanel : public QWidget {
     QString connectedHost, lastError;
     bool connected = false, queryOnly = false, moving = false, loggedIn = false, announced = false;
     bool userStopped = false, wasOnline = false;
-    int activeID = 1, pendingQuery = 0, pendingBand = 0;
+    int pendingQuery = 0, pendingBand = 0, pendingMaintenance = 0;
+    bool firmware = false;
+    QByteArray releasePacket;
     QByteArray expected;
     int algorithm = 0;
 
@@ -450,6 +574,7 @@ class DevicePanel : public QWidget {
         auto *row = new QHBoxLayout;
         row->addWidget(settingTitle, 1);
         row->addWidget(read);
+        read->setObjectName("deviceReadItem");
         row->addWidget(readAll);
         row->addWidget(apply);
         v->addLayout(row);
@@ -480,7 +605,7 @@ class DevicePanel : public QWidget {
     int selected() const { return catalogList->currentItem()->data(Qt::UserRole).toInt(); }
 
     void fetch(int code) {
-        if (moving || !session.request(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
+        if (moving || cameraBusy() || pendingMaintenance || firmware || !session.request(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
             status->setText("请先建立会话，或等已提交的请求完成。");
         syncMonitor(-1);
     }
@@ -500,7 +625,7 @@ class DevicePanel : public QWidget {
         }
         const auto p = cache.value(code);
         current = decode(code, p, algorithm);
-        bool editable = session.ready() && current.writable() && !pendingQuery &&
+        bool editable = session.ready() && current.writable() && !pendingQuery && !pendingMaintenance && !firmware &&
                         (code != 0x0B05 || !labels(algorithm).isEmpty());
         note->setText(current.detail);
         raw->setText("载荷    " + QString::fromLatin1(p.toHex(' ').toUpper()));
@@ -529,9 +654,11 @@ class DevicePanel : public QWidget {
                !queryOnly && !userStopped;
     }
 
+    bool cameraBusy() const { return monitor && monitor->tools->busy(); }
+
     void syncMonitor(int code = 0) {
         const bool validId = session.ready() && cache.contains(0x0D08);
-        const bool idle = !pendingQuery && session.idle();
+        const bool idle = !cameraBusy() && !pendingQuery && !pendingMaintenance && !firmware && session.idle();
         readSerial->setEnabled(idle);
         for (auto *key : motionKeys)
             key->setEnabled(validId && idle);
@@ -544,8 +671,12 @@ class DevicePanel : public QWidget {
             monitor->addressId->setSpecialValueText(validId && matches() ? QString() : "—");
             monitor->addressId->setValue(validId && matches() ? ptzId->value() : 0);
             monitor->present(connected && session.ready() ? connectedHost : QString(), matches(),
-                             !idle, algorithm, cache, code);
+                             !idle, loggedIn, algorithm, cache, code);
             monitor->showWarning(monitorTarget == connectedHost ? warning->text() : QString());
+            const bool bound = matches() && validId;
+            monitor->tools->refresh(bound ? connectedHost : QString(), bound ? ptzId->value() : -1,
+                                    bound ? monitor->cameraId->value() : -1, bound && loggedIn && idle,
+                                    cache.value(0x0C08), code == 0x0C08);
         }
     }
 
@@ -611,6 +742,36 @@ class DevicePanel : public QWidget {
             return;
         }
         submit(code, property.writeCode, original, numbers, changes, true);
+    }
+
+    void setReference(bool reset) {
+        const auto revision = generation;
+        const auto ready = [&] {
+            return revision == generation && matches() && loggedIn && !moving && !cameraBusy() &&
+                   !pendingQuery && !firmware && !pendingMaintenance && session.idle() &&
+                   monitor && monitor->isVisible();
+        };
+        if (!ready())
+            return;
+        QPoint point;
+        if (!reset) {
+            const QImage snapshot = frameProvider ? frameProvider(connectedHost) : QImage();
+            if (snapshot.isNull())
+                return warn(0x0B36, "请先打开同一设备的视频，再校正基准点。");
+            if (!pickReference(monitor, snapshot, point) || !ready())
+                return;
+        }
+        const QString task = reset ? "基准复位" : QString("基准点校正为 (%1, %2)").arg(point.x()).arg(point.y());
+        if (QMessageBox::question(monitor, "核对基准点", connectedHost + "   " + task +
+                                  "\n此操作将改变设备的参考位置，无法通过该命令读回。是否继续？",
+                                  QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+        if (!ready() || (!reset && (!frameProvider || frameProvider(connectedHost).isNull())))
+            return logLine("连接或画面已变化，未提交基准点。");
+        if (!session.request(0x0B36, be16(point.x()) + be16(point.y())))
+            return warn(0x0B36, "基准点请求未提交。");
+        syncMonitor(-1);
+        logLine(task + "，等待设备应答。");
     }
 
     void openFence(quint64 revision) {
@@ -685,7 +846,7 @@ class DevicePanel : public QWidget {
                     .arg(connectedHost, commandName(code), changes.join('\n')),
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
             return;
-        if (before != generation || !session.idle() || moving || cache.value(code) != original ||
+        if (before != generation || !session.idle() || moving || cameraBusy() || firmware || cache.value(code) != original ||
             (code == 0x0B17 && (!loggedIn || !monitor || !monitor->isVisible() ||
                                 !frameProvider || frameProvider(connectedHost).isNull())) ||
             (front && (!matches() || !monitor)) || (code == 0x0B05 && modelId != algorithm)) {
@@ -707,12 +868,12 @@ class DevicePanel : public QWidget {
         auto *body = new QVBoxLayout(page);
         auto *h = new QHBoxLayout(pad);
         auto *grid = new QGridLayout;
-        const QStringList titles{"↖", "↑", "↗", "←", "停止", "→", "↙", "↓", "↘", "变焦 +", "变焦 −"};
-        const QList<int> codes{12, 8, 10, 4, 0, 2, 20, 16, 18, 32, 64};
+        const QStringList titles{"↖", "↑", "↗", "←", "停止", "→", "↙", "↓", "↘", "变倍 +", "变倍 −", "聚焦 +", "聚焦 −"};
+        const QList<int> codes{12, 8, 10, 4, 0, 2, 20, 16, 18, 32, 64, 256, 128};
         for (int i = 0; i < titles.size(); ++i) {
             auto *key = button(titles.at(i));
             key->setMinimumSize(70, 40);
-            grid->addWidget(key, i / 3, i % 3);
+            grid->addWidget(key, i < 9 ? i / 3 : 3 + (i - 9) / 2, i < 9 ? i % 3 : ((i - 9) % 2) * 2);
             const int direction = codes.at(i);
             key->setObjectName("deviceMotion" + QString::number(direction));
             key->setFocusPolicy(Qt::NoFocus);
@@ -729,7 +890,7 @@ class DevicePanel : public QWidget {
         options->addRow("速度", speed);
         connect(readSerial, &QPushButton::clicked, this, [this] { fetch(0x0D08); });
         options->addRow(readSerial);
-        options->addRow(caption("普通 Pelco-D • TCP 8888\n请先读取串口 ID。按住方向或变焦键，松开时发送停止。一次最长 2 "
+        options->addRow(caption("普通 Pelco-D • TCP 8888\n请先读取串口 ID。按住方向、变倍或聚焦键，松开时发送停止。一次最长 2 "
                                 "秒。请先确认设备支持该格式，保持设备现场可安全停机。"));
         h->addLayout(options, 1);
         body->addWidget(pad);
@@ -739,10 +900,22 @@ class DevicePanel : public QWidget {
 
     void beginMotion(int direction) {
         stopMotion();
-        if (pendingQuery || !session.idle() || !cache.contains(0x0D08))
+        if (firmware || pendingMaintenance || pendingQuery || !session.idle() || !cache.contains(0x0D08))
             return;
-        activeID = ptzId->value();
-        if (session.control(pelco(activeID, direction, speed->value()))) {
+        const int id = ptzId->value();
+        const int camera = quint8(cache.value(0x0D08).at(5)) >> 4;
+        QByteArray packet;
+        if (direction == 32 || direction == 64) {
+            packet = lensCommand(id, camera, direction == 32 ? Lens::ZoomIn : Lens::ZoomOut);
+            releasePacket = lensCommand(id, camera, Lens::ZoomStop);
+        } else if (direction == 256 || direction == 128) {
+            packet = lensCommand(id, camera, direction == 256 ? Lens::FocusIn : Lens::FocusOut);
+            releasePacket = lensCommand(id, camera, Lens::FocusStop);
+        } else {
+            packet = pelco(id, direction, speed->value());
+            releasePacket = pelco(id, 0, 0);
+        }
+        if (session.control(packet)) {
             moving = (direction != 0);
             if (moving)
                 motionTimer.start(2000);
@@ -751,11 +924,13 @@ class DevicePanel : public QWidget {
     }
 
     void stopMotion() {
+        if (cameraBusy())
+            monitor->tools->interrupt();
         if (!moving)
             return;
         moving = false;
         motionTimer.stop();
-        if (!session.control(pelco(activeID, 0, 0)))
+        if (!session.control(releasePacket))
             warn(0x0D0C, "停止指令未发送，请现场检查。");
     }
 
@@ -887,6 +1062,40 @@ class DevicePanel : public QWidget {
 
     void receive(int code, const QByteArray &p, const QString &err, const QByteArray &frame) {
         const auto name = commandName(code);
+        if (monitor && monitor->tools->receive(code, p, err)) {
+            syncMonitor(code);
+            return;
+        }
+        if (code == 0x0B36) {
+            const QString message = err.isEmpty() ? "基准点命令已应答，请核对实际画面。" : "基准点未确认，" + err;
+            if (!err.isEmpty() || warningCode == code)
+                warn(code, err.isEmpty() ? QString() : message);
+            logLine(message);
+            syncMonitor(code);
+            return;
+        }
+        if (code == 0x0D0B) {
+            syncMonitor(code);
+            return;
+        }
+        if (pendingMaintenance && code == pendingMaintenance) {
+            pendingMaintenance = 0;
+            if (code == 0x0E02 || code == 0x0E03) {
+                firmware = code == 0x0E02 && err.isEmpty();
+                enableTools(!firmware && session.ready());
+                logLine(name + (err.isEmpty() ? "已应答" : "未确认，" + err));
+                emit owner->maintenanceResult(connectedHost, code, err);
+                return;
+            }
+            // The address or device state may have changed. Do not reconnect or queue more writes.
+            const quint64 revision = generation;
+            userStopped = true;
+            logLine(name + (err.isEmpty() ? "已应答，需重新连接核实。" : "未确认，" + err));
+            emit owner->maintenanceResult(connectedHost, code, err);
+            if (revision == generation)
+                session.cancel();
+            return;
+        }
         const bool writing = pendingQuery == 0x0B17 ? code == 0x0B16
                              : pendingQuery && decode(pendingQuery, cache.value(pendingQuery), algorithm).writeCode == code;
         bool verified = true;
@@ -1036,6 +1245,12 @@ void DevicePage::setMonitorFrameProvider(std::function<QImage(const QString &)> 
 }
 void DevicePage::requestBand(const QString &ip, int band) {
     panel->requestBand(ip, band);
+}
+void DevicePage::requestMaintenance(const QString &ip, int code, const QByteArray &payload) {
+    panel->requestMaintenance(ip, code, payload);
+}
+void DevicePage::stopMotion() {
+    panel->interruptMotion();
 }
 void DevicePage::stopAll() {
     panel->shutdown();

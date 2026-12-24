@@ -35,6 +35,42 @@ bool finished(QTcpSocket *peer) {
            !peer->bytesAvailable();
 }
 
+bool clickVisible(QAbstractButton *button) {
+    if (!button || !button->isVisible() || !button->isEnabled())
+        return false;
+    button->click();
+    return true;
+}
+
+bool cancelDialog(QAbstractButton *entry, const QString &expected) {
+    bool cancelled = false;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        if (dialog->isVisible() && dialog->objectName() == expected && buttons) {
+            if (expected == "discoveryDialog") {
+                // The real dialog starts idle. Cancel before either search can send a probe.
+                auto *stop = dialog->findChild<QPushButton *>("searchStop");
+                auto *list = dialog->findChild<QTableWidget *>("searchResults");
+                cancelled = stop && !stop->isEnabled() && list && list->rowCount() == 0;
+            } else {
+                auto *ip = dialog->findChild<QLineEdit *>("accessIp");
+                cancelled = ip && ip->isVisible() && ip->text().isEmpty();
+            }
+            cancelled = cancelled && clickVisible(buttons->button(QDialogButtonBox::Cancel)) &&
+                        !dialog->isVisible() && dialog->result() == QDialog::Rejected;
+        }
+        if (!cancelled)
+            dialog->reject();
+    });
+    timer.start(20);
+    return clickVisible(entry) && cancelled;
+}
+
 // A one-part 48M JPEG with the same index as the AIInfo payload.
 QByteArray picture() {
     QImage img(96, 64, QImage::Format_RGB32);
@@ -206,9 +242,20 @@ int main(int argc, char **argv) {
     auto *wiper = window.findChild<QSpinBox *>("monitorWiper");
     if (!monitor || !quick || !apply || !pip || !wiper)
         return fail("monitor controls missing");
-    monitor->click();
-    if (!quick->isVisible() || !quick->isEnabled() || apply->isEnabled())
+    if (!clickVisible(monitor) || !quick->isVisible() || !quick->isEnabled() || apply->isEnabled())
         return fail("monitor entry state");
+    if (!cancelDialog(window.findChild<QToolButton *>("newDevice"), "accessDialog") ||
+        !cancelDialog(window.findChild<QPushButton *>("discover"), "discoveryDialog") ||
+        store.profiles().size() != 1 || control.hasPendingConnections() || data.hasPendingConnections())
+        return fail("add and discover should cancel without connecting or saving");
+    auto *analyze = window.findChild<QPushButton *>("analyzeLive");
+    auto *messages = window.findChild<QTableWidget *>("monitorMessages");
+    if (!messages || !clickVisible(analyze) || analyze->isChecked() || !messages->item(0, 1) ||
+        messages->item(0, 1)->text() != "请先在当前通道打开视频")
+        return fail("local recognition without a video source");
+    if (!clickVisible(window.findChild<QPushButton *>("openTofu")) || !tofuPage->isVisible() ||
+        quick->isVisible() || !clickVisible(monitor) || !quick->isVisible() || tofuPage->isVisible())
+        return fail("open 48M and return to monitor");
     bool accepted = false;
     QTimer::singleShot(20, &window, [&] {
         auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -227,9 +274,10 @@ int main(int argc, char **argv) {
         for (const auto *option :
              {"accessControl", "accessData", "accessRetry", "accessVideo", "accessSave"}) {
             auto *check = dialog->findChild<QCheckBox *>(option);
-            if (!check)
+            const bool desired = QString(option) != "accessVideo" && QString(option) != "accessSave";
+            if (!check || (check->isChecked() != desired && !clickVisible(check)) ||
+                check->isChecked() != desired)
                 return dialog->reject();
-            check->setChecked(check->objectName() != "accessVideo" && check->objectName() != "accessSave");
         }
         ip->setText(profile.ip);
         name->setText("Temporary connection");
@@ -237,13 +285,12 @@ int main(int argc, char **argv) {
         password->setText(key);
         cp->setValue(profile.control);
         dp->setValue(profile.data);
-        connect->click();
-        accepted = dialog->result() == QDialog::Accepted;
+        accepted = clickVisible(connect) && dialog->result() == QDialog::Accepted;
         if (!accepted)
             dialog->reject();
     });
-    quick->click();
-    if (!accepted || store.profiles().size() != 1 || store.profiles().first().name != profile.name ||
+    if (!clickVisible(quick) || !accepted || store.profiles().size() != 1 ||
+        store.profiles().first().name != profile.name ||
         !QSettings().value("access/start").toString().isEmpty())
         return fail("temporary access dialog or unwanted persistence");
 
@@ -292,8 +339,16 @@ int main(int argc, char **argv) {
         return finished(aux) && !apply->isEnabled() && !tofuPage->hasPreview() && !preview->isVisible() &&
                state(mainState, "连接中断");
     };
-    if (!joinMonitor() || !loseControl())
-        return fail("monitor login, control readback, image, or loss");
+    if (!joinMonitor())
+        return fail("monitor login, control readback or image");
+    QString frameId;
+    if (preview->icon().isNull() || !clickVisible(preview) || !tofuPage->isVisible() ||
+        tofuPage->previewFrame(&frameId).size() != QSize(96, 64) || !frameId.startsWith("73 · 设备接收") ||
+        !clickVisible(monitor) || !preview->isVisible() || !state(mainState, "已登录") ||
+        !state(auxState, "已收到图像"))
+        return fail("open 48M from live thumbnail and return with both connections intact");
+    if (!loseControl())
+        return fail("monitor loss");
     QElapsedTimer elapsed;
     elapsed.start();
     if (!joinMonitor() || elapsed.elapsed() < 1500)

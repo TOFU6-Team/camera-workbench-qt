@@ -2,6 +2,8 @@
 #include "tofu/TofuPage.h"
 #include "tofu/Stream.h"
 #include "device/DeviceWire.h"
+#include "device/DevicePage.h"
+#include <QNetworkProxy>
 #include <QtWidgets>
 #include <QTcpServer>
 #include <QtEndian>
@@ -34,6 +36,54 @@ QByteArray read(const QString &path) {
     QFile f(path);
     return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
 }
+
+// Select an item at its painted position, only in the popup currently on screen.
+bool chooseItem(QMenu *popup, const QString &id) {
+    if (popup != QApplication::activePopupWidget() || !popup->isVisible()) {
+        qWarning() << "Unexpected popup" << QApplication::activePopupWidget() << popup;
+        return false;
+    }
+    for (auto *action : popup->actions()) {
+        if (action->objectName() != id || !action->isEnabled() || !action->isVisible())
+            continue;
+        const auto position = popup->actionGeometry(action).center();
+        if (!popup->rect().contains(position) || popup->actionAt(position) != action) {
+            qWarning() << "Unexpected menu geometry" << position << popup->rect();
+            return false;
+        }
+        qInfo() << "Menu" << action->text() << id;
+        bool triggered = false;
+        QObject scope;
+        QObject::connect(action, &QAction::triggered, &scope, [&] { triggered = true; });
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent event(type, position, popup->mapToGlobal(position), Qt::LeftButton,
+                              type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(popup, &event);
+        }
+        return triggered && !popup->isVisible();
+    }
+    return false;
+}
+
+bool chooseMenu(TofuPage &page, const QString &buttonId, const QString &itemId) {
+    auto *button = page.findChild<QToolButton *>(buttonId);
+    if (!button || !button->isVisible() || !button->isEnabled() || !button->menu() ||
+        button->popupMode() != QToolButton::InstantPopup)
+        return false;
+    bool chosen = false;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        chosen = chooseItem(button->menu(), itemId);
+        if (!chosen)
+            button->menu()->close();
+    });
+    timer.start(5);
+    button->click();
+    // Qt can display the popup asynchronously, depending on the platform.
+    return until([&] { return !timer.isActive(); }) && chosen;
+}
 }
 
 int main(int argc, char **argv) {
@@ -60,14 +110,9 @@ int main(int argc, char **argv) {
             }
         return false;
     };
-    auto menu = [&](const QString &text) {
-        for (auto *a : page.findChildren<QAction *>())
-            if (a->text() == text && a->isEnabled()) {
-                qInfo() << "Menu" << text;
-                a->trigger();
-                return true;
-            }
-        return false;
+    auto fileMenu = [&](const QString &item) { return chooseMenu(page, "tofuFileMenu", item); };
+    auto uploadMenu = [&](int option) {
+        return chooseMenu(page, "tofuUploadMenu", option ? "tofuUploadStart" : "tofuUploadStop");
     };
     int dialogs = 0;
     auto confirm = [&](bool yes) {
@@ -102,7 +147,7 @@ int main(int argc, char **argv) {
     auto *times = page.findChild<QTableWidget *>("tofuTimes");
     auto *speed = page.findChild<QSpinBox *>("tofuSpeed");
     VERIFY(tabs && view && guide && times && speed && !tabs->isTabVisible(3));
-    VERIFY(menu("合成演示") && until([&]{return page.hasPreview();}));
+    VERIFY(fileMenu("tofuDemo") && until([&]{return page.hasPreview();}));
     auto origin = [&] { QString text; page.previewFrame(&text); return text; };
     VERIFY(click("下一帧") && until([&]{return origin().startsWith("102");}));
     VERIFY(click("上一帧") && until([&]{return origin().startsWith("101");}));
@@ -115,7 +160,7 @@ int main(int argc, char **argv) {
     speed->setValue(21);
     const auto png = dir.filePath("overlay.png");
     file(png);
-    VERIFY(menu("画面另存为 PNG…") && !QImage(png).isNull());
+    VERIFY(fileMenu("tofuFilePng") && !QImage(png).isNull());
     auto raw = dir.filePath("raw");
     VERIFY(QDir().mkpath(raw));
     file(raw);
@@ -133,6 +178,9 @@ int main(int argc, char **argv) {
     VERIFY(read(cat).contains(",7,") && !read(cat).contains(",23,") && read(all).contains(",23,"));
     file(raw);
     VERIFY(click("打开图像目录…") && until([&]{return origin().endsWith("本地回放");}));
+    VERIFY(fileMenu("tofuDemo") && until([&] { return origin().endsWith("合成演示"); }));
+    file(raw);
+    VERIFY(fileMenu("tofuFileOpen") && until([&] { return origin().endsWith("本地回放"); }));
     tabs->setCurrentIndex(1);
     bool details = false;
     QObject::connect(&page, &TofuPage::deviceDetailsRequested, &page, [&]{details = true;});
@@ -177,7 +225,7 @@ int main(int argc, char **argv) {
     VERIFY(guide->item(9,0)->text()=="5" && QDir(autoDir).entryList({"*.txt"}).size()==2);
     auto history=dir.filePath("guide.csv");
     file(history);
-    VERIFY(menu("引导记录 CSV…") && read(history).count('\n')==11);
+    VERIFY(fileMenu("tofuFileGuidance") && read(history).count('\n')==11);
     VERIFY(click("自动保存") && click("启用云台"));
     for (const auto *s : {"▲","▼","◀","▶","■"})
         VERIFY(click(s));
@@ -202,9 +250,9 @@ int main(int argc, char **argv) {
         confirm(false);
         VERIFY(click(s));
     }
-    for (const auto *s : {"开启上传","停止上传"}) {
+    for (int option : {1, 0}) {
         confirm(false);
-        VERIFY(menu(s));
+        VERIFY(uploadMenu(option));
     }
     VERIFY(dialogs==8 && !peer->bytesAvailable());
     VERIFY(click("读取区域") && until([&]{return peer->bytesAvailable();}) && peer->readAll()==tofu::request(14));
@@ -243,6 +291,8 @@ int main(int argc, char **argv) {
     updated.replace("48}", "49}");
     peer->write(updated);
     VERIFY(until([&]{return params->item(4,1)->text()=="49";}));
+    const auto reread = tofu::request(12);
+    VERIFY(until([&] { return peer->bytesAvailable() >= reread.size(); }) && peer->read(reread.size()) == reread);
     VERIFY(tabs->isTabVisible(3));
     page.setBandSession(ip,true);
     tabs->setCurrentIndex(3);
@@ -259,17 +309,600 @@ int main(int argc, char **argv) {
     VERIFY(toggle->text()=="关闭" && to->isEnabled());
     confirm(false);
     VERIFY(click("停止并切至可见光"));
+    int visibleRequests = 0;
+    QObject::connect(&page, &TofuPage::bandRequested, &page, [&](const QString &host, int band) {
+        if (host == ip && band == 2)
+            ++visibleRequests;
+        page.bandResult(host, band, true);
+    });
+    confirm(true);
+    VERIFY(click("停止并切至可见光") && visibleRequests == 1);
+    tabs->setCurrentIndex(0);
+    for (int option : {1, 0}) {
+        confirm(true);
+        VERIFY(uploadMenu(option));
+        const auto command = tofu::request(9, {{"ControlType", "ImageUpload"}, {"Upload", option}});
+        VERIFY(until([&] { return peer->bytesAvailable() >= command.size(); }) &&
+               peer->read(command.size()) == command);
+    }
+    QByteArray axis;
+    const QList<QPair<QString, QString>> motionCodes{{"水平归零", "FF01004B00004C"},
+                                                     {"垂直归零", "FF01004D00004E"},
+                                                     {"变倍", "FF01005F0064C4"},
+                                                     {"雨刷 ＋", "FF01000900010B"},
+                                                     {"雨刷 −", "FF01000B00010D"}};
+    for (const auto &item : motionCodes) {
+        confirm(true);
+        VERIFY(click(item.first));
+        axis += tofu::request(3, {{"ControlType", "SerialControl"},
+                                  {"SerialType", "PELCO_D"},
+                                  {"SerialData", QJsonObject{{"Data", item.second}, {"Lens", 7}}}});
+    }
+    VERIFY(until([&] { return peer->bytesAvailable() >= axis.size(); }) && peer->read(axis.size()) == axis);
+    const QByteArray refresh = tofu::request(5).repeated(5);
+    VERIFY(until([&] { return peer->bytesAvailable() >= refresh.size(); }) &&
+           peer->read(refresh.size()) == refresh);
+    VERIFY(click("开始绘制区域"));
+    QJsonArray points;
+    for (auto point : {QPointF(14, 21), QPointF(64, 21), QPointF(40, 73)}) {
+        const QPoint pos = view->mapFromScene(point);
+        auto scene = view->mapToScene(pos);
+        points.append(QJsonObject{{"X", int(scene.x())}, {"Y", int(scene.y())}});
+        QMouseEvent press(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(view->viewport(), &press);
+    }
+    VERIFY(click("结束绘制区域"));
+    confirm(true);
+    VERIFY(click("写入区域"));
+    const auto replace =
+        tofu::request(15, {{"ControlType", "SetIgnoreArea"},
+                           {"AreaCount", 1},
+                           {"IgnoreArea", QJsonArray{QJsonObject{{"AreaItem", 1}, {"AreaPoint", points}}}}});
+    confirm(true);
+    VERIFY(click("清空区域"));
+    const auto clear =
+        tofu::request(15, {{"ControlType", "SetIgnoreArea"}, {"IgnoreArea", QJsonObject{{"AreaItem", 0}}}});
+    const auto zonePackets = replace + clear + tofu::request(14).repeated(2);
+    VERIFY(until([&] { return peer->bytesAvailable() >= zonePackets.size(); }) &&
+           peer->read(zonePackets.size()) == zonePackets);
+    VERIFY(click("取消绘制"));
+    auto secondCsv = dir.filePath("menu-all.csv");
+    file(secondCsv);
+    VERIFY(fileMenu("tofuFileCsv"));
+    const auto liveCsv = read(secondCsv);
+    VERIFY(liveCsv.count('\n') == 7 && liveCsv.count("\"73\",\"73.jpg\",") == 3 &&
+           liveCsv.count("\"74\",\"74.jpg\",") == 3 && liveCsv.count(",1,7,10,11,30,32,1,0,") == 2 &&
+           liveCsv.count(",2,8,50,41,90,69,1,0,") == 2 && liveCsv.count(",3,8,60,11,90,22,0,0,") == 2);
     VERIFY(click("断开") && !page.hasPreview() && !guide->rowCount() && !tabs->isTabVisible(3));
     const auto recording = dir.filePath("recording.bin");
-    VERIFY(tofu::writeFile(recording, tofu::request(5,info)+picture(jpg,74)));
+    const auto streamBytes = tofu::request(5, info) + picture(jpg, 74);
+    VERIFY(!jpg.isEmpty() && tofu::writeFile(recording, streamBytes) && read(recording) == streamBytes);
     file(recording);
-    QTimer::singleShot(160, &page, [&]{ file(dir.path()); });
-    VERIFY(menu("导入 8089…") && until([&]{return origin().endsWith("本地回放");}));
-    VERIFY(!QDir(dir.path()).entryList({"Replay-*"}, QDir::Dirs).isEmpty());
+    QTimer::singleShot(160, &page, [&] { file(dir.path()); });
+    VERIFY(fileMenu("tofuFileImport") && until([&] { return origin() == "74 · 本地回放"; }));
+    const auto folders = QDir(dir.path()).entryList({"Replay-*"}, QDir::Dirs);
+    VERIFY(folders.size() == 1 && page.previewFrame().size() == source.size());
+    const QDir replay(dir.filePath(folders.first()));
+    VERIFY(read(replay.filePath("74.jpg")) == jpg);
+    VERIFY(read(replay.filePath("74.txt")) ==
+           "index=0  _left=10_top=11_right=30_bottom=32 class=7\n"
+           "index=1  _left=50_top=41_right=90_bottom=69 class=8\n"
+           "index=2  _left=60_top=11_right=90_bottom=22 class=8\n");
+    const auto replayCsv = dir.filePath("replay.csv");
+    file(replayCsv);
+    VERIFY(fileMenu("tofuFileCsv"));
+    const auto exported = read(replayCsv);
+    VERIFY(exported.count('\n') == 4 && exported.count("\"74\",\"74.jpg\",") == 3 &&
+           exported.contains(",1,7,10,11,30,32,") && exported.contains(",2,8,50,41,90,69,") &&
+           exported.contains(",3,8,60,11,90,22,"));
+    qInfo() << "PASS 48M file and upload menus, six live rows, 8089 JPEG and three replay targets";
     TofuPage restored;
-    VERIFY(restored.findChild<QSpinBox *>("tofuSpeed")->value()==21);
-    VERIFY(restored.findChild<QTimeEdit *>("tofuIRStart")->time()==QTime(22,0));
-    VERIFY(restored.findChild<QTimeEdit *>("tofuIREnd")->time()==QTime(5,30));
-    VERIFY(restored.findChild<QPushButton *>("tofuBandToggle")->text()=="关闭");
-    qInfo()<<"PASS 48M controls, snapshots, CSV, history, timing, state and loopback";
+    VERIFY(restored.findChild<QSpinBox *>("tofuSpeed")->value() == 21);
+    VERIFY(restored.findChild<QTimeEdit *>("tofuIRStart")->time() == QTime(22, 0));
+    VERIFY(restored.findChild<QTimeEdit *>("tofuIREnd")->time() == QTime(5, 30));
+    VERIFY(restored.findChild<QPushButton *>("tofuBandToggle")->text() == "关闭");
+    qInfo() << "PASS 48M controls, snapshots, CSV, history, timing, state and loopback";
+    // The maintenance page uses the same signals as Workbench. Exercise both
+    // protocols against independent TCP peers while keeping application settings isolated.
+    TofuPage service;
+    service.resize(1024, 710);
+    auto *serviceTabs = service.findChild<QTabWidget *>("tofuPages");
+    VERIFY(serviceTabs && serviceTabs->tabText(1) == "版本/升级");
+    serviceTabs->setCurrentIndex(1);
+    service.show();
+    wait(40);
+    auto *state = service.findChild<QLabel *>("tofuMaintenanceStatus");
+    auto *transfer = service.findChild<QProgressBar *>("tofuTransfer");
+    auto field = [&](int i) { return service.findChild<QLineEdit *>("tofuIdentity" + QString::number(i)); };
+    auto press = [&](const QString &name) {
+        auto *b = service.findChild<QPushButton *>("tofu" + name);
+        if (!b || !b->isVisible() || !b->isEnabled())
+            return false;
+        qInfo() << "Maintenance button" << b->text();
+        b->click();
+        return true;
+    };
+    VERIFY(state && transfer && field(0) && !field(0)->isReadOnly() && field(3)->isReadOnly());
+    VERIFY(press("UpdateIP") && state->text().contains("格式"));
+    VERIFY(press("Restart") && state->text().contains("请登录"));
+    VERIFY(press("Restore") && state->text().contains("请登录"));
+    VERIFY(press("RevertIP") && field(0)->text().isEmpty());
+    // Exercise the actual file chooser, confirmation, cancellation and block boundaries.
+    QTimer::singleShot(60, &service, [] {
+        if (auto *d = qobject_cast<QFileDialog *>(QApplication::activeModalWidget()))
+            d->reject();
+    });
+    VERIFY(press("Upgrade") && !transfer->isVisible());
+    const auto path = dir.filePath("sample.dev");
+    auto simulate = [&](int bytes, bool accept) {
+        QByteArray sample(bytes, 'r');
+        for (int i = 0; i < bytes; ++i)
+            sample[i] = char(i % 251);
+        QFile data(path);
+        if (!data.open(QIODevice::WriteOnly | QIODevice::Truncate) || data.write(sample) != bytes)
+            return false;
+        data.close();
+        file(path);
+        QTimer::singleShot(100, &service, [&, accept] { confirm(accept); });
+        return press("Upgrade");
+    };
+    VERIFY(simulate(10, false) && !transfer->isVisible());
+    VERIFY(tofu::writeFile(path, {}, false));
+    file(path);
+    VERIFY(press("Upgrade") && !transfer->isVisible() && state->text().contains("为空"));
+    VERIFY(simulate(110000, true) && transfer->isVisible() && press("CancelTransfer"));
+    VERIFY(state->text().contains("取消") && !transfer->isVisible());
+    for (const auto bytes : {1, 1023, 1024, 1025, 2048, 4617}) {
+        VERIFY(simulate(bytes, true) && until([&] { return !transfer->isVisible(); }));
+        qInfo() << state->text();
+        VERIFY(transfer->value() == 100 &&
+               state->text().contains(QString("%1 字节，%2 个").arg(bytes).arg(bytes / 1024 + 1)));
+        VERIFY(state->toolTip().toLatin1() ==
+               QCryptographicHash::hash(read(path), QCryptographicHash::Sha256).toHex());
+    }
+
+    DevicePage controller;
+    QObject::connect(&controller, &DevicePage::controlReading, &service, &TofuPage::controlReading);
+    QObject::connect(&controller, &DevicePage::maintenanceResult, &service, &TofuPage::maintenanceResult);
+    QObject::connect(&service, &TofuPage::maintenanceRequested, &controller, &DevicePage::requestMaintenance);
+    QTcpServer control, data;
+    control.setProxy(QNetworkProxy::NoProxy);
+    data.setProxy(QNetworkProxy::NoProxy);
+    VERIFY(control.listen(QHostAddress::LocalHost, 0) && data.listen(QHostAddress::LocalHost, 0));
+    QObject::connect(&controller, &DevicePage::readyForData, &service, [&](const QString &target) {
+        service.connectDevice(target, data.serverPort());
+        service.setBandSession(target, true);
+    });
+    QObject::connect(&controller, &DevicePage::sessionClosed, &service, [&] { service.stopAll(); });
+    QTcpSocket *ctrl = nullptr, *stream = nullptr;
+    auto take = [&](QTcpSocket *peer, const QByteArray &expected) {
+        return until([&] { return peer->bytesAvailable() >= expected.size(); }) &&
+               peer->read(expected.size()) == expected;
+    };
+    const QString user = "fixture", secret = "demo";
+    QByteArray originalNetwork;
+    for (QByteArray text :
+         {QByteArray("192.168.000.009"), QByteArray("255.255.255.000"), QByteArray("192.168.000.001")})
+        originalNetwork += char(text.size()) + text;
+    auto login = [&] {
+        using namespace CameraWire;
+        service.setHost(ip);
+        if (!controller.connectFromMonitor(ip, control.serverPort(), user, secret) ||
+            !until([&] { return control.hasPendingConnections(); }))
+            return false;
+        ctrl = control.nextPendingConnection();
+        if (!take(ctrl, encode(0x0A01, loginPayload(ip, user, secret))))
+            return false;
+        ctrl->write(encode(0x0A01, QByteArray(1, 0)));
+        for (const int code : {0x0E05, 0x0B1E}) {
+            if (!take(ctrl, encode(code)))
+                return false;
+            ctrl->write(example(code));
+        }
+        if (!until([&] { return data.hasPendingConnections(); }))
+            return false;
+        stream = data.nextPendingConnection();
+        const QMap<int, QByteArray> replies{{0x0B09, QByteArray(2, 0)},
+                                            {0x0B13, originalNetwork},
+                                            {0x0B34, QByteArray(17, 0)},
+                                            {0x0B05, QByteArray::fromHex("000500")},
+                                            {0x0B20, QByteArray::fromHex("0010")},
+                                            {0x0D08, QByteArray::fromHex("00010000000700")},
+                                            {0x0B44, QByteArray::fromHex("0001")}};
+        // Allow optional monitor queries without skipping unrecognized requests.
+        for (int i = 0; i < replies.size(); ++i) {
+            if (!until([&] { return ctrl->bytesAvailable() >= 9; }))
+                return false;
+            const auto code = number(ctrl->peek(9), 5);
+            if (!replies.contains(code) ||
+                !take(ctrl, encode(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray{})))
+                return false;
+            ctrl->write(encode(code, replies.value(code)));
+        }
+        if (!take(stream, reads))
+            return false;
+        qInfo() << "Network readback" << field(0)->text() << field(1)->text() << field(2)->text();
+        return !field(3)->text().isEmpty() && !field(4)->text().isEmpty() &&
+               field(0)->text() == "192.168.0.9" && field(1)->text() == "255.255.255.0" &&
+               field(2)->text() == "192.168.0.1";
+    };
+    VERIFY(chooseMenu(service, "tofuFileMenu", "tofuFileHistory"));
+    auto *historyWindow = service.findChild<QDialog *>("tofuHistory");
+    auto *readHistory = service.findChild<QPushButton *>("tofuHistoryRead");
+    auto *exportHistory = service.findChild<QPushButton *>("tofuHistoryExport");
+    auto *rows = service.findChild<QTableWidget *>("tofuHistoryRows");
+    auto *startDay = service.findChild<QDateEdit *>("tofuHistoryStart");
+    auto *endDay = service.findChild<QDateEdit *>("tofuHistoryEnd");
+    auto *feedback = service.findChild<QLabel *>("tofuHistoryStatus");
+    VERIFY(historyWindow && historyWindow->isVisible() && readHistory && exportHistory && rows &&
+           startDay && endDay && feedback && !readHistory->isEnabled() && !exportHistory->isEnabled());
+    historyWindow->close();
+    VERIFY(login());
+    VERIFY(chooseMenu(service, "tofuFileMenu", "tofuFileHistory"));
+    VERIFY(readHistory->isEnabled() && readHistory->isVisible() && !stream->bytesAvailable());
+    startDay->setDate(QDate(2026, 3, 2));
+    endDay->setDate(QDate(2026, 3, 1));
+    readHistory->click();
+    VERIFY(feedback->text().contains("日期顺序") && !stream->bytesAvailable());
+    startDay->setDate(QDate(2026, 2, 28));
+    const QByteArray queryBody =
+        R"({"ControlType":"TargetCount","EndDate":"20260301","StartDate":"20260228"})";
+    auto queryPacket = QByteArray::fromHex("ec9110000000") + char(queryBody.size()) + queryBody;
+    auto queryDays = [&] {
+        if (!readHistory->isVisible() || !readHistory->isEnabled())
+            return false;
+        readHistory->click();
+        return !readHistory->isEnabled() && !startDay->isEnabled() && !exportHistory->isEnabled() &&
+               take(stream, queryPacket);
+    };
+    QJsonArray hours;
+    for (int h = 0; h < 24; ++h)
+        hours.append(QString("%1,2,3,4").arg(h));
+    QJsonObject day{{"date", "20260228"}, {"count", hours}};
+    auto nextDay = day;
+    nextDay["date"] = "20260301";
+    auto reply = [&](QJsonArray content) {
+        return tofu::request(0x10, {{"ControlType", "TargetCount"}, {"Content", content}});
+    };
+    int forwarded = 0;
+    QObject::connect(&service, &TofuPage::deviceMessage, &service, [&](const QJsonObject &message) {
+        if (message.value("ControlType") == "TargetCount")
+            ++forwarded;
+    });
+    VERIFY(queryDays());
+    auto valid = reply({nextDay, day});
+    stream->write(valid.left(11));
+    wait(25);
+    VERIFY(!readHistory->isEnabled() && !rows->rowCount());
+    stream->write(valid.mid(11));
+    VERIFY(until([&] { return exportHistory->isEnabled(); }) && rows->rowCount() == 48 &&
+           rows->item(0, 0)->text() == "2026-02-28" && rows->item(47, 0)->text() == "2026-03-01" &&
+           rows->item(47, 2)->text() == "23" && exportHistory->isVisible());
+    const auto hourly = dir.filePath("device-hourly.csv");
+    file(hourly);
+    exportHistory->click();
+    VERIFY(read(hourly).count('\n') == 49 && read(hourly).endsWith("127.0.0.1,2026-03-01,23,23,2,3,4\r\n"));
+    auto shortDay = day;
+    hours.removeLast();
+    shortDay["count"] = hours;
+    auto invalid = day;
+    invalid["date"] = "20260229";
+    hours.append("1,-1,3,4");
+    auto invalidNumber = day;
+    invalidNumber["count"] = hours;
+    for (auto bad : {reply({}), reply({day, day}), reply({day, shortDay}), reply({invalid}),
+                     reply({invalidNumber}), tofu::request(0x10, {{"ControlType", "TargetCount"},
+                                                                 {"Error", "denied"}})}) {
+        VERIFY(queryDays());
+        stream->write(bad);
+        VERIFY(until([&] { return readHistory->isEnabled(); }) && !rows->rowCount() &&
+               !exportHistory->isEnabled() && !feedback->text().contains("正在读取"));
+    }
+    VERIFY(queryDays());
+    service.setBandSession("127.0.0.2", true);
+    stream->write(valid);
+    wait(60);
+    VERIFY(!readHistory->isEnabled() && !exportHistory->isEnabled() && !rows->rowCount() && !forwarded);
+    historyWindow->close();
+    service.setBandSession(ip, true);
+    qInfo() << "PASS 48M explicit TargetCount, split reply, CSV, rejected/empty, malformed and stale data";
+    field(0)->setText("192.168.0.222");
+    field(0)->setModified(true);
+    service.controlReading(ip, 0x0B13, originalNetwork);
+    VERIFY(field(0)->text() == "192.168.0.222" && press("RevertIP") && field(0)->text() == "192.168.0.9");
+    VERIFY(press("Restore") && state->text().contains("先读取"));
+    stream->write(settings);
+    auto *params48 = service.findChild<QTableWidget *>("tofuSettings");
+    VERIFY(params48 && until([&] { return params48->item(4, 1)->text() == "48"; }));
+    for (const auto *id : {"UpdateIP", "Restore", "Restart"}) {
+        confirm(false);
+        VERIFY(press(id));
+    }
+    VERIFY(!ctrl->bytesAvailable() && !stream->bytesAvailable());
+    field(1)->setText("255.0.255.0");
+    confirm(true);
+    VERIFY(press("UpdateIP") && state->text().contains("无效") && !ctrl->bytesAvailable());
+    VERIFY(press("RevertIP"));
+    auto checkReset = [&](bool infrared, bool mismatch) {
+        confirm(true);
+        if (!press("Restore"))
+            return false;
+        QJsonObject reply{{"ControlType", "48MTofu7Getting"}, {"Tofu6ExpectedSize", mismatch ? 44 : 30}};
+        QByteArray packets =
+            tofu::request(13, {{"ControlType", "48MTofu7Setting"}, {"Tofu6ExpectedSize", 30}});
+        for (int group = 0; group <= (infrared ? 1 : 0); ++group) {
+            QJsonObject write{{"ControlType", "48MTofu7Setting"}};
+            for (QString key : {"MinZoomOffsetX", "MinZoomOffsetY", "MaxZoomOffsetX", "MaxZoomOffsetY"}) {
+                if (group)
+                    key += "_IR";
+                write[key] = 0;
+                reply[key] = 0;
+            }
+            packets += tofu::request(13, write);
+        }
+        if (!take(stream, packets + tofu::request(12)))
+            return false;
+        const auto reading = tofu::request(12, reply);
+        stream->write(reading.left(6));
+        stream->flush();
+        wait(10);
+        if (!field(0)->isReadOnly())
+            return false;
+        stream->write(reading.mid(6));
+        return until([&] { return !field(0)->isReadOnly(); }) &&
+               state->text().contains(mismatch ? "不符" : "回读一致");
+    };
+    VERIFY(checkReset(true, true) && params48->item(4, 1)->text() == "44");
+    VERIFY(checkReset(true, false) && params48->item(4, 1)->text() == "30");
+    for (int ir : {0, 1}) {
+        stream->write(tofu::request(
+            12,
+            {{"ControlType", "48MTofu7Getting"}, {"ControlDoubleTofu6", 0}, {"ControlOneTofu6Dual", ir}}));
+        VERIFY(until([&] { return params48->item(25, 1)->text() == QString::number(ir); }));
+        VERIFY(checkReset(ir, false));
+    }
+    // Exercise the exact device delivery flow against a private authenticated
+    // peer. Never attach real firmware or a non-loopback network endpoint here.
+    auto sendFirmware = [&](int bytes, bool reviewOK, bool finalOK) {
+        QByteArray content;
+        for (int i = 0; i < bytes; ++i)
+            content.append(char(i & 255));
+        if (!tofu::writeFile(path, content, false))
+            return false;
+        QTimer modal;
+        modal.setInterval(30);
+        int stage = 0;
+        bool valid = true;
+        QObject::connect(&modal, &QTimer::timeout, &service, [&] {
+            auto *active = QApplication::activeModalWidget();
+            if (!active || !active->isVisible())
+                return;
+            if (auto *dialog = qobject_cast<QDialog *>(active);
+                dialog && dialog->objectName() == "tofuReviewFirmware" && !stage) {
+                auto *consent = dialog->findChild<QCheckBox *>();
+                auto *network = dialog->findChild<QComboBox *>();
+                auto *buttons = dialog->findChild<QDialogButtonBox *>();
+                valid = consent && network && network->currentText() == ip && network->count() == 1 &&
+                        buttons && !buttons->button(QDialogButtonBox::Ok)->isEnabled();
+                if (!valid)
+                    return dialog->reject();
+                consent->click();
+                valid = buttons->button(QDialogButtonBox::Ok)->isEnabled();
+                ++stage;
+                buttons->button(valid && reviewOK ? QDialogButtonBox::Ok : QDialogButtonBox::Cancel)->click();
+            } else if (auto *dialog = qobject_cast<QMessageBox *>(active); dialog && stage == 1) {
+                valid = valid && dialog->text().contains(ip) && dialog->text().contains("sample.dev") &&
+                        dialog->defaultButton() == dialog->button(QMessageBox::Cancel);
+                ++stage;
+                dialog->button(valid && finalOK ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            }
+        });
+        modal.start();
+        file(path);
+        const bool ok = press("UpgradeDevice");
+        modal.stop();
+        return ok && valid && stage == (reviewOK ? 2 : 1);
+    };
+    VERIFY(sendFirmware(1536, false, false) && !ctrl->bytesAvailable());
+    VERIFY(sendFirmware(1536, true, false) && !ctrl->bytesAvailable());
+    const auto offer = CameraWire::encode(0x0E02, QByteArray(1, 9) + "127.0.0.1" + QByteArray(1, 10) +
+                                                      "sample.dev" + QByteArray::fromHex("15b3"));
+    QTcpServer occupied;
+    occupied.setProxy(QNetworkProxy::NoProxy);
+    VERIFY(occupied.listen(QHostAddress::LocalHost, 5555));
+    VERIFY(sendFirmware(1536, true, true) && !ctrl->bytesAvailable() && state->text().contains("端口"));
+    occupied.close();
+    for (int size : {1536, 1024, -1, -2, -3, -4}) {
+        VERIFY(sendFirmware(size > 0 ? size : 15, true, true));
+        VERIFY(take(ctrl, offer));
+        QTcpSocket pull;
+        pull.setProxy(QNetworkProxy::NoProxy);
+        pull.connectToHost(QHostAddress::LocalHost, 5555);
+        VERIFY(until([&] { return pull.state() == QAbstractSocket::ConnectedState; }));
+        pull.write("R", 1);
+        wait(30);
+        VERIFY(!pull.bytesAvailable());
+        ctrl->write(CameraWire::encode(0x0E02, QByteArray(1, size == -1 ? 3 : 0)));
+        if (size == -1) {
+            VERIFY(until([&] { return !transfer->isVisible(); }) && state->text().contains("0x03"));
+            VERIFY(!pull.bytesAvailable());
+            continue;
+        }
+        const auto content = read(path);
+        for (int i = 0; i <= content.size() / 1024; ++i) {
+            if (i)
+                pull.write("R", 1);
+            QByteArray header = QByteArray::fromHex("0000000300000000");
+            qToBigEndian<quint32>(i + 1, header.data() + 4);
+            VERIFY(take(&pull, header + content.mid(i * 1024, 1024)));
+        }
+        if (size == -2 || size == -3) {
+            if (size == -2)
+                VERIFY(press("CancelTransfer"));
+            else
+                pull.abort();
+            VERIFY(until([&] { return !transfer->isVisible(); }) && !ctrl->bytesAvailable());
+            VERIFY(state->text().contains(size == -2 ? "停止" : "中断"));
+            continue;
+        }
+        pull.write("R", 1);
+        VERIFY(take(ctrl, CameraWire::encode(0x0E03)));
+        VERIFY(!service.findChild<QPushButton *>("tofuCancelTransfer")->isVisible());
+        ctrl->write(CameraWire::encode(0x0E03, QByteArray(1, size == -4 ? 3 : 0)));
+        VERIFY(until([&] { return !transfer->isVisible(); }));
+        qInfo() << "Device delivery fixture" << size << state->text() << state->toolTip();
+        VERIFY(state->text().contains(size == -4 ? "0x03" : "核对固件版本"));
+        VERIFY(state->toolTip().toLatin1() ==
+               QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex());
+    }
+    field(0)->setText("192.168.0.100");
+    confirm(true);
+    VERIFY(press("UpdateIP"));
+    const QByteArray packed("192.168.000.100255.255.255.000192.168.000.0010.0.0.0");
+    VERIFY(take(ctrl, CameraWire::encode(0x0B14, packed)));
+    service.maintenanceResult("127.0.0.2", 0x0B14, {});
+    service.maintenanceResult(ip, 0x0E04, {});
+    VERIFY(field(0)->isReadOnly());
+    ctrl->write(CameraWire::encode(0x0B14, QByteArray(1, 0)));
+    VERIFY(until(
+        [&] { return !field(0)->isReadOnly() && stream->state() == QAbstractSocket::UnconnectedState; }));
+    VERIFY(field(0)->text().isEmpty() && state->text().contains("192.168.0.100"));
+    for (int response : {3, 255}) {
+        VERIFY(login());
+        VERIFY(chooseMenu(service, "tofuFileMenu", "tofuFileHistory") && queryDays());
+        if (response == 3) {
+            auto *timer = historyWindow->findChild<QTimer *>("tofuHistoryTimeout");
+            VERIFY(timer && timer->isActive() && timer->interval() == 10000);
+            timer->start(30);
+            VERIFY(until([&] { return feedback->text().contains("超时"); }));
+            stream->write(valid);
+            wait(50);
+            VERIFY(!readHistory->isEnabled() && !exportHistory->isEnabled() && !rows->rowCount());
+        } else {
+            stream->write(valid);
+            VERIFY(until([&] { return rows->rowCount() == 48; }));
+        }
+        historyWindow->close();
+        confirm(true);
+        VERIFY(press("Restart") && take(ctrl, CameraWire::encode(0x0E04)));
+        ctrl->write(CameraWire::encode(0x0E04, QByteArray(1, char(response))));
+        VERIFY(until([&] { return stream->state() == QAbstractSocket::UnconnectedState; }));
+        VERIFY(!rows->rowCount() && !readHistory->isEnabled() && !exportHistory->isEnabled());
+        qInfo() << "Restart result" << state->text();
+        VERIFY(state->text().contains(response == 3 ? "0x03" : "重启应答"));
+    }
+    VERIFY(login());
+    // Original 48M interaction was checked with a native 8000x6000 solid frame,
+    // PAN 5, TILT -1, peer PAN 6, TILT -2, 2.7 um pixel pitch, 6 mm minimum focal length.
+    serviceTabs->setCurrentIndex(0);
+    auto *nativeView = service.findChild<QGraphicsView *>();
+    auto *arm = service.findChild<QCheckBox *>("tofuArm");
+    VERIFY(arm && arm->isEnabled() && nativeView);
+    arm->click();
+    QByteArray nativeJpeg;
+    {
+        QImage card(8000, 6000, QImage::Format_Grayscale8);
+        card.fill(0);
+        QBuffer out(&nativeJpeg);
+        VERIFY(out.open(QIODevice::WriteOnly) && card.save(&out, "JPEG"));
+    }
+    const auto optics = tofu::request(12, {{"ControlType", "48MTofu7Getting"},
+                                           {"ControlDoubleTofu6", 1},
+                                           {"Tofu7PixSize", 2.7},
+                                           {"Tofu7MinFocalLength", 6}});
+    const auto pose = tofu::request(5, {{"ControlType", "ZoomInfo"},
+                                        {"PTZInfoH", 5},
+                                        {"PTZInfoV", -1},
+                                        {"PTZInfoHTofu6", 6},
+                                        {"PTZInfoVTofu6", -2}});
+    stream->write(optics + pose);
+    const int count = (nativeJpeg.size() + 4095) / 4096;
+    for (int n = 0; n < count; ++n) {
+        const auto part = nativeJpeg.mid(n * 4096, 4096);
+        QByteArray h(25, 0);
+        h.replace(0, 3, QByteArray::fromHex("eb900d"));
+        qToLittleEndian<quint64>(171, h.data() + 3);
+        qToLittleEndian<quint32>(nativeJpeg.size(), h.data() + 11);
+        qToLittleEndian<quint16>(count, h.data() + 15);
+        qToLittleEndian<quint16>(part.size(), h.data() + 17);
+        qToLittleEndian<quint16>(n, h.data() + 19);
+        qToLittleEndian<quint32>(n * 4096, h.data() + 21);
+        quint8 check = 0;
+        for (int j = 3; j < 13; ++j)
+            check += quint8(h[j]);
+        stream->write(h + part + char(check) + QByteArray::fromHex("eb900a"));
+    }
+    VERIFY(until([&] { return service.hasPreview(); }));
+    const auto center = nativeView->mapFromScene(QPointF(4000, 3000));
+    auto align = [&](int index, bool accept) {
+        bool seen = false;
+        const auto previous = dialogs;
+        QTimer::singleShot(25, &service, [&] {
+            auto *popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!popup)
+                return;
+            const auto actions = popup->actions();
+            const QString id = "tofuAlignment" + QString::number(index);
+            if (actions.size() == 4 && actions[index]->objectName() == id && actions[index]->isEnabled()) {
+                confirm(accept);
+                seen = chooseItem(popup, id);
+            }
+            popup->close();
+        });
+        QContextMenuEvent ev(QContextMenuEvent::Mouse, center, nativeView->viewport()->mapToGlobal(center));
+        QApplication::sendEvent(nativeView->viewport(), &ev);
+        return seen && dialogs == previous + 1;
+    };
+    VERIFY(align(0, false) && !stream->bytesAvailable());
+    for (int i = 0; i < 4; ++i) {
+        VERIFY(align(i, true));
+        const QString prefix = i % 2 ? "MaxZoomOffset" : "MinZoomOffset", suffix = i >= 2 ? "_IR" : "";
+        auto update = QJsonObject{
+            {"ControlType", "48MTofu7Setting"}, {prefix + "X" + suffix, 1}, {prefix + "Y" + suffix, -1}};
+        VERIFY(take(stream, tofu::request(13, update) + tofu::request(12)));
+        update["ControlType"] = "48MTofu7Getting";
+        stream->write(tofu::request(12, update));
+        VERIFY(until([&] {
+            return params48->item(5 + i * 2, 1)->text() == "1" &&
+                   params48->item(6 + i * 2, 1)->text() == "-1";
+        }));
+    }
+    auto *go = service.findChild<QPushButton *>("tofuPointPosition");
+    VERIFY(go && go->isEnabled());
+    auto selectCenter = [&] {
+        for (auto event : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent e(event, center, center, Qt::LeftButton,
+                          event == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(nativeView->viewport(), &e);
+        }
+    };
+    selectCenter();
+    const int beforePosition = dialogs;
+    confirm(false);
+    go->click();
+    VERIFY(dialogs == beforePosition + 1 && !stream->bytesAvailable());
+    confirm(true);
+    go->click();
+    auto motion = [](QString bytes) {
+        return tofu::request(3, {{"ControlType", "SerialControl"},
+                                 {"SerialType", "PELCO_D"},
+                                 {"SerialData", QJsonObject{{"Data", bytes}, {"Lens", 7}}}});
+    };
+    VERIFY(take(stream, motion("FF01004B01F441") + motion("FF01004D0064B2")));
+    selectCenter();
+    confirm(true);
+    go->click();
+    arm->click();
+    VERIFY(take(stream, motion("FF01004B01F441")));
+    wait(170);
+    VERIFY(!stream->bytesAvailable());
+    serviceTabs->setCurrentIndex(1);
+    qInfo() << "PASS four native 48M calibration menu commands, manual position, cancel and disarm";
+    QTimer::singleShot(10, &service, [&] { service.setBandSession(ip, false); });
+    confirm(true);
+    VERIFY(press("Restart") && !ctrl->bytesAvailable() && state->text().contains("未执行"));
+    service.stopAll();
+    controller.stopAll();
+    qInfo() << "PASS 48M real widgets, authenticated control and image peers, network change, restart, reset "
+               "and firmware trial";
 }

@@ -385,30 +385,95 @@ QUrl discovery::address(const QByteArray &packet, const QString &sender, const Q
     return !xml.hasError() && relates == id && match ? service : QUrl{};
 }
 
-static QList<QUrl> findEndpoints(QWidget *parent, bool multiple) {
-    using discovery::address;
+// Two WS-Discovery service types and two with an explicit ReplyTo match the four original probes.
+static QByteArray probeMessage(const QString &id, int variant) {
+    const bool reply = variant >= 2;
+    const QString type =
+        QStringList{"dn:NetworkVideoTransmitter", "tds:Device", "tds:Device", "dn:NetworkVideoDisplay"}.at(
+            variant);
+    const QString anonymous = reply ? "<a:ReplyTo><a:Address>http://schemas.xmlsoap.org/ws/2004/08/"
+                                      "addressing/role/anonymous</a:Address></a:ReplyTo>"
+                                    : "";
+    return QString(R"(<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
+        xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
+        xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+        <s:Header><a:MessageID>%1</a:MessageID>%2<a:To s:mustUnderstand="1">urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>
+        <a:Action s:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action></s:Header>
+        <s:Body><d:Probe><d:Types>%3</d:Types>%4</d:Probe></s:Body></s:Envelope>)")
+        .arg(id, anonymous, type, reply ? "" : "<d:Scopes/>")
+        .toUtf8();
+}
+
+static QList<QUrl> findEndpoints(QWidget *parent, bool multiple, quint16 fixturePort = 0) {
     QDialog dialog(parent);
     dialog.setObjectName("discoveryDialog");
     dialog.setWindowTitle("搜索设备 · ONVIF");
-    dialog.resize(560, 388);
+    dialog.resize(695, 450);
     QVBoxLayout layout(&dialog);
-    QHBoxLayout head;
+    auto *settings = new QWidget;
+    layout.addWidget(settings);
+    auto *head = new QGridLayout(settings);
+    head->setContentsMargins(0, 0, 0, 0);
+    QDialogButtonBox buttons(QDialogButtonBox::Cancel);
     QComboBox adapters;
-    for (auto nic : QNetworkInterface::allInterfaces()) {
-        if (!(nic.flags() & QNetworkInterface::IsRunning) ||
-            !(nic.flags() & QNetworkInterface::CanMulticast) || (nic.flags() & QNetworkInterface::IsLoopBack))
-            continue;
-        for (auto item : nic.addressEntries())
-            if (item.ip().protocol() == QAbstractSocket::IPv4Protocol)
-                adapters.addItem(nic.humanReadableName() + "  ·  " + item.ip().toString(),
-                                 item.ip().toString());
-    }
-    QPushButton scan("开始搜索");
-    scan.setEnabled(adapters.count() > 0);
-    head.addWidget(&adapters, 1);
-    head.addWidget(&scan);
-    layout.addLayout(&head);
+    adapters.setObjectName("searchLocalIP");
+    if (fixturePort)
+        adapters.addItem("模拟网卡 · 127.0.0.1", "127.0.0.1");
+    else
+        for (auto nic : QNetworkInterface::allInterfaces()) {
+            if (!(nic.flags() & QNetworkInterface::IsRunning) ||
+                (nic.flags() & QNetworkInterface::IsLoopBack))
+                continue;
+            for (auto entry : nic.addressEntries()) {
+                if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol)
+                    continue;
+                const QString ip = entry.ip().toString();
+                adapters.addItem(nic.humanReadableName() + "  ·  " + ip, ip);
+                adapters.setItemData(adapters.count() - 1, nic.index(), Qt::UserRole + 1);
+            }
+        }
+    QSettings prefs;
+    const int saved = adapters.findData(prefs.value("discovery/local"));
+    if (saved >= 0)
+        adapters.setCurrentIndex(saved);
+    QLineEdit target(prefs.value("discovery/address").toString());
+    target.setPlaceholderText("输入单台设备的 IPv4");
+    target.setObjectName("searchDeviceIP");
+    QComboBox filter;
+    filter.setEditable(true);
+    filter.setObjectName("searchFilter");
+    filter.addItems({"none", ":80", ":8000", ":2000", ".1."});
+    filter.setCurrentText(prefs.value("discovery/filter", "none").toString());
+    filter.setToolTip("none 不过滤。按原版约定，:80 仅匹配不带端口号的地址。其余按地址片段筛选。");
+    QSpinBox interval;
+    interval.setObjectName("searchInterval");
+    interval.setRange(100, 3000);
+    interval.setSuffix(" 毫秒");
+    interval.setValue(prefs.value("discovery/interval", 500).toInt());
+    QCheckBox clean("搜索前清空");
+    clean.setObjectName("searchClear");
+    clean.setChecked(prefs.value("discovery/clear", true).toBool());
+    QPushButton scan("搜索全部"), one("搜索单个"), cancel("停止搜索");
+    scan.setObjectName("searchAll");
+    one.setObjectName("searchOne");
+    cancel.setObjectName("searchStop");
+    scan.setAutoDefault(false);
+    one.setAutoDefault(false);
+    cancel.setAutoDefault(false);
+    head->addWidget(new QLabel("本地网卡"), 0, 0);
+    head->addWidget(&adapters, 0, 1, 1, 3);
+    head->addWidget(&scan, 0, 4);
+    head->addWidget(new QLabel("设备地址"), 1, 0);
+    head->addWidget(&target, 1, 1, 1, 3);
+    head->addWidget(&one, 1, 4);
+    head->addWidget(new QLabel("地址过滤"), 2, 0);
+    head->addWidget(&filter, 2, 1);
+    head->addWidget(new QLabel("发送间隔"), 2, 2);
+    head->addWidget(&interval, 2, 3);
+    head->addWidget(&clean, 2, 4);
+    settings->setEnabled(adapters.count() > 0);
     QTableWidget matches(0, 2);
+    matches.setObjectName("searchResults");
     matches.setHorizontalHeaderLabels({"设备 IP", "ONVIF 服务"});
     matches.horizontalHeader()->setStretchLastSection(true);
     matches.setColumnWidth(0, 150);
@@ -417,69 +482,134 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple) {
                                       : QAbstractItemView::SingleSelection);
     matches.setEditTriggers(QAbstractItemView::NoEditTriggers);
     layout.addWidget(&matches);
-    QLabel note(adapters.count() ? "请选择有权使用的本地网络。只发送一次 ONVIF 发现请求，不附带账号。"
-                                 : "没有支持组播的网络接口，可返回手动输入 IP。");
+    QLabel note(adapters.count()
+                    ? "搜索单个仅联系所填地址。搜索全部会在选定网卡发送四次发现请求，不发送账号。"
+                    : "没有可用网卡，请返回手动输入 IP。");
     note.setWordWrap(true);
+    note.setObjectName("searchStatus");
     layout.addWidget(&note);
-    QDialogButtonBox buttons(QDialogButtonBox::Cancel);
     buttons.button(QDialogButtonBox::Cancel)->setText("取消");
+    buttons.button(QDialogButtonBox::Cancel)->setObjectName("searchCancel");
+    buttons.addButton(&cancel, QDialogButtonBox::ActionRole);
+    cancel.setEnabled(false);
     auto *pick = buttons.addButton(multiple ? "添加选中" : "选择设备", QDialogButtonBox::AcceptRole);
+    pick->setObjectName("searchPick");
     if (multiple) {
         auto *all = buttons.addButton("全选", QDialogButtonBox::ActionRole);
+        all->setObjectName("searchSelectAll");
         QObject::connect(all, &QPushButton::clicked, &matches, &QTableWidget::selectAll);
     }
     pick->setEnabled(false);
     layout.addWidget(&buttons);
     QUdpSocket socket;
     socket.setProxy(QNetworkProxy::NoProxy);
-    QTimer timer;
+    QTimer timer, period;
     timer.setSingleShot(true);
-    QString key;
-    QSet<QString> ips;
-    QObject::connect(&scan, &QPushButton::clicked, &dialog, [&] {
-        matches.setRowCount(0);
-        ips.clear();
-        pick->setEnabled(false);
-        auto local = QHostAddress(adapters.currentData().toString());
-        if (local.isNull() || !socket.bind(local, 0)) {
-            note.setText("无法使用该网络，请检查本地网络权限");
-            return;
-        }
-        socket.setSocketOption(QAbstractSocket::MulticastTtlOption, 1);
-        key = "urn:uuid:" + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const QByteArray probe = QString(R"(<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
-            xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
-            xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><s:Header>
-            <a:MessageID>%1</a:MessageID><a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>
-            <a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action></s:Header>
-            <s:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></s:Body></s:Envelope>)")
-                                     .arg(key)
-                                     .toUtf8();
-        if (socket.writeDatagram(probe, QHostAddress("239.255.255.250"), 3702) != probe.size()) {
-            note.setText("发现请求发送失败，请检查网卡或本地网络权限");
-            socket.close();
-            return;
-        }
-        note.setText("正在等待本地 ONVIF 设备应答…");
-        scan.setEnabled(false);
-        adapters.setEnabled(false);
-        timer.start(3500);
-    });
-    QObject::connect(&timer, &QTimer::timeout, &dialog, [&] {
+    QSet<QString> ids, ips;
+    QHostAddress destination;
+    int sent = 0;
+    bool single = false;
+    auto finish = [&](const QString &why) {
+        period.stop();
+        timer.stop();
         socket.close();
-        scan.setEnabled(true);
-        adapters.setEnabled(true);
-        note.setText(ips.isEmpty() ? "没有收到匹配的设备应答。可手动填写 IP 或切换网卡。"
-                                   : QString("已发现 %1 台设备，选择设备后核对地址。").arg(ips.size()));
-    });
+        ids.clear();
+        settings->setEnabled(adapters.count() > 0);
+        cancel.setEnabled(false);
+        note.setText(why.isEmpty()
+                         ? (ips.isEmpty() ? "没有收到匹配的设备应答。可修改过滤条件或网卡。"
+                                          : QString("列表中共 %1 台设备，选择后核对地址。").arg(ips.size()))
+                         : why);
+    };
+    auto send = [&] {
+        if (sent >= 4 || !timer.isActive())
+            return;
+        const QString id = "uuid:" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto data = probeMessage(id, sent);
+        ids.insert(id);
+        if (socket.writeDatagram(data, destination, fixturePort ? fixturePort : 3702) != data.size()) {
+            finish("发送失败，请检查网卡和本地网络权限。");
+            return;
+        }
+        ++sent;
+        if (sent == 4)
+            period.stop();
+        note.setText(single ? "等待指定设备应答…" : QString("已发送 %1 / 4 次发现请求，等待应答…").arg(sent));
+    };
+    auto start = [&](bool justOne) {
+        const QString ip = target.text().trimmed();
+        if (justOne &&
+            (ip.isEmpty() || CameraWire::canonical(ip) != ip || (fixturePort && ip != "127.0.0.1"))) {
+            note.setText("请输入单台设备的有效 IPv4 地址。");
+            target.setFocus();
+            return;
+        }
+        if (timer.isActive())
+            return;
+        const QHostAddress local(adapters.currentData().toString());
+        if (local.isNull() || !socket.bind(local, 0)) {
+            finish("无法使用该网络，请检查本地网络权限。");
+            return;
+        }
+        if (!fixturePort && !justOne) {
+            const auto nic =
+                QNetworkInterface::interfaceFromIndex(adapters.currentData(Qt::UserRole + 1).toInt());
+            if (!nic.isValid() || !(nic.flags() & QNetworkInterface::CanMulticast)) {
+                finish("该网卡不支持组播，请选择其他网卡或搜索单个。");
+                return;
+            }
+            socket.setMulticastInterface(nic);
+            socket.setSocketOption(QAbstractSocket::MulticastTtlOption, 1);
+        }
+        if (!fixturePort) {
+            prefs.setValue("discovery/local", local.toString());
+            if (justOne)
+                prefs.setValue("discovery/address", ip);
+            prefs.setValue("discovery/filter", filter.currentText().trimmed());
+            prefs.setValue("discovery/interval", interval.value());
+            prefs.setValue("discovery/clear", clean.isChecked());
+        }
+        single = justOne;
+        sent = 0;
+        if (single || clean.isChecked()) {
+            matches.setRowCount(0);
+            ips.clear();
+            pick->setEnabled(false);
+        }
+        destination = fixturePort ? QHostAddress(QHostAddress::LocalHost)
+                                  : QHostAddress(single ? ip : "239.255.255.250");
+        settings->setEnabled(false);
+        cancel.setEnabled(true);
+        timer.start(single ? 1000 : qMax(2000, interval.value() * 4 + 500));
+        if (!single)
+            period.start(interval.value());
+        send();
+    };
+    QObject::connect(&one, &QPushButton::clicked, &dialog, [&] { start(true); });
+    QObject::connect(&target, &QLineEdit::returnPressed, &dialog, [&] { start(true); });
+    QObject::connect(&scan, &QPushButton::clicked, &dialog, [&] { start(false); });
+    QObject::connect(&timer, &QTimer::timeout, &dialog, [&] { finish({}); });
+    QObject::connect(&period, &QTimer::timeout, &dialog, send);
+    QObject::connect(&cancel, &QPushButton::clicked, &dialog, [&] { finish("已停止搜索，保留本次结果。"); });
+    QObject::connect(&matches, &QTableWidget::itemSelectionChanged, &dialog,
+                     [&] { pick->setEnabled(!matches.selectedItems().isEmpty()); });
     QObject::connect(&socket, &QUdpSocket::readyRead, &dialog, [&] {
         while (socket.hasPendingDatagrams()) {
-            auto datagram = socket.receiveDatagram(65535);
-            QString ip = datagram.senderAddress().toString();
-            if (!timer.isActive() || ips.contains(ip) || ips.size() >= 256)
+            const auto datagram = socket.receiveDatagram(65535);
+            const auto ip = datagram.senderAddress().toString();
+            if (!timer.isActive() || (single && datagram.senderAddress() != destination) ||
+                ips.contains(ip) || ips.size() >= 256)
                 continue;
-            auto url = address(datagram.data(), ip, key);
-            if (url.isEmpty())
+            QUrl url;
+            for (const auto &id : std::as_const(ids)) {
+                url = discovery::address(datagram.data(), ip, id);
+                if (!url.isEmpty())
+                    break;
+            }
+            const auto mask = filter.currentText().trimmed();
+            if (url.isEmpty() ||
+                (mask == ":80" ? url.port() != -1
+                               : !mask.isEmpty() && mask != "none" && !url.toString().contains(mask)))
                 continue;
             ips.insert(ip);
             int row = matches.rowCount();
@@ -488,20 +618,23 @@ static QList<QUrl> findEndpoints(QWidget *parent, bool multiple) {
             matches.setItem(row, 1, new QTableWidgetItem(url.toString(QUrl::FullyEncoded)));
             if (!row)
                 matches.setCurrentCell(0, 0);
-            pick->setEnabled(true);
         }
     });
     QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(&matches, &QTableWidget::cellDoubleClicked, &dialog, &QDialog::accept);
-    QList<QUrl> answer;
+    QList<QUrl> result;
     if (dialog.exec() == QDialog::Accepted) {
-        for (int i = 0; i < matches.rowCount(); ++i)
-            if (matches.item(i, 0)->isSelected())
-                answer << QUrl(matches.item(i, 1)->text());
+        for (int row = 0; row < matches.rowCount(); ++row)
+            if (matches.item(row, 0)->isSelected())
+                result << QUrl(matches.item(row, 1)->text());
     }
-    return answer;
+    return result;
 }
+QList<QUrl> discovery::simulate(QWidget *parent, bool multiple, quint16 port) {
+    return port ? findEndpoints(parent, multiple, port) : QList<QUrl>{};
+}
+
 QUrl discovery::choose(QWidget *parent) {
     return findEndpoints(parent, false).value(0);
 }

@@ -6,6 +6,7 @@
 #include "desk/Fleet.h"
 #include "device/DevicePage.h"
 #include "video/VideoPage.h"
+#include <QPrintPreviewDialog>
 
 #define VERIFY(expr)                                                                                         \
     do {                                                                                                     \
@@ -16,6 +17,7 @@
     } while (false)
 int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     app.setStyle(QStyleFactory::create("Fusion"));
     QTemporaryDir temp;
@@ -87,6 +89,14 @@ int main(int argc, char **argv) {
     search->setText("审查记录");
     filter->click();
     VERIFY(table->rowCount() == 28 && position->text().contains("63") && dest->maximum() == 3);
+    logs->findChild<QPushButton *>("journalNext")->click();
+    VERIFY(dest->value() == 2 && table->item(0, 3)->text().contains("记录 34"));
+    logs->findChild<QPushButton *>("journalPrevious")->click();
+    VERIFY(dest->value() == 1 && table->item(0, 3)->text().contains("记录 62"));
+    logs->findChild<QPushButton *>("journalLast")->click();
+    VERIFY(dest->value() == 3 && table->rowCount() == 7);
+    logs->findChild<QPushButton *>("journalFirst")->click();
+    VERIFY(dest->value() == 1 && table->rowCount() == 28);
     dest->setValue(3);
     logs->findChild<QPushButton *>("journalJump")->click();
     VERIFY(table->rowCount() == 7 && table->item(6, 3)->text().contains("记录 00"));
@@ -112,8 +122,19 @@ int main(int argc, char **argv) {
     VERIFY(table->rowCount() == 1);
     answer(QMessageBox::Yes);
     VERIFY(table->rowCount() == 1 && table->item(0, 3)->text().contains("新增"));
-    logs->findChild<QCheckBox *>("useFrom")->setChecked(true);
-    logs->findChild<QCheckBox *>("useUntil")->setChecked(true);
+    erase = logs->findChild<QPushButton *>("journalDelete");
+    table->setCurrentCell(0, 0);
+    table->selectRow(0);
+    answer(QMessageBox::No);
+    VERIFY(table->rowCount() == 1);
+    const auto removed = table->item(0, 0)->data(Qt::UserRole).toLongLong();
+    answer(QMessageBox::Yes);
+    VERIFY(removed > 0 && table->rowCount() == 1 &&
+           table->item(0, 0)->data(Qt::UserRole).toLongLong() > removed);
+    logs->findChild<QCheckBox *>("useFrom")->click();
+    logs->findChild<QCheckBox *>("useUntil")->click();
+    VERIFY(logs->findChild<QDateEdit *>("periodFrom")->isEnabled() &&
+           logs->findChild<QDateEdit *>("periodUntil")->isEnabled());
     logs->findChild<QDateEdit *>("periodFrom")->setDate(QDate::currentDate().addDays(1));
     VERIFY(table->rowCount() == 0 && !logs->saveCsv(output.filePath("invalid.csv")));
     logs->findChild<QPushButton *>("journalReset")->click();
@@ -141,6 +162,80 @@ int main(int argc, char **argv) {
     VERIFY(!ack->isEnabled());
     QSqlQuery confirmed("SELECT id FROM event WHERE ack=1", store.db);
     VERIFY(confirmed.next() && confirmed.value(0).toLongLong() == expected && !confirmed.next());
+    {
+        // An alarm previously changed the date, source and current page.
+        VERIFY(open("视频回放"));
+        auto *entry = window.findChild<QToolButton *>("playbackStats");
+        VERIFY(entry && entry->isVisible() && entry->isEnabled());
+        entry->click();
+        app.processEvents();
+        auto *kind = events->findChild<QComboBox *>("journalCategory");
+        auto *source = events->findChild<QLineEdit *>("journalFilter");
+        auto button = [&](QString id) { return events->findChild<QPushButton *>(id); };
+        auto *start = events->findChild<QDateEdit *>("periodFrom");
+        VERIFY(events->isVisible() && kind->currentText() == "统计" && source->text().isEmpty());
+        VERIFY(start->date() == QDate::currentDate().addDays(-1));
+        VERIFY(!alarmRows->rowCount() && !button("eventCsv")->isEnabled());
+        for (auto id : {"statisticsPrint", "statisticsPdf", "statisticsXlsx"})
+            VERIFY(button(id)->isVisible() && !button(id)->isEnabled());
+        QSettings().setValue("stats/label161", "测试别名");
+        QJsonObject sample{{"ControlType", "AIInfo"},
+                           {"WorkMode", 1},
+                           {"ObjectCount", 2},
+                           {"Object", QJsonObject{{"0", QJsonObject{{"Class", 161}, {"Count", 3}}},
+                                                  {"1", QJsonObject{{"Class", 164}, {"Count", 5}}}}}};
+        for (int n = 0; n < 31; ++n)
+            VERIFY(store.ingest("127.0.0.1", sample));
+        VERIFY(store.ingest("127.0.0.2", sample));
+        source->setText("127.0.0.1");
+        button("eventQuery")->click();
+        VERIFY(alarmRows->rowCount() == 28 && alarmRows->item(0, 3)->text().contains("161 测试别名"));
+        button("eventLast")->click();
+        VERIFY(alarmRows->rowCount() == 3);
+        auto exportFile = [&](QString id, QString file) {
+            auto *b = button(id);
+            if (!b || !b->isVisible() || !b->isEnabled())
+                return QByteArray{};
+            QObject guard;
+            QTimer::singleShot(100, &guard, [&] {
+                if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                    dialog->setDirectory(temp.path());
+                    dialog->selectFile(temp.filePath(file));
+                    if (auto *name = dialog->findChild<QLineEdit *>("fileNameEdit"))
+                        name->setText(file);
+                    if (dialog->selectedFiles().value(0) == temp.filePath(file))
+                        static_cast<QDialog *>(dialog)->accept();
+                    if (dialog->isVisible())
+                        dialog->reject();
+                }
+            });
+            b->click();
+            QFile f(temp.filePath(file));
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+        };
+        const auto excel = exportFile("statisticsXlsx", "counts.xlsx");
+        VERIFY(excel.startsWith("PK") && excel.contains("161 测试别名") && excel.contains("127.0.0.1") &&
+               !excel.contains("127.0.0.2") && excel.contains(">93</t>") && excel.contains(">155</t>"));
+        VERIFY(exportFile("statisticsPdf", "counts.pdf").startsWith("%PDF-"));
+        VERIFY(exportFile("eventCsv", "counts.csv").count("AIInfo") == 31);
+        bool previewed = false;
+        QObject guard;
+        QTimer::singleShot(180, &guard, [&] {
+            if (auto *preview = qobject_cast<QPrintPreviewDialog *>(QApplication::activeModalWidget())) {
+                previewed = preview->windowTitle().contains("目标统计");
+                preview->reject();
+            }
+        });
+        button("statisticsPrint")->click();
+        VERIFY(previewed);
+        start->setDate(QDate::currentDate().addDays(1));
+        VERIFY(!button("statisticsPdf")->isEnabled() && !button("eventCsv")->isEnabled());
+        events->showStatistics();
+        VERIFY(alarmRows->rowCount() == 28 && button("statisticsXlsx")->isEnabled());
+        kind->setCurrentText("逐帧");
+        VERIFY(!button("statisticsPrint")->isVisible() && button("eventCsv")->isEnabled());
+        QSettings().remove("stats/label161");
+    }
     for (auto size : {QSize(1024, 640), QSize(1280, 720), QSize(1440, 822)}) {
         window.resize(size);
         for (auto name : QStringList{"视频监控", "视频回放", "电子地图", "日志查询", "系统设置", "设备参数",
