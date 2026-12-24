@@ -56,8 +56,8 @@ class GlyphButton final : public QToolButton {
   public:
     GlyphButton(int glyph, const QString &name, QWidget *parent) : QToolButton(parent), glyph(glyph) {
         setObjectName(glyph > 0 ? QString("videoLayout%1").arg(glyph) : QString());
-        setAccessibleName(name);
-        setToolTip(name);
+        setAccessibleName(ui::text(name));
+        setToolTip(ui::text(name));
         setAutoRaise(true);
         setCursor(Qt::PointingHandCursor);
         setFixedHeight(32);
@@ -1841,10 +1841,11 @@ struct VideoPage::Impl {
         rec->setEnabled(current().source().mode != Source::Local && !current().continuous() &&
                         (current().ready() || current().recording()));
         rec->setChecked(current().recording());
-        rec->setToolTip(current().continuous()  ? "自动录像中，请在视频设置中关闭"
-                        : current().automatic() ? "结束短录"
-                        : current().recording() ? "结束录像"
-                                                : "录像");
+        rec->setToolTip(ui::text(current().continuous()  ? "自动录像中，请在视频设置中关闭"
+                                 : current().automatic() ? "结束短录"
+                                 : current().recording() ? "结束录像"
+                                 : ui::english()         ? "Record"
+                                                         : "录像"));
         sound->setChannel(canChangeAudio(), current().source().audio && busy, current().recording());
         sound->setInfo(!current().ready()                        ? "请先接入视频"
                        : current().source().mode == Source::Demo ? "合成源没有音轨"
@@ -1873,11 +1874,11 @@ struct VideoPage::Impl {
             finishPatrol();
         patrol->setEnabled(ready >= 2);
         patrol->setToolTip(
-            ready < 2 ? "至少接入两路视频后可轮巡"
+            ready < 2 ? ui::text("至少接入两路视频后可轮巡")
             : patrolTimer.isActive()
-                ? "停止轮巡"
-                : QString("轮巡已接入通道，每 %1 秒切换当前通道和关联设备").arg(patrolSeconds->value()));
-        summary->setText(QString("预览 %1  ·  录像 %2").arg(playing).arg(recording));
+                ? ui::text("停止轮巡")
+                : ui::text("轮巡已接入通道，每 %1 秒切换当前通道和关联设备").arg(patrolSeconds->value()));
+        summary->setText(ui::text("预览 %1  ·  录像 %2").arg(playing).arg(recording));
     }
 
     void doAlarm() {
@@ -1963,7 +1964,7 @@ void VideoPage::setPlayback(bool on) {
 
 void VideoPage::setFullScreenMode(bool on) {
     d->full->setChecked(on);
-    d->full->setToolTip(on ? "退出全屏 (Esc)" : "全屏监控");
+    d->full->setToolTip(ui::text(on ? "退出全屏 (Esc)" : "全屏监控"));
 }
 
 void VideoPage::setLayoutEnabled(int count, bool enabled) {

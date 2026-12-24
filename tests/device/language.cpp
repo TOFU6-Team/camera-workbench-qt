@@ -43,9 +43,9 @@ int main(int argc, char **argv) {
     Workbench w(store, 0, true);
     w.resize(1440, 880);
     w.show();
-    auto wait = [&] {
+    auto wait = [&](int duration = 90) {
         QEventLoop loop;
-        QTimer::singleShot(90, &loop, &QEventLoop::quit);
+        QTimer::singleShot(duration, &loop, &QEventLoop::quit);
         loop.exec();
     };
     wait();
@@ -165,6 +165,11 @@ int main(int argc, char **argv) {
     EXPECT(category->currentData() == "统计" && button("statisticsDelete")->isVisible());
     EXPECT(go("48M 管理") && snap("tofu"));
     EXPECT(go("视频监控") && store.profiles().first().name == profile.name);
+    // VideoPage refreshes recording, patrol and volume labels every 300 ms.
+    wait(720);
+    checkCaptions("monitor after refresh");
+    EXPECT(button("videoRecord") && button("videoRecord")->toolTip() == "Record");
+    EXPECT(button("videoPatrol") && button("videoPatrol")->toolTip() == ui::text("至少接入两路视频后可轮巡"));
     EXPECT(untranslated == 0);
     lang->setCurrentIndex(0);
     EXPECT(!QSettings().value("desktop/language").toInt());

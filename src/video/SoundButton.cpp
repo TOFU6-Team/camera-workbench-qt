@@ -1,4 +1,5 @@
 #include "SoundButton.h"
+#include "desk/Language.h"
 
 #include <QCheckBox>
 #include <QLabel>
@@ -76,8 +77,9 @@ void SoundButton::setChannel(bool active, bool enabled, bool recording) {
     channel->setChecked(enabled);
 }
 void SoundButton::setInfo(const QString &text) {
-    if (info->text() != text)
-        info->setText(text);
+    const auto label = ui::text(text);
+    if (info->text() != label)
+        info->setText(label);
 }
 void SoundButton::dismiss() {
     popup->hide();
@@ -87,9 +89,9 @@ int SoundButton::level() const {
 }
 void SoundButton::updateLevel() {
     const bool silent = mute->isChecked();
-    value->setText(QString("音量  %1%").arg(volume->value()));
-    mute->setText(silent ? "取消静音" : "静音");
-    setToolTip(silent ? "音量和静音 · 已静音" : value->text());
+    value->setText(ui::text("音量  %1%").arg(volume->value()));
+    mute->setText(ui::text(silent ? "取消静音" : "静音"));
+    setToolTip(silent ? ui::text("音量和静音 · 已静音") : value->text());
     update();
     emit levelChanged(level());
 }
