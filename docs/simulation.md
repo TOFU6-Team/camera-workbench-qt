@@ -25,13 +25,14 @@ Windows 下使用对应的 Qt SDK 和编译器，把 Python 路径替换为 `.ve
 
 | 测试程序或 CTest 项 | 验证范围 |
 | --- | --- |
-| device_session | 参数逐项读写、读回不符、取消、控制请求、20 行预置位、变倍、聚焦模式、校准、单次和循环扫描、拼接图定位、会话中断 |
-| paired_session、access_options | 接入表单、全自动接入条件、8888 和 8089 联动、登录失败、自动重连、断开及图像缩略图 |
+| device_session | 参数逐项读写、读回不符、取消、控制请求、20 行预置位、变倍、聚焦模式、校准、单次和循环扫描、拼接图定位、扩展方向、网络设置、会话中断 |
+| paired_session、access_options | 接入表单、全自动接入条件、8888 和 8089 联动、登录失败、重启倒计时及取消、两种倍率表传输、吊舱选项、断开及图像缩略图 |
+| lens_table | 五种 TXT 校验、转换及 SQLite 重开，检查非法行、重复、错误类型和已有输出保护 |
 | tofu_buttons、tofu | 48M 手动操作、图像分片与标注、历史统计、时间计划、右键标定、维护与合成文件递送 |
 | admin_review、desktop_review | 前台菜单及设备树、三类档案、用户登录和权限、事件确认、跨页导出、打印预览、统计、连接建立中退出 |
 | discovery_ui、onvif、offline_map | 回环发现、媒体服务、地图切换、坐标、设备标注与瓦片回退 |
 | policies、serial | 临时启动项、过期文件检查与清理、IO 和二维码抓图、四路伪串口 |
-| nvr、video_front、video_extensions、rtsp、video16、video | 录像机取流模板、暂停与继续、布局、通道组、鼠标菜单、分段录像、下载、删除还原及视频解码 |
+| nvr、video_front、video_extensions、rtsp、video16、video | 录像机取流模板、暂停与继续、布局、通道组、鼠标菜单、拖入和互换通道、分段录像、下载、删除还原及视频解码 |
 | ai_page、ai_bridge、ai_export、test_models、test_onnx、test_worker | 适配器、推理、前端操作和导出。测试模型及样图见本地推理指南 |
 | verify、check_cli、demo、device、desktop | 命令行返回值、离线样例、只读通信、桌面导航与窗口截图 |
 

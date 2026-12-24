@@ -1,6 +1,7 @@
 #include "VideoPage.h"
 #include "MediaReview.h"
 #include "VideoChannel.h"
+#include "VideoDrop.h"
 #include "SoundButton.h"
 
 #include <QtWidgets>
@@ -158,12 +159,14 @@ class GlyphButton final : public QToolButton {
 class Tile final : public QWidget {
   public:
     explicit Tile(int n, QWidget *parent) : QWidget(parent), number(n) {
-        setObjectName(QString("videoTile%1").arg(n));
+        assign(n);
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
         setMinimumSize(24, 18);
         setCursor(Qt::PointingHandCursor);
-        setAccessibleName(QString("通道 %1").arg(number));
-        setToolTip("单击选择，双击放大或还原，右键打开操作菜单");
+        setAcceptDrops(true);
+        setFocusPolicy(Qt::ClickFocus);
+        setToolTip("单击选择，双击放大或还原，右键打开菜单。拖到另一格换位，拖出监控区可停止。空格可接收设备"
+                   "或本地视频。");
         reconnect.setSingleShot(true);
         expiry.setSingleShot(true);
         connect(&expiry, &QTimer::timeout, this, &Tile::clearResults);
@@ -191,7 +194,20 @@ class Tile final : public QWidget {
         });
     }
 
+    int index() const { return number - 1; }
+    void assign(int n) {
+        number = n;
+        setObjectName(QString("videoTile%1").arg(n));
+        setAccessibleName(QString("通道 %1").arg(n));
+        channel.setChannelNumber(n);
+        retrySource.channel = n;
+        clearResults();
+        began = QDateTime::currentMSecsSinceEpoch();
+        update();
+    }
+
     void stop() {
+        cancelDrag();
         QScopedValueRollback<bool> guard(stopping, true);
         ++generation;
         reconnect.stop();
@@ -255,7 +271,12 @@ class Tile final : public QWidget {
     bool autoRetry = true;
     bool starting = false, stopping = false;
     quint64 generation = 0;
+    qint64 pendingProfile = 0;
     std::function<void()> select, maximize;
+    std::function<bool()> beginDrag;
+    std::function<Tile *(QPoint)> atPoint;
+    std::function<void(QPoint)> drop;
+    std::function<bool(QDropEvent *, bool)> external;
 
   protected:
     void paintEvent(QPaintEvent *) override {
@@ -293,19 +314,111 @@ class Tile final : public QWidget {
                                  painter.fontMetrics().elidedText(caption, Qt::ElideRight, width() - 12));
             }
         }
-        if (selected) {
-            painter.setPen(QPen(QColor("#65b8e2"), 2));
+        if (highlighted || selected) {
+            painter.setPen(QPen(QColor(highlighted ? "#67dfb3" : "#65b8e2"), 2));
             painter.drawRect(rect().adjusted(1, 1, -1, -1));
         }
     }
-    void mousePressEvent(QMouseEvent *) override { select(); }
+    void mousePressEvent(QMouseEvent *event) override {
+        cancelDrag();
+        select();
+        if (event->button() != Qt::LeftButton || idle() || !isVisible())
+            return;
+        pressed = true;
+        origin = event->globalPosition().toPoint();
+        pressGeneration = generation;
+    }
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (!pressed)
+            return;
+        if (!(event->buttons() & Qt::LeftButton) || pressGeneration != generation)
+            return cancelDrag();
+        const QPoint point = event->globalPosition().toPoint();
+        if (!dragging) {
+            if (QLineF(origin, point).length() < 10)
+                return;
+            if (!beginDrag() || !pressed)
+                return cancelDrag();
+            dragging = true;
+            setCursor(Qt::ClosedHandCursor);
+        }
+        highlight(atPoint(point));
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        const bool commit = dragging && pressGeneration == generation && event->button() == Qt::LeftButton;
+        cancelDrag();
+        if (commit)
+            drop(event->globalPosition().toPoint());
+    }
+    bool event(QEvent *event) override {
+        if (pressed) {
+            if (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::UngrabMouse ||
+                event->type() == QEvent::Hide)
+                cancelDrag();
+            if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) &&
+                static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+                if (event->type() == QEvent::KeyPress)
+                    cancelDrag();
+                event->accept();
+                return true;
+            }
+        }
+        return QWidget::event(event);
+    }
+    void dragEnterEvent(QDragEnterEvent *event) override {
+        pendingProfile = 0;
+        if (external(event, false)) {
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+            highlighted = true;
+            update();
+        }
+    }
+    void dragLeaveEvent(QDragLeaveEvent *) override {
+        pendingProfile = 0;
+        highlighted = false;
+        update();
+    }
+    void dropEvent(QDropEvent *event) override {
+        highlighted = false;
+        update();
+        if (external(event, true)) {
+            event->setDropAction(Qt::CopyAction);
+            event->accept();
+        }
+    }
     void mouseDoubleClickEvent(QMouseEvent *event) override {
-        if (event->button() == Qt::LeftButton)
+        cancelDrag();
+        if (event->button() == Qt::LeftButton) {
+            select();
             maximize();
+        }
     }
 
   private:
-    bool selected = false;
+    void highlight(Tile *next) {
+        if (hover == next)
+            return;
+        if (hover) {
+            hover->highlighted = false;
+            hover->update();
+        }
+        hover = next;
+        if (hover) {
+            hover->highlighted = true;
+            hover->update();
+        }
+    }
+    void cancelDrag() {
+        highlight(nullptr);
+        if (dragging)
+            setCursor(Qt::PointingHandCursor);
+        dragging = pressed = false;
+    }
+    QPointer<Tile> hover;
+    QPoint origin;
+    quint64 pressGeneration = 0;
+    bool pressed = false, dragging = false, highlighted = false, selected = false;
     void badge(QPainter &p, QPoint point, const QString &text, const QColor &color) {
         const auto font = p.fontMetrics();
         const int w = qMin(width() - 8, font.horizontalAdvance(text) + 12), h = font.height() + 6;
@@ -351,7 +464,7 @@ class Tile final : public QWidget {
         badge(p, QPoint(5, height() - p.fontMetrics().height() - 11),
               QString("本机分析  ·  %1").arg(results.size()), QColor("#82e0fc"));
     }
-    const int number;
+    int number;
     bool warning = false;
     QString caption;
     QImage picture;
@@ -453,13 +566,26 @@ struct VideoPage::Impl {
         selector->setObjectName("videoSelector");
         for (int i = 1; i <= VideoPage::ChannelCount; ++i)
             selector->addItem(QString("通道 %1").arg(i));
+        QSettings saved;
+        if (count() == 1) {
+            previousSplit = saved.value("video/previousSplit", 4).toInt();
+            if (previousSplit == 1 || split->findData(previousSplit) < 0)
+                previousSplit = 4;
+        }
+        first =
+            qBound(1, saved.value("video/first", 1).toInt(), VideoPage::ChannelCount - previousSplit + 1) - 1;
+        zoom = count() != 1 && saved.value("video/zoom", false).toBool();
+        selector->setCurrentIndex(
+            qBound(1, saved.value("video/channel", 1).toInt(), VideoPage::ChannelCount) - 1);
+        if (count() > 1 && !zoom && !inGroup())
+            selector->setCurrentIndex(first);
         auto *layoutControls = new QHBoxLayout;
         layoutControls->addWidget(selector);
         layoutControls->addWidget(split);
         form->addRow("当前通道", layoutControls);
         mode = new QComboBox;
         mode->setObjectName("videoMode");
-        mode->addItems({"RTSP / TCP", "RTSP / UDP", "HTTP(S)", "合成源"});
+        mode->addItems({"RTSP / TCP", "RTSP / UDP", "HTTP(S)", "合成源", "本地视频"});
         form->addRow("视频源", mode);
         hardware = new QComboBox;
         hardware->setObjectName("videoHardware");
@@ -616,9 +742,20 @@ struct VideoPage::Impl {
         for (int i = 0; i < VideoPage::ChannelCount; ++i) {
             auto *tile = new Tile(i + 1, monitor);
             tiles.append(tile);
-            tile->select = [this, i] {
+            tile->select = [this, tile] {
                 finishPatrol();
-                selector->setCurrentIndex(i);
+                selector->setCurrentIndex(tile->index());
+            };
+            tile->beginDrag = [this, tile] {
+                if (!canMove(tile))
+                    return false;
+                emit page->pollSwitching();
+                return canMove(tile);
+            };
+            tile->atPoint = [this](QPoint p) { return tileAt(p); };
+            tile->drop = [this, tile](QPoint p) { dropTile(tile, p); };
+            tile->external = [this, tile](QDropEvent *event, bool commit) {
+                return externalDrop(tile, event, commit);
             };
             tile->maximize = [this] {
                 finishPatrol();
@@ -671,21 +808,25 @@ struct VideoPage::Impl {
                 }
                 menu.exec(tile->mapToGlobal(p));
             });
-            QObject::connect(&tile->channel, &Channel::status, page, [this, i](const QString &s, bool err) {
-                const QString text = QString("通道 %1    %2").arg(i + 1).arg(s);
-                if (err || i == selected())
-                    note->setText(text);
-                emit page->activity(text);
-                update();
-            });
-            QObject::connect(&tile->channel, &Channel::frame, page, [this, tile, i] {
+            QObject::connect(&tile->channel, &Channel::status, page,
+                             [this, tile](const QString &s, bool err) {
+                                 const int i = tile->index();
+                                 const QString text = QString("通道 %1    %2").arg(i + 1).arg(s);
+                                 if (err || i == selected())
+                                     note->setText(text);
+                                 emit page->activity(text);
+                                 update();
+                             });
+            QObject::connect(&tile->channel, &Channel::frame, page, [this, tile] {
+                const int i = tile->index();
                 if (tile->channel.frameCount() == 1) {
                     beginContinuous(tile);
                     if (i == selected())
                         selectedChanged();
                 }
             });
-            QObject::connect(&tile->channel, &Channel::ended, page, [this, tile, i] {
+            QObject::connect(&tile->channel, &Channel::ended, page, [this, tile] {
+                const int i = tile->index();
                 if (!tile->retrySource.location.isEmpty() && tile->channel.retryAllowed()) {
                     const int delay = qMin(30, 3 << qMin(4, tile->failures++));
                     tile->scheduleRetry(delay);
@@ -707,7 +848,8 @@ struct VideoPage::Impl {
                     tile->retrySource = {};
                 update();
             });
-            QObject::connect(&tile->channel, &Channel::saved, page, [this, i](const QString &file) {
+            QObject::connect(&tile->channel, &Channel::saved, page, [this, tile](const QString &file) {
+                const int i = tile->index();
                 note->setText("已保存    " + QDir::toNativeSeparators(file));
                 emit page->activity(
                     QString("通道 %1 已保存%2").arg(i + 1).arg(file.endsWith(".jpg") ? "截图" : "录像"));
@@ -736,12 +878,14 @@ struct VideoPage::Impl {
                 tile->retrySource = {};
                 if (tile->reconnect.isActive())
                     page->stopCurrent();
-            } else if (tile->channel.active() && tile->input != Source::Demo)
+            } else if (tile->channel.active() && tile->input != Source::Demo && tile->input != Source::Local)
                 tile->retrySource = tile->channel.source();
             update();
         });
         QObject::connect(mode, &QComboBox::currentIndexChanged, page, [this](int idx) {
             tiles[selected()]->input = static_cast<Source::Mode>(idx);
+            location->setPlaceholderText(idx == Source::Local ? "输入本地视频绝对路径，或直接拖入空闲画面"
+                                                              : "输入完整视频地址，连接后清空");
             update();
         });
         QObject::connect(location, &QLineEdit::returnPressed, start, &QPushButton::click);
@@ -912,8 +1056,90 @@ struct VideoPage::Impl {
     int count() const { return split->currentData().toInt(); }
     Channel &current() const { return tiles[selected()]->channel; }
 
+    bool canDrop(Tile *tile) const {
+        return !stoppingAll && !settings->isVisible() && !QApplication::activeModalWidget() &&
+               tabs->currentIndex() == 0 && tile->isVisible() && !tile->starting && !tile->stopping &&
+               (!allowDrag || allowDrag());
+    }
+    bool canMove(Tile *tile) const { return canDrop(tile) && tile == tiles[selected()] && !tile->idle(); }
+    Tile *tileAt(QPoint p) const {
+        for (auto *tile : tiles)
+            if (tile->isVisible() && tile->rect().contains(tile->mapFromGlobal(p)))
+                return tile;
+        return nullptr;
+    }
+    void dropTile(Tile *tile, QPoint p) {
+        if (!canMove(tile))
+            return;
+        const int from = tile->index();
+        auto *other = tileAt(p);
+        if (!other) {
+            // The gutters between pictures should never be interpreted as a request to stop.
+            if (grid->geometry().contains(tile->parentWidget()->mapFromGlobal(p)))
+                return;
+            const auto generation = tile->generation;
+            const auto text = QString("停止通道 %1 并断开关联控制？%2")
+                                  .arg(from + 1)
+                                  .arg(tile->channel.recording() ? "正在进行的录像也将结束。" : "");
+            if (QMessageBox::question(page, "拖出监控区", text, QMessageBox::Yes | QMessageBox::No,
+                                      QMessageBox::No) != QMessageBox::Yes ||
+                !canMove(tile) || tile->generation != generation || tile->index() != from)
+                return;
+            emit page->dragStopped(from + 1);
+            if (tile == tiles[selected()] && tile->generation == generation)
+                page->stopCurrent();
+            return;
+        }
+        if (other == tile || !canDrop(other))
+            return;
+        const int to = other->index();
+        // Move live widgets and their decoder/recorder together. No reconnection, no file truncation.
+        tiles.swapItemsAt(from, to);
+        tile->assign(to + 1);
+        other->assign(from + 1);
+        emit page->channelsSwapped(from + 1, to + 1);
+        selector->setCurrentIndex(to);
+    }
+    static bool localMovie(const QString &file) {
+        const auto path = QDir::fromNativeSeparators(file);
+        if (path.startsWith("//") || !QDir::isAbsolutePath(path))
+            return false;
+        const QFileInfo info(path);
+        static const QStringList formats{"mp4", "m4v", "mov",  "mkv",  "avi",
+                                         "flv", "ts",  "h264", "h265", "webm"};
+        return formats.contains(info.suffix().toLower()) && !info.isSymLink() && info.isFile() &&
+               info.isReadable();
+    }
+    bool externalDrop(Tile *tile, QDropEvent *event, bool commit) {
+        if (!event->possibleActions().testFlag(Qt::CopyAction) || !canDrop(tile) || !tile->idle())
+            return false;
+        const auto *mime = event->mimeData();
+        if (event->source()) {
+            const auto id = media::droppedProfile(page, event->source(), mime);
+            if (!id || (commit && id != tile->pendingProfile))
+                return false;
+            if (!commit)
+                tile->pendingProfile = id;
+            else
+                emit page->deviceDropped(tile->index() + 1, id);
+            return true;
+        }
+        if (!mime->hasUrls() || mime->urls().size() != 1)
+            return false;
+        const auto url = mime->urls().constFirst();
+        if (!url.isLocalFile() || !url.authority().isEmpty() || url.hasQuery() || url.hasFragment() ||
+            !localMovie(url.toLocalFile()) || review->recording(url.toLocalFile()))
+            return false;
+        if (!commit)
+            return true;
+        tile->select();
+        return canDrop(tile) && tile->idle() &&
+               launch({Source::Local, url.toLocalFile(), tile->index() + 1}, false);
+    }
+
     void beginContinuous(Tile *tile) {
-        if (!autoRecord->isChecked() || !tile->channel.ready() || tile->channel.recording())
+        if (!autoRecord->isChecked() || !tile->channel.ready() || tile->channel.recording() ||
+            tile->channel.source().mode == Source::Local)
             return;
         const int seconds = segment->currentData().toInt() * 60;
         if (tile->channel.record(directory("video"), false, seconds))
@@ -944,7 +1170,7 @@ struct VideoPage::Impl {
         finishPatrol();
         Source source = current().source();
         source.audio = enabled;
-        if (launch(source, tiles[selected()]->autoRetry, true))
+        if (launch(source, tiles[selected()]->autoRetry, true) && source.mode != Source::Local)
             QSettings().setValue(audioKey(source), enabled);
         update();
     }
@@ -1031,6 +1257,13 @@ struct VideoPage::Impl {
     bool launch(Source source, bool autoRetry, bool explicitAudio = false) {
         finishPatrol();
         source.hardware = media::selectedDecoder();
+        if (source.mode == Source::Local) {
+            if (!localMovie(source.location))
+                return fail("请选择本地视频文件");
+            autoRetry = false;
+            if (!explicitAudio)
+                source.audio = audioDefault->isChecked();
+        }
         if (!explicitAudio &&
             (source.mode == Source::Tcp || source.mode == Source::Udp || source.mode == Source::Http))
             source.audio = QSettings().value(audioKey(source), audioDefault->isChecked()).toBool();
@@ -1107,7 +1340,7 @@ struct VideoPage::Impl {
         first = qBound(0, base, VideoPage::ChannelCount - n);
         if (n != 1)
             previousSplit = n;
-        QSettings().setValue("video/layout", n);
+
         if (n != 1 && !inGroup())
             selector->setCurrentIndex(first);
         else
@@ -1117,11 +1350,21 @@ struct VideoPage::Impl {
     void arrange() {
         while (auto *item = grid->takeAt(0))
             delete item;
+        const int n = zoom ? 1 : count();
         for (int i = 0; i < VideoPage::ChannelCount; ++i) {
-            tiles[i]->hide();
+            if (n == 1 ? i != selected() : i < first || i >= first + n)
+                tiles[i]->hide();
             tiles[i]->setSelected(i == selected());
         }
-        const int n = zoom ? 1 : count();
+        if (!patrolTimer.isActive()) {
+            // Layout only. Launching any sources remains the responsibility of explicit access policies.
+            QSettings saved;
+            saved.setValue("video/layout", count());
+            saved.setValue("video/first", first + 1);
+            saved.setValue("video/channel", selected() + 1);
+            saved.setValue("video/zoom", zoom);
+            saved.setValue("video/previousSplit", previousSplit);
+        }
         const int side = gridSide(n);
         for (int row = 0; row < 8; ++row) {
             grid->setRowStretch(row, row < side ? 1 : 0);
@@ -1145,12 +1388,13 @@ struct VideoPage::Impl {
         authorized->setEnabled(!busy &&
                                (mode->currentIndex() == Source::Tcp || mode->currentIndex() == Source::Udp));
         mode->setEnabled(!busy);
-        retry->setEnabled(mode->currentIndex() != Source::Demo);
+        retry->setEnabled(mode->currentIndex() != Source::Demo && mode->currentIndex() != Source::Local);
         location->setEnabled(!busy && mode->currentIndex() != Source::Demo);
         stop->setEnabled(busy);
         stopGlyph->setEnabled(busy);
         photo->setEnabled(current().ready());
-        rec->setEnabled(!current().continuous() && (current().ready() || current().recording()));
+        rec->setEnabled(current().source().mode != Source::Local && !current().continuous() &&
+                        (current().ready() || current().recording()));
         rec->setChecked(current().recording());
         rec->setToolTip(current().continuous()  ? "自动录像中，请在视频设置中关闭"
                         : current().automatic() ? "结束短录"
@@ -1215,6 +1459,7 @@ struct VideoPage::Impl {
     QString folder, preferred;
     int first = 0, previousSplit = 4;
     bool zoom = false, awaitingIdle = false, stoppingAll = false, changingGroup = false;
+    std::function<bool()> allowDrag;
 };
 
 VideoPage::VideoPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl>(this)) {
@@ -1314,6 +1559,26 @@ void VideoPage::stopCurrent() {
     d->tiles[d->selected()]->stop();
     d->selectedChanged();
     d->location->clear();
+    d->update();
+}
+
+void VideoPage::setDragGuard(std::function<bool()> allow) {
+    d->allowDrag = std::move(allow);
+}
+
+void VideoPage::stopHost(const QString &ip) {
+    // Connection changes must also cancel retries after the active source has been cleared.
+    bool changed = false;
+    for (auto *tile : std::as_const(d->tiles)) {
+        if (!tile->channel.source().matchesIPv4(ip) && !tile->retrySource.matchesIPv4(ip))
+            continue;
+        changed |= tile == d->tiles[d->selected()];
+        tile->stop();
+    }
+    if (changed) {
+        d->location->clear();
+        d->selectedChanged();
+    }
     d->update();
 }
 

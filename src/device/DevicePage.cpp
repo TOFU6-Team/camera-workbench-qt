@@ -4,6 +4,14 @@
 #include "DeviceWire.h"
 #include "FenceEditor.h"
 #include "MonitorPanel.h"
+#include "NetworkSettings.h"
+#include "LensTablePage.h"
+#include "PtzFormats.h"
+#include <QCheckBox>
+#include <QElapsedTimer>
+#include <QSlider>
+#include <QStandardItemModel>
+#include <QScopedValueRollback>
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
@@ -144,6 +152,40 @@ class DevicePanel : public QWidget {
         buildParameters();
         buildMotion();
         buildInspector();
+        networkScroll->setWidgetResizable(true);
+        networkScroll->setWidget(network);
+        tabs->addTab(networkScroll, "网络设置");
+        auto *tableScroll = new QScrollArea;
+        tableScroll->setWidgetResizable(true);
+        tableScroll->setWidget(tables);
+        tabs->addTab(tableScroll, "倍率表更新");
+        connect(
+            tables, &LensTablePage::request, this, [this](const QString &ip, int code, const QByteArray &p) {
+                const bool begin = code == 0x0D0F && !pendingMaintenance && tables->isVisible() && !moving &&
+                                   !cameraBusy() && !editingFence && !QApplication::activeModalWidget();
+                const bool end = code == 0x0D10 && pendingMaintenance == 0x0D0F && p.isEmpty();
+                if ((!begin && !end) || !tables->sending() || !session.idle() || ip.isEmpty() ||
+                    ip != connectedHost || !loggedIn || !announced || queryOnly || userStopped ||
+                    !connected || firmware || pendingQuery)
+                    return tables->result(code, "会话已变化或忙碌，未发送倍率表请求。");
+                pendingMaintenance = code;
+                if (!session.request(code, p))
+                    return tables->result(code, "无法提交倍率表请求。");
+                if (pendingMaintenance == code)
+                    enableTools(false);
+            });
+        connect(tables, &LensTablePage::complete, this, [this](const QString &text) {
+            if (pendingMaintenance != 0x0D0F && pendingMaintenance != 0x0D10)
+                return;
+            pendingMaintenance = 0;
+            logLine("倍率表  " + text);
+            if (!session.idle()) {
+                userStopped = true;
+                session.cancel();
+            } else
+                enableTools(session.ready());
+        });
+        network->dispatch = [this](int code, const QByteArray &data) { requestNetwork(code, data); };
         connect(host, &QLineEdit::textChanged, this, [this] {
             user->clear();
             password->clear();
@@ -197,6 +239,16 @@ class DevicePanel : public QWidget {
                 emit owner->monitorReady(connectedHost, loggedIn);
         });
         connect(&session, &Session::ended, this, [this] {
+            if (pendingMaintenance == 0x0D0F || pendingMaintenance == 0x0D10) {
+                pendingMaintenance = 0;
+                userStopped = true;
+            }
+            tables->sessionEnded();
+            if (networkWrite) {
+                networkWrite = pendingMaintenance = 0;
+                userStopped = true;
+                network->result("连接已中断，未确认网络设置。请先核对当前地址。");
+            }
             if (firmware) {
                 userStopped = true;
                 firmware = false;
@@ -215,6 +267,7 @@ class DevicePanel : public QWidget {
             }
             moving = false;
             motionTimer.stop();
+            secondAxis.stop();
             if (pendingBand) {
                 const int interruptedBand = pendingBand;
                 pendingBand = 0;
@@ -270,6 +323,7 @@ class DevicePanel : public QWidget {
         if (monitor)
             return monitor;
         monitor = new MonitorPanel(parent);
+        updateVelocity();
         monitor->addressId->setValue(ptzId->value());
         monitor->velocity->setValue(speed->value());
         for (auto pair : {qMakePair(monitor->addressId, ptzId), qMakePair(monitor->velocity, speed)}) {
@@ -443,6 +497,33 @@ class DevicePanel : public QWidget {
         logLine("已请求波段 " + band(requested) + "，等待应答。");
     }
 
+    bool showThresholdDetails(const QString &ip) {
+        if (!connected || userStopped || !loggedIn || !announced || queryOnly || connectedHost.isEmpty() ||
+            canonical(ip) != connectedHost || !session.idle() || pendingMaintenance || pendingQuery || firmware ||
+            moving || cameraBusy() || editingFence || QApplication::activeModalWidget())
+            return false;
+        for (int i = 0; i < catalogList->count(); ++i) {
+            if (catalogList->item(i)->data(Qt::UserRole).toInt() != 0x0B34)
+                continue;
+            tabs->setCurrentIndex(1);
+            catalogList->setCurrentRow(i);
+            if (!cache.contains(0x0B34))
+                fetch(0x0B34);
+            return true;
+        }
+        return false;
+    }
+
+    bool canDragVideo() const {
+        if (editingFence || fenceRequest || moving || cameraBusy() || pendingQuery || pendingMaintenance ||
+            firmware)
+            return false;
+        if (!connected)
+            return true;
+        const auto mode = cache.value(0x0B09);
+        return session.idle() && !userStopped && !(mode.size() == 2 && quint8(mode[1]) == 2);
+    }
+
     void interruptMotion() {
         ++generation;
         if (monitor)
@@ -498,11 +579,24 @@ class DevicePanel : public QWidget {
     QPushButton *readSerial = button("读取串口 ID");
     QSpinBox *ptzId = spin(0, 15, 0), *speed = spin(1, 63, 13);
     QTimer motionTimer;
+    QTimer secondAxis;
+    QByteArray secondStart, secondStop;
+    QElapsedTimer zoomAge;
+    QComboBox *format = new QComboBox;
+    QSpinBox *step = spin(1, 63, 1), *limit = spin(1, 63, 63);
+    QCheckBox *scale = new QCheckBox("按变倍降低速度");
+    bool extended = false;
     QPlainTextEdit *source = new QPlainTextEdit, *result = viewer();
     QString connectedHost, lastError;
     bool connected = false, queryOnly = false, moving = false, loggedIn = false, announced = false;
     bool userStopped = false, wasOnline = false;
     int pendingQuery = 0, pendingBand = 0, pendingMaintenance = 0;
+    NetworkSettings *network = new NetworkSettings;
+    LensTablePage *tables = new LensTablePage;
+    QScrollArea *networkScroll = new QScrollArea;
+    int networkWrite = 0;
+    QString expectedServer;
+    bool editingFence = false;
     bool firmware = false;
     QByteArray releasePacket;
     QByteArray expected;
@@ -583,6 +677,14 @@ class DevicePanel : public QWidget {
         auto *content = new QWidget;
         auto *body = new QVBoxLayout(content);
         body->addWidget(note);
+        auto *networkLink = button("打开网络设置");
+        networkLink->setObjectName("deviceNetworkSettings");
+        body->addWidget(networkLink, 0, Qt::AlignLeft);
+        connect(networkLink, &QPushButton::clicked, this, [this] { tabs->setCurrentWidget(networkScroll); });
+        connect(catalogList, &QListWidget::currentRowChanged, this, [this, networkLink] {
+            networkLink->setVisible(selected() == 0x0B13 || selected() == 0x0B29);
+        });
+        networkLink->hide();
         fields->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         body->addLayout(fields);
         raw->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -608,6 +710,62 @@ class DevicePanel : public QWidget {
         if (moving || cameraBusy() || pendingMaintenance || firmware || !session.request(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
             status->setText("请先建立会话，或等已提交的请求完成。");
         syncMonitor(-1);
+    }
+
+    void requestNetwork(int code, const QByteArray &data) {
+        if (!session.idle() || !connected || queryOnly || userStopped || firmware || pendingMaintenance ||
+            pendingQuery || moving || cameraBusy() || editingFence || QApplication::activeModalWidget())
+            return network->result("会话正忙或已断开，未发送。");
+        if (!code) {
+            fetch(0x0B13);
+            fetch(0x0B29);
+            return;
+        }
+        if (!loggedIn || !announced || !network->isVisible() ||
+            !(((code == 0x0B14 || code == 0x0B30) && data.size() == 60) ||
+              (code == 0x0B18 && !data.isEmpty() && data.size() <= 2048)))
+            return network->result("请在已登录的设备上核对网络参数。");
+        networkWrite = pendingMaintenance = code;
+        expectedServer = code == 0x0B30 ? canonical(QString::fromLatin1(data.left(15))) : QString();
+        if (!session.request(code, data)) {
+            networkWrite = pendingMaintenance = 0;
+            return network->result("无法发送网络设置。请检查控制会话。");
+        }
+        if (networkWrite) {
+            enableTools(false);
+            network->result("已提交，等待设备应答…");
+        }
+        if (code != 0x0B30)
+            emit owner->networkRestartRequested(connectedHost);
+    }
+
+    void networkReply(int code, const QByteArray &p, const QString &error) {
+        QString issue = error;
+        if (issue.isEmpty() && p.size() != 1)
+            issue = "应答长度不符";
+        if (code == 0x0B30 && issue.isEmpty()) {
+            pendingMaintenance = 0x0B29;
+            network->result("已应答，正在读回串口服务器地址…");
+            if (session.request(0x0B29))
+                return;
+            issue = "无法读回";
+        }
+        networkWrite = pendingMaintenance = 0;
+        const bool disconnect = code != 0x0B30 || p.isEmpty();
+        if (disconnect)
+            userStopped = true;
+        const QString name = code == 0x0B18 ? "设备拉流地址" : code == 0x0B14 ? "设备地址" : "串口服务器地址";
+        const auto message = name + (issue.isEmpty() ? "已应答，需重新连接核实。" : "更新未确认，" + issue);
+        if (code == 0x0B30) {
+            clearReading(0x0B29);
+            network->updateReading(0x0B29, {});
+        }
+        network->result(message);
+        logLine(message);
+        if (disconnect)
+            session.cancel();
+        else
+            enableTools(session.ready());
     }
 
     void showSetting() {
@@ -659,7 +817,13 @@ class DevicePanel : public QWidget {
     void syncMonitor(int code = 0) {
         const bool validId = session.ready() && cache.contains(0x0D08);
         const bool idle = !cameraBusy() && !pendingQuery && !pendingMaintenance && !firmware && session.idle();
+        tables->setSession(
+            connected && session.ready() && loggedIn && announced && !userStopped ? connectedHost : QString(),
+            cache.value(0x0E05), idle && !moving && !editingFence);
+        network->updateAccess(connected && session.ready() && !userStopped ? connectedHost : QString(),
+                              loggedIn && announced, idle && !moving && !editingFence && !userStopped);
         readSerial->setEnabled(idle);
+        format->setEnabled(idle && !moving && loggedIn && validId && !editingFence);
         for (auto *key : motionKeys)
             key->setEnabled(validId && idle);
         ptzId->setEnabled(validId && idle);
@@ -793,6 +957,7 @@ class DevicePanel : public QWidget {
             return;
         }
         QString change;
+        QScopedValueRollback<bool> lock(editingFence, true);
         const auto payload = editFence(monitor, connectedHost, image, original, change);
         if (payload.isEmpty() || !ready() || cache.value(0x0B17) != previous)
             return;
@@ -846,9 +1011,10 @@ class DevicePanel : public QWidget {
                     .arg(connectedHost, commandName(code), changes.join('\n')),
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
             return;
-        if (before != generation || !session.idle() || moving || cameraBusy() || firmware || cache.value(code) != original ||
-            (code == 0x0B17 && (!loggedIn || !monitor || !monitor->isVisible() ||
-                                !frameProvider || frameProvider(connectedHost).isNull())) ||
+        if (before != generation || !session.idle() || moving || cameraBusy() || firmware ||
+            cache.value(code) != original ||
+            (code == 0x0B17 && (!loggedIn || !monitor || !monitor->isVisible() || !frameProvider ||
+                                frameProvider(connectedHost).isNull())) ||
             (front && (!matches() || !monitor)) || (code == 0x0B05 && modelId != algorithm)) {
             logLine("会话或读数已变化，请重新读取。");
             return;
@@ -868,7 +1034,8 @@ class DevicePanel : public QWidget {
         auto *body = new QVBoxLayout(page);
         auto *h = new QHBoxLayout(pad);
         auto *grid = new QGridLayout;
-        const QStringList titles{"↖", "↑", "↗", "←", "停止", "→", "↙", "↓", "↘", "变倍 +", "变倍 −", "聚焦 +", "聚焦 −"};
+        const QStringList titles{"↖", "↑", "↗",      "←",      "停止",   "→",     "↙",
+                                 "↓", "↘", "变倍 +", "变倍 −", "聚焦 +", "聚焦 −"};
         const QList<int> codes{12, 8, 10, 4, 0, 2, 20, 16, 18, 32, 64, 256, 128};
         for (int i = 0; i < titles.size(); ++i) {
             auto *key = button(titles.at(i));
@@ -883,19 +1050,91 @@ class DevicePanel : public QWidget {
         }
         motionTimer.setSingleShot(true);
         connect(&motionTimer, &QTimer::timeout, this, &DevicePanel::stopMotion);
+        secondAxis.setSingleShot(true);
+        secondAxis.setTimerType(Qt::PreciseTimer);
+        connect(&secondAxis, &QTimer::timeout, this, [this] {
+            if (moving && (!extended || !loggedIn || !session.idle() || motionTimer.remainingTime() <= 0 ||
+                           !session.control(secondStart))) {
+                stopMotion();
+                warn(0x0D0C, "第二轴未能启动，已请求停止。请现场检查。");
+            }
+        });
         h->addLayout(grid);
         auto *options = new QFormLayout;
         ptzId->setObjectName("devicePtzId");
+        speed->setObjectName("devicePtzSpeed");
+        step->setObjectName("devicePtzStep");
+        limit->setObjectName("devicePtzLimit");
+        scale->setObjectName("deviceScalePtz");
+        format->setObjectName("devicePtzFormat");
+        format->addItems({"普通 Pelco-D", "LPP（未确认停止）", "扩展 Pelco-D"});
+        qobject_cast<QStandardItemModel *>(format->model())->item(1)->setEnabled(false);
+        connect(format, &QComboBox::currentIndexChanged, this, [this](int index) {
+            if ((index != 0 && index != 2) || !format->isEnabled() || moving || cameraBusy() || !loggedIn ||
+                !session.idle() || QApplication::activeModalWidget()) {
+                QSignalBlocker guard(format);
+                format->setCurrentIndex(extended ? 2 : 0);
+                return;
+            }
+            setFormat(index == 2);
+            logLine("手动云台已切换至" + format->currentText() + "，仅本次连接有效。");
+        });
+        connect(limit, &QSpinBox::valueChanged, this, [this] { updateVelocity(); });
+        connect(step, &QSpinBox::valueChanged, this, [this] { updateVelocity(); });
+        options->addRow("手动控制格式", format);
         options->addRow("云台 ID", ptzId);
         options->addRow("速度", speed);
+        options->addRow("速度上限", limit);
+        options->addRow("速度步长", step);
+        scale->setEnabled(false);
+        connect(scale, &QCheckBox::toggled, this, [this](bool enabled) {
+            if (!enabled && warningCode == 0x0C08)
+                warn(0, {});
+        });
+        options->addRow(scale);
         connect(readSerial, &QPushButton::clicked, this, [this] { fetch(0x0D08); });
         options->addRow(readSerial);
-        options->addRow(caption("普通 Pelco-D • TCP 8888\n请先读取串口 ID。按住方向、变倍或聚焦键，松开时发送停止。一次最长 2 "
-                                "秒。请先确认设备支持该格式，保持设备现场可安全停机。"));
+        options->addRow(caption("请按设备型号选择格式。按住运动，松开停止，单次最长 2 秒。"
+                                "扩展格式仅用于手动控制，使用全景扫描前请切回普通格式。"));
         h->addLayout(options, 1);
         body->addWidget(pad);
         body->addStretch();
         tabs->addTab(page, "云台与镜头");
+    }
+
+    void updateVelocity() {
+        step->setMaximum(limit->value());
+        speed->setMaximum(limit->value());
+        speed->setSingleStep(step->value());
+        if (!monitor)
+            return;
+        monitor->velocity->setToolTip(format->currentText());
+        if (auto *slider = monitor->findChild<QSlider *>("monitorHandSpeed")) {
+            slider->setToolTip(format->currentText());
+            slider->setMaximum(limit->value());
+            slider->setSingleStep(step->value());
+            slider->setPageStep(extended ? step->value() : 10);
+        }
+        monitor->velocity->setMaximum(limit->value());
+        monitor->velocity->setSingleStep(step->value());
+        monitor->velocity->setFixedWidth(extended ? 76 : 52);
+        if (auto *scan = monitor->findChild<QPushButton *>("monitorScan")) {
+            scan->setEnabled(!extended);
+            scan->setToolTip(extended ? "请先切回普通 Pelco-D" : QString());
+        }
+    }
+
+    void setFormat(bool useExtended) {
+        extended = useExtended;
+        const QSignalBlocker guard(format);
+        format->setCurrentIndex(extended ? 2 : 0);
+        scale->setEnabled(extended);
+        scale->setChecked(false);
+        limit->setMaximum(extended ? 30000 : 63);
+        limit->setValue(limit->maximum());
+        updateVelocity();
+        step->setValue(extended ? 500 : 1);
+        speed->setValue(extended ? 1000 : 13);
     }
 
     void beginMotion(int direction) {
@@ -905,20 +1144,44 @@ class DevicePanel : public QWidget {
         const int id = ptzId->value();
         const int camera = quint8(cache.value(0x0D08).at(5)) >> 4;
         QByteArray packet;
+        secondStart.clear();
+        secondStop.clear();
         if (direction == 32 || direction == 64) {
             packet = lensCommand(id, camera, direction == 32 ? Lens::ZoomIn : Lens::ZoomOut);
             releasePacket = lensCommand(id, camera, Lens::ZoomStop);
         } else if (direction == 256 || direction == 128) {
             packet = lensCommand(id, camera, direction == 256 ? Lens::FocusIn : Lens::FocusOut);
             releasePacket = lensCommand(id, camera, Lens::FocusStop);
+        } else if (extended) {
+            if (!loggedIn)
+                return;
+            int zoom = 100;
+            if (direction && scale->isChecked()) {
+                const auto state = cache.value(0x0C08);
+                if (!zoomAge.isValid() || zoomAge.elapsed() > 1500 || state.size() != 14 || !number(state, 0))
+                    return warn(0x0C08, "没有最新变倍值，已阻止运动。请核对设备状态。");
+                zoom = number(state, 0);
+            }
+            const auto order = extendedMotion(id, direction, speed->value(), zoom);
+            if (order.first.isEmpty())
+                return warn(0x0D0C, "当前速度或方向不可用，未发送。");
+            packet = order.first;
+            releasePacket = order.stopFirst;
+            secondStart = order.second;
+            secondStop = order.stopSecond;
         } else {
             packet = pelco(id, direction, speed->value());
             releasePacket = pelco(id, 0, 0);
         }
         if (session.control(packet)) {
             moving = (direction != 0);
-            if (moving)
+            if (moving) {
+                format->setEnabled(false);
                 motionTimer.start(2000);
+                if (!secondStart.isEmpty())
+                    secondAxis.start(100);
+            } else if (!secondStart.isEmpty() && !session.control(secondStart))
+                warn(0x0D0C, "第二轴停止未发送，请现场检查。");
         } else
             warn(0x0D0C, "控制指令发送失败，请检查连接和设备状态。");
     }
@@ -930,8 +1193,12 @@ class DevicePanel : public QWidget {
             return;
         moving = false;
         motionTimer.stop();
-        if (!session.control(releasePacket))
+        secondAxis.stop();
+        const bool first = session.control(releasePacket);
+        const bool second = secondStop.isEmpty() || session.control(secondStop);
+        if (!first || !second)
             warn(0x0D0C, "停止指令未发送，请现场检查。");
+        syncMonitor(-1);
     }
 
     void buildInspector() {
@@ -978,6 +1245,9 @@ class DevicePanel : public QWidget {
     }
 
     void reset() {
+        network->reset();
+        zoomAge.invalidate();
+        setFormat(false);
         cache.clear();
         queryFrames.clear();
         lastError.clear();
@@ -1062,12 +1332,23 @@ class DevicePanel : public QWidget {
 
     void receive(int code, const QByteArray &p, const QString &err, const QByteArray &frame) {
         const auto name = commandName(code);
+        if (code == 0x0B13 || code == 0x0B29)
+            network->updateReading(code, err.isEmpty() ? p : QByteArray());
+        if (networkWrite && code == pendingMaintenance && code != 0x0B29) {
+            networkReply(code, p, err);
+            return;
+        }
         if (monitor && monitor->tools->receive(code, p, err)) {
             syncMonitor(code);
             return;
         }
+        if (code == 0x0D0C && !err.isEmpty() && moving) {
+            warn(code, "云台应答异常，已请求停止。请现场检查。");
+            stopMotion();
+        }
         if (code == 0x0B36) {
-            const QString message = err.isEmpty() ? "基准点命令已应答，请核对实际画面。" : "基准点未确认，" + err;
+            const QString message =
+                err.isEmpty() ? "基准点命令已应答，请核对实际画面。" : "基准点未确认，" + err;
             if (!err.isEmpty() || warningCode == code)
                 warn(code, err.isEmpty() ? QString() : message);
             logLine(message);
@@ -1078,7 +1359,11 @@ class DevicePanel : public QWidget {
             syncMonitor(code);
             return;
         }
-        if (pendingMaintenance && code == pendingMaintenance) {
+        if ((code == 0x0D0F || code == 0x0D10) && code == pendingMaintenance) {
+            tables->result(code,err);
+            return;
+        }
+        if (!networkWrite && pendingMaintenance && code == pendingMaintenance) {
             pendingMaintenance = 0;
             if (code == 0x0E02 || code == 0x0E03) {
                 firmware = code == 0x0E02 && err.isEmpty();
@@ -1128,6 +1413,11 @@ class DevicePanel : public QWidget {
             emit owner->alarm(connectedHost);
         } else if (code == 0x0C02 || code == 0x0C08) {
             cache[code] = p;
+            if (code == 0x0C08) {
+                zoomAge.restart();
+                if (warningCode == code && number(p, 0))
+                    warn(0, {});
+            }
             logLine(name + "    " + decode(code, p, algorithm).detail);
         } else if (code == 0x0D0C) {
             logLine("云台控制收到应答");
@@ -1207,8 +1497,19 @@ class DevicePanel : public QWidget {
             else
                 warn(code, "未能读取围栏，未启动绘制。");
         }
-        if (err.isEmpty() && (code == 0x0E05 || code == 0x0B1E || code == 0x0B13))
+        if (err.isEmpty() && (code == 0x0E05 || code == 0x0B1E || code == 0x0B13 || code == 0x0B34))
             emit owner->controlReading(connectedHost, code, p);
+        if (networkWrite == 0x0B30 && pendingMaintenance == 0x0B29 && code == pendingMaintenance) {
+            verified = err.isEmpty() && network->serverAddress() == expectedServer;
+            const QString message = verified ? "串口服务器地址读回一致。"
+                                    : network->serverAddress().isEmpty()
+                                        ? "串口服务器地址读回失败，修改未确认。请重新读取。"
+                                        : "串口服务器地址读回不符，已显示实际值。";
+            networkWrite = pendingMaintenance = 0;
+            network->result(message);
+            logLine(message);
+            enableTools(session.ready());
+        }
         for (int i = 0; i < catalogList->count(); ++i) {
             auto *item = catalogList->item(i);
             if (item->data(Qt::UserRole).toInt() == code)
@@ -1242,6 +1543,12 @@ void DevicePage::setMonitorTarget(const QString &ip) {
 }
 void DevicePage::setMonitorFrameProvider(std::function<QImage(const QString &)> provider) {
     panel->frameProvider = std::move(provider);
+}
+bool DevicePage::canDragVideo() const {
+    return panel->canDragVideo();
+}
+bool DevicePage::showThresholdDetails(const QString &ip) {
+    return panel->showThresholdDetails(ip);
 }
 void DevicePage::requestBand(const QString &ip, int band) {
     panel->requestBand(ip, band);

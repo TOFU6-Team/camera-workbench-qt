@@ -2,6 +2,7 @@
 
 #include <QJsonObject>
 #include <QWidget>
+#include <functional>
 #include <memory>
 
 class VideoPage final : public QWidget {
@@ -16,6 +17,8 @@ class VideoPage final : public QWidget {
     void setPlayback(bool on);
     bool playStream(const QString &url, const QString &user, const QString &password, bool retry);
     void stopCurrent();
+    void stopHost(const QString &ip);
+    void setDragGuard(std::function<bool()> allow);
     int selectedChannel() const;
     void selectChannel(int channel);
     void setLayoutEnabled(int count, bool enabled);
@@ -29,6 +32,9 @@ class VideoPage final : public QWidget {
 
   signals:
     void selectedSourceChanged(int channel, const QString &host);
+    void channelsSwapped(int from, int to);
+    void dragStopped(int channel);
+    void deviceDropped(int channel, qint64 profileId);
     void pollSwitching();
     void fullscreenRequested(bool on);
     void showStatistics();

@@ -23,15 +23,22 @@ class TofuPage final : public QWidget {
     void bandResult(const QString &ip, int band, bool ok);
     void stopAll();
     void maintenanceResult(const QString &ip, int code, const QString &issue);
+    void cancelRestartReconnect();
+    void restartReconnectResult(bool started);
     static int selfTest(const QString &directory);
     static QJsonObject unpack(const QString &file, const QString &destination);
   signals:
     void imageReady();
     void deviceDetailsRequested();
+    void thresholdDetailsRequested(const QString &ip);
     void previewReset();
     void manualDataSession();
     void dataStatus(const QString &ip, int port, const QString &status);
     void maintenanceRequested(const QString &ip, int code, const QByteArray &payload);
+    // Acknowledged restart only. Workbench owns the one-use control login.
+    void restartScheduled(const QString &ip, int dataPort);
+    void restartDue(const QString &ip, int dataPort);
+    void restartCancelled();
     void bandRequested(const QString &ip, int band);
     void detection(const QJsonObject &info);
     void deviceMessage(const QJsonObject &message);

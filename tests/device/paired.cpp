@@ -2,6 +2,8 @@
 #include "desk/Fleet.h"
 #include "desk/Workbench.h"
 #include "device/DeviceWire.h"
+#include "device/DevicePage.h"
+#include "video/VideoPage.h"
 #include "tofu/Stream.h"
 #include "tofu/TofuPage.h"
 #include <QNetworkProxy>
@@ -69,6 +71,192 @@ bool cancelDialog(QAbstractButton *entry, const QString &expected) {
     });
     timer.start(20);
     return clickVisible(entry) && cancelled;
+}
+
+// Workbench, Qt controls and TCP, including a head (7) different from its lens (3).
+bool operatePod(Workbench &window, QTcpSocket *peer) {
+    auto *pod = window.findChild<QDialog *>("podSettings");
+    auto *entry = window.findChild<QPushButton *>("cameraPod");
+    auto *state = pod ? pod->findChild<QLabel *>("podStatus") : nullptr;
+    auto *reverse = pod ? pod->findChild<QCheckBox *>("podReversed") : nullptr;
+    if (!state || !reverse || !clickVisible(entry) || !pod->isVisible())
+        return false;
+    auto set = [&](const QString &name, const QString &input, const char *expected, int ack = 0,
+                   bool yes = true) {
+        auto *apply = pod->findChild<QPushButton *>("podSet" + name);
+        if (auto *combo = pod->findChild<QComboBox *>("pod" + name))
+            combo->setCurrentIndex(input.toInt());
+        else if (auto *field = pod->findChild<QLineEdit *>("pod" + name))
+            field->setText(input);
+        else
+            return false;
+        bool replied = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                return;
+            if (!box->text().contains("云台 7") || !box->text().contains("镜头 3"))
+                return box->reject();
+            replied = clickVisible(box->button(yes ? QMessageBox::Yes : QMessageBox::Cancel));
+        });
+        timer.start(25);
+        if (!clickVisible(apply) || replied != bool(expected))
+            return false;
+        if (!yes || !expected)
+            return apply->isEnabled() && !peer->bytesAvailable();
+        if (apply->isEnabled() || !expect(peer, CameraWire::encode(0x0D0C, QByteArray::fromHex(expected)))) {
+            qWarning() << "Unexpected camera frame" << name << input << state->text();
+            return false;
+        }
+        peer->write(CameraWire::encode(0x0D0C, QByteArray(1, char(ack))));
+        return until([&] { return apply->isEnabled(); }) && state->text().contains(ack ? "未确认" : "已应答");
+    };
+    if (!set("Mode", "-1", nullptr) || !set("Mode", "0", "", 0, false) ||
+        !set("Mode", "0", "07ff07130000001a") || !set("Mode", "1", "07ff07130100001b") ||
+        !set("Ratio", "0", nullptr) || !set("Ratio", "655.36", nullptr) ||
+        !set("Ratio", "3.25", "07ff07005f0145ac") || !set("Ratio", "2", "07ff07005f00c82e", 9))
+        return false;
+    const char *colors[] = {"03ff031500000018", "03ff031500010019", "03ff03150002001a", "03ff03150003001b"};
+    const char *steps[] = {"03ff03160104001e", "03ff03160100001a", "03ff03160101001b", "03ff03160102001c",
+                           "03ff03160103001d"};
+    for (int i = 0; i < 5; ++i) {
+        if ((i < 4 && !set("Color", QString::number(i), colors[i])) ||
+            !set("Zoom", QString::number(i), steps[i]))
+            return false;
+    }
+    if (!set("Heading", "360", nullptr) || !set("Pitch", "-90.1", nullptr) ||
+        !set("Heading", "-10", "07ff07004b88b892") || !set("Heading", "0", "07ff07004b000052") ||
+        !clickVisible(reverse) || !set("Heading", "10", "07ff07004b88b791") ||
+        !set("Heading", "-10", "07ff07004b03e83d") || !set("Pitch", "0", "07ff07004d8ca080") ||
+        !set("Pitch", "10", "07ff07004d88b894") || !set("Pitch", "-10", "07ff07004d03e83f"))
+        return false;
+    if (auto path = qEnvironmentVariable("TOFU6_POD_TEST"); !path.isEmpty() && !pod->grab().save(path))
+        return false;
+    return clickVisible(pod->findChild<QPushButton *>("podClose")) && !pod->isVisible() &&
+           !peer->bytesAvailable();
+}
+
+bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
+    using namespace CameraWire;
+    auto *list = controller->findChild<QTabWidget *>();
+    if (!list)
+        return false;
+    for (int i = 0; i < list->count(); ++i)
+        if (list->tabText(i) == "倍率表更新")
+            list->setCurrentIndex(i);
+    auto get = [&](const QString &name) { return controller->findChild<QPushButton *>("lensTable" + name); };
+    auto *chooser = get("Choose"), *upgrade = get("Upgrade"), *trial = get("Test"), *cancel = get("Cancel");
+    auto *status = controller->findChild<QLabel *>("lensTableStatus");
+    auto *sample = controller->findChild<QTableWidget *>("lensTablePreview");
+    auto *kind = controller->findChild<QComboBox *>("lensTableType");
+    if (!chooser || !upgrade || !trial || !cancel || !status || !sample || !kind || !chooser->isVisible() ||
+        kind->count() != 5)
+        return false;
+    QTemporaryDir temp;
+    QFile input(temp.filePath("table.txt"));
+    if (!temp.isValid() || !input.open(QIODevice::WriteOnly))
+        return false;
+    input.write("010=00 03\n020=00 0A\n");
+    input.close();
+    kind->setCurrentIndex(block == 512 ? 0 : 4);
+    QTimer dialog;
+    dialog.setInterval(35);
+    bool approve = false;
+    QObject::connect(&dialog, &QTimer::timeout, [&] {
+        auto *modal = QApplication::activeModalWidget();
+        if (auto *pick = qobject_cast<QFileDialog *>(modal)) {
+            if (pick->objectName() != "lensTablePicker")
+                return pick->reject();
+            pick->setDirectory(temp.path());
+            pick->selectFile(input.fileName());
+            if (auto *edit = pick->findChild<QLineEdit *>("fileNameEdit"))
+                edit->setText(input.fileName());
+            QMetaObject::invokeMethod(pick, "accept", Qt::DirectConnection);
+            if (pick->isVisible())
+                pick->reject();
+        } else if (auto *box = qobject_cast<QMessageBox *>(modal)) {
+            if (!box->text().contains("127.0.0.1") || !box->text().contains(QString::number(block)))
+                return box->reject();
+            box->button(approve ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+        }
+    });
+    dialog.start();
+    if (!clickVisible(chooser) || sample->rowCount() != 2 || !sample->item(0, 0) ||
+        sample->item(0, 0)->text() != (block == 512 ? "100" : "010") || !clickVisible(trial) ||
+        !until([&] { return status->text().contains("模拟收发一致"); }) || !clickVisible(upgrade) ||
+        peer->bytesAvailable()) {
+        qWarning() << "table preparation" << status->text() << sample->rowCount() << upgrade->isEnabled();
+        return false;
+    }
+    approve = true;
+    const QByteArray offer = QByteArray(1, 9) + "127.0.0.1" + char(8) + "table.db" +
+                             QByteArray::fromHex("15b3") + char(block == 512 ? 1 : 5);
+    auto request = [&] {
+        if (!clickVisible(upgrade) || !expect(peer, encode(0x0D0F, offer)) || upgrade->isEnabled()) {
+            qWarning() << "offer error" << status->text();
+            return false;
+        }
+        return true;
+    };
+    if (!request())
+        return false;
+    peer->write(encode(0x0D0F, QByteArray(1, 7)));
+    if (!until([&] { return upgrade->isEnabled(); }) || !status->text().contains("07") || !request())
+        return false;
+    peer->write(encode(0x0D0F, QByteArray(1, 0)));
+    if (!until([&] { return status->text().contains("请求已应答"); }) || !clickVisible(cancel) ||
+        !status->text().contains("取消") || !request())
+        return false;
+    peer->write(encode(0x0D0F, QByteArray(1, 0)));
+    QTcpSocket device;
+    device.setProxy(QNetworkProxy::NoProxy);
+    device.connectToHost(QHostAddress::LocalHost, 5555);
+    if (!until([&] { return device.state() == QAbstractSocket::ConnectedState; }))
+        return false;
+    QByteArray received;
+    int length = -1;
+    for (int seq = 1; seq < 1024; ++seq) {
+        device.write("R", 1);
+        const int size = length < 0 ? block : qMin<int>(block, length - received.size());
+        if (!until([&] { return device.bytesAvailable() >= 8 + size; }))
+            return false;
+        const auto frame = device.read(8 + size);
+        if (!frame.startsWith(QByteArray::fromHex("00000003")) ||
+            qFromBigEndian<quint32>(frame.constData() + 4) != quint32(seq))
+            return false;
+        received += frame.mid(8);
+        if (seq == 1) {
+            if (!received.startsWith("SQLite format 3"))
+                return false;
+            const int pages = int(qFromBigEndian<quint32>(received.constData() + 28));
+            int pageSize = number(received, 16);
+            if (pageSize == 1)
+                pageSize = 65536;
+            if (pages < 1 || pages > 128 || pageSize < 512)
+                return false;
+            length = pages * pageSize;
+        }
+        if (!size)
+            break;
+    }
+    if (received.size() != length || !received.contains("lsp_focus") || peer->bytesAvailable())
+        return false;
+    QElapsedTimer done;
+    done.start();
+    device.write("R", 1);
+    if (!expect(peer, encode(0x0D10)) || done.elapsed() < 190 || cancel->isEnabled())
+        return false;
+    peer->write(encode(0x0D10, QByteArray(1, 0)));
+    if (!until([&] { return status->text().contains("设备已应答") && upgrade->isEnabled(); }))
+        return false;
+    if (auto path = qEnvironmentVariable("TOFU6_TABLE_TEST"); !path.isEmpty())
+        controller->grab().save(path + QString::number(block) + ".png");
+    kind->setCurrentIndex(2);
+    qInfo() << "PASS table conversion, cancellation, negative status, callback, empty final block and 0D10"
+            << block;
+    return !trial->isEnabled() && !upgrade->isEnabled() && !peer->bytesAvailable();
 }
 
 // A one-part 48M JPEG with the same index as the AIInfo payload.
@@ -248,6 +436,27 @@ int main(int argc, char **argv) {
         !cancelDialog(window.findChild<QPushButton *>("discover"), "discoveryDialog") ||
         store.profiles().size() != 1 || control.hasPendingConnections() || data.hasPendingConnections())
         return fail("add and discover should cancel without connecting or saving");
+    auto *video = window.findChild<VideoPage *>();
+    auto *controller = window.findChild<DevicePage *>();
+    if (!video || !controller)
+        return fail("monitor pages");
+    const auto channel = video->selectedChannel();
+    bool dropChecked = false;
+    QTimer::singleShot(20, &window, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        auto *ip = dialog->findChild<QLineEdit *>("accessIp");
+        auto *stream = dialog->findChild<QCheckBox *>("accessVideo");
+        auto *credential = dialog->findChild<QLineEdit *>("accessPassword");
+        dropChecked = dialog->objectName() == "accessDialog" && ip && ip->text() == profile.ip && stream &&
+                      stream->isChecked() && credential && credential->text().isEmpty();
+        dialog->reject();
+    });
+    video->deviceDropped(2, store.profiles().first().id);
+    if (!dropChecked || video->selectedChannel() != channel || control.hasPendingConnections() ||
+        data.hasPendingConnections())
+        return fail("device tree drop cancelled");
     auto *analyze = window.findChild<QPushButton *>("analyzeLive");
     auto *messages = window.findChild<QTableWidget *>("monitorMessages");
     if (!messages || !clickVisible(analyze) || analyze->isChecked() || !messages->item(0, 1) ||
@@ -302,12 +511,14 @@ int main(int argc, char **argv) {
                                                      {0x0B34, QByteArray(17, 0)},
                                                      {0x0B05, QByteArray::fromHex("000500")},
                                                      {0x0B20, QByteArray::fromHex("0010")},
-                                                     {0x0D08, QByteArray::fromHex("00010000000700")},
+                                                     {0x0D08, QByteArray::fromHex("00010000003700")},
                                                      {0x0B44, QByteArray::fromHex("0001")}};
     auto *preview = window.findChild<QToolButton *>("dataPreview");
     if (!preview || preview->isVisible())
         return fail("unexpected data thumbnail");
+    int joins = 0;
     const auto joinMonitor = [&] {
+        ++joins;
         peer = acceptOne(control);
         if (!expect(peer, login) || data.hasPendingConnections() || apply->isEnabled())
             return false;
@@ -315,7 +526,12 @@ int main(int argc, char **argv) {
         for (int code : {0x0E05, 0x0B1E}) {
             if (!expect(peer, encode(code)) || data.hasPendingConnections())
                 return false;
-            peer->write(example(code));
+            if (code == 0x0E05 && joins > 1) {
+                auto version = example(code).mid(9, 51);
+                version.replace(1, 7, "2.0.2.4");
+                peer->write(encode(code, version));
+            } else
+                peer->write(example(code));
         }
         for (const auto &read : monitorReads) {
             if (!expect(peer, encode(read.first, read.first == 0x0D08 ? QByteArray(1, 1) : QByteArray())))
@@ -347,6 +563,73 @@ int main(int argc, char **argv) {
         !clickVisible(monitor) || !preview->isVisible() || !state(mainState, "已登录") ||
         !state(auxState, "已收到图像"))
         return fail("open 48M from live thumbnail and return with both connections intact");
+    if (!clickVisible(preview))
+        return fail("48M parameter shortcut");
+    tofuPage->thresholdDetailsRequested("127.0.0.2");
+    if (!tofuPage->isVisible())
+        return fail("48M stale parameter shortcut");
+    tofuPage->thresholdDetailsRequested(profile.ip);
+    bool selectedThreshold = false;
+    for (auto *list : controller->findChildren<QListWidget *>())
+        if (list->isVisible() && list->currentItem() &&
+            list->currentItem()->data(Qt::UserRole).toInt() == 0x0B34)
+            selectedThreshold = true;
+    if (!selectedThreshold || !tableTrial(controller, peer, 512) || !clickVisible(monitor) ||
+        peer->bytesAvailable())
+        return fail("48M address-matched 0B34 shortcut");
+    if (!operatePod(window, peer))
+        return fail("pod choices or device reply");
+    qInfo() << "PASS pod work modes, four palettes, five digital zooms, ratio, pitch, heading, rejection and "
+               "cancel";
+    controller->networkRestartRequested("127.0.0.2");
+    if (!state(mainState, "已登录") || !state(auxState, "已收到图像"))
+        return fail("other device network update interrupted this pair");
+    auto *tabs = tofuPage->findChild<QTabWidget *>("tofuPages");
+    auto *restart = tofuPage->findChild<QPushButton *>("tofuRestart");
+    auto *countdown = tofuPage->findChild<QTimer *>("tofuRestartCountdown");
+    auto reboot = [&] {
+        if (!tabs || !countdown || !clickVisible(preview))
+            return false;
+        tabs->setCurrentIndex(1);
+        if (!restart || !restart->isVisible() || !restart->isEnabled())
+            return false;
+        bool approved = false;
+        QTimer timer;
+        timer.setSingleShot(true);
+        QObject::connect(&timer, &QTimer::timeout, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                return;
+            auto *option = box->findChild<QCheckBox *>("tofuRestartReconnect");
+            if (!option || !option->isChecked() || !box->text().contains(profile.ip))
+                return box->reject();
+            approved = clickVisible(box->button(QMessageBox::Yes));
+        });
+        timer.start(20);
+        restart->click();
+        if (!approved || !expect(peer, encode(0x0E04)))
+            return false;
+        peer->write(encode(0x0E04, QByteArray(1, 0)));
+        return finished(peer) && finished(aux) && countdown->isActive() && clickVisible(monitor) &&
+               !preview->isVisible() && !control.hasPendingConnections() && !data.hasPendingConnections();
+    };
+    if (!reboot())
+        return fail("reboot submitted from paired 48M window");
+    QElapsedTimer clock;
+    clock.start();
+    QEventLoop waiting;
+    QTimer::singleShot(9100, Qt::PreciseTimer, &waiting, &QEventLoop::quit);
+    waiting.exec();
+    if (control.hasPendingConnections() || data.hasPendingConnections() || !countdown->isActive())
+        return fail("premature reboot retry");
+    if (!joinMonitor() || clock.elapsed() < 9700 || countdown->isActive())
+        return fail("one authenticated rejoin after reboot");
+    qInfo() << "PASS tree drop cancel, reboot, ten-second delay, fresh login and paired query only";
+    if (!clickVisible(preview))
+        return fail("second firmware entry");
+    tofuPage->thresholdDetailsRequested(profile.ip);
+    if (!tableTrial(controller, peer, 1024) || !clickVisible(monitor))
+        return fail("1024 byte table transfer");
     if (!loseControl())
         return fail("monitor loss");
     QElapsedTimer elapsed;
@@ -362,6 +645,34 @@ int main(int argc, char **argv) {
     if (control.hasPendingConnections() || data.hasPendingConnections() || apply->isEnabled() ||
         tofuPage->hasPreview())
         return fail("stop all left a pending monitor retry");
+    fleet->selected(store.profiles().first(), 0);
+    link->setChecked(true);
+    peer = start(open);
+    aux = acceptOne(data);
+    if (!peer || !expect(aux, reads) || !clickVisible(monitor))
+        return fail("manual login for reboot cancellation");
+    aux->write(frame);
+    if (!until([&] { return preview->isVisible(); }) || !reboot())
+        return fail("manual restart");
+    bool prompted = false;
+    QTimer prompt;
+    prompt.setInterval(20);
+    QObject::connect(&prompt, &QTimer::timeout, [&] {
+        auto *dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        prompted = dialog->objectName() == "restartPassword" &&
+                   dialog->textEchoMode() == QLineEdit::Password && dialog->textValue().isEmpty();
+        dialog->reject();
+    });
+    prompt.start();
+    for (int i = 0; i < 10 && countdown->isActive(); ++i)
+        QMetaObject::invokeMethod(countdown, "timeout", Qt::DirectConnection);
+    prompt.stop();
+    QCoreApplication::processEvents();
+    if (!prompted || countdown->isActive() || control.hasPendingConnections() || data.hasPendingConnections())
+        return fail("manual reboot reused secret or ignored cancellation");
+    qInfo() << "PASS manual restart asks for a new password, cancelling initiates no connection";
     qInfo() << "PASS main-window access dialog, automatic control/data pairing, reconnect and cancellation";
     window.close();
     qInfo()

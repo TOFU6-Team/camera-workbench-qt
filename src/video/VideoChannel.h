@@ -24,6 +24,7 @@ struct Source {
     bool legacy = false;
     bool audio = false;
     QString hardware;
+    int demoPattern = 0;
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;
     bool matchesIPv4(const QString &ip) const;
@@ -50,6 +51,7 @@ class Channel final : public QObject {
     bool retryAllowed() const { return !permanentError; }
     bool recording() const { return recorder.state() != QProcess::NotRunning; }
     const Source &source() const { return current; }
+    void setChannelNumber(int number) { current.channel = number; }
     void setSound(int percent) { sound.setVolume(percent); }
     int soundLevel() const { return sound.volume(); }
     bool audioAvailable() const { return sound.available(); }

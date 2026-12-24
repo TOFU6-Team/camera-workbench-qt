@@ -3,6 +3,7 @@
 #include "BandSchedule.h"
 #include "MaintenancePanel.h"
 #include "Alignment.h"
+#include "PressImage.h"
 #include "TargetHistory.h"
 #include "device/DeviceWire.h"
 
@@ -21,6 +22,11 @@ constexpr int All = -2;
 QString categoryName(int label) {
     return label < 0 ? QStringLiteral("未提供类别") : QString("类别 %1").arg(label);
 }
+
+// Scrolling through the settings panel must never select a device command.
+class SettingChoice final : public QComboBox {
+    void wheelEvent(QWheelEvent *event) override { event->ignore(); }
+};
 
 QJsonObject pelco(int opcode, int x = 0, int y = 0) {
     QByteArray bytes = QByteArray::fromHex("ff010000000000");
@@ -66,6 +72,7 @@ class BandSwitch final : public QPushButton {
 
 class Canvas : public QGraphicsView {
   public:
+    PressImage *pressImage = new PressImage(viewport());
     QGraphicsScene sceneData;
     QSize sourceSize;
     QImage previewImage;
@@ -75,7 +82,8 @@ class Canvas : public QGraphicsView {
     bool drawMode = false;
     std::function<void(bool)> drawingChanged;
     std::function<void(const QPoint &, bool)> choosePoint;
-    QPoint pressed, marked;
+    QPoint pressed{-1, -1}, marked;
+    enum class Pick { Preview, Position, Calibration };
     QString marker;
     void clearPoint() {
         marker.clear();
@@ -98,6 +106,8 @@ class Canvas : public QGraphicsView {
     void clearSelection() {
         // Keep the transform and source geometry while another frame is being decoded.
         previewImage = {};
+        pressed = QPoint(-1, -1);
+        pressImage->updateFrame({}, {});
         clearPoint();
         targets.clear();
         drawing.clear();
@@ -159,6 +169,8 @@ class Canvas : public QGraphicsView {
     }
     void startDrawing(bool enable) {
         drawMode = enable;
+        if (enable)
+            pressImage->dismiss();
         if (drawingChanged)
             drawingChanged(enable);
         if (enable)
@@ -169,7 +181,10 @@ class Canvas : public QGraphicsView {
     }
     void mousePressEvent(QMouseEvent *e) override {
         if (!drawMode) {
-            pressed = e->pos();
+            if (e->button() == Qt::LeftButton) {
+                pressed = e->pos();
+                selectPixel(pressed, Pick::Preview);
+            }
             return QGraphicsView::mousePressEvent(e);
         }
         if (e->button() == Qt::RightButton) {
@@ -182,7 +197,14 @@ class Canvas : public QGraphicsView {
         }
         viewport()->update();
     }
-    void selectPixel(const QPoint &pos, bool context) {
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (!drawMode && (e->buttons() & Qt::LeftButton) && pressed.x() >= 0 && pressed != e->pos()) {
+            pressed = QPoint(-1, -1);
+            pressImage->dismiss();
+        }
+        QGraphicsView::mouseMoveEvent(e);
+    }
+    void selectPixel(const QPoint &pos, Pick action) {
         if (!choosePoint || drawMode || previewImage.isNull() || !drawing.isEmpty())
             return;
         const auto scenePoint = mapToScene(pos);
@@ -191,19 +213,30 @@ class Canvas : public QGraphicsView {
         auto pixel = QPoint(int(scenePoint.x()), int(scenePoint.y()));
         if (mapFromScene(sceneData.sceneRect().center()) == pos)
             pixel = sceneData.sceneRect().center().toPoint();
-        if (QRect(QPoint(), sourceSize).contains(pixel))
-            choosePoint(pixel, context);
+        if (QRect(QPoint(), sourceSize).contains(pixel)) {
+            if (action == Pick::Preview)
+                pressImage->select(pixel);
+            else
+                choosePoint(pixel, action == Pick::Calibration);
+        }
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
         QGraphicsView::mouseReleaseEvent(e);
-        if (e->button() == Qt::LeftButton && pressed == e->pos())
-            selectPixel(e->pos(), false);
+        if (e->button() == Qt::LeftButton) {
+            if (pressed == e->pos())
+                selectPixel(e->pos(), Pick::Position);
+            else
+                pressImage->dismiss();
+            pressed = QPoint(-1, -1);
+        }
     }
     void contextMenuEvent(QContextMenuEvent *e) override {
-        selectPixel(e->pos(), true);
+        selectPixel(e->pos(), Pick::Calibration);
         e->accept();
     }
     void mouseDoubleClickEvent(QMouseEvent *) override {
+        pressed = QPoint(-1, -1);
+        pressImage->dismiss();
         if (drawMode)
             startDrawing(false);
         else
@@ -216,6 +249,7 @@ class Canvas : public QGraphicsView {
     void resizeEvent(QResizeEvent *e) override {
         const auto anchor = mapToScene(QRect(QPoint(), e->oldSize()).center());
         QGraphicsView::resizeEvent(e);
+        pressImage->place();
         fit();
         if (factor != 1 && e->oldSize().isValid())
             centerOn(anchor);
@@ -376,6 +410,7 @@ class TofuPage::Impl : public QObject {
                 if (matching)
                     pending = false;
                 canvas->setImage(image, job.size);
+                canvas->pressImage->updateFrame(displayed, image);
                 if (onlineView && !image.isNull())
                     frameAt.start();
                 refreshDetails();
@@ -417,11 +452,13 @@ class TofuPage::Impl : public QObject {
     QCheckBox *follow = new QCheckBox("跟随最新帧");
     QSpinBox *speed = new QSpinBox;
     QPlainTextEdit *report = new QPlainTextEdit;
-    QComboBox *key = new QComboBox;
+    QComboBox *key = new SettingChoice;
+    QComboBox *baudRate = new SettingChoice;
     QLineEdit *value = new QLineEdit;
     QJsonObject settings;
     quint64 lastImage = 0;
-    QComboBox *mode = new QComboBox;
+    QComboBox *mode = new SettingChoice;
+    QTableWidgetItem *minPixels = nullptr, *recognition = nullptr;
     QTableWidget *paramTable = new QTableWidget(0, 2);
     QTableWidget *times = new QTableWidget(0, 2);
     QTableWidget *guidance = new QTableWidget(0, 2);
@@ -553,6 +590,19 @@ class TofuPage::Impl : public QObject {
         port->setRange(1, 65535);
         port->setValue(8089);
         host->setObjectName("tofuHost");
+        host->setText(CameraWire::canonical(QSettings().value("tofu/serverIp").toString()));
+        connect(host, &QLineEdit::editingFinished, this, [this] {
+            if (!host->isModified())
+                return;
+            const auto address = CameraWire::canonical(host->text());
+            if (host->text().trimmed().isEmpty())
+                QSettings().remove("tofu/serverIp");
+            else if (!address.isEmpty()) {
+                host->setText(address);
+                QSettings().setValue("tofu/serverIp", address);
+            }
+            host->setModified(false);
+        });
         port->setObjectName("tofuPort");
         link->setObjectName("tofuConnect");
         reconnect->setObjectName("tofuRetry");
@@ -710,9 +760,12 @@ class TofuPage::Impl : public QObject {
             const int single = settings.value("ControlOneTofu6Dual").toInt(-1);
             return MaintenancePanel::Session{hostName, generation, bandEpoch, active,
                                              pair == 1 || (pair == 0 && (single == 0 || single == 1)),
-                                             pair == 1 || (pair == 0 && single == 1)};
+                                             pair == 1 || (pair == 0 && single == 1), activePort};
         });
         connect(host, &QLineEdit::textChanged, maintenance, &MaintenancePanel::clearIdentity);
+        connect(host, &QLineEdit::textChanged, maintenance, &MaintenancePanel::cancelRestartReconnect);
+        connect(port, &QSpinBox::valueChanged, maintenance, &MaintenancePanel::cancelRestartReconnect);
+        connect(q, &TofuPage::manualDataSession, maintenance, &MaintenancePanel::cancelRestartReconnect);
         canvas->choosePoint = [this](const QPoint &point, bool menu) { selectPoint(point, menu); };
         delayedTilt.setSingleShot(true);
         tabs->addTab(maintenance, "版本/升级");
@@ -767,6 +820,10 @@ class TofuPage::Impl : public QObject {
         refreshBand();
     }
     void resetBand() {
+        if (minPixels && recognition) {
+            minPixels->setText("—");
+            recognition->setText("—");
+        }
         if (deviceHistory)
             deviceHistory->detach();
         maintenance->lostAuthorization();
@@ -1119,6 +1176,16 @@ class TofuPage::Impl : public QObject {
         paramTable->setColumnWidth(0, 192);
         times->setColumnWidth(0, 67);
         connect(paramTable, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+            if (paramTable->isRowHidden(row))
+                return;
+            const auto cell = paramTable->item(row, 1);
+            if (cell == minPixels || cell == recognition) {
+                const auto ip = pairedHost();
+                if (ip.isEmpty() || maintenance->busy())
+                    return note("请先登录同一设备的控制口，并联动连接数据通道");
+                emit q->thresholdDetailsRequested(ip);
+                return;
+            }
             const auto field = paramTable->item(row, 0)->data(Qt::UserRole);
             const int index = key->findData(field);
             if (index < 0) {
@@ -1127,7 +1194,10 @@ class TofuPage::Impl : public QObject {
             }
             key->setCurrentIndex(index);
             tabs->setCurrentIndex(4);
-            value->setFocus();
+            if (field == "PtBaudRate")
+                baudRate->setFocus();
+            else
+                value->setFocus();
         });
         for (auto *history : {times, guidance})
             connect(history, &QTableWidget::cellDoubleClicked, this, [this, history](int row, int) {
@@ -1165,18 +1235,47 @@ class TofuPage::Impl : public QObject {
         position->setToolTip(position->text());
     }
 
+    bool fieldAvailable(const QString &field) const {
+        if (field == "PtBaudRate" || field == "PTZSerialportServerAddr")
+            return settings.value("HavePtAngle").toBool();
+        const int pair = settings.value("ControlDoubleTofu6").toInt(-1);
+        if (field == "Tofu6IPAddr_IR")
+            return pair == 1;
+        if (field.endsWith("_IR") || field.startsWith("Tofu6IR"))
+            return pair == 1 || (pair == 0 && settings.value("ControlOneTofu6Dual").toInt(-1) == 1);
+        return true;
+    }
+
     void refreshSettings() {
         lastMode = settings.value("WorkMode").toInt(-1);
         if (lastMode != 0 && lastMode != 1)
             lastMode = -1;
         mode->setCurrentIndex(lastMode);
         for (int i = 0; i < paramTable->rowCount(); ++i) {
+            auto *cell = paramTable->item(i, 1);
+            if (cell == minPixels || cell == recognition)
+                continue;
             auto field = paramTable->item(i, 0)->data(Qt::UserRole).toString();
+            const bool available = fieldAvailable(field);
+            if (paramTable->isRowHidden(i) == available) {
+                paramTable->setRowHidden(i, !available);
+                const int index = key->findData(field);
+                if (index >= 0) {
+                    auto *model = qobject_cast<QStandardItemModel *>(key->model());
+                    if (model)
+                        model->item(index)->setEnabled(available);
+                    if (!available && index == key->currentIndex())
+                        key->setCurrentIndex(-1);
+                }
+            }
             if (field == "Tofu6IPAddr_IR" && settings.contains("Tofu6IpAddr_IR"))
                 field = "Tofu6IpAddr_IR";
             const auto val = settings.value(field);
             auto text = val.toVariant().toString();
-            auto *cell = paramTable->item(i, 1);
+            if (field == "PtBaudRate") {
+                const auto index = val.toInt(-1);
+                text = index == 0 || index == 1 ? baudRate->itemText(index) : QString{};
+            }
             cell->setText(text.isEmpty() ? "—" : text);
             cell->setToolTip(field + "  " + text);
         }
@@ -1206,10 +1305,21 @@ class TofuPage::Impl : public QObject {
                     add(side + "ZoomOffset" + axis + suffix,
                         QString("%1%2倍焦距 %3 偏移 (度)")
                             .arg(suffix.isEmpty() ? "可见光" : "红外", side == "Min" ? "低" : "高", axis));
-        add("PtBaudRate", "云台波特率");
         add("PTZSerialportServerAddr", "云台串口服务器 IP");
         add("Tofu6IPAddr", "tofu6 可见光 IP");
         add("Tofu6IPAddr_IR", "tofu6 红外 IP");
+        add("PtBaudRate", "云台串口波特率");
+        auto threshold = [&](const QString &title) {
+            add({}, title, false);
+            const int row = paramTable->rowCount() - 1;
+            auto *cell = paramTable->item(row, 1);
+            cell->setText("—");
+            for (int column : {0, 1})
+                paramTable->item(row, column)->setToolTip("8888 · 0B 34  双击进入设备识别阈值设置");
+            return cell;
+        };
+        minPixels = threshold("识别 Min 像素阈值");
+        recognition = threshold("识别阈值");
         add("Tofu6IRPixSize", "tofu6 红外像元尺寸", false);
         add("Tofu6IRMinFocalLength", "tofu6 红外最小焦距", false);
         add("MinZoom", "可见光最低倍率", false);
@@ -1219,7 +1329,19 @@ class TofuPage::Impl : public QObject {
         add("ZoomInfo", "当前倍率", false);
         add("ControlDoubleTofu6", "双机联动", false);
         add("ControlOneTofu6Dual", "单机双光", false);
-        connect(key, &QComboBox::currentIndexChanged, this, [this] { value->clear(); });
+        baudRate->setObjectName("tofuBaudRate");
+        baudRate->setPlaceholderText("请选择波特率");
+        baudRate->addItems({"9600", "115200"});
+        baudRate->setCurrentIndex(-1);
+        baudRate->hide();
+        key->setPlaceholderText("请选择参数");
+        connect(key, &QComboBox::currentIndexChanged, this, [this] {
+            const bool baud = key->currentData().toString() == "PtBaudRate";
+            value->clear();
+            value->setVisible(!baud);
+            baudRate->setCurrentIndex(-1);
+            baudRate->setVisible(baud);
+        });
         refreshSettings();
     }
 
@@ -1242,16 +1364,26 @@ class TofuPage::Impl : public QObject {
         value->setPlaceholderText("填写单项新值");
         layout->addWidget(key);
         layout->addWidget(value);
-        layout->addWidget(button("确认并写入此项", [this] {
+        layout->addWidget(baudRate);
+        auto *apply = button("确认并写入此项", [this] {
             const auto field = key->currentData().toString(), s = value->text().trimmed();
+            if (field.isEmpty() || !fieldAvailable(field))
+                return note("请选择当前设备支持的参数");
             QJsonValue v;
-            if (field.contains("Addr")) {
-                QHostAddress ip;
-                if (!ip.setAddress(s) || ip.protocol() != QAbstractSocket::IPv4Protocol) {
+            if (field == "PtBaudRate") {
+                const int index = baudRate->currentIndex();
+                if (index < 0 || index > 1)
+                    return note("请选择 9600 或 115200");
+                if (settings.value(field).toInt(-1) == index)
+                    return note("波特率与设备回读相同");
+                v = index;
+            } else if (field.contains("Addr")) {
+                const auto ip = CameraWire::canonical(s);
+                if (ip.isEmpty()) {
                     note("请填写 IPv4 地址");
                     return;
                 }
-                v = ip.toString();
+                v = ip;
             } else {
                 bool ok;
                 const auto n = s.toDouble(&ok);
@@ -1259,15 +1391,20 @@ class TofuPage::Impl : public QObject {
                     note("请核对参数值");
                     return;
                 }
-                if ((field == "PtBaudRate" || field == "Tofu6ExpectedSize") && std::floor(n) != n) {
+                if (field == "Tofu6ExpectedSize" && std::floor(n) != n) {
                     note("此参数必须是整数");
                     return;
                 }
-                v = field.contains("Offset") ? std::round(n * 10) / 10 : n;
+                v = field == "Tofu6ExpectedSize" ? n : std::round(n * 10) / 10;
+                if (!field.contains("Offset") && v.toDouble() <= 0)
+                    return note("参数保留一位小数后须为正数");
             }
-            confirm(13, {{"ControlType", "48MTofu7Setting"}, {field, v}},
-                    field + " = " + v.toVariant().toString());
-        }));
+            const auto text = field == "PtBaudRate" ? "云台串口波特率 = " + baudRate->currentText()
+                                                     : field + " = " + v.toVariant().toString();
+            confirm(13, {{"ControlType", "48MTofu7Setting"}, {field, v}}, text, field);
+        });
+        apply->setObjectName("tofuWriteField");
+        layout->addWidget(apply);
         return pane;
     }
 
@@ -1285,7 +1422,7 @@ class TofuPage::Impl : public QObject {
         return Alignment::valid(settings, calibrate);
     }
     void selectPoint(const QPoint &point, bool menu) {
-        if (!onlineView)
+        if (!onlineView || (!menu && !arm->isChecked()))
             return;
         if (!pointReady(menu)) {
             note("请启用云台，并核对联动授权、原生 48M 图像、跟随与镜头位姿");
@@ -1417,17 +1554,21 @@ class TofuPage::Impl : public QObject {
         if (socket.state() == QAbstractSocket::ConnectedState)
             send(3, pelco(0));
     }
-    void confirm(int type, const QJsonObject &obj, const QString &text) {
+    void confirm(int type, const QJsonObject &obj, const QString &text, const QString &field = {}) {
         if (!requested || socket.state() != QAbstractSocket::ConnectedState) {
             note("请先连接数据通道");
             return;
         }
         auto session = generation;
+        const auto before = settings.value(field);
         if (QMessageBox::question(q, "确认设备操作", hostName + "\n" + text,
                                   QMessageBox::Yes | QMessageBox::Cancel,
                                   QMessageBox::Cancel) != QMessageBox::Yes ||
             session != generation)
             return;
+        if (!field.isEmpty() && (!fieldAvailable(field) || before != settings.value(field) ||
+                                 key->currentData().toString() != field))
+            return note("设备参数已变化，请重新核对");
         if (send(type, obj)) {
             note(type == 9 ? "已发送，请核对设备上传状态" : "已发送，等待设备回读确认");
             QTimer::singleShot(450, this, [this, type, session] {
@@ -1544,6 +1685,7 @@ class TofuPage::Impl : public QObject {
             note(reason);
     }
     void begin(const QString &addr, int p) {
+        maintenance->cancelRestartReconnect();
         QHostAddress target;
         if (!target.setAddress(addr) || target.protocol() != QAbstractSocket::IPv4Protocol ||
             target.isMulticast() || target.isNull() || target == QHostAddress::AnyIPv4 ||
@@ -1680,6 +1822,10 @@ class TofuPage::Impl : public QObject {
                 }
             }
             for (auto it = obj.begin(); it != obj.end(); ++it) {
+                if (kind != "48MTofu7Getting" &&
+                    (it.key() == "HavePtAngle" || it.key() == "PtBaudRate" ||
+                     it.key() == "ControlDoubleTofu6" || it.key() == "ControlOneTofu6Dual"))
+                    continue;
                 if (it.key() != "ControlType" && (settings.size() < 200 || settings.contains(it.key())))
                     settings.insert(it.key(), it.value());
             }
@@ -2037,6 +2183,15 @@ void TofuPage::showShieldControls() {
     d->note("在当前画面选择“开始绘制区域”，双击结束。写入需要单独确认。");
 }
 void TofuPage::controlReading(const QString &ip, int code, const QByteArray &payload) {
+    if (code == 0x0B34) {
+        // The 48M client uses fields 2 and 8 of the same block edited by DevicePage.
+        if (!ip.isEmpty() && ip == d->bandHost && ip == currentHost() &&
+            (payload.size() == 17 || payload.size() == 21) && payload.at(0) == 0) {
+            d->minPixels->setText(QString::number(CameraWire::number(payload, 3)));
+            d->recognition->setText(QString::number(CameraWire::number(payload, 15)));
+        }
+        return;
+    }
     d->maintenance->controlReading(ip, code, payload);
 }
 void TofuPage::setHost(const QString &ip) {
@@ -2067,6 +2222,12 @@ void TofuPage::bandResult(const QString &ip, int band, bool ok) {
 }
 void TofuPage::maintenanceResult(const QString &ip, int code, const QString &issue) {
     d->maintenance->result(ip, code, issue);
+}
+void TofuPage::cancelRestartReconnect() {
+    d->maintenance->cancelRestartReconnect();
+}
+void TofuPage::restartReconnectResult(bool started) {
+    d->maintenance->restartReconnectResult(started);
 }
 void TofuPage::stopAll() {
     d->shutdown();

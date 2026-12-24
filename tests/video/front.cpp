@@ -36,6 +36,7 @@ class FolderVisitor final : public QObject {
 #include "front.moc"
 
 #include "review_controls.h"
+#include "drag_controls.h"
 #include "extensions.h"
 
 int main(int argc, char **argv) {
@@ -51,7 +52,10 @@ int main(int argc, char **argv) {
     if (argc == 4 && QString::fromLatin1(argv[1]) == "--extensions")
         return checkExtensionButtons(QString::fromLocal8Bit(argv[2]), QString::fromLatin1(argv[3]),
                                      QString::fromLatin1(argv[3]) == "--duration");
+    if (argc == 2 && QString::fromLatin1(argv[1]) == "--drag")
+        return checkDragControls();
     REQUIRE(checkReviewControls() == 0);
+    REQUIRE(checkDragControls() == 0);
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--controls")
         return 0;
     REQUIRE(argc == 4);
@@ -196,7 +200,9 @@ int main(int argc, char **argv) {
     REQUIRE(waitFor([&] { return page.selectedHost().isEmpty(); }));
     REQUIRE(!page.channelIdle(4));
     const auto beforeStop = hosts.size();
-    page.stopCurrent(); // cancel the scheduled third connection
+    page.stopHost("127.0.0.2");
+    REQUIRE(!page.channelIdle(4) && hosts.size() == beforeStop);
+    page.stopHost("127.0.0.1"); // cancel the scheduled third connection
     REQUIRE(hosts.size() > beforeStop && hosts.last() == "4/" && page.channelIdle(4));
     REQUIRE(!button("videoEnd")->isEnabled());
 

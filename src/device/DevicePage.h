@@ -15,6 +15,8 @@ class DevicePage final : public QWidget {
     bool connectFromMonitor(const QString &ip, int port, const QString &user, const QString &password);
     void setMonitorTarget(const QString &ip);
     void setMonitorFrameProvider(std::function<QImage(const QString &)> provider);
+    bool canDragVideo() const;
+    bool showThresholdDetails(const QString &ip);
   public slots:
     void setHost(const QString &ip);
     void setPort(int port);
@@ -34,6 +36,7 @@ class DevicePage final : public QWidget {
     void sessionClosed();
     void bandResult(const QString &ip, int band, bool ok);
     void maintenanceResult(const QString &ip, int code, const QString &issue);
+    void networkRestartRequested(const QString &ip);
     void hostChanged(const QString &ip);
     void controlStatus(const QString &ip, int port, const QString &status);
     void activity(const QString &message);

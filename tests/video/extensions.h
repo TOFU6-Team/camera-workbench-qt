@@ -237,6 +237,13 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     REQUIRE(
         waitFor([&] { return !page.previewFrame(1).isNull() && state->text() == "已接收本路音频"; }, 12000));
     REQUIRE(address->text().isEmpty());
+    page.findChild<QToolButton *>("videoLayout4")->click();
+    auto *rtsp = page.findChild<QWidget *>("videoTile1");
+    auto *blank = page.findChild<QWidget *>("videoTile4");
+    dragTo(rtsp, centerOf(blank));
+    REQUIRE(page.selectedChannel() == 4 && page.selectedHost() == "127.0.0.1" && page.channelIdle(1));
+    dragTo(rtsp, centerOf(blank));
+    REQUIRE(page.selectedChannel() == 1 && page.selectedHost() == "127.0.0.1" && page.channelIdle(4));
     sound->click();
     REQUIRE(volume->isVisible() && volume->value() == 100 && mute->isChecked() && channelAudio->isChecked());
     volume->setValue(37);
@@ -360,8 +367,15 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     auto *table = page.findChild<QTableWidget *>();
     REQUIRE(table->rowCount() == 2);
     int row = table->item(0, 0)->text() == movies().last() ? 0 : 1;
-    table->setCurrentCell(row, 0);
+    spin(60);
+    auto *viewport = table->viewport();
+    const auto point = viewport->mapToGlobal(table->visualItemRect(table->item(row, 0)).center());
+    mouseAt(viewport, QEvent::MouseButtonPress, point);
+    mouseAt(viewport, QEvent::MouseButtonRelease, point);
+    mouseAt(viewport, QEvent::MouseButtonDblClick, point);
+    mouseAt(viewport, QEvent::MouseButtonRelease, point);
     REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull(); }));
+    REQUIRE(table->currentRow() == row && table->item(row, 0)->checkState() == Qt::Unchecked);
     auto *playSound = page.findChild<media::SoundButton *>("playbackSound");
     auto *playPanel = page.findChild<QFrame *>("playbackSoundPanel");
     auto *playMute = page.findChild<QPushButton *>("playbackMute");

@@ -217,7 +217,9 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
         args << "-re"
              << "-f"
              << "lavfi"
-             << "-i" << QString("testsrc2=size=640x360:rate=25,hue=h=%1").arg((channel - 1) * 73 % 360);
+             << "-i"
+             << QString("testsrc2=size=640x360:rate=25,hue=h=%1")
+                    .arg(((demoPattern ? demoPattern : channel) - 1) * 73 % 360);
     } else if (mode == Local) {
         if (rate == 1.0)
             args << "-re";
@@ -398,6 +400,8 @@ bool Channel::start(const Source &source, const QString &program) {
     diagnosticTail.clear();
     playerError.clear();
     current = source;
+    if (current.mode == Source::Demo && !current.demoPattern)
+        current.demoPattern = source.channel;
     current.legacy = old;
     executable = program;
     frames = 0;

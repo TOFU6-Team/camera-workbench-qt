@@ -263,6 +263,14 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     connect(atlas, &Atlas::selected, this, &Workbench::route);
     connect(&s, &Store::devicesChanged, this, &Workbench::renderProfiles);
     connect(&s, &Store::devicesChanged, this, [this] {
+        if (restart && restart->plan.device.id) {
+            const auto devices = store.profiles();
+            if (std::none_of(devices.cbegin(), devices.cend(), [this](const Profile &record) {
+                    return record.enabled && record.id == restart->plan.device.id &&
+                           record.toJson() == restart->plan.device.toJson();
+                }))
+                abortRestart();
+        }
         for (const auto &profile : store.profiles()) {
             if (profile.enabled)
                 continue;
@@ -348,7 +356,11 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             [control, display](auto ip, int port, auto state) { display(control, "控制", ip, port, state); });
     connect(tofu, &TofuPage::dataStatus, this,
             [data, display](auto ip, int port, auto state) { display(data, "数据", ip, port, state); });
+    bindDeviceActions();
     connect(device, &DevicePage::hostChanged, this, [this](const QString &ip) {
+        monitorSession = viaMonitor;
+        if (restart)
+            abortRestart();
         if (ip != current.ip) {
             linkedChannels.clear();
             cancelAccess();
@@ -371,6 +383,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             openData(ip, true);
     });
     connect(tofu, &TofuPage::manualDataSession, this, [this] {
+        abortRestart();
         joined = false;
         active.data = false;
         tofu->setBandSession(authenticatedHost, false);
@@ -383,6 +396,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         unbind();
     });
     connect(link, &QCheckBox::toggled, this, [this](bool enabled) {
+        abortRestart();
         if (active.control && active.device.ip == current.ip)
             active.data = enabled;
         if (linkedChannels.contains(pairedChannel))
@@ -398,6 +412,12 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         if (!active.control || ip != active.device.ip)
             return;
         attempts = 0;
+        if (restoreRetry) {
+            active.retry = *restoreRetry;
+            restoreRetry.reset();
+            if (active.video && !video->channelIdle(pairedChannel))
+                linkedChannels.insert(pairedChannel, active);
+        }
         if (active.data && !joined)
             openData(ip, auth);
         displayTarget();
@@ -532,6 +552,9 @@ QWidget *Workbench::buildDevices() {
     body->addWidget(search);
     tree = new QTreeWidget;
     tree->setHeaderHidden(true);
+    tree->setDragEnabled(true);
+    tree->setDragDropMode(QAbstractItemView::DragOnly);
+    tree->setDefaultDropAction(Qt::CopyAction);
     tree->setIndentation(14);
     tree->setContextMenuPolicy(Qt::CustomContextMenu);
     tree->setObjectName("deviceTree");
@@ -682,6 +705,7 @@ void Workbench::renderProfiles() {
     tree->clear();
     auto *root = new QTreeWidgetItem(tree, {"Network Video"});
     root->setIcon(0, console::symbol(console::Tree));
+    root->setFlags(root->flags() & ~Qt::ItemIsDragEnabled);
     QMap<QString, QTreeWidgetItem *> groups;
     for (auto &p : store.profiles()) {
         if (!p.enabled ||
@@ -692,12 +716,13 @@ void Workbench::renderProfiles() {
             if (!groups.contains(p.group)) {
                 groups[p.group] = new QTreeWidgetItem(root, {p.group});
                 groups[p.group]->setIcon(0, console::symbol(console::Network));
+                groups[p.group]->setFlags(groups[p.group]->flags() & ~Qt::ItemIsDragEnabled);
             }
             parent = groups[p.group];
         }
         auto *entry = new QTreeWidgetItem(parent, {p.name == p.ip ? p.ip : p.name + "   " + p.ip});
         entry->setData(0, Qt::UserRole, p.id);
-        entry->setToolTip(0, p.ip + "   双击接入，右键选择码流");
+        entry->setToolTip(0, p.ip + "   双击接入，拖到画面选择通道，右键选择码流");
         entry->setIcon(0, console::symbol(console::Camera));
         if (p.id == selected)
             tree->setCurrentItem(entry);
@@ -821,6 +846,7 @@ void Workbench::connectPlan(const Access &a) {
         setPage(2);
 }
 void Workbench::bindServices(const Access &a) {
+    abortRestart();
     cancelAccess();
     authenticatedHost.clear();
     unbind();
@@ -855,6 +881,7 @@ void Workbench::bindServices(const Access &a) {
 void Workbench::dial() {
     if (active.device.ip.isEmpty() || !active.control)
         return;
+    const QScopedValueRollback<bool> dialGuard(viaMonitor, true);
     if (!device->connectFromMonitor(active.device.ip, active.device.control, active.user, active.secret))
         report("控制连接未启动，请检查设备与登录设置");
 }
@@ -874,6 +901,7 @@ void Workbench::unbind() {
     }
 }
 void Workbench::cancelAccess() {
+    restoreRetry.reset();
     retry.stop();
     attempts = 0;
     active = Access{};
@@ -887,6 +915,7 @@ void Workbench::displayTarget() {
     device->setMonitorTarget(page == 0 ? ip : QString{});
 }
 void Workbench::route(const Profile &p, int action) {
+    abortRestart();
     if (action == 2 || action == 3) {
         enroll(p, false, action - 2);
         return;
@@ -978,6 +1007,7 @@ void Workbench::setImmersive(bool on) {
         setWindowState(windowState().setFlag(Qt::WindowFullScreen, on));
 }
 void Workbench::stop() {
+    abortRestart();
     if (auto *inputs = findChild<CaptureInput *>())
         inputs->stop();
     linkedChannels.clear();

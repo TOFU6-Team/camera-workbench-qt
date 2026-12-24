@@ -5,6 +5,7 @@
 #include <QWidget>
 #include <functional>
 
+class QDialog;
 class QLabel;
 class QLineEdit;
 class QSlider;
@@ -34,7 +35,8 @@ class CameraTools final : public QObject {
     void activity(const QString &message);
 
   private:
-    enum Operation { Idle, Preset, Calibrate, Query, Speed, Scan, Wiper, FocusMode };
+    enum Operation { Idle, Preset, Calibrate, Query, Speed, Scan, Wiper, FocusMode, PodSetting };
+    void makePodDialog();
     bool confirm(const QString &message);
     void dispatch(int code, const QByteArray &data);
     void finish(const QString &message);
@@ -47,7 +49,10 @@ class CameraTools final : public QObject {
     QLineEdit *feedback;
     QSlider *zoom;
     QPushButton *calibrate, *focusMode;
-    QPushButton *diagnostics;
+    QPushButton *diagnostics, *podButton;
+    QDialog *pod;
+    QLabel *podStatus, *podIdentity;
+    QWidget *podFields;
     Panorama *scanner;
     QTimer delay;
     Operation active = Idle;

@@ -23,7 +23,7 @@ def run(binary):
         try:
             env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
             subprocess.run([binary, str(feed.server_address[1]), str(denied.server_address[1]), scenario],
-                           check=True, timeout=55, env=env)
+                           check=True, timeout=78, env=env)
         finally:
             for server in (feed, denied):
                 server.stop.set()

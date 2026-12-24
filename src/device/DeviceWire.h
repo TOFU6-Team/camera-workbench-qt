@@ -17,6 +17,9 @@ QByteArray pelco(int id, int direction, int speed);
 enum class Lens { ZoomIn, ZoomOut, ZoomStop, FocusIn, FocusOut, FocusStop, Speed };
 enum class Preset { Go, Set, Remove };
 QByteArray lensCommand(int ptz, int camera, Lens action, int speed = 0);
+enum class Pod { Work, Color, Zoom, Ratio, Heading, Pitch };
+// The first three use original combo indexes. Ratio and angles are hundredths.
+QByteArray podCommand(int ptz, int camera, Pod action, int value, bool reversed = false);
 QByteArray wiperCommand(int ptz, bool on);
 QByteArray presetCommand(int ptz, Preset action, int number);
 QByteArray panoramaHeading(int ptz, int hundredths, bool reversed);

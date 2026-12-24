@@ -14,6 +14,7 @@
 #include <QImageReader>
 #include <QLabel>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QDirIterator>
 #include <algorithm>
 #include <QPushButton>
@@ -26,6 +27,60 @@
 
 namespace media {
 namespace {
+// Checking a row must not interrupt the file being watched. Only a double click
+// changes the playing row. Keyboard navigation still uses currentCellChanged.
+class MediaList final : public QTableWidget {
+  public:
+    MediaList() : QTableWidget(0, 1) {
+        click.setSingleShot(true);
+        connect(&click, &QTimer::timeout, this, &MediaList::commit);
+        connect(model(), &QAbstractItemModel::rowsAboutToBeRemoved, this, &MediaList::cancel);
+    }
+    void commit() {
+        const auto index = pending;
+        cancel();
+        if (index.isValid()) {
+            auto *entry = item(index.row(), 0);
+            entry->setCheckState(entry->checkState() == Qt::Checked ? Qt::Unchecked : Qt::Checked);
+        }
+    }
+    std::function<void()> pendingSelection;
+
+  protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        commit();
+        if (event->button() == Qt::LeftButton) {
+            pending = indexAt(event->position().toPoint());
+            if (pending.isValid()) {
+                click.start(300);
+                pendingSelection();
+            }
+        }
+    }
+    void mouseReleaseEvent(QMouseEvent *) override {}
+    void mouseDoubleClickEvent(QMouseEvent *event) override {
+        if (event->button() != Qt::LeftButton)
+            return;
+        const auto index = indexAt(event->position().toPoint());
+        if (!index.isValid())
+            return;
+        cancel();
+        {
+            QSignalBlocker block(this);
+            setCurrentCell(index.row(), 0);
+        }
+        emit cellDoubleClicked(index.row(), 0);
+    }
+
+  private:
+    void cancel() {
+        click.stop();
+        pending = QModelIndex();
+    }
+    QTimer click;
+    QPersistentModelIndex pending;
+};
+
 bool isPicture(const QString &file) {
     const QString ext = QFileInfo(file).suffix().toLower();
     return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "bmp";
@@ -257,7 +312,13 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     total->setAlignment(Qt::AlignCenter);
     total->setStyleSheet("background:#333842;color:#f2f3f6;font-weight:bold;padding:6px;");
     side->addWidget(total);
-    files = new QTableWidget(0, 1);
+    auto *list = new MediaList;
+    files = list;
+    list->pendingSelection = [this] {
+        // Avoid acting on a previously selected file during the double-click interval.
+        for (auto *button : {save, remove, pdf, print})
+            button->setEnabled(false);
+    };
     files->setSelectionBehavior(QAbstractItemView::SelectRows);
     files->setSelectionMode(QAbstractItemView::SingleSelection);
     files->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -281,8 +342,12 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     movies->setAutoExclusive(true);
     photos->setAutoExclusive(true);
     connect(stats, &QToolButton::clicked, this, &Review::showStatistics);
-    connect(kind, &QComboBox::currentIndexChanged, this,
-            [movies, photos](int type) { (type == 2 || type == 4 ? photos : movies)->setChecked(true); });
+    connect(kind, &QComboBox::currentIndexChanged, this, [movies, photos](int type) {
+        const bool picture = type == 2 || type == 4;
+        (picture ? photos : movies)->setChecked(true);
+        QSettings().setValue("playback/view", type == 0 ? 0 : picture ? 2 : 1);
+    });
+    kind->setCurrentIndex(qBound(0, QSettings().value("playback/view", 0).toInt(), 2));
     connect(clear, &QPushButton::clicked, this, [this] {
         QSignalBlocker number(channelNumber), dates(byDay), first(day), last(until);
         channelNumber->setCurrentIndex(0);
@@ -304,7 +369,8 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     connect(print, &QPushButton::clicked, this, [this] { report(true); });
     connect(files, &QTableWidget::itemChanged, this, &Review::syncMediaActions);
     files->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(files, &QWidget::customContextMenuRequested, this, [this](QPoint pos) {
+    connect(files, &QWidget::customContextMenuRequested, this, [this, list](QPoint pos) {
+        list->commit();
         QMenu menu(files);
         auto mark = [this](Qt::CheckState state) {
             QSignalBlocker block(files);
@@ -383,6 +449,10 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     connect(files, &QTableWidget::currentCellChanged, this, [this](int row) {
         if (row >= 0 && files->item(row, 0))
             open(files->item(row, 0)->data(Qt::UserRole).toString());
+    });
+    connect(files, &QTableWidget::cellDoubleClicked, this, [this](int row) {
+        if (auto *entry = files->item(row, 0))
+            open(entry->data(Qt::UserRole).toString());
     });
     connect(reveal, &QPushButton::clicked, this, [this] {
         const QString dir = location.isEmpty() ? folder : QFileInfo(location).absolutePath();
@@ -476,8 +546,8 @@ void Review::refresh() {
         clearMedia();
         return;
     }
-    const QStringList patterns{"*.mp4",  "*.mov", "*.mkv", "*.avi",  "*.flv", "*.ts", "*.h264",
-                               "*.h265", "*.m4v", "*.jpg", "*.jpeg", "*.png", "*.bmp"};
+    const QStringList patterns{"*.mp4",  "*.mov", "*.mkv",  "*.avi", "*.flv",  "*.ts",  "*.h264",
+                               "*.h265", "*.m4v", "*.webm", "*.jpg", "*.jpeg", "*.png", "*.bmp"};
     QStringList roots{folder};
     if (configuredFolders) {
         QSettings settings;
@@ -492,6 +562,22 @@ void Review::refresh() {
     for (const auto &root : roots) {
         const QDir base(root);
         listing.append(base.entryInfoList(patterns, QDir::Files | QDir::NoSymLinks, QDir::Time));
+        // CaptureInput stores IO/QR snapshots directly under <date>/Ch<n>/click.
+        // Keep the search confined to those paths, including when a custom folder is selected.
+        const auto subdirs = QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks;
+        for (const auto &date : base.entryInfoList({"*-*-*"}, subdirs)) {
+            if (!QDate::fromString(date.fileName(), "yyyy-MM-dd").isValid())
+                continue;
+            for (const auto &ch : QDir(date.absoluteFilePath()).entryInfoList({"Ch?", "Ch??"}, subdirs)) {
+                const int n = ch.fileName().mid(2).toInt();
+                const QFileInfo capture(QDir(ch.absoluteFilePath()).filePath("click"));
+                if (n < 1 || n > VideoPage::ChannelCount || !capture.isDir() || capture.isSymLink())
+                    continue;
+                const auto name = QString("Ch%1_*.jpg").arg(n);
+                listing.append(QDir(capture.absoluteFilePath())
+                                   .entryInfoList({name, "*_" + name}, QDir::Files | QDir::NoSymLinks));
+            }
+        }
         // Original installations store media in dedicated date/channel trees.
         for (const auto &name : {"image_normal", "image_alarm", "video_normal", "video_alarm"}) {
             const QFileInfo tree(base.filePath(name));
@@ -509,7 +595,7 @@ void Review::refresh() {
         return a.lastModified() > b.lastModified();
     });
     // The original software used Ch1_... and local recordings use [ALARM-]CH01-....
-    const QRegularExpression prefix(QString("^(?:ALARM-)?CH0?%1[-_]").arg(channelNumber->currentIndex()),
+    const QRegularExpression prefix(QString("^(?:ALARM-|.*_)?CH0?%1[-_]").arg(channelNumber->currentIndex()),
                                     QRegularExpression::CaseInsensitiveOption);
     const int filter = kind->currentIndex();
     QSet<QString> seen;
@@ -536,7 +622,7 @@ void Review::refresh() {
         auto *cell = new QTableWidgetItem(info.fileName());
         cell->setData(Qt::UserRole, info.absoluteFilePath());
         cell->setCheckState(Qt::Unchecked);
-        cell->setToolTip(info.fileName().toHtmlEscaped() + "\n" +
+        cell->setToolTip(QString("单击勾选，双击打开\n") + info.fileName().toHtmlEscaped() + "\n" +
                          info.lastModified().toString("yyyy-MM-dd HH:mm:ss"));
         files->setItem(row, 0, cell);
         if (location == info.absoluteFilePath())

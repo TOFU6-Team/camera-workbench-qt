@@ -19,6 +19,7 @@ class MaintenancePanel final : public QScrollArea {
         QString ip;
         int generation, authorization;
         bool active, settingsReady, infrared;
+        int dataPort;
     };
     explicit MaintenancePanel(TofuPage *owner, std::function<Session()> snapshot);
     bool busy() const { return pending != 0; }
@@ -28,8 +29,12 @@ class MaintenancePanel final : public QScrollArea {
     void result(const QString &ip, int code, const QString &issue);
     void settingsReading(const QJsonObject &values);
     void lostAuthorization();
+    void cancelRestartReconnect();
+    void restartReconnectResult(bool started);
 
   private:
+    void restartTick();
+    void finishCountdown();
     void request(int code);
     void restore(const Session &session);
     void chooseFirmware(bool simulate);
@@ -48,6 +53,11 @@ class MaintenancePanel final : public QScrollArea {
     FirmwareTransfer transfer;
     bool remoteOffer = false;
     QTimer timeout;
+    QTimer countdown{this};
+    QPushButton *cancelRestart;
+    QString restartIp;
+    int restartPort = 0, remaining = 0;
+    bool reconnectOnce = false;
     int pending = 0;
     QString pendingHost, pendingAddress;
     bool waitingReadback = false;

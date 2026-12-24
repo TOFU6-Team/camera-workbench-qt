@@ -22,8 +22,9 @@ QString rootKey(const QString &address) {
 CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view, QLabel *mosaic,
                          QSlider *speed, QLabel *speedText)
     : QObject(owner), panel(owner), zoomLabel(speedText), zoom(speed) {
-    auto *tools = new QHBoxLayout;
-    tools->addWidget(focusMode = key("自动聚焦…", "cameraFocusMode"));
+    auto *tools = new QGridLayout;
+    tools->setSpacing(4);
+    tools->addWidget(focusMode = key("自动聚焦…", "cameraFocusMode"), 0, 0);
     focusMode->setToolTip("切换镜头自动或手动聚焦模式，设备需支持该接口");
     connect(focusMode, &QPushButton::clicked, this, [this] {
         if (!enabled || busy())
@@ -50,8 +51,10 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
         payload[5] = char(picked == automatic ? 2 : 3);
         dispatch(0x0D0C, payload);
     });
-    tools->addWidget(calibrate = key("101 校准", "cameraCalibrate"));
-    tools->addWidget(diagnostics = key("透传查询…", "cameraDiagnostics"));
+    tools->addWidget(calibrate = key("101 校准", "cameraCalibrate"), 0, 1);
+    tools->addWidget(diagnostics = key("透传查询…", "cameraDiagnostics"), 1, 0);
+    tools->addWidget(podButton = key("光电吊舱…", "cameraPod"), 1, 1);
+    makePodDialog();
     motion->addLayout(tools);
     calibrate->setToolTip("仅适用于支持原版 101 号聚焦校准的镜头，需确认并等待五步应答");
     diagnostics->setToolTip("查看并发送原版 pan、tilt、zoom、stop 四项命令");
@@ -263,6 +266,7 @@ void CameraTools::refresh(QString ip, int head, int camera, bool ready, QByteArr
         address = ip;
         ptzId = head;
         lensId = camera;
+        pod->reject();
         feedback->window()->hide();
         feedback->clear();
         scanner->clearDevice();
@@ -279,6 +283,8 @@ void CameraTools::updateButtons() {
     presets->setEnabled(ready);
     diagnostics->setEnabled(ready);
     focusMode->setEnabled(ready);
+    podButton->setEnabled(ready);
+    podFields->setEnabled(ready);
     queryTable->setEnabled(ready);
     zoom->setEnabled(ready);
     calibrate->setEnabled(active == Calibrate || (ready && ptzId == 1 && lensId == 1));
@@ -288,7 +294,11 @@ void CameraTools::updateButtons() {
 
 bool CameraTools::confirm(const QString &message) {
     const auto generation = revision;
-    auto *parent = scanner->isVisible() ? static_cast<QWidget *>(scanner) : panel;
+    QWidget *parent = panel;
+    if (scanner->isVisible())
+        parent = scanner;
+    if (pod->isVisible())
+        parent = pod;
     return enabled && !busy() &&
            QMessageBox::warning(
                parent, "确认控制相机",
@@ -360,13 +370,16 @@ bool CameraTools::receive(int code, const QByteArray &data, const QString &error
             confirmedSpeed = zoom->value();
             QSettings().setValue(rootKey(address) + "zoomSpeed", confirmedSpeed);
         }
-        finish(label + (active == FocusMode ? "请求已应答，镜头状态需现场核实" : "已应答"));
+        finish(label +
+               ((active == FocusMode || active == PodSetting) ? "请求已应答，镜头状态需现场核实" : "已应答"));
     }
     return true;
 }
 
 void CameraTools::finish(const QString &message) {
     delay.stop();
+    if (active == PodSetting)
+        podStatus->setText(message);
     active = Idle;
     pending = 0;
     if (zoom->value() != confirmedSpeed) {

@@ -137,7 +137,28 @@ static int checkReviewControls() {
     REQUIRE(filter->isChecked() && !table->rowCount());
     filter->click();
     REQUIRE(table->rowCount() == 3);
-    table->setCurrentCell(0, 0);
+    {
+        VideoPage restored;
+        REQUIRE(restored.findChild<QComboBox *>("playbackKind")->currentIndex() == 2);
+        REQUIRE(restored.previewFrame(0).isNull());
+    }
+    const auto clickRow = [&](QEvent::Type type) {
+        const QPoint point = table->visualItemRect(table->item(0, 0)).center();
+        for (const auto eventType : {type, QEvent::MouseButtonRelease}) {
+            QMouseEvent event(eventType, point, table->viewport()->mapToGlobal(point), Qt::LeftButton,
+                              eventType == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, {});
+            QApplication::sendEvent(table->viewport(), &event);
+        }
+    };
+    clickRow(QEvent::MouseButtonPress);
+    REQUIRE(waitFor([&] { return table->item(0, 0)->checkState() == Qt::Checked; }, 1000));
+    REQUIRE(page.previewFrame(0).isNull() && table->currentRow() < 0);
+    clickRow(QEvent::MouseButtonPress);
+    clickRow(QEvent::MouseButtonDblClick);
+    spin(360);
+    REQUIRE(table->item(0, 0)->checkState() == Qt::Checked && table->currentRow() == 0);
+    clickRow(QEvent::MouseButtonPress);
+    REQUIRE(waitFor([&] { return table->item(0, 0)->checkState() == Qt::Unchecked; }, 1000));
     auto original = page.previewFrame(0);
     REQUIRE(!original.isNull());
     button("playbackNext")->click();
@@ -269,6 +290,14 @@ static int checkReviewControls() {
     REQUIRE(table->rowCount() == 7);
     page.findChild<QComboBox *>("playbackKind")->setCurrentIndex(4);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text().startsWith("ALARM-"));
+    const auto day = QDate::currentDate().toString(Qt::ISODate);
+    const auto sub = QString("photo/%1/Ch12/click/").arg(day);
+    REQUIRE(base.mkpath(sub));
+    REQUIRE(original.save(base.filePath(sub + "QR_486_Ch12_2026-12-24-01-02-03.jpg")));
+    REQUIRE(original.save(base.filePath(sub + "unrelated.jpg")));
+    tool("playbackPhotos")->click();
+    page.findChild<QComboBox *>("playbackChannel")->setCurrentIndex(12);
+    REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text().startsWith("QR_486_Ch12_"));
     for (const auto &key : keys)
         QSettings().remove("media/" + key);
     qInfo() << "PASS group 49-64, image playback, PDF, print preview, batch export and undo";

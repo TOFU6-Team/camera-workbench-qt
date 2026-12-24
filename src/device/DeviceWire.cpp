@@ -41,6 +41,10 @@ QString commandName(int code) {
         return "修改设备网络";
     case 0x0E04:
         return "重启设备";
+    case 0x0D0F:
+        return "开始传输倍率表";
+    case 0x0D10:
+        return "结束传输倍率表";
     case 0x0E02:
         return "开始固件升级";
     case 0x0E03:
@@ -167,6 +171,44 @@ QByteArray lensCommand(int ptz, int camera, Lens action, int speed) {
     return {};
 }
 
+QByteArray podCommand(int ptz, int camera, Pod action, int value, bool reversed) {
+    if (ptz < 0 || ptz > 15 || camera < 0 || camera > 15)
+        return {};
+    switch (action) {
+    case Pod::Work:
+        if (value == 0 || value == 1)
+            return pelcoPacket(ptz, ptz, 0x13, value, 0, 0);
+        break;
+    case Pod::Color:
+        if (value >= 0 && value <= 3)
+            return pelcoPacket(camera, camera, 0x15, 0, value, 0);
+        break;
+    case Pod::Zoom: {
+        static constexpr int levels[] = {4, 0, 1, 2, 3};
+        if (value >= 0 && value < 5)
+            return pelcoPacket(camera, camera, 0x16, 1, levels[value], 0);
+        break;
+    }
+    case Pod::Ratio:
+        if (value >= 1 && value <= 65535)
+            return pelcoPacket(ptz, ptz, 0, 0x5f, value >> 8, value & 255);
+        break;
+    case Pod::Heading:
+        if (value >= -18000 && value < 36000) {
+            if (value >= 0)
+                return panoramaHeading(ptz, value, reversed);
+            const int data = reversed ? -value : value + 36000;
+            return pelcoPacket(ptz, ptz, 0, 0x4b, data >> 8, data & 255);
+        }
+        break;
+    case Pod::Pitch:
+        if (value >= -9000 && value <= 9000)
+            return scanPosition(ptz, true, value, false);
+        break;
+    }
+    return {};
+}
+
 QByteArray wiperCommand(int ptz, bool on) {
     if (ptz < 0 || ptz > 15)
         return {};
@@ -284,7 +326,7 @@ static QString error(int code, const QByteArray &p) {
         }
         return {};
     }
-    if ((code == 0x0E02 || code == 0x0E03) && p.size() != 1)
+    if ((code == 0x0E02 || code == 0x0E03 || code == 0x0D0F || code == 0x0D10) && p.size() != 1)
         return "升级应答长度不符";
     if (code == 0x0B14 || code == 0x0E04) {
         // 48M accepts either explicit reply. An absent reply is never an FF status.
@@ -380,7 +422,7 @@ Session::Session(QObject *parent) : QObject(parent) {
     connect(&heartbeat, &QTimer::timeout, this, [this] {
         if (!active || !persistent || (!authenticated && !initialized))
             return;
-        if (current == 0x0E03)
+        if (current == 0x0E03 || current == 0x0D10)
             return; // The legacy unit may be unavailable to heartbeats during its final upgrade acknowledgement.
         if (missed >= 3) {
             fail("连续三次未收到心跳", true);
@@ -454,7 +496,7 @@ void Session::next() {
     // Frames already buffered (even partial ones) cannot answer this new request.
     bufferedBeforeRequest = buffer.size();
     emit status(current, "发送 " + commandName(current));
-    timeout.start(current == 0x0E03 ? 180000 : current == 0x0A02 ? 500 : 2000);
+    timeout.start(current == 0x0D10 ? 61000 : current == 0x0E03 ? 180000 : current == 0x0A02 ? 500 : 2000);
     const auto packet = encode(current, cmd.second);
     if (socket.write(packet) != packet.size())
         fail("发送失败", true);

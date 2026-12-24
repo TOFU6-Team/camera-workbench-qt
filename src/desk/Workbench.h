@@ -1,5 +1,6 @@
 #pragma once
 #include <QtWidgets>
+#include <optional>
 #include "Access.h"
 
 class Workbench final : public QMainWindow {
@@ -37,6 +38,18 @@ class Workbench final : public QMainWindow {
     QTimer retry;
     int attempts = 0, page = -1, pairedChannel = 0;
     Access active;
+    struct Restart {
+        Access plan;
+        int channel;
+        bool prompt;
+    };
+    std::optional<Restart> restart;
+    std::optional<bool> restoreRetry;
+    bool viaMonitor = false, monitorSession = false;
+    void bindDeviceActions();
+    void abortRestart();
+    void reconnectAfterRestart(const QString &ip, int dataPort);
+    void detachChannel(int channel);
     QMap<int, Access> linkedChannels;
     void bindServices(const Access &a);
     QWidget *buildDevices();

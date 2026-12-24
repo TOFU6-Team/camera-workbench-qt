@@ -181,10 +181,23 @@ bool monitorChecks() {
                      });
     page.setMonitorTarget(ip);
     QTcpSocket *peer = nullptr;
+    // The two-second motion guard can span a five-second heartbeat boundary.
+    // Acknowledge only the exact keepalive and keep every control byte for comparison.
+    const auto pulse = QByteArray::fromHex("eb900000000a030002000f04fa90");
+    auto commandBytes = [&] {
+        while (peer->peek(pulse.size()) == pulse) {
+            peer->read(pulse.size());
+            peer->write(encode(0x0A03, QByteArray(1, 0)));
+        }
+        return peer->bytesAvailable();
+    };
     auto expect = [&](int code, const QByteArray &data = {}) {
         const auto frame = encode(code, data);
-        return waitFor([&] { return peer->bytesAvailable() >= frame.size(); }) &&
-               peer->read(frame.size()) == frame;
+        if (!waitFor([&] { return commandBytes() >= frame.size(); }) || peer->read(frame.size()) != frame) {
+            qCritical() << "Monitor frame mismatch, expected command" << hex(code);
+            return false;
+        }
+        return true;
     };
     auto begin = [&] {
         if (!page.connectFromMonitor(ip, server.serverPort(), account, secret) ||
@@ -214,11 +227,11 @@ bool monitorChecks() {
         peer->write(encode(read.first, read.second));
     }
     if (!waitFor([&] { return up->isEnabled() && apply->isEnabled(); }) || ready != QList<bool>{true} ||
-        forwarded != QList<int>{0x0E05, 0x0B1E, 0x0B13} || mode->currentData().toInt() != 0 ||
+        forwarded != QList<int>{0x0E05, 0x0B1E, 0x0B13, 0x0B34} || mode->currentData().toInt() != 0 ||
         !type->isChecked() || type->text() != "无人机" || pip->currentData().toInt() != 16 ||
         rain->value() != 1 || table->item(0, 1)->text() != model(5) ||
         table->item(1, 1)->text() != "ALG0003" || table->item(2, 1)->text() != "SW_B002" ||
-        !overview->isEnabled() || !manualUp->isEnabled() || id->value() != 7 || peer->bytesAvailable())
+        !overview->isEnabled() || !manualUp->isEnabled() || id->value() != 7 || commandBytes())
         return false;
 
     for (int n : {16, 32, 64, 128}) {
@@ -291,7 +304,7 @@ bool monitorChecks() {
     if (apply->isEnabled())
         return false;
     page.setMonitorTarget(ip);
-    if (mode->currentData().toInt() != 0 || peer->bytesAvailable())
+    if (mode->currentData().toInt() != 0 || commandBytes())
         return false;
     auto write = [&](QPushButton *set, int code, const char *out, int read, const char *in) {
         if (!set || !set->isEnabled())
@@ -310,10 +323,11 @@ bool monitorChecks() {
         return waitFor([&] { return set->isEnabled(); });
     };
     mode->setCurrentIndex(mode->findData(2));
-    if (!write(apply, 0x0B0A, "020000000000000000", 0x0B09, "0002") || mode->currentData().toInt() != 2)
+    if (!write(apply, 0x0B0A, "020000000000000000", 0x0B09, "0002") || mode->currentData().toInt() != 2 ||
+        page.canDragVideo())
         return false;
     mode->setCurrentIndex(mode->findData(3));
-    if (!write(apply, 0x0B0A, "030000000000000000", 0x0B09, "0003"))
+    if (!write(apply, 0x0B0A, "030000000000000000", 0x0B09, "0003") || !page.canDragVideo())
         return false;
     type->click();
     if (!write(button("monitorSetClasses"), 0x0B06, "0400", 0x0B05, "000400") || type->isChecked())
@@ -348,7 +362,7 @@ bool monitorChecks() {
     if (opened != 1 || !expect(0x0B17) || fence->isEnabled())
         return false;
     peer->write(encode(0x0B17, QByteArray(229, 0)));
-    if (!waitFor([&] { return fence->isEnabled(); }) || peer->bytesAvailable())
+    if (!waitFor([&] { return fence->isEnabled(); }) || commandBytes())
         return false;
     overview->click();
     if (opened != 2 || page.findChild<QTabWidget *>()->currentIndex() != 0)
@@ -382,7 +396,7 @@ bool monitorChecks() {
     if (!fourth->isChecked() || !type->isChecked())
         return false;
     fourth->click();
-    if (fourth->isChecked() || peer->bytesAvailable())
+    if (fourth->isChecked() || commandBytes())
         return false;
     QImage snapshot(640, 360, QImage::Format_RGB32);
     snapshot.fill(Qt::darkBlue);
@@ -406,7 +420,7 @@ bool monitorChecks() {
     });
     button("monitorLoad")->click();
     if (positions->rowCount() || panel->findChild<QLabel *>("monitorMosaic")->pixmap().isNull() ||
-        peer->bytesAvailable())
+        commandBytes())
         return false;
     button("monitorMotion")->click();
     for (const int side : {0, 20, 128}) {
@@ -459,7 +473,7 @@ bool monitorChecks() {
     if (!expect(0x0B17))
         return false;
     peer->write(encode(0x0B17, zones));
-    if (!waitFor([&] { return warning->text().contains("多组围栏"); }) || peer->bytesAvailable())
+    if (!waitFor([&] { return warning->text().contains("多组围栏"); }) || commandBytes())
         return false;
     zones[77] = 0;
     for (int step = 0; step < 3; ++step) {
@@ -480,6 +494,8 @@ bool monitorChecks() {
             }
             if (dialog->objectName() != "fenceEditor")
                 return dialog->reject();
+            if (page.canDragVideo())
+                qFatal("Channel drag enabled during fence editing");
             visited = true;
             auto click = [&](const QString &key) {
                 auto *b = dialog->findChild<QPushButton *>(key);
@@ -522,7 +538,7 @@ bool monitorChecks() {
         if (!waitFor([&] { return visited; }))
             return false;
         if (step == 0) {
-            if (peer->bytesAvailable() || confirmed)
+            if (commandBytes() || confirmed)
                 return false;
             continue;
         }
@@ -536,6 +552,112 @@ bool monitorChecks() {
         if (!waitFor([&] { return draw->isEnabled(); }) || warning->isVisible())
             return false;
     }
+    // Compare fixed wire bytes independently of the production PTZ builder.
+    auto *format = page.findChild<QComboBox *>("devicePtzFormat");
+    auto *scale = page.findChild<QCheckBox *>("deviceScalePtz");
+    auto *limit = page.findChild<QSpinBox *>("devicePtzLimit");
+    auto *step = page.findChild<QSpinBox *>("devicePtzStep");
+    auto *rate = page.findChild<QSpinBox *>("devicePtzSpeed");
+    if (!format || !scale || !limit || !step || !rate || !format->isEnabled() || format->currentIndex() ||
+        format->count() != 3 || scale->isEnabled() ||
+        (format->model()->flags(format->model()->index(1, 0)) & Qt::ItemIsEnabled))
+        return false;
+    format->setCurrentIndex(1);
+    if (format->currentIndex() || commandBytes())
+        return false;
+    format->setCurrentIndex(2);
+    if (!scale->isEnabled() || speed->maximum() != 30000 || speed->singleStep() != 500 ||
+        speed->value() != 1000 || rate->value() != 1000 || button("monitorScan")->isEnabled())
+        return false;
+    auto *tabs = page.findChild<QTabWidget *>();
+    tabs->setCurrentIndex(2);
+    page.resize(850, 530);
+    page.show();
+    QApplication::processEvents();
+    for (QWidget *item : QList<QWidget *>{manualUp, format, limit, step, scale, rate})
+        if (!item->isVisible() || !page.rect().contains(item->mapTo(&page, item->rect().center())))
+            return false;
+    const auto destination = qEnvironmentVariable("CAMERA_UI_OUTPUT");
+    if (!destination.isEmpty() && !page.grab().save(QDir(destination).filePath("extended-ptz.png")))
+        return false;
+    auto ptz = [&](const char *hex) { return expect(0x0D0C, QByteArray::fromHex(hex)); };
+    const char *north = "07ff0700a303e895", *south = "07ff0700a3fc18be", *stopV = "07ff0700a30000aa";
+    const char *west = "07ff0700a103e893", *east = "07ff0700a1fc18bc", *stopH = "07ff0700a10000a8";
+    rate->setValue(30000);
+    manualUp->click();
+    if (!ptz("07ff0700a375304f") || !ptz(stopV))
+        return false;
+    limit->setValue(2000);
+    step->setValue(50);
+    if (rate->maximum() != 2000 || speed->value() != 2000 || speed->singleStep() != 50)
+        return false;
+    speed->setValue(1000);
+    for (int d : {8, 16, 4, 2}) {
+        button("motion" + QString::number(d))->click();
+        if (!ptz(d == 8 ? north : d == 16 ? south : d == 4 ? west : east) || !ptz(d >= 8 ? stopV : stopH))
+            return false;
+    }
+    for (int d : {10, 12, 18, 20}) {
+        auto *key = button("motion" + QString::number(d));
+        elapsed.restart();
+        QMetaObject::invokeMethod(key, "pressed", Qt::DirectConnection);
+        format->setCurrentIndex(0);
+        if (format->isEnabled() || format->currentIndex() != 2 || page.canDragVideo() ||
+            page.showThresholdDetails(ip) || !ptz(d & 8 ? north : south) || !ptz(d & 4 ? west : east) ||
+            elapsed.elapsed() < 90)
+            return false;
+        QMetaObject::invokeMethod(key, "released", Qt::DirectConnection);
+        if (!ptz(stopV) || !ptz(stopH) || !page.canDragVideo() || !format->isEnabled())
+            return false;
+    }
+    button("motion12")->click();
+    if (!ptz(north) || !ptz(stopV) || !ptz(stopH) || waitFor([&] { return commandBytes(); }, 180))
+        return false;
+    button("motionStop")->click();
+    if (!ptz(stopV) || !ptz(stopH))
+        return false;
+    zoom->click();
+    if (!ptz("07ff030020000023") || !ptz("07ff030060000063"))
+        return false;
+    scale->click();
+    manualUp->click();
+    if (!scale->isChecked() || !warning->text().contains("变倍值") || commandBytes())
+        return false;
+    bool fresh = false;
+    const auto track = QObject::connect(&page, &DevicePage::activity, &page, [&](const QString &line) {
+        if (line.contains("变倍 2 倍"))
+            fresh = true;
+    });
+    peer->write(encode(0x0C08, QByteArray::fromHex("00c8") + QByteArray(12, 0)));
+    if (!waitFor([&] { return fresh; }) || !warning->text().isEmpty())
+        return false;
+    QObject::disconnect(track);
+    QMetaObject::invokeMethod(button("motion12"), "pressed", Qt::DirectConnection);
+    if (!ptz("07ff0700a301f49f") || !ptz("07ff0700a101f49d") || !ptz(stopV) || !ptz(stopH) ||
+        !page.canDragVideo())
+        return false;
+    manualUp->click(); // The last zoom report is now stale.
+    if (!warning->text().contains("变倍值") || commandBytes())
+        return false;
+    scale->click();
+    QMetaObject::invokeMethod(button("motion12"), "pressed", Qt::DirectConnection);
+    page.stopMotion();
+    if (!ptz(north) || !ptz(stopV) || !ptz(stopH))
+        return false;
+    QMetaObject::invokeMethod(button("motion10"), "pressed", Qt::DirectConnection);
+    if (!ptz(north) || !ptz(east))
+        return false;
+    elapsed.restart();
+    peer->write(encode(0x0D0C, QByteArray(1, 3)));
+    if (!ptz(stopV) || !ptz(stopH) || elapsed.elapsed() >= 1500 || !warning->text().contains("应答异常") ||
+        !page.canDragVideo())
+        return false;
+    format->setCurrentIndex(0);
+    page.hide();
+    if (scale->isEnabled() || speed->maximum() != 63 || speed->singleStep() != 1 || speed->value() != 13 ||
+        !button("monitorScan")->isEnabled())
+        return false;
+    qInfo() << "PASS extended Pelco-D, 8 directions, stops, zoom scaling and protected LPP";
     QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
     if (!expect(0x0D0C, pelco(7, 8, 13)))
         return false;
@@ -1132,6 +1254,225 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
             << "read-only:" << guarded;
     return checked == 17 && guarded == 6;
 }
+// This fixture uses a random loopback port and checks the original main client network
+// layouts independently of the 48M maintenance payloads.
+bool networkEditorChecks() {
+#define CHECK_NET(expr)                                                                                      \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            qCritical() << "Network UI failed" << __LINE__ << #expr;                                         \
+            return false;                                                                                    \
+        }                                                                                                    \
+    } while (false)
+    QTcpServer listener;
+    listener.setProxy(QNetworkProxy::NoProxy);
+    CHECK_NET(listener.listen(QHostAddress::LocalHost, 0));
+    const QString host = "127.0.0.1", secret = QUuid::createUuid().toString();
+    DevicePage page;
+    page.setHost(host);
+    page.setPort(listener.serverPort());
+    page.resize(850, 530);
+    page.show();
+    auto *tabs = page.findChild<QTabWidget *>();
+    auto *list = page.findChild<QListWidget *>();
+    auto *connect = page.findChild<QPushButton *>("deviceConnect");
+    auto *panel = page.findChild<QWidget *>("networkSettings");
+    auto *link = page.findChild<QPushButton *>("deviceNetworkSettings");
+    CHECK_NET(tabs && list && connect && panel && link && page.canDragVideo() &&
+              !page.showThresholdDetails(host));
+    tabs->setCurrentIndex(1);
+    list->setCurrentRow(5);
+    CHECK_NET(link->isVisible());
+    link->click();
+    QApplication::processEvents();
+    CHECK_NET(panel->isVisible());
+    auto button = [&](const QString &key) { return panel->findChild<QPushButton *>("network" + key); };
+    auto edit = [&](const QString &key) { return panel->findChild<QLineEdit *>("network" + key); };
+    auto *read = button("Read"), *address = button("WriteDevice"), *serial = button("WriteServer"),
+         *stream = button("WriteStream");
+    auto *ip = edit("Address"), *mask = edit("Mask"), *gw = edit("Gateway"), *srv = edit("Server"),
+         *url = edit("Stream");
+    auto *report = panel->findChild<QLabel *>("networkResult");
+    CHECK_NET(read && address && serial && stream && ip && mask && gw && srv && url && report);
+    for (auto *key : {read, address, serial, stream})
+        CHECK_NET(!key->isEnabled() && key->isVisible() &&
+                  panel->rect().contains(key->mapTo(panel, key->rect().center())));
+    QList<bool> ends;
+    QStringList restarts, events;
+    QObject::connect(&page, &DevicePage::monitorEnded, &page,
+                     [&](const QString &, bool retry) { ends << retry; });
+    QObject::connect(&page, &DevicePage::networkRestartRequested, &page,
+                     [&](const QString &ip) { restarts << ip; });
+    QObject::connect(&page, &DevicePage::activity, &page, [&](const QString &event) { events << event; });
+    QTcpSocket *peer = nullptr;
+    auto expect = [&](int code, const QByteArray &payload = {}) {
+        const auto packet = encode(code, payload);
+        return waitFor([&] { return peer->bytesAvailable() >= packet.size(); }) &&
+               peer->read(packet.size()) == packet;
+    };
+    auto fields = [](const QStringList &addresses) {
+        QByteArray response;
+        for (const auto &address : addresses)
+            response += char(address.size()) + address.toLatin1();
+        return response;
+    };
+    const auto network = fields({host, "255.255.255.0", "127.0.0.254", "10.5.0.2"});
+    const auto current = fields({"127.0.0.8"});
+    auto send = [&](int code, const QByteArray &p) { peer->write(encode(code, p)); };
+    auto start = [&](bool auth) {
+        if (auth) {
+            page.findChild<QLineEdit *>("deviceUser")->setText("fixture");
+            page.findChild<QLineEdit *>("devicePassword")->setText(secret);
+        }
+        connect->click();
+        if (!waitFor([&] { return listener.hasPendingConnections(); }) || page.canDragVideo())
+            return false;
+        peer = listener.nextPendingConnection();
+        if (auth) {
+            if (!expect(0x0A01, loginPayload(host, "fixture", secret)))
+                return false;
+            send(0x0A01, QByteArray(1, 0));
+        }
+        for (int cmd : {0x0E05, 0x0B1E, 0x0B09, 0x0B13, 0x0B34}) {
+            if (!expect(cmd))
+                return false;
+            if (cmd == 0x0B13)
+                send(cmd, network);
+            else if (cmd == 0x0B34 || cmd == 0x0B09)
+                send(cmd, QByteArray(cmd == 0x0B34 ? 17 : 2, 0));
+            else
+                peer->write(example(cmd));
+        }
+        return waitFor([&] { return read->isEnabled() && page.canDragVideo(); });
+    };
+    auto reread = [&](const QByteArray &net) {
+        read->click();
+        if (!expect(0x0B13) || read->isEnabled() || page.canDragVideo() || page.showThresholdDetails(host))
+            return false;
+        send(0x0B13, net);
+        if (!expect(0x0B29))
+            return false;
+        send(0x0B29, current);
+        return waitFor([&] { return read->isEnabled(); });
+    };
+    auto confirm = [&](QPushButton *key, bool allow, bool interrupt = false) {
+        bool opened = false;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &page, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                opened = box->text().contains(host) && !box->text().contains("private-query");
+                if (interrupt)
+                    page.stopAll();
+                box->button(allow ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            }
+        });
+        timer.start(15);
+        key->click();
+        return opened;
+    };
+    CHECK_NET(start(false) && reread(network) && !page.showThresholdDetails(host));
+    CHECK_NET(!serial->isEnabled() && !address->isEnabled() && !stream->isEnabled());
+    connect->click();
+    CHECK_NET(waitFor([&] { return ends.size() == 1; }) && page.canDragVideo());
+    CHECK_NET(start(true) && !serial->isEnabled() && address->isEnabled() && stream->isEnabled());
+    CHECK_NET(!page.showThresholdDetails("127.0.0.2") && page.showThresholdDetails(host));
+    CHECK_NET(tabs->currentIndex() == 1 && list->currentItem() &&
+              list->currentItem()->data(Qt::UserRole).toInt() == 0x0B34 && !peer->bytesAvailable());
+    list->setCurrentRow(5);
+    link->click();
+    CHECK_NET(panel->isVisible());
+    CHECK_NET(reread(fields({host, "255.255.255.0", "0.0.0.0"})) && !address->isEnabled() &&
+              !serial->isEnabled());
+    CHECK_NET(reread(fields({"127.0.0.2", "255.255.255.0", "0.0.0.0", "0.0.0.0"})) && !address->isEnabled() &&
+              !stream->isEnabled());
+    CHECK_NET(reread(network) && ip->text() == host && mask->text() == "255.255.255.0" &&
+              gw->text() == "127.0.0.254" && srv->text() == "127.0.0.8");
+    const auto dest = qEnvironmentVariable("CAMERA_UI_OUTPUT");
+    if (!dest.isEmpty()) {
+        QDir().mkpath(dest);
+        CHECK_NET(page.grab().save(QDir(dest).filePath("network.png")));
+    }
+    auto reject = [&](QPushButton *key) {
+        QTimer timer;
+        bool dialog = false;
+        QObject::connect(&timer, &QTimer::timeout, &page, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                dialog = true;
+                box->reject();
+            }
+        });
+        timer.start(15);
+        key->click();
+        return !dialog && !report->text().isEmpty() && !peer->bytesAvailable();
+    };
+    CHECK_NET(reject(address));
+    mask->setText("255.0.255.0");
+    CHECK_NET(reject(address));
+    mask->setText("255.255.255.0");
+    gw->setText("10.0.0.1");
+    CHECK_NET(reject(address));
+    gw->setText("127.0.0.254");
+    for (const auto &v : {"127.0.1.20", "127.0.0.1", "127.0.0.0", "127.0.0.255", "127.0.0.8", "not-an-ip"}) {
+        srv->setText(v);
+        CHECK_NET(reject(serial));
+    }
+    QUrl withAccount("rtsp://127.0.0.2/live");
+    withAccount.setUserName(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    for (const auto &v : QStringList{"", "file:///invalid", withAccount.toString(), "rtsp://127.0.0.2:0/video",
+                                     "rtsp://224.0.0.1/video"}) {
+        url->setText(v);
+        CHECK_NET(reject(stream));
+    }
+    const QByteArray suffix = "255.255.255.000127.000.000.254010.005.000.002";
+    const auto serialPacket = "127.000.000.009" + suffix;
+    srv->setText("127.0.0.9");
+    CHECK_NET(confirm(serial, false) && !peer->bytesAvailable());
+    for (auto ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
+        CHECK_NET(confirm(serial, true) && expect(0x0B30, serialPacket) && !read->isEnabled());
+        send(0x0B30, ack);
+        CHECK_NET(waitFor([&] { return read->isEnabled(); }) && !serial->isEnabled() &&
+                  report->text().contains("未确认"));
+        CHECK_NET(reread(network));
+        srv->setText("127.0.0.9");
+    }
+    for (bool match : {false, true}) {
+        srv->setText("127.0.0.9");
+        CHECK_NET(confirm(serial, true) && expect(0x0B30, serialPacket) && !page.canDragVideo());
+        send(0x0B30, QByteArray(1, 0));
+        CHECK_NET(expect(0x0B29) && !serial->isEnabled());
+        send(0x0B29, match ? fields({"127.000.000.009"}) : current);
+        CHECK_NET(waitFor([&] { return serial->isEnabled(); }) && page.canDragVideo());
+        CHECK_NET(srv->text() == (match ? "127.0.0.9" : "127.0.0.8") &&
+                  report->text().contains(match ? "一致" : "不符"));
+    }
+    CHECK_NET(restarts.isEmpty());
+    ip->setText("127.0.0.13");
+    CHECK_NET(confirm(address, false) && !peer->bytesAvailable());
+    CHECK_NET(confirm(address, true) && expect(0x0B14, "127.000.000.013" + suffix));
+    send(0x0B14, QByteArray(1, char(0xff)));
+    CHECK_NET(waitFor([&] { return ends.size() == 2; }) && !ends.last() && restarts == QStringList{host} &&
+              report->text().contains("已应答"));
+    CHECK_NET(start(true));
+    const auto source = QString("rtsp://127.0.0.8:554/示例?fixture=private-query");
+    url->setText(source);
+    CHECK_NET(confirm(stream, false) && !peer->bytesAvailable());
+    CHECK_NET(confirm(stream, true) && expect(0x0B18, source.toUtf8()) && url->text().isEmpty());
+    send(0x0B18, QByteArray(1, 0));
+    CHECK_NET(waitFor([&] { return ends.size() == 3; }) && !ends.last() && restarts.size() == 2 &&
+              !events.join(' ').contains("private-query"));
+    CHECK_NET(start(true));
+    url->setText(source);
+    CHECK_NET(confirm(stream, true) && expect(0x0B18, source.toUtf8()));
+    peer->abort();
+    CHECK_NET(waitFor([&] { return ends.size() == 4; }) && !ends.last() && report->text().contains("未确认"));
+    CHECK_NET(start(true));
+    ip->setText("127.0.0.13");
+    CHECK_NET(confirm(address, true, true) && restarts.size() == 3);
+    CHECK_NET(waitFor([&] { return !read->isEnabled(); }));
+    qInfo() << "PASS main network settings: four-field IP, serial verification, RTSP update and interruption";
+    return true;
+#undef CHECK_NET
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1145,6 +1486,8 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, preferences.path());
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
+    if (!networkEditorChecks())
+        return 18;
     if (!cameraActionChecks())
         return 16;
     if (!connectionChecks())

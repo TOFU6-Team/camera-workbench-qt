@@ -5,7 +5,7 @@
 
 namespace tofu {
 namespace {
-constexpr int SetIP = 0x0B14, Restart = 0x0E04, Reset = 0x0D, Trial = -1, Upgrade = -2;
+constexpr int SetIP = 0x0B14, Restart = 0x0E04, Reset = 0x0D, Trial = -1, Upgrade = -2, Countdown = -3;
 
 // Parse even the original zero-padded address segments as decimal, not octal.
 QString decimalIP(const QString &input, bool padded = false) {
@@ -70,6 +70,14 @@ MaintenancePanel::MaintenancePanel(TofuPage *owner, std::function<Session()> sta
                         action("更新", "UpdateIP", [this] { request(SetIP); }));
     versionForm->addRow(action("恢复出厂", "Restore", [this] { request(Reset); }));
     versionForm->addRow(action("设备重启", "Restart", [this] { request(Restart); }));
+    cancelRestart = new QPushButton("取消重连");
+    cancelRestart->setObjectName("tofuCancelRestartReconnect");
+    cancelRestart->hide();
+    connect(cancelRestart, &QPushButton::clicked, this, &MaintenancePanel::cancelRestartReconnect);
+    countdown.setObjectName("tofuRestartCountdown");
+    countdown.setTimerType(Qt::PreciseTimer);
+    countdown.setInterval(1000);
+    connect(&countdown, &QTimer::timeout, this, &MaintenancePanel::restartTick);
     versionForm->addRow(action("固件升级", "UpgradeDevice", [this] { chooseFirmware(false); }));
     versionForm->addRow(action("本机仿真传输", "Upgrade", [this] { chooseFirmware(true); }));
     progress = new QProgressBar;
@@ -99,6 +107,7 @@ MaintenancePanel::MaintenancePanel(TofuPage *owner, std::function<Session()> sta
     layout->addWidget(progress);
     layout->addWidget(cancel);
     layout->addWidget(status);
+    layout->addWidget(cancelRestart);
     layout->addWidget(more);
     layout->addWidget(action("打开设备参数…", "Details", [owner] { emit owner->deviceDetailsRequested(); }));
     layout->addStretch();
@@ -230,8 +239,48 @@ void MaintenancePanel::finish(const QString &message) {
 void MaintenancePanel::lostAuthorization() {
     if (pending == Upgrade)
         return transfer.cancel("设备会话已变更。传输结果未确认。");
-    if (pending && pending != Trial)
+    // An acknowledged reboot deliberately closes both sockets before the countdown.
+    if (pending && pending != Trial && pending != Countdown)
         finish("设备会话已变更。操作结果未确认，请重新读取。");
+}
+void MaintenancePanel::finishCountdown() {
+    countdown.stop();
+    cancelRestart->hide();
+    restartIp.clear();
+    restartPort = remaining = 0;
+}
+void MaintenancePanel::cancelRestartReconnect() {
+    reconnectOnce = false;
+    if (pending != Countdown)
+        return;
+    finishCountdown();
+    finish("已取消重连。已发送的设备重启请求无法撤销。");
+    emit owner->restartCancelled();
+}
+void MaintenancePanel::restartReconnectResult(bool started) {
+    if (pending != Countdown)
+        return;
+    const auto ip = restartIp;
+    finishCountdown();
+    finish(ip + (started ? "  已发起重连，请核对控制和数据状态。" : "  未启动重连，请手动登录。"));
+}
+void MaintenancePanel::restartTick() {
+    if (pending != Countdown || remaining <= 0)
+        return;
+    if (owner->currentHost() != restartIp || snapshot().dataPort != restartPort)
+        return cancelRestartReconnect();
+    if (--remaining > 0) {
+        status->setText(QString("%1  已收到重启应答，%2 秒后尝试重连。").arg(restartIp).arg(remaining));
+        return;
+    }
+    countdown.stop();
+    cancelRestart->hide();
+    status->setText(restartIp + "  正在重新接入控制通道…");
+    const auto ip = restartIp;
+    emit owner->restartDue(ip, restartPort);
+    // No bound controller, or the controller declined the request.
+    if (pending == Countdown)
+        restartReconnectResult(false);
 }
 void MaintenancePanel::result(const QString &ip, int code, const QString &issue) {
     if (pending == Upgrade && ip == pendingHost && (code == 0x0E02 || code == 0x0E03)) {
@@ -244,6 +293,24 @@ void MaintenancePanel::result(const QString &ip, int code, const QString &issue)
         return;
     if (!issue.isEmpty())
         return finish(issue);
+    if (code == Restart && reconnectOnce) {
+        reconnectOnce = false;
+        const auto state = snapshot();
+        if (state.active && state.ip == ip && owner->currentHost() == ip) {
+            timeout.stop();
+            clearIdentity();
+            restartIp = ip;
+            restartPort = state.dataPort;
+            remaining = 10;
+            setBusy(Countdown);
+            status->setText(ip + "  已收到重启应答，10 秒后尝试重连。");
+            cancelRestart->show();
+            ensureWidgetVisible(cancelRestart);
+            countdown.start(1000);
+            emit owner->restartScheduled(ip, restartPort);
+            return;
+        }
+    }
     const auto text = code == SetIP ? "已收到更新应答。请用新地址 " + pendingAddress + " 重新连接并核对。"
                                     : QString("已收到重启应答。请等待设备重新上线后再连接。");
     clearIdentity();
@@ -271,7 +338,9 @@ void MaintenancePanel::request(int code) {
                               "更新可能导致设备离线，原有档案不会自动改写。")
                           .arg(decimalIP(field(0)), decimalIP(field(1)), decimalIP(field(2)));
     } else if (code == Restart) {
-        description = "确定要重启设备吗？当前连接和视频可能中断。";
+        description = "确定要重启设备吗？当前连接和视频可能中断。\n"
+                      "选择重连时，收到成功应答 10 秒后将尝试一次原地址登录。"
+                      "若没有本次会话的登录信息，需要重新填写。登录后才联接数据通道，不会重发重启或写入请求。";
     } else {
         description = QString("确定要恢复出厂设置吗？\n期望像素数将设为 30，%1的高低倍 X、Y 偏移将归零。"
                               "此操作会覆盖现有标定值。")
@@ -281,9 +350,16 @@ void MaintenancePanel::request(int code) {
         return finish("请登录同一设备的控制口，并联动连接数据通道。");
     if (code == Reset && !before.settingsReady)
         return finish("请先读取联动参数，确认机型和偏移项。");
-    if (QMessageBox::question(this, "确认设备操作", before.ip + "\n" + description,
-                              QMessageBox::Yes | QMessageBox::Cancel,
-                              QMessageBox::Cancel) != QMessageBox::Yes)
+    QMessageBox prompt(QMessageBox::Question, "确认设备操作", before.ip + "\n" + description,
+                       QMessageBox::Yes | QMessageBox::Cancel, this);
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    if (code == Restart) {
+        auto *option = new QCheckBox("重启后自动重连一次");
+        option->setObjectName("tofuRestartReconnect");
+        option->setChecked(true);
+        prompt.setCheckBox(option);
+    }
+    if (prompt.exec() != QMessageBox::Yes)
         return;
     const auto now = snapshot();
     if (!now.active || before.ip != now.ip || before.authorization != now.authorization ||
@@ -297,6 +373,7 @@ void MaintenancePanel::request(int code) {
             return finish("网络参数已变更，请重新确认。");
         pendingAddress = decimalIP(field(0));
     }
+    reconnectOnce = code == Restart && prompt.checkBox()->isChecked();
     pendingHost = now.ip;
     setBusy(code);
     status->setText("已提交维护请求，等待设备应答…");

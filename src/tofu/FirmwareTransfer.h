@@ -15,6 +15,9 @@ class FirmwareTransfer final : public QObject {
         QString path;
         qint64 size;
         QDateTime modified;
+        // 0 denotes the existing .dev flow. Lens table kinds are numbered 1–5.
+        int tableKind = 0;
+        int blockSize = 1024;
     };
     explicit FirmwareTransfer(QObject *parent = nullptr);
     ~FirmwareTransfer() override;
