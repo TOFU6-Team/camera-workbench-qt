@@ -187,8 +187,28 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     connect(fleet, &Fleet::selected, this, &Workbench::route);
     connect(atlas, &Atlas::selected, this, &Workbench::route);
     connect(&s, &Store::devicesChanged, this, &Workbench::renderProfiles);
+    connect(&s, &Store::deviceRemoved, this, [this](const Profile &p) {
+        Access::forgetProfile(p);
+        for (auto it = linkedChannels.begin(); it != linkedChannels.end();) {
+            if (it.value().device.id == p.id)
+                it = linkedChannels.erase(it);
+            else
+                ++it;
+        }
+        if (current.id == p.id) {
+            cancelAccess();
+            authenticatedHost.clear();
+            unbind();
+            device->stopAll();
+            tofu->stopAll();
+            current = {};
+            session->setText("未连接设备");
+            report("档案已移除，已停止相关控制与图像会话");
+        }
+    });
     connect(&s, &Store::errorOccurred, this, [this](const QString &msg) { report(msg); });
     session = new QLabel("未连接设备");
+    session->setObjectName("currentSession");
     session->setTextFormat(Qt::PlainText);
     session->setMaximumWidth(200);
     session->setStyleSheet("padding-left:6px;color:#a7d8fa");
@@ -219,7 +239,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         auto text = QString("%1  %2:%3  ·  %4").arg(channel, ip, QString::number(port), state);
         label->setToolTip(text);
         label->setText(label->fontMetrics().elidedText(text, Qt::ElideRight, 310));
-        report(QString("%1 %2  %3").arg(channel, QString::number(port), state));
+        report(QString("%1 %2:%3  %4").arg(channel, ip, QString::number(port), state));
     };
     connect(device, &DevicePage::controlStatus, this,
             [control, display](auto ip, int port, auto state) { display(control, "控制", ip, port, state); });
@@ -299,9 +319,10 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         report(msg);
     });
     connect(device, &DevicePage::alarm, this, [this](const QString &ip) {
-        store.alarm(ip);
+        const auto id = store.alarm(ip);
         video->alarm(ip);
         report("设备告警  ·  " + ip, true);
+        alerts->item(0, 0)->setData(Qt::UserRole, id);
     });
     connect(video, &VideoPage::activity, this, [this](const QString &msg) {
         store.log("视频", msg);
@@ -313,8 +334,11 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     });
     connect(onvif, &OnvifPage::streamSelected, this, [this](const QString &url) {
         setPage(0);
-        video->playStream(url, {}, {}, true);
-        store.log("ONVIF", "已选择设备码流");
+        const auto ip = QUrl(url).host();
+        if (video->playStream(url, {}, {}, true))
+            store.log("ONVIF", "已提交预览请求", ip);
+        else
+            report("ONVIF 预览未能启动，请检查当前通道与码流设置");
     });
     connect(localAI, &LocalAIPage::streamAnalysis, this, [this](int ch, const QString &msg) {
         QSignalBlocker guard(analyze);
@@ -366,7 +390,14 @@ QWidget *Workbench::buildDevices() {
     tools->setToolTip("设备管理与启动选项");
     tools->setPopupMode(QToolButton::InstantPopup);
     auto *menu = new QMenu(tools);
-    menu->addAction("摄像机管理", this, [this] { setPage(3); });
+    menu->addAction("摄像机管理", this, [this] {
+        fleet->setKindFilter("IPC");
+        setPage(3);
+    });
+    menu->addAction("录像机管理", this, [this] {
+        fleet->setKindFilter("NVR");
+        setPage(3);
+    });
     menu->addAction("ONVIF 取流", this, [this] { setPage(4); });
     menu->addAction("本地识别设置", this, [this] { setPage(8); });
     menu->addAction("停止当前通道", video, &VideoPage::stopCurrent);
@@ -463,7 +494,8 @@ QWidget *Workbench::buildDevices() {
     });
     connect(add, &QPushButton::clicked, this, [this, selected] {
         auto p = selected(tree->currentItem());
-        if (!search->text().isEmpty() && !CameraWire::canonical(search->text()).isEmpty())
+        const QString host = CameraWire::canonical(search->text());
+        if (!host.isEmpty() && p.ip != host)
             p = {};
         enroll(p);
     });
@@ -514,8 +546,13 @@ QWidget *Workbench::buildDevices() {
     connect(alerts, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
         if (!alerts->item(row, 0))
             return;
+        const auto id = alerts->item(row, 0)->data(Qt::UserRole).toLongLong();
+        if (!id) {
+            report("该警情未成功保存");
+            return;
+        }
         setPage(5);
-        events->showAlarm();
+        events->showAlarm(id);
     });
     body->addLayout(bottom);
     return area;
@@ -579,13 +616,27 @@ void Workbench::lookup() {
     }
 }
 void Workbench::enroll(Profile p, bool edit, int stream) {
-    if (!p.id) {
-        p.ip = CameraWire::canonical(search->text());
-        for (auto &item : store.profiles())
-            if (item.ip == p.ip) {
-                p = item;
-                break;
+    if (!p.id && p.ip.isEmpty()) {
+        const QString keyword = search->text().trimmed();
+        p.ip = CameraWire::canonical(keyword);
+        QList<Profile> matches;
+        if (!keyword.isEmpty())
+            for (const auto &item : store.profiles()) {
+                if (!p.ip.isEmpty() ? item.ip == p.ip
+                                    : (item.name + " " + item.group + " " + item.ip)
+                                          .contains(keyword, Qt::CaseInsensitive))
+                    matches.append(item);
             }
+        if (matches.size() == 1)
+            p = matches.first();
+        else if (matches.size() > 1 || (!keyword.isEmpty() && p.ip.isEmpty())) {
+            const QString hint = matches.isEmpty() ? "未找到匹配档案，请输入设备 IPv4 地址或点击 ＋ 新增设备"
+                                                   : "匹配到多个档案，请在设备列表中选择一项后接入";
+            report(hint);
+            statusBar()->showMessage(hint, 5000);
+            search->setFocus();
+            return;
+        }
     }
     auto a = Access::from(p);
     if (stream >= 0) {
@@ -599,7 +650,8 @@ void Workbench::enroll(Profile p, bool edit, int stream) {
     if (!edit && a.needsLogin()) {
         Access stored;
         if (active.device.id == p.id && active.device.ip == p.ip && active.device.control == p.control &&
-            active.device.main == p.main && active.device.sub == p.sub && !active.user.isEmpty()) {
+            active.device.data == p.data && active.device.kind == p.kind && active.device.main == p.main &&
+            active.device.sub == p.sub && !active.user.isEmpty()) {
             a.user = active.user;
             a.secret = active.secret;
         } else if (!checking && a.startup && Access::restore(store, stored) && stored.device.id == p.id) {
@@ -789,6 +841,8 @@ void Workbench::stop() {
     tofu->stopAll();
     onvif->stopAll();
     video->stopAll();
+    session->setText("未连接设备");
+    displayTarget();
 }
 void Workbench::closeEvent(QCloseEvent *e) {
     stop();

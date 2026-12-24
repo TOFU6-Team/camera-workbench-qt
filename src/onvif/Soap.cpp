@@ -134,6 +134,10 @@ Response parse(Method method, const QByteArray &data) {
                     result.stream = value;
                 if (method == Method::Profiles && !result.profiles.isEmpty() && stack[3] == "Profiles") {
                     Profile &p = result.profiles.last();
+                    if (stack.size() == 5 && (key == "VideoSourceConfiguration" || key == "VideoEncoderConfiguration"))
+                        p.video = true;
+                    if (stack.size() == 5 && (key == "AudioSourceConfiguration" || key == "AudioEncoderConfiguration"))
+                        p.audio = true;
                     if (stack.size() == 5 && key == "Name")
                         p.name = value.left(128);
                     if (stack.size() > 5 && stack[4] == "VideoEncoderConfiguration") {

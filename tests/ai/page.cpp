@@ -1,4 +1,5 @@
 #include "ai/LocalAIPage.h"
+#include "desk/ConsoleStyle.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
 #include <QtWidgets>
@@ -24,6 +25,7 @@ int main(int argc, char **argv) {
     app.setApplicationName("LocalAIPageTest");
     app.setOrganizationName("CameraWorkbenchTests");
     QStandardPaths::setTestModeEnabled(true);
+    console::theme();
     QDir input(app.arguments().at(2)), output(app.arguments().at(3));
     VideoPage video;
     TofuPage tofu;
@@ -38,6 +40,27 @@ int main(int argc, char **argv) {
         qWarning() << code << page.findChild<QLabel *>("aiStatus")->text();
         return code;
     };
+    // Space remaining after the window header, navigation and status bar at 1024 × 640.
+    auto *status = page.findChild<QLabel *>("aiStatus");
+    auto *save = page.findChild<QPushButton *>("aiSave");
+    if (!save || !status || !status->text().contains("48M"))
+        return 20;
+    for (auto size : {QSize(891, 534), QSize(1147, 614)}) {
+        page.resize(size);
+        const QStringList hints{"本地图片", "48M 管理", "视频回放", "视频监控"};
+        for (int index = 0; index < hints.size(); ++index) {
+            source->setCurrentIndex(index);
+            QApplication::processEvents();
+            if (!status->text().contains(hints[index]))
+                return error(21);
+            for (auto *widget : QList<QWidget *>{start, halt, save, status})
+                if (!widget->isVisible() ||
+                    !QRect(QPoint(), size).contains(QRect(widget->mapTo(&page, QPoint()), widget->size())))
+                    return error(22);
+        }
+    }
+    source->setCurrentIndex(1);
+    page.resize(1150, 780);
     page.findChild<QLineEdit *>("aiPython")->setText(app.arguments().at(1));
     auto *preset = page.findChild<QPushButton *>("aiThree");
     if (!preset)

@@ -384,6 +384,8 @@ bool Channel::start(const Source &source, const QString &program) {
     previewTime.invalidate();
     watchdog.start();
     emit status("正在缓冲…", false);
+    if (stopRequested)
+        return false;
     launch(player, false);
     return active();
 }
@@ -449,6 +451,8 @@ void Channel::pumpFrames() {
                                                     : "实时",
                     false);
     }
+    if (stopRequested)
+        return;
     ++frames;
     emit frame(image);
 }

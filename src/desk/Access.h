@@ -14,6 +14,7 @@ struct Access {
     static bool edit(QWidget *parent, Store &store, Access &plan, bool test);
     static bool restore(Store &store, Access &plan);
     static void forgetStartup();
+    static void forgetProfile(const Profile &p);
 };
 namespace discovery {
 QUrl address(const QByteArray &packet, const QString &sender, const QString &id);

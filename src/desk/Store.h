@@ -25,10 +25,11 @@ class Store : public QObject {
     bool remove(int id);
     void log(const QString &area, const QString &text, const QString &device = {});
     static QMap<int, qint64> counts(const QJsonObject &info, bool stats);
-    bool ingest(const QString &source, const QJsonObject &info);
-    void alarm(const QString &ip);
+    bool ingest(const QString &source, const QJsonObject &info, qint64 *eventId = nullptr);
+    qint64 alarm(const QString &ip);
   signals:
     void devicesChanged();
+    void deviceRemoved(const Profile &device);
     void appended();
     void errorOccurred(const QString &error);
 

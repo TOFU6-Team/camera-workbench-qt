@@ -15,6 +15,9 @@ class OnvifPage final : public QWidget {
   signals:
     void streamSelected(const QString &url);
 
+  protected:
+    void hideEvent(QHideEvent *event) override;
+
   private:
     struct Impl;
     std::unique_ptr<Impl> d;

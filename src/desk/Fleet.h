@@ -6,6 +6,7 @@ class Fleet final : public QWidget {
     Q_OBJECT
   public:
     explicit Fleet(Store &s);
+    void setKindFilter(const QString &kind);
   signals:
     void selected(const Profile &profile, int action);
 
@@ -13,7 +14,15 @@ class Fleet final : public QWidget {
     Store &store;
     QLineEdit *search;
     QTreeWidget *tree;
-    QComboBox *kind;
+    QComboBox *kind, *filter;
+    QPushButton *save, *remove;
+    QLabel *hint;
+    QJsonObject baseline, record;
+    bool conflict = false;
+    bool dirty() const;
+    bool canDiscard();
+    int selectedId() const;
+    void updateActions();
     QLineEdit *name, *host, *group, *primary, *secondary;
     QSpinBox *port, *data;
     QDoubleSpinBox *lat, *lon;

@@ -32,6 +32,7 @@ class VideoPage final : public QWidget {
     void activity(const QString &message);
 
   private:
+    void closeEvent(QCloseEvent *event) override;
     void hideEvent(QHideEvent *event) override;
     struct Impl;
     std::unique_ptr<Impl> d;

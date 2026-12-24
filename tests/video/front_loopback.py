@@ -30,8 +30,9 @@ def run(binary):
                 server.shutdown()
             for worker in threads:
                 worker.join()
-    if len(feed.sessions) != 2 or not all("PLAY" in s for s in feed.sessions):
-        raise RuntimeError(f"expected exactly one reconnect, saw {feed.sessions}")
+    # One initial connection, its automatic retry, and an explicit connection closed by the user.
+    if len(feed.sessions) != 3 or not all("PLAY" in s for s in feed.sessions):
+        raise RuntimeError(f"expected one reconnect and a manual start, saw {feed.sessions}")
     if scenario == "auth" and not all("authorized" in s for s in feed.sessions):
         raise RuntimeError("lost temporary authorization during reconnect")
     if len(denied.sessions) != 1 or "401" not in denied.sessions[0]:

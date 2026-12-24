@@ -1,0 +1,231 @@
+// UI and export integration checks. Only synthetic rows, loopback addresses and private temporary settings.
+#include "desk/Workbench.h"
+#include "desk/ConsoleStyle.h"
+#include "desk/Journal.h"
+#include "desk/LogReport.h"
+#include "desk/Fleet.h"
+#include "device/DevicePage.h"
+#include "video/VideoPage.h"
+
+#define VERIFY(expr)                                                                                         \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            qWarning() << "FAIL" << __LINE__ << #expr;                                                       \
+            return 1;                                                                                        \
+        }                                                                                                    \
+    } while (false)
+int main(int argc, char **argv) {
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication app(argc, argv);
+    app.setStyle(QStyleFactory::create("Fusion"));
+    QTemporaryDir temp;
+    VERIFY(argc == 2 && temp.isValid());
+    QDir output(app.arguments().at(1));
+    VERIFY(output.mkpath("."));
+    app.setOrganizationName("TOFU6Tests");
+    app.setApplicationName("DesktopReview");
+    QStandardPaths::setTestModeEnabled(true);
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temp.path());
+    console::theme();
+    Store store(temp.filePath("desktop.sqlite"));
+    VERIFY(store.error.isEmpty());
+    Profile item;
+    item.ip = "127.0.0.1";
+    item.name = "测试相机";
+    item.kind = "IPC";
+    item.group = "测试分组";
+    VERIFY(store.save(item));
+    item = store.profiles().first();
+    {
+        auto valid = item.toJson();
+        valid["name"] = "第二台";
+        for (const auto &key : QStringList{"control", "data", "lat", "lon", "located", "type"}) {
+            auto invalid = item.toJson();
+            invalid["name"] = "格式有误";
+            invalid["located"] = true;
+            if (key == "lat" || key == "lon")
+                invalid.remove(key);
+            else if (key == "type")
+                invalid[key] = 42;
+            else
+                invalid[key] = "invalid";
+            VERIFY(!store.importProfiles({valid, invalid}) && store.profiles().size() == 1 &&
+                   store.error.contains(key));
+        }
+    }
+    Workbench window(store, 0, true);
+    window.show();
+    app.processEvents();
+    auto open = [&](const QString &name) {
+        auto *b = window.findChild<QToolButton *>("goto" + name);
+        if (!b)
+            return false;
+        b->click();
+        app.processEvents();
+        return true;
+    };
+    auto *logs = window.findChild<Journal *>("journalLogs");
+    auto *events = window.findChild<Journal *>("journalEvents");
+    auto *device = window.findChild<DevicePage *>();
+    auto *alerts = window.findChild<QTableWidget *>("monitorAlarms");
+    VERIFY(logs && events && device && alerts);
+    for (int i = 0; i < 63; ++i)
+        store.log("系统", QString("审查记录 %1  窗口切换与连接状态").arg(i, 2, 10, QChar('0')), "127.0.0.1");
+    store.log("系统", "=SUM(1,2)", "127.0.0.1");
+    store.log("系统",
+              QString("中文长日志\\n\"换行\"，& < > ").replace("\\n", "\n") +
+                  QString("长文本复核 ").repeated(92),
+              "127.0.0.1");
+    VERIFY(open("日志查询"));
+    auto *table = logs->findChild<QTableWidget *>("journalTable");
+    auto *search = logs->findChild<QLineEdit *>("journalFilter");
+    auto *position = logs->findChild<QLabel *>("journalPosition");
+    auto *filter = logs->findChild<QPushButton *>("journalQuery");
+    auto *dest = logs->findChild<QSpinBox *>("journalDestination");
+    VERIFY(table && search && position && filter && dest);
+    search->setText("审查记录");
+    filter->click();
+    VERIFY(table->rowCount() == 28 && position->text().contains("63") && dest->maximum() == 3);
+    dest->setValue(3);
+    logs->findChild<QPushButton *>("journalJump")->click();
+    VERIFY(table->rowCount() == 7 && table->item(6, 3)->text().contains("记录 00"));
+    VERIFY(logs->saveCsv(output.filePath("page3.csv")));
+    QFile file(output.filePath("page3.csv"));
+    VERIFY(file.open(QIODevice::ReadOnly) && file.readAll().count("审查记录") == 63);
+    search->setText("审查记录 02");
+    filter->click();
+    VERIFY(table->rowCount() == 1 && dest->maximum() == 1);
+    auto *erase = logs->findChild<QPushButton *>("journalClear");
+    auto answer = [&](QMessageBox::StandardButton value) {
+        QTimer::singleShot(20, &window, [&store, value] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                if (value == QMessageBox::Yes)
+                    store.log("系统", "审查记录 02 对话框显示后新增");
+                box->button(value)->click();
+            }
+        });
+        erase->click();
+    };
+    answer(QMessageBox::No);
+    filter->click();
+    VERIFY(table->rowCount() == 1);
+    answer(QMessageBox::Yes);
+    VERIFY(table->rowCount() == 1 && table->item(0, 3)->text().contains("新增"));
+    logs->findChild<QCheckBox *>("useFrom")->setChecked(true);
+    logs->findChild<QCheckBox *>("useUntil")->setChecked(true);
+    logs->findChild<QDateEdit *>("periodFrom")->setDate(QDate::currentDate().addDays(1));
+    VERIFY(table->rowCount() == 0 && !logs->saveCsv(output.filePath("invalid.csv")));
+    logs->findChild<QPushButton *>("journalReset")->click();
+    VERIFY(table->rowCount() == 28 &&
+           logs->findChild<QDateEdit *>("periodFrom")->date() <= QDate::currentDate());
+    auto records = [&] {
+        return QSqlQuery("SELECT id,stamp,module,source,note FROM diary ORDER BY id", store.db);
+    };
+    VERIFY(LogReport::pdf(output.filePath("logs.pdf"), records()));
+    VERIFY(LogReport::excel(output.filePath("logs.xlsx"), records()));
+    VERIFY(open("视频监控"));
+    for (int i = 0; i < 36; ++i)
+        device->alarm("127.0.0.1");
+    const auto expected = alerts->item(33, 0)->data(Qt::UserRole).toLongLong();
+    VERIFY(expected > 0);
+    events->findChild<QLineEdit *>("journalFilter")->setText("no such camera");
+    alerts->cellDoubleClicked(33, 1);
+    auto *alarmRows = events->findChild<QTableWidget *>("journalTable");
+    auto *ack = events->findChild<QPushButton *>("acknowledgeAlarm");
+    VERIFY(alarmRows->currentRow() >= 0 &&
+           alarmRows->item(alarmRows->currentRow(), 0)->data(Qt::UserRole).toLongLong() == expected &&
+           ack->isEnabled());
+    VERIFY(alarmRows->isColumnHidden(2) && alarmRows->horizontalHeaderItem(3)->text() == "告警内容");
+    ack->click();
+    VERIFY(!ack->isEnabled());
+    QSqlQuery confirmed("SELECT id FROM event WHERE ack=1", store.db);
+    VERIFY(confirmed.next() && confirmed.value(0).toLongLong() == expected && !confirmed.next());
+    for (auto size : {QSize(1024, 640), QSize(1280, 720), QSize(1440, 822)}) {
+        window.resize(size);
+        for (auto name : QStringList{"视频监控", "视频回放", "电子地图", "日志查询", "系统设置", "设备参数",
+                                     "ONVIF", "目标与告警", "本地识别", "48M 管理"}) {
+            VERIFY(open(name));
+            app.processEvents();
+            qInfo() << name << size << window.size();
+            VERIFY(window.grab().save(output.filePath(QString("%1-%2.png").arg(size.width()).arg(name))));
+        }
+    }
+    auto *video = window.findChild<VideoPage *>();
+    VERIFY(open("视频监控"));
+    video->fullscreenRequested(true);
+    app.processEvents();
+    VERIFY(!window.statusBar()->isVisible());
+    VERIFY(open("视频回放"));
+    app.processEvents();
+    VERIFY(window.statusBar()->isVisible());
+    auto *lookup = window.findChild<QLineEdit *>("deviceSearch");
+    VERIFY(lookup && open("视频监控"));
+    bool found = false;
+    auto searchNow = [&](QString text) {
+        lookup->setText(text);
+        bool opened = false;
+        QObject ctx;
+        QTimer::singleShot(30, &ctx, [&] {
+            if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                opened = true;
+                auto *name = dialog->findChild<QLineEdit *>("accessName");
+                found = name && name->text() == item.name;
+                dialog->reject();
+            }
+        });
+        lookup->returnPressed();
+        return opened;
+    };
+    VERIFY(searchNow("测试相机") && found);
+    Profile second = item;
+    second.id = 0;
+    second.kind = "NVR";
+    second.name = "同地址录像机";
+    second.control = 18888;
+    VERIFY(store.save(second));
+    VERIFY(!searchNow(item.ip) && window.statusBar()->currentMessage().contains("多个档案"));
+    lookup->clear();
+    VERIFY(open("系统设置"));
+    auto *list = window.findChild<QTreeWidget *>("fleetTree");
+    auto *name = window.findChild<QLineEdit *>("fleetName");
+    auto *remove = window.findChild<QPushButton *>("fleetRemove");
+    auto *typeFilter = window.findChild<QComboBox *>("fleetFilter");
+    auto *kind = window.findChild<QComboBox *>("fleetKind");
+    VERIFY(list && remove && name && typeFilter && kind);
+    typeFilter->setCurrentIndex(typeFilter->findData("IPC"));
+    VERIFY(list->topLevelItemCount() == 1 && list->topLevelItem(0)->childCount() == 1);
+    list->setCurrentItem(list->topLevelItem(0)->child(0));
+    VERIFY(name->text() == item.name && remove->isEnabled());
+    item.name = "已修改的名称";
+    VERIFY(store.save(item) && name->text() == item.name);
+    typeFilter->setCurrentIndex(typeFilter->findData("NVR"));
+    VERIFY(!remove->isEnabled() && list->topLevelItem(0)->child(0)->text(0) == second.name);
+    window.findChild<QPushButton *>("fleetNew")->click();
+    VERIFY(kind->currentText() == "NVR");
+    typeFilter->setCurrentIndex(typeFilter->findData("IPC"));
+    VERIFY(kind->currentText() == "IPC");
+    typeFilter->setCurrentIndex(typeFilter->findData("NVR"));
+    typeFilter->setCurrentIndex(0);
+    VERIFY(kind->currentText() == "IPC");
+    for (const auto &other : store.profiles())
+        if (other.kind == "NVR")
+            VERIFY(store.remove(other.id));
+    window.findChild<QPushButton *>("stopAll")->click();
+    VERIFY(window.findChild<QLabel *>("currentSession")->text() == "未连接设备");
+    QSettings cfg;
+    auto previous = Access::from(item);
+    cfg.setValue("access/start", previous.identity());
+    cfg.setValue("access/profile-" + QString::number(item.id) + "/auth", true);
+    VERIFY(store.remove(item.id));
+    item.id = 0;
+    item.kind = "NVR";
+    item.name = "测试录像机";
+    VERIFY(store.save(item));
+    auto fresh = Access::from(store.profiles().first());
+    VERIFY(!fresh.startup && !fresh.needsLogin() && !fresh.control && !fresh.data && fresh.video);
+    window.close();
+    qInfo() << "PASS desktop, journal pagination, reports, deletion scope, precise alarm acknowledgement and "
+               "profile removal";
+    return 0;
+}

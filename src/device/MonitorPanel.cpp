@@ -124,7 +124,23 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
-    layout->addWidget(heading("设备控制"));
+    auto *title = heading("设备控制");
+    auto *actions = new QHBoxLayout(title);
+    actions->setContentsMargins(0, 0, 8, 0);
+    actions->addStretch();
+    summary = action("设备信息", "monitorOverview");
+    summary->setFixedSize(68, 23);
+    summary->setToolTip("查看设备型号、固件和算法版本");
+    actions->addWidget(summary);
+    connect(summary, &QPushButton::clicked, this, &MonitorPanel::overview);
+    layout->addWidget(title);
+    warning = new QLabel;
+    warning->setObjectName("monitorWarning");
+    warning->setTextFormat(Qt::PlainText);
+    warning->setWordWrap(true);
+    warning->setStyleSheet("color:#ffdda8; background:#544435; padding:5px 9px; font-size:12px");
+    warning->hide();
+    layout->addWidget(warning);
     auto *upper = new QVBoxLayout;
     upper->setContentsMargins(9, 5, 9, 8);
     upper->setSpacing(3);
@@ -255,6 +271,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     lens->addStretch();
     lens->addWidget(new QLabel("云台 ID"));
     addressId = new QSpinBox;
+    addressId->setObjectName("monitorPtzId");
     addressId->setRange(0, 15);
     addressId->setFixedWidth(52);
     lens->addWidget(addressId);
@@ -271,11 +288,12 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
             [this] { emit modify(0x0B44, {wiper->value()}); });
     bottom->addLayout(rain);
     telemetry = new QLabel("等待设备上报姿态");
+    telemetry->setObjectName("monitorTelemetry");
     telemetry->setAlignment(Qt::AlignCenter);
     telemetry->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     telemetry->setStyleSheet("color:#c1cbd6; font-size:12px;");
     bottom->addWidget(telemetry);
-    const QStringList titles{"模型选项", "算法版本", "波段", "固件版本", "设备名称", "软件 / 型号"};
+    const QStringList titles{"模型选项", "算法版本", "软件 / 型号", "波段", "固件版本", "设备名称"};
     readingsTable = new QTableWidget(titles.size(), 2);
     readingsTable->setHorizontalHeaderLabels({"设备信息", "当前读数"});
     readingsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
@@ -309,6 +327,21 @@ void MonitorPanel::hideEvent(QHideEvent *event) {
     QScrollArea::hideEvent(event);
 }
 
+bool MonitorPanel::event(QEvent *event) {
+    if (event->type() == QEvent::WindowDeactivate)
+        emit releaseLens();
+    return QScrollArea::event(event);
+}
+
+void MonitorPanel::showWarning(const QString &text) {
+    if (warning->text() != text) {
+        warning->setText(text);
+        warning->setVisible(!text.isEmpty());
+        if (!text.isEmpty())
+            ensureWidgetVisible(warning, 0, 0);
+    }
+}
+
 void MonitorPanel::showStatus(const QString &text) {
     info->setText(info->fontMetrics().elidedText(text, Qt::ElideRight, qMax(78, info->width() - 1)));
     info->setToolTip(text);
@@ -325,7 +358,9 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, int 
     if (reset) {
         showStatus(matched ? address : address.isEmpty() ? "未连接设备" : "请选择对应通道");
         telemetry->setText("等待设备上报姿态");
+        telemetry->setToolTip({});
     }
+    summary->setEnabled(matched && (readings.contains(0x0B1E) || readings.contains(0x0E05)));
     query->setEnabled(matched && !busy);
     fence->setEnabled(matched && !busy);
     for (const auto pair : {qMakePair(0x0B09, mode), qMakePair(0x0B20, picture)}) {
@@ -345,9 +380,9 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, int 
     for (int i = 0; i < 4; ++i) {
         auto *entry = categories[i];
         entry->setVisible(names.isEmpty() || i < names.size());
-        if (reset || changed == 0x0B05 || changed == 0x0B1E) {
+        if (reset || changed == 0x0B05 || changed == 0x0B1E || types.fields.isEmpty()) {
             entry->setText(names.isEmpty() ? QStringList{"人", "车", "船", "无人机"}[i] : names.value(i));
-            entry->setChecked(types.fields.size() > i && types.fields[i].value);
+            entry->setChecked(!names.isEmpty() && types.fields.size() > i && types.fields[i].value);
         }
         entry->setEnabled(choices && i < names.size());
     }
@@ -365,7 +400,7 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, int 
     disc->setEnabled(ptz);
     zoomIn->setEnabled(disc->isEnabled());
     zoomOut->setEnabled(disc->isEnabled());
-    if (reset || changed == 0x0B1E || changed == 0x0E05) {
+    if (reset || changed == 0x0B1E || changed == 0x0E05 || changed == -1) {
         const auto combo = matched ? readings.value(0x0B1E) : QByteArray();
         const auto version = matched && readings.contains(0x0E05)
                                  ? inspect(encode(0x0E05, readings.value(0x0E05)))["versions"].toArray()
@@ -377,10 +412,10 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, int 
         };
         set(0, combo.isEmpty() ? QString() : model(algorithm));
         set(1, version.at(2).toString());
-        set(2, combo.size() < 2 ? QString() : band(quint8(combo.at(1)) >> 4));
-        set(3, version.at(0).toString());
-        set(4, version.at(3).toString());
-        set(5, version.at(1).toString());
+        set(2, version.at(1).toString());
+        set(3, combo.size() < 2 ? QString() : band(quint8(combo.at(1)) >> 4));
+        set(4, version.at(0).toString());
+        set(5, version.at(3).toString());
     }
     if ((changed == 0x0C08 || reset) && matched && readings.contains(0x0C08)) {
         const QString text = value(0x0C08).detail;

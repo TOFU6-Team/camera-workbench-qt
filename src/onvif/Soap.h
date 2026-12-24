@@ -8,6 +8,7 @@ namespace onvif {
 enum class Method { Device, Capabilities, Profiles, Stream };
 struct Profile {
     QString name, token, codec, width, height, rate, bitrate;
+    bool video = false, audio = false;
 };
 struct Response {
     QMap<QString, QString> info;

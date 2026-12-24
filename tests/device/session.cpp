@@ -6,6 +6,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QElapsedTimer>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
@@ -141,8 +142,14 @@ bool monitorChecks() {
     auto *rain = panel->findChild<QSpinBox *>("monitorWiper");
     auto *table = panel->findChild<QTableWidget *>();
     auto *fence = button("monitorFence");
+    auto *overview = button("monitorOverview");
+    auto *warning = panel->findChild<QLabel *>("monitorWarning");
+    auto *id = panel->findChild<QSpinBox *>("monitorPtzId");
+    auto *manualUp = page.findChild<QPushButton *>("deviceMotion8");
+    auto *manualId = page.findChild<QSpinBox *>("devicePtzId");
     if (!up || !zoom || !mode || !type || !apply || !pip || !rain || !table || !fence ||
-        up->isEnabled() || apply->isEnabled())
+        !warning || !id || !manualUp || !manualId || !overview || !overview->isVisible() ||
+        up->isEnabled() || apply->isEnabled() || manualUp->isEnabled())
         return false;
     QObject::connect(&page, &DevicePage::monitorReady, &page, [&](const QString &address, bool authenticated) {
         if (address == ip)
@@ -186,7 +193,8 @@ bool monitorChecks() {
         {0x0B20, QByteArray::fromHex("0010")},      {0x0D08, QByteArray::fromHex("00010000000700")},
         {0x0B44, QByteArray::fromHex("0001")}};
     for (const auto &read : reads) {
-        if (!expect(read.first, read.first == 0x0D08 ? QByteArray(1, 1) : QByteArray()) || up->isEnabled())
+        if (!expect(read.first, read.first == 0x0D08 ? QByteArray(1, 1) : QByteArray()) ||
+            up->isEnabled() || manualUp->isEnabled())
             return false;
         peer->write(encode(read.first, read.second));
     }
@@ -194,18 +202,49 @@ bool monitorChecks() {
         forwarded != QList<int>{0x0E05, 0x0B1E, 0x0B13} || mode->currentData().toInt() != 0 ||
         !type->isChecked() || type->text() != "无人机" || pip->currentData().toInt() != 16 ||
         rain->value() != 1 || table->item(0, 1)->text() != model(5) ||
-        table->item(1, 1)->text() != "ALG0003" || peer->bytesAvailable())
+        table->item(1, 1)->text() != "ALG0003" || table->item(2, 1)->text() != "SW_B002" ||
+        !overview->isEnabled() || !manualUp->isEnabled() || id->value() != 7 || peer->bytesAvailable())
         return false;
 
     zoom->click();
     if (!expect(0x0D0C, pelco(7, 32, 13)) || !expect(0x0D0C, pelco(7, 0, 0)))
         return false;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
+    QEvent deactivate(QEvent::WindowDeactivate);
+    QApplication::sendEvent(&host, &deactivate);
+    // Verify an immediate stop, independent of the two-second fallback timer.
+    if (!expect(0x0D0C, pelco(7, 8, 13)) || !expect(0x0D0C, pelco(7, 0, 0)) || elapsed.elapsed() >= 1500)
+        return false;
+    elapsed.restart();
+    QMetaObject::invokeMethod(zoom, "pressed", Qt::DirectConnection);
+    panel->hide();
+    if (!expect(0x0D0C, pelco(7, 32, 13)) || !expect(0x0D0C, pelco(7, 0, 0)) || elapsed.elapsed() >= 1500)
+        return false;
+    panel->show();
     QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
     page.setMonitorTarget("127.0.0.2");
     if (!expect(0x0D0C, pelco(7, 8, 13)) || !expect(0x0D0C, pelco(7, 0, 0)) || up->isEnabled() ||
-        apply->isEnabled() || mode->currentIndex() != -1)
+        apply->isEnabled() || mode->currentIndex() != -1 || id->text() != "—" || overview->isEnabled())
         return false;
     page.setMonitorTarget(ip);
+    if (id->value() != 7 || manualId->value() != 7)
+        return false;
+    // A channel change while the operator is confirming must invalidate that write.
+    mode->setCurrentIndex(mode->findData(2));
+    QTimer::singleShot(50, &page, [&] {
+        if (auto *msg = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            page.setMonitorTarget("127.0.0.2");
+            msg->button(QMessageBox::Yes)->click();
+        }
+    });
+    apply->click();
+    if (apply->isEnabled())
+        return false;
+    page.setMonitorTarget(ip);
+    if (mode->currentData().toInt() != 0 || peer->bytesAvailable())
+        return false;
     auto write = [&](QPushButton *set, int code, const char *out, int read, const char *in) {
         if (!set || !set->isEnabled())
             return false;
@@ -234,6 +273,24 @@ bool monitorChecks() {
     rain->setValue(2);
     if (!write(button("monitorSetWiper"), 0x0B45, "02", 0x0B44, "0002") || rain->value() != 2)
         return false;
+    // A valid reply can disagree with the requested value. Keep the actual reading.
+    rain->setValue(3);
+    if (!write(button("monitorSetWiper"), 0x0B45, "03", 0x0B44, "0002") || rain->value() != 2 ||
+        !warning->isVisible() || !warning->text().contains("不同"))
+        return false;
+    type->click();
+    QTimer::singleShot(50, &page, [] {
+        if (auto *msg = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+            msg->button(QMessageBox::Yes)->click();
+    });
+    button("monitorSetClasses")->click();
+    if (!expect(0x0B06, QByteArray::fromHex("0500")))
+        return false;
+    peer->write(encode(0x0B06, QByteArray(1, 3)) + encode(0x0C08, QByteArray(14, 0)));
+    if (!waitFor([&] { return warning->text().contains("类别掩码写入未确认"); }) ||
+        !warning->isVisible() || type->isChecked() || type->isEnabled() ||
+        !page.findChild<QListWidget *>()->item(3)->text().endsWith("!"))
+        return false;
     int opened = 0;
     QObject::connect(&page, &DevicePage::parametersRequested, &page, [&] { ++opened; });
     fence->click();
@@ -242,8 +299,16 @@ bool monitorChecks() {
     peer->write(encode(0x0B17, QByteArray(229, 0)));
     if (!waitFor([&] { return fence->isEnabled(); }) || peer->bytesAvailable())
         return false;
+    overview->click();
+    if (opened != 2 || page.findChild<QTabWidget *>()->currentIndex() != 0)
+        return false;
+    QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
+    if (!expect(0x0D0C, pelco(7, 8, 13)))
+        return false;
     peer->abort();
-    if (!waitFor([&] { return !ended.isEmpty(); }) || !ended.first() || up->isEnabled() || !begin())
+    if (!waitFor([&] { return !ended.isEmpty(); }) || !ended.first() || up->isEnabled() ||
+        !warning->text().contains("无法确认停止") || manualUp->isEnabled() || manualId->text() != "—" ||
+        !begin() || manualUp->isEnabled())
         return false;
     peer->write(encode(0x0A01, QByteArray(1, 3)));
     if (!waitFor([&] { return ended.size() == 2; }) || ended.last() || !begin())

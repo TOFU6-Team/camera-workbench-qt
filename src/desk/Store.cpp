@@ -66,6 +66,7 @@ Store::Store(const QString &path) {
                              "INTEGER,amount INTEGER NOT NULL,"
                              "PRIMARY KEY(hour,source,kind,class_id))",
                              "CREATE INDEX IF NOT EXISTS event_idx ON event(stamp, source)",
+                             "CREATE INDEX IF NOT EXISTS event_kind_stamp ON event(kind, stamp)",
                              "CREATE INDEX IF NOT EXISTS diary_idx ON diary(stamp)"};
     for (const QString &s : ddl)
         if (!q.exec(s)) {
@@ -116,8 +117,34 @@ bool Store::importProfiles(const QJsonArray &list) {
         return fail("请导入 1 至 2000 条设备档案。");
     if (!db.transaction())
         return fail(db.lastError().text());
+    int row = 0;
     for (const auto &v : list) {
-        if (!write(Profile::fromJson(v.toObject()))) {
+        ++row;
+        const auto o = v.toObject();
+        auto reject = [&](const QString &column) {
+            db.rollback();
+            return fail(QString("第 %1 条档案的 %2 无效，已取消整批导入。").arg(row).arg(column));
+        };
+        if (!v.isObject())
+            return reject("JSON 对象");
+        for (auto key : {"name", "ip", "group", "type", "main", "sub"})
+            if (o.contains(key) && !o.value(key).isString())
+                return reject(key);
+        for (auto key : {"control", "data"})
+            if (o.contains(key) && (o.value(key).toInt() < 1 || o.value(key).toInt() > 65535))
+                return reject(key);
+        if (o.contains("located") && !o.value("located").isBool())
+            return reject("located");
+        for (auto key : {"lat", "lon"})
+            if ((o.contains(key) || o.value("located").toBool()) && !o.value(key).isDouble())
+                return reject(key);
+        const auto profile = Profile::fromJson(o);
+        const QString issue = profile.validate();
+        if (!issue.isEmpty()) {
+            db.rollback();
+            return fail(QString("第 %1 条档案导入失败。%2").arg(row).arg(issue));
+        }
+        if (!write(profile)) {
             db.rollback();
             return false;
         }
@@ -132,11 +159,18 @@ bool Store::importProfiles(const QJsonArray &list) {
 }
 bool Store::remove(int id) {
     QSqlQuery q(db);
+    Profile removed;
+    for (const auto &item : profiles())
+        if (item.id == id) {
+            removed = item;
+            break;
+        }
     q.prepare("DELETE FROM device WHERE id=?");
     q.addBindValue(id);
     if (!q.exec() || q.numRowsAffected() != 1)
         return fail("未删除档案，请重新选择。");
-    log("设备档案", "移除本机档案");
+    emit deviceRemoved(removed);
+    log("设备档案", "移除本机档案", removed.ip);
     emit devicesChanged();
     return true;
 }
@@ -172,7 +206,9 @@ QMap<int, qint64> Store::counts(const QJsonObject &info, bool stats) {
     return result;
 }
 
-bool Store::ingest(const QString &source, const QJsonObject &info) {
+bool Store::ingest(const QString &source, const QJsonObject &info, qint64 *eventId) {
+    if (eventId)
+        *eventId = 0;
     const QString type = info["ControlType"].toString();
     QString kind;
     if (type == "AIInfo") {
@@ -216,6 +252,7 @@ bool Store::ingest(const QString &source, const QJsonObject &info) {
     q.addBindValue(bytes);
     if (!q.exec())
         return rollback(q);
+    const auto insertedId = q.lastInsertId().toLongLong();
     const auto metrics = counts(info, kind == "统计");
     QSqlQuery sum(db);
     sum.prepare("INSERT INTO hourly(hour,source,kind,class_id,amount) VALUES(?,?,?,?,?) "
@@ -233,10 +270,14 @@ bool Store::ingest(const QString &source, const QJsonObject &info) {
         db.rollback();
         return fail(db.lastError().text());
     }
+    if (eventId)
+        *eventId = insertedId;
     emit appended();
     return true;
 }
-void Store::alarm(const QString &ip) {
-    ingest(ip, {{"ControlType", "Alarm8888"}, {"Command", "0C 01"}});
-    log("告警", "收到 0C 01 通知", ip);
+qint64 Store::alarm(const QString &ip) {
+    qint64 id = 0;
+    if (ingest(ip, {{"ControlType", "Alarm8888"}, {"Command", "0C 01"}}, &id))
+        log("告警", "收到 0C 01 通知", ip);
+    return id;
 }

@@ -8,10 +8,18 @@ Fleet::Fleet(Store &s) : store(s) {
     auto *v = new QVBoxLayout(this);
     auto *tools = new QHBoxLayout;
     search = new QLineEdit;
+    search->setObjectName("fleetSearch");
+    filter = new QComboBox;
+    filter->setObjectName("fleetFilter");
+    filter->addItem("全部", QStringLiteral(""));
+    filter->addItem("摄像机 IPC", "IPC");
+    filter->addItem("录像机 NVR", "NVR");
     search->setPlaceholderText("按名称、地址或分组搜索");
     auto *create = new QPushButton("新增设备");
     auto *importer = new QPushButton("导入 JSON");
     auto *exporter = new QPushButton("导出档案");
+    create->setObjectName("fleetNew");
+    tools->addWidget(filter);
     tools->addWidget(search, 1);
     tools->addWidget(create);
     tools->addWidget(importer);
@@ -20,6 +28,7 @@ Fleet::Fleet(Store &s) : store(s) {
     auto *split = new QSplitter;
     v->addWidget(split, 1);
     tree = new QTreeWidget;
+    tree->setObjectName("fleetTree");
     tree->setColumnCount(3);
     tree->setHeaderLabels({"名称 / 分组", "IPv4", "类型"});
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
@@ -37,6 +46,9 @@ Fleet::Fleet(Store &s) : store(s) {
     primary = new QLineEdit;
     secondary = new QLineEdit;
     kind = new QComboBox;
+    name->setObjectName("fleetName");
+    host->setObjectName("fleetIp");
+    kind->setObjectName("fleetKind");
     kind->addItems({"IPC", "NVR"});
     form->addRow("名称", name);
     form->addRow("类型", kind);
@@ -63,15 +75,17 @@ Fleet::Fleet(Store &s) : store(s) {
     }
     form->addRow("经度", lon);
     form->addRow("纬度", lat);
-    auto *hint = new QLabel("只保存本机档案，不保存设备口令。带凭据的流地址请在视频页临时使用。");
+    hint = new QLabel;
     hint->setWordWrap(true);
     layout->addWidget(hint);
     auto *btns = new QHBoxLayout;
-    auto *save = new QPushButton("保存档案");
-    auto *del = new QPushButton("移除");
+    save = new QPushButton("保存档案");
+    remove = new QPushButton("移除");
+    save->setObjectName("fleetSave");
+    remove->setObjectName("fleetRemove");
     save->setProperty("primary", true);
     btns->addWidget(save);
-    btns->addWidget(del);
+    btns->addWidget(remove);
     layout->addLayout(btns);
     auto *grid = new QGridLayout;
     layout->addLayout(grid);
@@ -89,26 +103,50 @@ Fleet::Fleet(Store &s) : store(s) {
     split->addWidget(scroll);
     split->setSizes({540, 390});
     connect(tree, &QTreeWidget::itemSelectionChanged, this, [this] {
-        auto *it = tree->currentItem();
-        if (!it)
+        const int next = selectedId();
+        if (!next) {
+            if (!dirty())
+                fill({});
+            updateActions();
             return;
-        for (const auto &p : store.profiles())
-            if (p.id == it->data(0, Qt::UserRole).toInt()) {
-                fill(p);
-                break;
-            }
+        }
+        if (next != id && !canDiscard()) {
+            QSignalBlocker guard(tree);
+            tree->clearSelection();
+            for (QTreeWidgetItemIterator it(tree); *it; ++it)
+                if (id && (*it)->data(0, Qt::UserRole).toInt() == id)
+                    tree->setCurrentItem(*it);
+            updateActions();
+            return;
+        }
+        if (next != id)
+            for (const auto &p : store.profiles())
+                if (p.id == next) {
+                    fill(p);
+                    break;
+                }
+        updateActions();
     });
     connect(tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *it, int) {
-        if (it->parent())
+        if (it->parent() && it->isSelected() && it->data(0, Qt::UserRole).toInt() == id)
             route(0);
     });
     connect(create, &QPushButton::clicked, this, [this] {
-        tree->clearSelection();
+        if (!canDiscard())
+            return;
+        tree->setCurrentItem(nullptr);
         fill({});
+        updateActions();
         name->setFocus();
     });
     connect(save, &QPushButton::clicked, this, [this] {
         const auto p = editor();
+        if (conflict &&
+            QMessageBox::question(this, "档案已更新", "继续保存会覆盖其他页面的修改。确认覆盖？",
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+        if (p.id && selectedId() != p.id)
+            return;
         if (!store.save(p)) {
             QMessageBox::warning(this, "保存失败", store.error);
             return;
@@ -118,12 +156,20 @@ Fleet::Fleet(Store &s) : store(s) {
                 fill(u);
         refresh();
     });
-    connect(del, &QPushButton::clicked, this, [this] {
-        if (id &&
-            QMessageBox::question(this, "移除本机档案", "确认移除选中档案？历史事件将保留。",
-                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
-            if (store.remove(id))
-                fill({});
+    connect(remove, &QPushButton::clicked, this, [this] {
+        const int target = selectedId();
+        const auto before = record;
+        if (!target || target != id || conflict)
+            return;
+        auto text = QString("确认移除本机档案「%1」？历史事件将保留。").arg(record.value("name").toString());
+        if (dirty())
+            text += "未保存的修改也将丢弃。";
+        if (QMessageBox::question(this, "移除本机档案", text, QMessageBox::Yes | QMessageBox::No,
+                                  QMessageBox::No) == QMessageBox::Yes &&
+            target == selectedId() && id == target && record == before && !conflict && store.remove(target)) {
+            fill({});
+            updateActions();
+        }
     });
     connect(importer, &QPushButton::clicked, this, [this] {
         QFile f(QFileDialog::getOpenFileName(this, "导入档案", {}, "JSON (*.json)"));
@@ -148,15 +194,43 @@ Fleet::Fleet(Store &s) : store(s) {
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
             QMessageBox::warning(this, "导出失败", file.errorString());
     });
+    connect(filter, &QComboBox::currentIndexChanged, this, &Fleet::refresh);
     connect(search, &QLineEdit::textChanged, this, &Fleet::refresh);
     connect(&s, &Store::devicesChanged, this, &Fleet::refresh);
     fill({});
     refresh();
 }
+void Fleet::setKindFilter(const QString &type) {
+    filter->setCurrentIndex(qMax(0, filter->findData(type)));
+}
+int Fleet::selectedId() const {
+    auto *row = tree->selectedItems().value(0);
+    return row ? row->data(0, Qt::UserRole).toInt() : 0;
+}
+bool Fleet::dirty() const {
+    return editor().toJson() != baseline;
+}
+bool Fleet::canDiscard() {
+    return !dirty() || QMessageBox::question(this, "未保存的修改", "要放弃当前档案的修改吗？",
+                                             QMessageBox::Yes | QMessageBox::No,
+                                             QMessageBox::No) == QMessageBox::Yes;
+}
+void Fleet::updateActions() {
+    const bool selected = id && selectedId() == id;
+    remove->setEnabled(selected && !conflict);
+    save->setEnabled(!id || selected);
+    if (id && !selected)
+        hint->setText("已保留编辑内容。请重新选中原档案后再保存。");
+    else if (conflict)
+        hint->setText("档案已在其他页面更新。已保留本页修改，保存前请核对。");
+    else
+        hint->setText("只保存本机档案，不保存设备口令。带凭据的流地址请在视频页临时使用。");
+}
 void Fleet::fill(const Profile &p) {
     id = p.id;
     name->setText(p.name);
-    kind->setCurrentText(p.kind.isEmpty() ? "IPC" : p.kind);
+    const auto type = p.id ? p.kind : filter->currentData().toString();
+    kind->setCurrentText(type == "NVR" ? QStringLiteral("NVR") : QStringLiteral("IPC"));
     group->setText(p.group);
     host->setText(p.ip);
     port->setValue(p.control);
@@ -168,6 +242,9 @@ void Fleet::fill(const Profile &p) {
     lon->setValue(p.lon);
     lat->setEnabled(p.located);
     lon->setEnabled(p.located);
+    baseline = editor().toJson();
+    record = p.toJson();
+    conflict = false;
 }
 Profile Fleet::editor() const {
     Profile p;
@@ -196,10 +273,14 @@ void Fleet::route(int action) {
 }
 void Fleet::refresh() {
     QSignalBlocker guard(tree);
+    const bool keep = dirty();
+    const auto type = filter->currentData().toString();
+    const auto query = search->text().trimmed();
     tree->clear();
     QMap<QString, QTreeWidgetItem *> groups;
     for (const auto &p : store.profiles()) {
-        if (!(p.group + " " + p.name + " " + p.ip).contains(search->text(), Qt::CaseInsensitive))
+        if ((!type.isEmpty() && p.kind != type) ||
+            !(p.group + " " + p.name + " " + p.ip).contains(query, Qt::CaseInsensitive))
             continue;
         QString key = p.group.isEmpty() ? "未分组" : p.group;
         if (!groups.contains(key)) {
@@ -210,9 +291,17 @@ void Fleet::refresh() {
         }
         auto *row = new QTreeWidgetItem(groups[key], QStringList{p.name, p.ip, p.kind});
         row->setData(0, Qt::UserRole, p.id);
-        if (id == p.id)
+        if (id == p.id) {
             tree->setCurrentItem(row);
+            if (!keep || editor().toJson() == p.toJson())
+                fill(p);
+            else
+                conflict = record != p.toJson();
+        }
     }
+    if (!selectedId() && !keep)
+        fill({});
+    updateActions();
 }
 
 static constexpr double pi = 3.14159265358979323846;

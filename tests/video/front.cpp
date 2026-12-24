@@ -28,6 +28,7 @@ bool waitFor(const std::function<bool()> &done, int timeout = 8000) {
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
     QTemporaryDir folder;
     app.setOrganizationName("video-tests");
     app.setApplicationName("front");
@@ -55,27 +56,81 @@ int main(int argc, char **argv) {
     REQUIRE(page.channelIdle(1) && !page.channelIdle(0) && !page.channelIdle(17));
     auto button = [&page](QString name) { return page.findChild<QToolButton *>(name); };
     REQUIRE(button("videoLayout4")->isChecked());
-    for (int count : {1, 6, 8, 9, 13, 16, 4}) {
-        button(QString("videoLayout%1").arg(count))->click();
-        spin(20);
-        for (int i = 1; i <= 16; ++i) {
-            auto *tile = page.findChild<QWidget *>(QString("videoTile%1").arg(i));
-            REQUIRE(tile && tile->isVisible() == (i <= count));
+    auto *tabs = page.findChild<QTabWidget *>("videoTabs");
+    QKeyEvent ctrlTab(QEvent::KeyPress, Qt::Key_Tab, Qt::ControlModifier);
+    QApplication::sendEvent(tabs, &ctrlTab);
+    REQUIRE(tabs->currentIndex() == 0);
+    for (auto size : {QSize(394, 255), QSize(945, 710), QSize(1200, 760), QSize(660, 620)}) {
+        page.resize(size);
+        for (int count : {1, 6, 8, 9, 13, 16, 4}) {
+            button(QString("videoLayout%1").arg(count))->click();
+            spin(20);
+            REQUIRE(page.size() == size);
+            QRegion occupied;
+            for (int i = 1; i <= 16; ++i) {
+                auto *tile = page.findChild<QWidget *>(QString("videoTile%1").arg(i));
+                REQUIRE(tile && tile->isVisible() == (i <= count));
+                if (!tile->isVisible())
+                    continue;
+                const QRect box(tile->mapTo(&page, QPoint()), tile->size());
+                REQUIRE(page.rect().contains(box) && !occupied.intersects(box));
+                occupied += box;
+            }
         }
     }
+    auto *full = button("videoFull");
+    QList<bool> requests;
+    QObject::connect(&page, &VideoPage::fullscreenRequested, [&](bool on) { requests.append(on); });
+    full->click();
+    REQUIRE(full->isChecked() && requests == QList<bool>{true});
+    page.setFullScreenMode(false); // the window's Escape shortcut updates the monitor
+    REQUIRE(!full->isChecked() && requests.size() == 1);
+    full->click();
+    full->click();
+    REQUIRE(!full->isChecked() && requests.size() == 3 && !requests.last());
     // Restoring four tiles must never leave the controls targeting an invisible channel.
     page.selectChannel(16);
     REQUIRE(page.findChild<QWidget *>("videoTile16")->isVisible());
     button("videoLayout4")->click();
     REQUIRE(page.selectedChannel() == 1 && !page.findChild<QWidget *>("videoTile16")->isVisible());
     page.selectChannel(4);
+    auto *tile = page.findChild<QWidget *>("videoTile4");
+    auto doubleClick = [tile] {
+        QMouseEvent event(QEvent::MouseButtonDblClick, tile->rect().center(),
+                          tile->mapToGlobal(tile->rect().center()), Qt::LeftButton, Qt::LeftButton, {});
+        QApplication::sendEvent(tile, &event);
+        spin(30);
+    };
+    doubleClick();
+    REQUIRE(button("videoLayout1")->isChecked() && page.selectedChannel() == 4 && tile->isVisible());
+    doubleClick();
+    REQUIRE(button("videoLayout4")->isChecked() && page.selectedChannel() == 4 && tile->isVisible());
+
+    // Notifications are synchronous. A stop in a listener must supersede a pending start.
+    bool pending = true;
+    const auto interrupt = QObject::connect(&page, &VideoPage::selectedSourceChanged,
+                                           [&](int, const QString &) {
+                                               if (pending) {
+                                                   pending = false;
+                                                   page.stopCurrent();
+                                               }
+                                           });
+    REQUIRE(!page.playStream(url.arg(port), user, password, true));
+    QObject::disconnect(interrupt);
+    REQUIRE(!pending && page.channelIdle(4));
+    const auto buffer = QObject::connect(&page, &VideoPage::activity, [&](const QString &s) {
+        if (s.contains("正在缓冲"))
+            page.stopAll();
+    });
+    REQUIRE(!page.playStream(url.arg(port), user, password, true));
+    QObject::disconnect(buffer);
+    REQUIRE(page.channelIdle(4));
     button("videoConfigure")->click();
     page.findChild<QComboBox *>("videoMode")->setCurrentIndex(3);
     page.findChild<QPushButton *>("videoStart")->click();
     REQUIRE(waitFor([&] { return !page.previewFrame(4).isNull(); }));
     REQUIRE(!page.channelIdle(4));
     REQUIRE(page.selectedHost().isEmpty() && button("videoSnapshot")->isEnabled());
-    auto *tile = page.findChild<QWidget *>("videoTile4");
     const auto frame = page.previewFrame(4);
     const auto before = tile->grab().toImage();
     const QJsonArray points{QJsonArray{30, 100}, QJsonArray{200, 100}, QJsonArray{200, 200}, QJsonArray{30, 200}};
@@ -148,8 +203,56 @@ int main(int argc, char **argv) {
     REQUIRE(table->rowCount() == 0 && page.previewFrame(0).isNull());
     channel->setCurrentIndex(4);
     REQUIRE(table->rowCount() == 1);
-    page.setPlayback(false);
+
+    // Exercise inclusive local calendar dates, both filename conventions and exact channel matching.
+    const auto today = QDate::currentDate();
+    auto image = [&](const QString &name, const QDateTime &stamp) {
+        QFile photo(folder.filePath(name));
+        return frame.save(photo.fileName()) && photo.open(QIODevice::ReadWrite) &&
+               photo.setFileTime(stamp, QFileDevice::FileModificationTime);
+    };
+    REQUIRE(image("Ch1_before.jpg", QDateTime(today.addDays(-1), QTime(23, 59, 57))));
+    REQUIRE(image("ALARM-CH01-after.JPG", QDateTime(today, QTime(0, 0, 3))));
+    REQUIRE(image("CH10-other.png", QDateTime(today, QTime(0, 0, 5))));
+    channel->setCurrentIndex(1);
+    REQUIRE(table->rowCount() == 2);
+    auto *first = page.findChild<QDateEdit *>("playbackStartDate");
+    auto *last = page.findChild<QDateEdit *>("playbackEndDate");
+    first->setDate(today.addDays(-1));
+    last->setDate(today.addDays(-1));
+    REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "Ch1_before.jpg");
+    last->setDate(today);
+    REQUIRE(table->rowCount() == 2);
+    type->setCurrentIndex(4);
+    REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "ALARM-CH01-after.JPG");
+    table->setCurrentCell(0, 0);
+    auto *save = page.findChild<QPushButton *>("playbackExport");
+    auto *toggle = page.findChild<QPushButton *>("playbackToggle");
+    auto *rate = page.findChild<QComboBox *>("playbackRate");
+    REQUIRE(!page.previewFrame(0).isNull() && save->isEnabled() && !toggle->isEnabled());
+    for (int width : {660, 860, 1200}) {
+        page.resize(width, 550);
+        spin(50);
+        REQUIRE(page.width() == width);
+        REQUIRE(toggle->width() >= toggle->minimumSizeHint().width());
+        REQUIRE(rate->width() >= rate->minimumSizeHint().width());
+    }
+    page.findChild<QPushButton *>("playbackStop")->click();
+    REQUIRE(!save->isEnabled() && page.previewFrame(0).isNull() && table->currentRow() == -1);
+    page.findChild<QPushButton *>("playbackReset")->click();
+    REQUIRE(first->date() == today && last->date() == today && table->rowCount() == 5);
+    type->setCurrentIndex(1);
+    REQUIRE(table->rowCount() == 1);
+    table->setCurrentCell(0, 0);
+    REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull() && toggle->isEnabled(); }));
     page.stopAll();
+    REQUIRE(!save->isEnabled() && !toggle->isEnabled() && page.previewFrame(0).isNull());
+    page.setPlayback(false);
+    REQUIRE(page.playStream(url.arg(port), user, password, true));
+    REQUIRE(waitFor([&] { return page.selectedHost() == "127.0.0.1"; }));
+    page.close();
+    spin(3650);
+    REQUIRE(page.channelIdle(2) && page.selectedHost().isEmpty() && page.previewFrame(2).isNull());
     qInfo() << "PASS: monitor layouts, snapshot, recording protection, reconnect, cancellation, denial and playback";
     return 0;
 }

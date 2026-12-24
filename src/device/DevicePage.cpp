@@ -19,6 +19,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QVBoxLayout>
@@ -81,6 +82,10 @@ class DevicePanel : public QWidget {
         row->addWidget(persistent);
         layout->addLayout(row);
         layout->addWidget(status);
+        warning->setObjectName("deviceWarning");
+        warning->setStyleSheet("color:#ffdda8; background:#544435; padding:5px 9px");
+        warning->hide();
+        layout->addWidget(warning);
         layout->addWidget(tabs, 1);
         buildSummary();
         buildParameters();
@@ -104,6 +109,7 @@ class DevicePanel : public QWidget {
                 stopMotion();
                 userStopped = true;
                 session.close();
+                enableTools(false);
             }
         });
         for (auto *entry : {host, user, password})
@@ -138,6 +144,12 @@ class DevicePanel : public QWidget {
                 emit owner->monitorReady(connectedHost, loggedIn);
         });
         connect(&session, &Session::ended, this, [this] {
+            if (moving)
+                warn(0x0D0C, "运动中连接中断，无法确认停止，请现场检查。");
+            if (pendingQuery && !pendingBand) {
+                warn(pendingQuery, commandName(pendingQuery) + "写入未确认，请重新连接并读取。");
+                clearReading(pendingQuery);
+            }
             moving = false;
             motionTimer.stop();
             if (pendingBand) {
@@ -203,6 +215,12 @@ class DevicePanel : public QWidget {
         }
         connect(monitor, &MonitorPanel::parameters, this, [this] {
             tabs->setCurrentIndex(1);
+            emit owner->parametersRequested();
+        });
+        connect(monitor, &MonitorPanel::overview, this, [this] {
+            if (!matches())
+                return;
+            tabs->setCurrentIndex(0);
             emit owner->parametersRequested();
         });
         connect(monitor, &MonitorPanel::regions, owner, &DevicePage::regionsRequested);
@@ -306,6 +324,12 @@ class DevicePanel : public QWidget {
     }
 
   protected:
+    bool event(QEvent *e) override {
+        if (e->type() == QEvent::WindowDeactivate)
+            stopMotion();
+        return QWidget::event(e);
+    }
+
     void hideEvent(QHideEvent *e) override {
         stopMotion();
         QWidget::hideEvent(e);
@@ -323,6 +347,8 @@ class DevicePanel : public QWidget {
     QPushButton *quick = button("查询模型"), *persistent = button("建立会话");
     QLabel *status =
         caption("输入地址后查询模型与版本，或建立持续会话读取其他参数。请仅在可信网络使用设备账号。");
+    QLabel *warning = caption("");
+    int warningCode = 0;
     QTabWidget *tabs = new QTabWidget;
     QPlainTextEdit *journal = viewer();
     QList<QLabel *> values;
@@ -334,7 +360,9 @@ class DevicePanel : public QWidget {
     QList<QWidget *> editors;
     Setting current;
     QWidget *pad = new QWidget;
-    QSpinBox *ptzId = spin(0, 15, 1), *speed = spin(1, 63, 13);
+    QList<QPushButton *> motionKeys;
+    QPushButton *readSerial = button("读取串口 ID");
+    QSpinBox *ptzId = spin(0, 15, 0), *speed = spin(1, 63, 13);
     QTimer motionTimer;
     QPlainTextEdit *source = new QPlainTextEdit, *result = viewer();
     QString connectedHost, lastError;
@@ -440,8 +468,9 @@ class DevicePanel : public QWidget {
     int selected() const { return catalogList->currentItem()->data(Qt::UserRole).toInt(); }
 
     void fetch(int code) {
-        if (!session.request(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
+        if (moving || !session.request(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
             status->setText("请先建立会话，或等已提交的请求完成。");
+        syncMonitor(-1);
     }
 
     void showSetting() {
@@ -459,7 +488,8 @@ class DevicePanel : public QWidget {
         }
         const auto p = cache.value(code);
         current = decode(code, p, algorithm);
-        bool editable = session.ready() && current.writable() && !pendingQuery;
+        bool editable = session.ready() && current.writable() && !pendingQuery &&
+                        (code != 0x0B05 || !labels(algorithm).isEmpty());
         note->setText(current.detail);
         raw->setText("载荷    " + QString::fromLatin1(p.toHex(' ').toUpper()));
         for (const auto &f : current.fields) {
@@ -488,9 +518,31 @@ class DevicePanel : public QWidget {
     }
 
     void syncMonitor(int code = 0) {
-        if (monitor)
+        const bool validId = session.ready() && cache.contains(0x0D08);
+        const bool idle = !pendingQuery && session.idle();
+        readSerial->setEnabled(idle);
+        for (auto *key : motionKeys)
+            key->setEnabled(validId && idle);
+        ptzId->setEnabled(validId && idle);
+        ptzId->setSpecialValueText(validId ? QString() : "—");
+        if (!validId)
+            ptzId->setValue(0);
+        if (monitor) {
+            const QSignalBlocker block(monitor->addressId);
+            monitor->addressId->setSpecialValueText(validId && matches() ? QString() : "—");
+            monitor->addressId->setValue(validId && matches() ? ptzId->value() : 0);
             monitor->present(connected && session.ready() ? connectedHost : QString(), matches(),
-                             pendingQuery || !session.idle(), algorithm, cache, code);
+                             !idle, algorithm, cache, code);
+            monitor->showWarning(monitorTarget == connectedHost ? warning->text() : QString());
+        }
+    }
+
+    void warn(int code, const QString &text) {
+        warningCode = code;
+        warning->setText(text);
+        warning->setVisible(!text.isEmpty());
+        if (monitor && monitorTarget == connectedHost)
+            monitor->showWarning(text);
     }
 
     void editMonitor(int code, QList<int> numbers) {
@@ -610,6 +662,9 @@ class DevicePanel : public QWidget {
             key->setMinimumSize(70, 40);
             grid->addWidget(key, i / 3, i % 3);
             const int direction = codes.at(i);
+            key->setObjectName("deviceMotion" + QString::number(direction));
+            key->setFocusPolicy(Qt::NoFocus);
+            motionKeys << key;
             connect(key, &QPushButton::pressed, this, [this, direction] { beginMotion(direction); });
             connect(key, &QPushButton::released, this, &DevicePanel::stopMotion);
         }
@@ -617,12 +672,12 @@ class DevicePanel : public QWidget {
         connect(&motionTimer, &QTimer::timeout, this, &DevicePanel::stopMotion);
         h->addLayout(grid);
         auto *options = new QFormLayout;
+        ptzId->setObjectName("devicePtzId");
         options->addRow("云台 ID", ptzId);
         options->addRow("速度", speed);
-        auto *check = button("读取串口 ID");
-        connect(check, &QPushButton::clicked, this, [this] { fetch(0x0D08); });
-        options->addRow(check);
-        options->addRow(caption("普通 Pelco-D • TCP 8888\n按住方向或变焦键，松开时发送停止。一次最长 2 "
+        connect(readSerial, &QPushButton::clicked, this, [this] { fetch(0x0D08); });
+        options->addRow(readSerial);
+        options->addRow(caption("普通 Pelco-D • TCP 8888\n请先读取串口 ID。按住方向或变焦键，松开时发送停止。一次最长 2 "
                                 "秒。请先确认设备支持该格式，保持设备现场可安全停机。"));
         h->addLayout(options, 1);
         body->addWidget(pad);
@@ -632,12 +687,15 @@ class DevicePanel : public QWidget {
 
     void beginMotion(int direction) {
         stopMotion();
+        if (pendingQuery || !session.idle() || !cache.contains(0x0D08))
+            return;
         activeID = ptzId->value();
         if (session.control(pelco(activeID, direction, speed->value()))) {
             moving = (direction != 0);
             if (moving)
                 motionTimer.start(2000);
-        }
+        } else
+            warn(0x0D0C, "控制指令发送失败，请检查连接和设备状态。");
     }
 
     void stopMotion() {
@@ -645,7 +703,8 @@ class DevicePanel : public QWidget {
             return;
         moving = false;
         motionTimer.stop();
-        session.control(pelco(activeID, 0, 0));
+        if (!session.control(pelco(activeID, 0, 0)))
+            warn(0x0D0C, "停止指令未发送，请现场检查。");
     }
 
     void buildInspector() {
@@ -695,6 +754,8 @@ class DevicePanel : public QWidget {
         cache.clear();
         queryFrames.clear();
         lastError.clear();
+        warn(0, {});
+        speed->setValue(13);
         algorithm = 0;
         for (auto *l : values)
             l->setText("—");
@@ -752,10 +813,17 @@ class DevicePanel : public QWidget {
     void clearReading(int code) {
         cache.remove(code);
         queryFrames.remove(code);
+        for (int i = 0; i < catalogList->count(); ++i) {
+            auto *item = catalogList->item(i);
+            if (item->data(Qt::UserRole).toInt() == code)
+                item->setText(hex(code, 4) + "    " + commandName(code) + "   !");
+        }
         if (code == 0x0B1E) {
             values[0]->setText("—");
             values[2]->setText("—");
             algorithm = 0;
+            if (cache.contains(0x0B05))
+                clearReading(0x0B05);
         }
         if (code == 0x0E05)
             for (auto index : {1, 3, 4, 5})
@@ -768,9 +836,12 @@ class DevicePanel : public QWidget {
         const auto name = commandName(code);
         const bool writing =
             pendingQuery && decode(pendingQuery, cache.value(pendingQuery), algorithm).writeCode == code;
+        bool verified = true;
         if (!err.isEmpty()) {
             if (pendingBand && (writing || code == pendingQuery)) {
                 lastError = "波段 " + band(pendingBand) + (writing ? " 设置未确认，" : " 读回失败，") + err;
+            } else if (pendingQuery && (writing || code == pendingQuery)) {
+                lastError = commandName(pendingQuery) + (writing ? "写入未确认，" : "读回失败，") + err;
             } else
                 lastError = (code ? name + "    " : QString()) + err;
             if (code == 0x0A01)
@@ -778,6 +849,7 @@ class DevicePanel : public QWidget {
             logLine(lastError);
             if (pendingQuery && (writing || code == pendingQuery)) {
                 const int failedBand = pendingBand;
+                warn(pendingQuery, lastError + "。请重新读取。");
                 clearReading(pendingQuery);
                 pendingQuery = 0;
                 pendingBand = 0;
@@ -804,6 +876,8 @@ class DevicePanel : public QWidget {
                 logLine(name + " 已应答，准备读回");
             fetch(pendingQuery);
         } else {
+            if (code == warningCode)
+                warn(0, {});
             const int previousAlgorithm = algorithm;
             cache[code] = p;
             if (code == 0x0E05 || code == 0x0B1E)
@@ -835,6 +909,9 @@ class DevicePanel : public QWidget {
                     verification += " 模型编号也已变化，" + hex(previousAlgorithm) + " → " + hex(algorithm) +
                                     "，请确认固件含义。";
                 logLine(verification);
+                verified = actual == pendingBand;
+                if (!verified)
+                    warn(code, verification);
                 const int completedBand = pendingBand;
                 pendingQuery = 0;
                 pendingBand = 0;
@@ -849,6 +926,9 @@ class DevicePanel : public QWidget {
                                    : code == 0x0B10 ? p.mid(1) == expected
                                                     : pack(code, p, now) == expected;
                 logLine(name + (equal ? " 读回一致" : " 读回与发送值不同，请核实"));
+                verified = equal;
+                if (!equal)
+                    warn(code, name + "读回与发送值不同，已显示实际读数，请核实。");
                 pendingQuery = 0;
                 enableTools(session.ready());
             } else
@@ -862,7 +942,7 @@ class DevicePanel : public QWidget {
         for (int i = 0; i < catalogList->count(); ++i) {
             auto *item = catalogList->item(i);
             if (item->data(Qt::UserRole).toInt() == code)
-                item->setText(hex(code, 4) + "    " + name + (err.isEmpty() ? "   ✓" : "   !"));
+                item->setText(hex(code, 4) + "    " + name + (err.isEmpty() && verified ? "   ✓" : "   !"));
         }
     }
 };

@@ -89,24 +89,35 @@ bool Access::needsLogin() const {
 Access Access::from(const Profile &p) {
     Access a;
     a.device = p;
+    if (p.kind == "NVR")
+        a.control = a.data = false;
     if (!p.id)
         return a;
     QSettings cfg;
     const QString key = prefix(p.id);
     a.retry = cfg.value(key + "retry", true).toBool();
-    a.control = cfg.value(key + "control", true).toBool();
+    a.control = cfg.value(key + "control", a.control).toBool();
     a.video = cfg.value(key + "video", true).toBool();
-    a.data = cfg.value(key + "data", true).toBool();
+    a.data = cfg.value(key + "data", a.data).toBool();
     a.shared = cfg.value(key + "shared", true).toBool();
     a.sub = cfg.value(key + "sub", false).toBool();
     a.saved = true;
     a.startup = cfg.value("access/start").toString() == a.identity();
     return a;
 }
+void Access::forgetProfile(const Profile &p) {
+    if (!p.id)
+        return;
+    QSettings cfg;
+    if (from(p).startup || cfg.value("access/startId").toInt() == p.id)
+        forgetStartup();
+    cfg.remove(prefix(p.id).chopped(1));
+}
 void Access::forgetStartup() {
     QSettings cfg;
     const auto key = cfg.value("access/start").toString();
     cfg.remove("access/start");
+    cfg.remove("access/startId");
     if (!key.isEmpty() && cfg.value("access/keychain").toBool()) {
         QString user, secret;
         credential(Action::Remove, key, user, secret);
@@ -327,6 +338,7 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
                     if (a.user.isEmpty() || cfg.value("access/start").toString() != a.identity())
                         forgetStartup();
                     cfg.setValue("access/start", a.identity());
+                    cfg.setValue("access/startId", a.device.id);
                     cfg.setValue("access/keychain", !a.user.isEmpty());
                 }
             }

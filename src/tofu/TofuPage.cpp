@@ -83,38 +83,61 @@ class Canvas : public QGraphicsView {
         setTransformationAnchor(AnchorUnderMouse);
         setMinimumSize(180, 140);
     }
-    void setImage(const QImage &image, const QSize &size) {
-        previewImage = image;
-        sceneData.clear();
+    QGraphicsPixmapItem *item = nullptr;
+    void clearSelection() {
+        // Keep the transform and source geometry while another frame is being decoded.
+        previewImage = {};
         targets.clear();
-        if (sourceSize != size) {
-            drawing.clear();
+        drawing.clear();
+        if (drawMode)
+            startDrawing(false);
+        if (item)
+            item->hide();
+        viewport()->update();
+    }
+    void setImage(const QImage &image, const QSize &size) {
+        const bool changed = sourceSize != size;
+        if (changed || image.isNull()) {
+            clearSelection();
             factor = 1;
         }
-        sourceSize = size;
         if (image.isNull()) {
+            sceneData.clear();
+            item = nullptr;
             sourceSize = {};
             sceneData.setSceneRect(QRectF(0, 0, 1, 1));
-            viewport()->update();
             return;
         }
-        const QRectF area(QPointF(), size);
-        sceneData.setSceneRect(area);
-        auto *item = sceneData.addPixmap(QPixmap::fromImage(image));
-        item->setTransformationMode(Qt::SmoothTransformation);
-        item->setTransform(
-            QTransform::fromScale(area.width() / image.width(), area.height() / image.height()));
-        fit();
+        previewImage = image;
+        sourceSize = size;
+        targets.clear();
+        if (!item) {
+            item = sceneData.addPixmap({});
+            item->setTransformationMode(Qt::SmoothTransformation);
+        }
+        item->setPixmap(QPixmap::fromImage(image));
+        item->setTransform(QTransform::fromScale(double(size.width()) / image.width(),
+                                                 double(size.height()) / image.height()));
+        item->show();
+        if (changed) {
+            sceneData.setSceneRect(QRectF(QPointF(), size));
+            fit();
+        }
     }
     void fit() {
         if (sourceSize.isEmpty())
             return;
-        fitInView(sceneData.sceneRect(), Qt::KeepAspectRatio);
-        if (factor != 1)
-            scale(factor, factor);
+        const auto available = maximumViewportSize() - QSize(4, 4);
+        const auto ratio = qMin(qreal(available.width()) / sourceSize.width(),
+                                qreal(available.height()) / sourceSize.height());
+        if (ratio <= 0)
+            return;
+        setTransform(QTransform::fromScale(ratio * factor, ratio * factor));
+        if (factor == 1)
+            centerOn(sceneData.sceneRect().center());
     }
     void zoom(qreal multiplier) {
-        if (sourceSize.isEmpty())
+        if (previewImage.isNull())
             return;
         const qreal next = std::clamp(factor * multiplier, 1.0, 64.0);
         scale(next / factor, next / factor);
@@ -137,9 +160,9 @@ class Canvas : public QGraphicsView {
             if (!drawing.isEmpty())
                 drawing.removeLast();
         } else if (e->button() == Qt::LeftButton && drawing.size() < 8) {
-            QPoint p = mapToScene(e->pos()).toPoint();
-            if (QRect(QPoint(), sourceSize).contains(p))
-                drawing << p;
+            const auto p = mapToScene(e->pos());
+            if (p.x() >= 0 && p.y() >= 0 && p.x() < sourceSize.width() && p.y() < sourceSize.height())
+                drawing << QPointF(std::floor(p.x()), std::floor(p.y()));
         }
         viewport()->update();
     }
@@ -154,17 +177,21 @@ class Canvas : public QGraphicsView {
         e->accept();
     }
     void resizeEvent(QResizeEvent *e) override {
+        const auto anchor = mapToScene(QRect(QPoint(), e->oldSize()).center());
         QGraphicsView::resizeEvent(e);
-        if (factor == 1)
-            fit();
+        fit();
+        if (factor != 1 && e->oldSize().isValid())
+            centerOn(anchor);
     }
     void drawForeground(QPainter *p, const QRectF &) override {
-        if (sourceSize.isEmpty())
+        if (previewImage.isNull())
             return;
         p->save();
         auto tx = p->worldTransform();
         p->resetTransform();
         p->setRenderHint(QPainter::Antialiasing);
+        const auto visible = tx.mapRect(sceneData.sceneRect()).intersected(QRectF(viewport()->rect()));
+        p->setClipRect(visible);
         auto zone = [&](const QPolygonF &poly, QColor color) {
             if (poly.isEmpty())
                 return;
@@ -206,7 +233,11 @@ class Canvas : public QGraphicsView {
                                                                 : target.tracked ? " · 跟踪"
                                                                                  : "");
                 const auto width = p->fontMetrics().horizontalAdvance(text) + 14;
-                QRectF badge(rect.left(), qMax(0., rect.top() - 23.), width, 22);
+                if (!rect.intersects(visible))
+                    continue;
+                const auto x = qMax(visible.left(), qMin(rect.left(), visible.right() - width));
+                const auto y = qMax(visible.top(), qMin(rect.top() - 23., visible.bottom() - 22.));
+                QRectF badge(x, y, width, 22);
                 p->fillRect(badge, QColor(10, 28, 40, 225));
                 p->drawText(badge, Qt::AlignCenter, text);
             }
@@ -274,14 +305,27 @@ class TofuPage::Impl : public QObject {
         connect(&decode, &QFutureWatcher<QImage>::finished, this, [this] {
             const auto image = decode.result();
             decoding = false;
-            if (jobGeneration == galleryGeneration && current() >= 0 &&
-                (jobRow == current() || (onlineView && follow->isChecked()))) {
-                // Under load the live ring may have advanced since decoding started.
-                // Draw metadata for the decoded JPEG, never metadata from its successor.
-                displayed = job;
-                const auto &selected = frames.at(current());
-                if (selected.id == job.id && selected.jpeg == job.jpeg)
-                    displayed = selected;
+            const auto selectedRow = current();
+            const bool matching = selectedRow >= 0 &&
+                (onlineView ? job.sequence == frames.at(selectedRow).sequence : jobRow == selectedRow);
+            // Under load, finish presenting a matching live frame even if a newer one
+            // arrived during its decode. Bind late annotations by arrival sequence.
+            bool followFrame = false;
+            if (!matching && jobGeneration == galleryGeneration && onlineView && follow->isChecked()) {
+                for (const auto &frame : std::as_const(frames)) {
+                    if (frame.sequence == job.sequence) {
+                        job = frame;
+                        break;
+                    }
+                }
+                followFrame = canvas->category == All ||
+                    std::any_of(job.targets.cbegin(), job.targets.cend(),
+                                [this](const Target &t) { return t.label == canvas->category; });
+            }
+            if (jobGeneration == galleryGeneration && selectedRow >= 0 && (matching || followFrame)) {
+                displayed = matching ? frames.at(selectedRow) : job;
+                if (matching)
+                    pending = false;
                 canvas->setImage(image, job.size);
                 refreshDetails();
                 if (image.isNull())
@@ -366,7 +410,41 @@ class TofuPage::Impl : public QObject {
     int activePort = 8089;
     quint64 shots = 0;
 
+    QWidget *left = new QWidget;
+    QWidget *layers = new QWidget;
+    QVBoxLayout *pictureLayout = new QVBoxLayout(left);
+    QGridLayout *tools = new QGridLayout;
+    QHBoxLayout *header = new QHBoxLayout;
+    bool stacked = false, separateStatus = false;
+
+    void arrangeTools(int width) {
+        const bool compact = width < 805;
+        if (stacked != compact) {
+            stacked = compact;
+            tools->removeWidget(layers);
+            if (stacked)
+                tools->addWidget(layers, 1, 0, 1, 3);
+            else
+                tools->addWidget(layers, 0, 1);
+            if (!canvas->previewImage.isNull())
+                refreshDetails();
+        }
+        const bool narrow = width < 660;
+        if (separateStatus != narrow) {
+            separateStatus = narrow;
+            if (separateStatus) {
+                header->removeWidget(status);
+                pictureLayout->addWidget(status);
+            } else {
+                pictureLayout->removeWidget(status);
+                header->addWidget(status, 1);
+            }
+        }
+    }
+
     bool eventFilter(QObject *watched, QEvent *event) override {
+        if (watched == left && event->type() == QEvent::Resize)
+            arrangeTools(static_cast<QResizeEvent *>(event)->size().width());
         if (event->type() == QEvent::Hide || event->type() == QEvent::WindowDeactivate ||
             event->type() == QEvent::FocusOut)
             release();
@@ -409,7 +487,6 @@ class TofuPage::Impl : public QObject {
         )");
         auto *root = new QHBoxLayout(q);
         root->setContentsMargins(5, 5, 5, 4);
-        auto *header = new QHBoxLayout;
         header->setSpacing(5);
         host->setPlaceholderText("设备 IPv4");
         host->setMaxLength(32);
@@ -454,6 +531,7 @@ class TofuPage::Impl : public QObject {
         connect(autosave, &QCheckBox::clicked, this, [this](bool on) {
             if (!on)
                 return;
+            autosave->setChecked(false);
             targetFolder = QFileDialog::getExistingDirectory(q, "实时图像与同帧 TXT 保存位置");
             autosave->setChecked(!targetFolder.isEmpty());
             autosave->setToolTip(targetFolder);
@@ -462,17 +540,23 @@ class TofuPage::Impl : public QObject {
         auto *split = new QSplitter;
         split->setHandleWidth(6);
         split->setChildrenCollapsible(false);
-        auto *left = new QWidget;
-        auto *v = new QVBoxLayout(left);
-        v->setContentsMargins(0, 0, 0, 0);
-        v->setSpacing(4);
-        v->addWidget(canvas, 1);
-        auto *tools = new QHBoxLayout;
+        left->setMinimumWidth(395);
+        pictureLayout->setContentsMargins(0, 0, 0, 0);
+        pictureLayout->setSpacing(4);
+        pictureLayout->addWidget(canvas, 1);
         tools->setSpacing(5);
-        tools->addWidget(library);
-        tools->addWidget(button("保存本帧", [this] { saveCurrent(); }));
-        tools->addWidget(button("上一帧", [this] { step(-1); }));
-        tools->addWidget(button("下一帧", [this] { step(1); }));
+        tools->setColumnStretch(1, 1);
+        auto *pages = new QHBoxLayout;
+        auto *overlay = new QHBoxLayout(layers);
+        overlay->setContentsMargins(0, 0, 0, 0);
+        auto *zoom = new QHBoxLayout;
+        tools->addLayout(pages, 0, 0);
+        tools->addWidget(layers, 0, 1);
+        tools->addLayout(zoom, 0, 2);
+        pages->addWidget(library);
+        pages->addWidget(button("保存本帧", [this] { saveCurrent(); }));
+        pages->addWidget(button("上一帧", [this] { step(-1); }));
+        pages->addWidget(button("下一帧", [this] { step(1); }));
         auto *boxes = new QCheckBox("目标框");
         auto *trail = new QCheckBox("轨迹");
         boxes->setChecked(true);
@@ -485,23 +569,24 @@ class TofuPage::Impl : public QObject {
             canvas->tracks = on;
             canvas->viewport()->update();
         });
-        tools->addWidget(boxes);
-        tools->addWidget(trail);
+        overlay->addWidget(boxes);
+        overlay->addWidget(trail);
         auto *cross = new QCheckBox("十字线");
         cross->setChecked(true);
         connect(cross, &QCheckBox::toggled, this, [this](bool enabled) {
             canvas->crosshair = enabled;
             canvas->viewport()->update();
         });
-        tools->addWidget(cross);
-        tools->addWidget(detail, 1);
-        tools->addWidget(button("−", [this] { canvas->zoom(0.66); }));
-        tools->addWidget(button("适配", [this] { canvas->zoom(1. / canvas->factor); }));
-        tools->addWidget(button("+", [this] { canvas->zoom(1.5); }));
-        v->addLayout(tools);
+        overlay->addWidget(cross);
+        overlay->addWidget(detail, 1);
+        zoom->addWidget(button("−", [this] { canvas->zoom(0.66); }));
+        zoom->addWidget(button("适配", [this] { canvas->zoom(1. / canvas->factor); }));
+        zoom->addWidget(button("+", [this] { canvas->zoom(1.5); }));
+        pictureLayout->addLayout(tools);
         detail->setTextFormat(Qt::PlainText);
         detail->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-        v->addLayout(header);
+        pictureLayout->addLayout(header);
+        left->installEventFilter(this);
         split->addWidget(left);
         QWidget *gallery = new QWidget;
         auto *g = new QVBoxLayout(gallery);
@@ -514,8 +599,11 @@ class TofuPage::Impl : public QObject {
         g->addWidget(filter);
         follow->setChecked(true);
         connect(follow, &QCheckBox::clicked, this, [this](bool enabled) {
-            if (enabled)
+            if (enabled) {
+                canvas->drawing.clear();
+                canvas->startDrawing(false);
                 rebuild(true);
+            }
         });
 
         filter->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
@@ -534,7 +622,9 @@ class TofuPage::Impl : public QObject {
                 follow->setChecked(false);
             render();
         });
-        connect(filter, &QComboBox::currentIndexChanged, this, [this] { rebuild(false); });
+        connect(filter, &QComboBox::currentIndexChanged, this, [this] {
+            rebuild(onlineView && follow->isChecked());
+        });
         g->addWidget(button("打开图像目录…", [this] { chooseFolder(); }));
         g->addWidget(button("导出全部 CSV…", [this] { exportCsv(); }));
         tabs->setObjectName("tofuPages");
@@ -893,8 +983,13 @@ class TofuPage::Impl : public QObject {
                 note("请先接收设备图像或打开本地图片");
                 return;
             }
-            if (onlineView)
+            if (onlineView) {
                 follow->setChecked(false);
+                if (current() < 0 || displayed.sequence != frames.at(current()).sequence) {
+                    note("图像正在更新，请待显示完成后再绘制");
+                    return;
+                }
+            }
             canvas->startDrawing(true);
             note("左键选取 3–8 点，右键撤销，双击结束");
         }), 0, 0);
@@ -1307,11 +1402,6 @@ class TofuPage::Impl : public QObject {
             emit q->detection(obj);
             if (id.isEmpty())
                 return;
-            if (!infos.contains(id))
-                infoOrder << id;
-            infos[id] = obj;
-            while (infoOrder.size() > 32)
-                infos.remove(infoOrder.takeFirst());
             for (int i = int(frames.size()) - 1; i >= 0; --i) {
                 auto &frame = frames[i];
                 if (frame.id != id)
@@ -1322,9 +1412,15 @@ class TofuPage::Impl : public QObject {
                     if (!writeFile(path, annotations(frame)))
                         note("迟到标注保存失败");
                 }
-                rebuild(false);
-                break;
+                rebuild(onlineView && follow->isChecked());
+                return;
             }
+            // Keep only annotations whose JPEG has not arrived yet.
+            if (!infos.contains(id))
+                infoOrder << id;
+            infos[id] = obj;
+            while (infoOrder.size() > 32)
+                infos.remove(infoOrder.takeFirst());
         } else if (kind == "GetIgnoreArea") {
             canvas->zones.clear();
             for (const auto &v : obj.value("IgnoreArea").toArray()) {
@@ -1367,9 +1463,10 @@ class TofuPage::Impl : public QObject {
     }
 
     void attach(Frame &frame, const QJsonObject &obj) {
-        if (parseInfo(obj, frame.targets) && inside(frame.size, frame.targets))
+        if (parseInfo(obj, frame.targets) && inside(frame.size, frame.targets)) {
             frame.hasInfo = true;
-        else {
+            frame.note.clear();
+        } else {
             frame.hasInfo = false;
             frame.targets.clear();
             frame.note = "标注无效";
@@ -1382,8 +1479,10 @@ class TofuPage::Impl : public QObject {
         f.id = id;
         f.jpeg = jpeg;
         f.size = imageSize(jpeg);
-        if (infos.contains(id))
-            attach(f, infos.value(id));
+        if (infos.contains(id)) {
+            attach(f, infos.take(id));
+            infoOrder.removeOne(id);
+        }
         bool saveFailed = false;
         if (autosave->isChecked() && !targetFolder.isEmpty()) {
             QString base = basePath(f, targetFolder);
@@ -1395,7 +1494,7 @@ class TofuPage::Impl : public QObject {
                 autoPaths[id] = base + ".txt";
         }
         const auto before = current();
-        const auto prior = before < 0 ? QString() : frames.at(before).id;
+        const auto prior = before < 0 ? quint64(0) : frames.at(before).sequence;
         frames << f;
         qint64 bytes = 0;
         for (const auto &frame : std::as_const(frames))
@@ -1458,7 +1557,7 @@ class TofuPage::Impl : public QObject {
         }
         rebuild(false);
     }
-    void rebuild(bool followLive, const QString &prior = {}) {
+    void rebuild(bool followLive, quint64 prior = 0) {
         QSignalBlocker noSelection(table), noFilter(filter);
         int old = current();
         int category = filter->currentIndex() < 0 ? All : filter->currentData().toInt();
@@ -1494,7 +1593,7 @@ class TofuPage::Impl : public QObject {
             table->setItem(row, 1,
                            new QTableWidgetItem(f.hasInfo ? QString::number(matching) : QStringLiteral("—")));
             table->setItem(row, 2, new QTableWidgetItem(f.name));
-            if (followLive || (prior.isEmpty() ? i == old : f.id == prior))
+            if (followLive || (prior ? f.sequence == prior : i == old))
                 selected = row;
         }
         counts->setText(QString("%1 帧   ·   %2 个框   ·   显示 %3 帧")
@@ -1514,9 +1613,20 @@ class TofuPage::Impl : public QObject {
             pending = false;
             return;
         }
-        if (!onlineView)
-            canvas->setImage({}, {});
-        detail->setText("正在读取图像…");
+        const auto &selected = frames.at(i);
+        if (onlineView && selected.sequence == displayed.sequence && !canvas->previewImage.isNull()) {
+            // Late annotations and unrelated arrivals need no second JPEG decode.
+            displayed = selected;
+            pending = false;
+            refreshDetails();
+            return;
+        }
+        if (!onlineView || !follow->isChecked()) {
+            canvas->clearSelection();
+            displayed = {};
+        }
+        if (canvas->previewImage.isNull())
+            detail->setText("正在读取图像…");
         if (decoding) {
             pending = true;
             return;
@@ -1541,7 +1651,8 @@ class TofuPage::Impl : public QObject {
                 .arg(f.size.width())
                 .arg(f.size.height())
                 .arg(f.hasInfo ? QString("目标框 %1").arg(f.targets.size()) : "无同帧标注", f.note);
-        detail->setText(description);
+        detail->setText(stacked ? QString("帧 %1  %2×%3").arg(f.id).arg(f.size.width()).arg(f.size.height())
+                                : description);
         detail->setToolTip(description);
     }
     void step(int delta) {
@@ -1686,7 +1797,7 @@ QImage TofuPage::previewFrame(QString *frameId) const {
     return d->canvas->previewImage;
 }
 bool TofuPage::hasPreview() const {
-    return !d->canvas->sourceSize.isEmpty() && !d->canvas->sceneData.items().isEmpty();
+    return !d->canvas->previewImage.isNull();
 }
 bool TofuPage::send8089(int type, const QJsonObject &obj) {
     return d->send(type, obj);
@@ -1712,9 +1823,61 @@ int TofuPage::selfTest(const QString &directory) {
     auto *demo = page.findChild<QAction *>("tofuDemo");
     if (!demo)
         return bad("demo action");
+    auto until = [](auto predicate) {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!predicate() && elapsed.elapsed() < 2500) {
+            QEventLoop wait;
+            QTimer::singleShot(10, &wait, &QEventLoop::quit);
+            wait.exec();
+        }
+        return predicate();
+    };
+    page.setAttribute(Qt::WA_DontShowOnScreen);
+    page.resize(1360, 680);
+    page.show();
     demo->trigger();
     if (p.frames.size() != 5 || !p.frames[2].targets.isEmpty())
         return bad("demo");
+    if (!until([&] { return page.hasPreview(); }))
+        return bad("demo preview");
+    auto *canvas = p.canvas;
+    auto center = [canvas] { return canvas->mapToScene(canvas->viewport()->rect().center()); };
+    canvas->zoom(3.375);
+    canvas->centerOn(320, 350);
+    QApplication::processEvents();
+    const auto anchor = center();
+    p.step(1);
+    if (!until([&] { return page.hasPreview() && p.displayed.id == "102"; }) ||
+        qAbs(canvas->factor - 3.375) > .001 || QLineF(anchor, center()).length() > 3)
+        return bad("preserve zoom and focal point across frames");
+    page.resize(800, 500);
+    QApplication::processEvents();
+    if (!p.stacked || !p.separateStatus || p.detail->width() < 96 || p.status->width() < 260)
+        return bad("compact transport and status");
+    for (auto *b : p.left->findChildren<QPushButton *>())
+        if (b->isVisible() && b->width() < b->fontMetrics().horizontalAdvance(b->text()) + 8)
+            return bad("cropped toolbar control");
+    page.resize(1360, 680);
+    QApplication::processEvents();
+    if (p.stacked || p.separateStatus)
+        return bad("wide transport");
+    canvas->setImage(page.previewFrame().scaled(320, 180), QSize(7680, 4320));
+    QApplication::processEvents();
+    if (canvas->item->sceneBoundingRect() != QRectF(0, 0, 7680, 4320))
+        return bad("preview-to-native scale");
+    canvas->zoom(2.);
+    canvas->centerOn(3000, 2000);
+    canvas->startDrawing(true);
+    QPointF click = canvas->viewport()->rect().center();
+    QMouseEvent press(QEvent::MouseButtonPress, click, click, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(canvas->viewport(), &press);
+    if (canvas->drawing.size() != 1 || QLineF(canvas->drawing.first(), center()).length() > 1.5)
+        return bad("native polygon coordinates");
+    p.step(-1);
+    if (!until([&] { return page.hasPreview() && p.displayed.id == "101"; }) ||
+        !canvas->drawing.isEmpty() || canvas->drawMode || canvas->factor != 1)
+        return bad("reset stale drawing on geometry change");
     const auto jpeg = p.frames.first().jpeg;
     if (imageSize(jpeg) != QSize(1440, 810))
         return bad("JPEG");
@@ -1878,6 +2041,25 @@ int TofuPage::selfTest(const QString &directory) {
     if (!readyCount || !p.arm->isEnabled() || p.arm->isChecked() || p.times->rowCount() != 2 ||
         p.paramTable->item(4, 1)->text() != "48")
         return bad("live controls and feedback");
+    p.filter->setCurrentIndex(p.filter->findData(7));
+    if (!until([&] { return p.displayed.sequence == 1 && !p.decoding; }))
+        return bad("select tracked category");
+    auto late = json;
+    late.insert("Index", p.frames.last().id.toLongLong());
+    p.receiveInfo(p.frames.last().id, late);
+    if (!until([&] { return p.displayed.sequence == 2 && !p.decoding; }) ||
+        p.canvas->targets.size() != 1 || !p.follow->isChecked())
+        return bad("follow late annotation in selected category");
+    p.filter->setCurrentIndex(0);
+    p.step(-1);
+    if (!until([&] { return p.displayed.sequence == 1 && !p.decoding; }))
+        return bad("pause history");
+    p.receivePicture(p.frames.first().id, jpeg);
+    if (p.current() != 0 || p.decoding || p.frames.last().hasInfo || p.displayed.sequence != 1)
+        return bad("reused index copied metadata or moved paused frame");
+    p.follow->click();
+    if (!until([&] { return p.displayed.sequence == 3 && !p.decoding; }) || !p.canvas->targets.isEmpty())
+        return bad("resume unmarked image");
     p.receiveInfo({}, {{"ControlType", "ImageSetting"}, {"WorkMode", 1}});
     p.receiveInfo({}, {{"ControlType", "ZoomInfo"}, {"PTZInfoH", 7.5}, {"PTZInfoV", 2.3}});
     if (p.mode->currentIndex() != 1 || !p.position->text().contains("PAN 7.5"))
@@ -1969,16 +2151,6 @@ int TofuPage::selfTest(const QString &directory) {
     QTcpServer dataServer;
     if (!dataServer.listen(QHostAddress::LocalHost, 0))
         return bad("second loopback bind");
-    auto until = [](auto predicate) {
-        QElapsedTimer elapsed;
-        elapsed.start();
-        while (!predicate() && elapsed.elapsed() < 2500) {
-            QEventLoop wait;
-            QTimer::singleShot(10, &wait, &QEventLoop::quit);
-            wait.exec();
-        }
-        return predicate();
-    };
     QStringList status;
     int manual = 0, resets = 0;
     connect(&page, &TofuPage::previewReset, &eventLoop, [&] { ++resets; });
@@ -2033,6 +2205,16 @@ int TofuPage::selfTest(const QString &directory) {
     page.setPort(server.serverPort());
     if (p.requested || p.port->value() != server.serverPort())
         return bad("change port");
+    page.setAutoReconnect(true);
+    page.connectDevice(ip, dataServer.serverPort());
+    p.lost("模拟断线");
+    if (!p.retry.isActive())
+        return bad("retry before changing source");
+    demo->trigger();
+    if (!until([&] { return page.hasPreview(); }) || p.requested || p.retry.isActive() ||
+        p.onlineView || p.displayed.id != "101")
+        return bad("source change did not cancel retry");
+    qInfo() << "PASS 48M compact layout, zoom, source coordinates, frame selection and late labels";
     qInfo() << "PASS 48M UI, version / model / network binding, live frames, control feedback and IP change";
     qInfo() << "PASS 8089 alarm integrity, progress signals, disconnect, retry and profile changes";
     qInfo() << "PASS 48M dual-band timing, matching sessions, acknowledgement and cancellation";

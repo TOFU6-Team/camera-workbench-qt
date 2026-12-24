@@ -36,8 +36,14 @@ int gridSide(int n) {
 // Both pages use the top navigation. A hidden full-width player must not constrain the live view.
 class VideoTabs final : public QTabWidget {
   public:
-    QSize minimumSizeHint() const override { return QSize(394, 255); }
+    QSize minimumSizeHint() const override { return currentIndex() == 1 ? QSize(660, 460) : QSize(394, 255); }
     QSize sizeHint() const override { return QSize(740, 560); }
+
+  protected:
+    void keyPressEvent(QKeyEvent *event) override {
+        // QTabWidget cycles even hidden tabs with Ctrl+Tab. Only the window navigation changes pages.
+        QWidget::keyPressEvent(event);
+    }
 };
 
 enum Icon { Camera = -1, Record = -2, Full = -3, Stop = -4, Connect = -5 };
@@ -160,6 +166,7 @@ class Tile final : public QWidget {
 
     void stop() {
         QScopedValueRollback<bool> guard(stopping, true);
+        ++generation;
         reconnect.stop();
         retrySource = {};
         failures = 0;
@@ -220,6 +227,7 @@ class Tile final : public QWidget {
     int failures = 0;
     bool autoRetry = true;
     bool starting = false, stopping = false;
+    quint64 generation = 0;
     std::function<void()> select, maximize;
 
   protected:
@@ -360,6 +368,7 @@ struct VideoPage::Impl {
         folder = QSettings().value("video/folder", defaultFolder()).toString();
         review->setFolder(folder);
         QObject::connect(tabs, &QTabWidget::currentChanged, page, [this](int index) {
+            tabs->updateGeometry();
             if (index == 1) {
                 settings->reject();
                 for (auto *tile : tiles)
@@ -546,7 +555,7 @@ struct VideoPage::Impl {
                 update();
             });
             QObject::connect(&tile->reconnect, &QTimer::timeout, tile, [this, tile] {
-                if (tile->retrySource.location.isEmpty())
+                if (stoppingAll || tile->retrySource.location.isEmpty())
                     return;
                 if (tile->channel.recording() || tile->channel.active()) {
                     tile->reconnect.start(500);
@@ -735,18 +744,24 @@ struct VideoPage::Impl {
         emit page->selectedSourceChanged(selected() + 1, page->selectedHost());
     }
     bool launch(const Source &source, bool autoRetry) {
-        if (source.channel != selected() + 1 || !source.valid())
+        if (stoppingAll || source.channel != selected() + 1 || !source.valid())
             return fail("视频地址无效，请核对当前通道、协议及完整地址");
         const auto program = media::tool("ffmpeg", preferred);
         if (program.isEmpty())
             return fail("未找到 FFmpeg，请先选择可执行文件");
         auto *tile = tiles[selected()];
+        if (tile->starting || tile->stopping)
+            return false;
         if (tile->channel.recording())
             return fail("通道正在录像，请先结束录像再切换视频源");
         QScopedValueRollback<bool> guard(tile->starting, true);
         tile->stop();
+        const auto generation = tile->generation;
         selectedChanged();
         tile->channel.waitForStop(0);
+        // Direct slots can synchronously stop or retarget the channel during invalidation.
+        if (tile->generation != generation || tile != tiles[selected()])
+            return false;
         tile->input = source.mode;
         tile->autoRetry = autoRetry;
         mode->setCurrentIndex(int(source.mode));
@@ -834,7 +849,7 @@ struct VideoPage::Impl {
     QLabel *note, *summary;
     QString folder, preferred;
     int previousSplit = 4;
-    bool zoom = false, awaitingIdle = false;
+    bool zoom = false, awaitingIdle = false, stoppingAll = false;
 };
 
 VideoPage::VideoPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl>(this)) {
@@ -842,6 +857,11 @@ VideoPage::VideoPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl
 VideoPage::~VideoPage() {
     QSignalBlocker block(this);
     stopAll();
+}
+
+void VideoPage::closeEvent(QCloseEvent *event) {
+    stopAll();
+    QWidget::closeEvent(event);
 }
 
 void VideoPage::hideEvent(QHideEvent *event) {
@@ -960,14 +980,19 @@ void VideoPage::alarm(const QString &ip) {
 }
 
 void VideoPage::stopAll() {
+    if (d->stoppingAll)
+        return;
+    QScopedValueRollback<bool> guard(d->stoppingAll, true);
     for (auto *tile : d->tiles)
         tile->stop();
     d->selectedChanged();
     QElapsedTimer time;
     time.start();
-    d->review->stop();
+    d->review->clearMedia();
     for (auto *tile : d->tiles)
         tile->channel.waitForStop(qMax(0, 1800 - int(time.elapsed())));
     d->location->clear();
     d->update();
+    if (d->awaitingIdle && channelIdle(selectedChannel()))
+        d->selectedChanged();
 }

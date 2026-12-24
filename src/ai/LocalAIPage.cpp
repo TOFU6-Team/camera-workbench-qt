@@ -124,10 +124,12 @@ struct LocalAIPage::Impl {
 
     Impl(LocalAIPage *page, VideoPage *v, TofuPage *t) : q(page), video(v), tofu(t) {
         auto *root = new QHBoxLayout(page);
-        root->setContentsMargins(0, 0, 0, 0);
+        root->setContentsMargins(6, 4, 6, 4);
         root->setSpacing(16);
         auto *left = new QVBoxLayout;
         auto *right = new QVBoxLayout;
+        left->setSpacing(7);
+        right->setSpacing(6);
         root->addLayout(left, 5);
         root->addLayout(right, 3);
         auto *bar = new QHBoxLayout;
@@ -135,7 +137,7 @@ struct LocalAIPage::Impl {
         source->setObjectName("aiSource");
         source->addItems({"本地图片", "48M 当前预览", "本地回放画面"});
         for (int i = 1; i <= 16; ++i)
-            source->addItem(QString("视频监看  ·  CH %1").arg(i, 2, 10, QChar('0')));
+            source->addItem(QString("视频监控  ·  CH %1").arg(i, 2, 10, QChar('0')));
         source->setCurrentIndex(1);
         bar->addWidget(source, 1);
         fps->setRange(1, 30);
@@ -184,13 +186,14 @@ struct LocalAIPage::Impl {
         auto *foot = new QHBoxLayout;
         foot->addWidget(new QLabel("只显示本机预测，不触发设备告警"));
         foot->addStretch();
+        save->setObjectName("aiSave");
         foot->addWidget(save);
         left->addLayout(foot);
         settings->setMinimumWidth(330);
         auto *form = new QFormLayout(settings);
         form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         form->setContentsMargins(0, 0, 0, 0);
-        form->setVerticalSpacing(10);
+        form->setVerticalSpacing(5);
         right->addWidget(settings);
         backend->setObjectName("aiBackend");
         backend->addItem("Ultralytics  ·  PyTorch (.pt)", "ultralytics");
@@ -271,9 +274,9 @@ struct LocalAIPage::Impl {
         iou->setValue(saved.value("iou", 0.45).toDouble());
         adjust();
         auto *warning =
-            new QLabel("权重和脚本可能执行代码。仅使用可信文件，程序只在点击加载后启动本机 Python。");
+            new QLabel("启动识别会调用本机 Python。模型和脚本可能执行代码，请只加载可信文件。");
         warning->setWordWrap(true);
-        warning->setStyleSheet("color:#ffd891;background:#514b40;padding:9px;border-radius:5px");
+        warning->setStyleSheet("color:#ffd891;background:#514b40;padding:6px;border-radius:5px");
         right->addWidget(warning);
         auto *buttons = new QHBoxLayout;
         start->setObjectName("aiStart");
@@ -361,7 +364,6 @@ struct LocalAIPage::Impl {
         status->setObjectName("aiStatus");
         status->setWordWrap(true);
         status->setTextFormat(Qt::PlainText);
-        status->setText("等待加载。视频源需先在“视频监看”开始预览。");
         right->addWidget(status);
         right->addStretch();
         QObject::connect(start, &QPushButton::clicked, q, [this] { begin(); });
@@ -456,6 +458,17 @@ struct LocalAIPage::Impl {
         summary->setText("未收到本地检测结果");
         result = {};
         save->setEnabled(false);
+        if (!worker.running()) {
+            const int index = source->currentIndex();
+            if (index == 0)
+                status->setText("确认本地图片和模型后，点击「加载并运行」。");
+            else if (index == 1)
+                status->setText("使用「48M 管理」中的当前预览画面。");
+            else if (index == 2)
+                status->setText("使用「视频回放」中打开的图片或录像画面。");
+            else
+                status->setText(QString("使用「视频监控」通道 %1 的当前画面。").arg(index - 2));
+        }
     }
 
     void begin() {

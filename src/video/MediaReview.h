@@ -3,6 +3,7 @@
 #include "VideoChannel.h"
 #include <QWidget>
 
+class QBoxLayout;
 class QCheckBox;
 class QComboBox;
 class QDateEdit;
@@ -22,6 +23,7 @@ class Review final : public QWidget {
     QImage previewFrame() const { return current; }
     void refresh();
     void stop();
+    void clearMedia();
 
   signals:
     void showStatistics();
@@ -33,6 +35,7 @@ class Review final : public QWidget {
     void changeRow(int increment);
     void updateTime();
     void resizeEvent(QResizeEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void draw(const QImage &image);
 
     Channel channel;
@@ -41,6 +44,8 @@ class Review final : public QWidget {
     QImage current;
     qint64 duration = 0, position = 0;
     bool video = false, exporting = false;
+    QBoxLayout *controls;
+    QWidget *rail;
     QLabel *path, *surface, *notice, *clock, *end, *total;
     QTableWidget *files;
     QDateEdit *day, *until;

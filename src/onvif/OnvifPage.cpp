@@ -6,6 +6,7 @@
 #include <QEventLoop>
 #include <QGridLayout>
 #include <QHeaderView>
+#include <QHideEvent>
 #include <QHostAddress>
 #include <QLabel>
 #include <QLineEdit>
@@ -13,6 +14,7 @@
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableWidget>
 #include <QTimer>
@@ -113,6 +115,13 @@ struct OnvifPage::Impl {
         QObject::connect(port, &QSpinBox::valueChanged, page, [this] { invalidate(true); });
         for (auto *entry : {host, path})
             QObject::connect(entry, &QLineEdit::textChanged, page, [this] { invalidate(true); });
+        for (auto *entry : {username, password})
+            QObject::connect(entry, &QLineEdit::textChanged, page, [this] {
+                if (pending || !deviceUrl.isEmpty()) {
+                    useCredentials->setChecked(false);
+                    invalidate(false);
+                }
+            });
         QObject::connect(clear, &QPushButton::clicked, page, [this] {
             invalidate(true);
             message->setText("已清除账号和本次查询");
@@ -120,7 +129,11 @@ struct OnvifPage::Impl {
         QObject::connect(otherPort, &QCheckBox::toggled, page, [this] { invalidate(false); });
         QObject::connect(query, &QPushButton::clicked, page, [this] { begin(); });
         QObject::connect(automatic, &QPushButton::clicked, page, [this] { begin(true); });
-        QObject::connect(table, &QTableWidget::currentCellChanged, page, [this] {
+        QObject::connect(table, &QTableWidget::currentCellChanged, page, [this](int row, int, int previous, int) {
+            if (previous == row)
+                return;
+            if (!address->text().isEmpty() && row >= 0)
+                message->setText("已切换配置，请重新获取流地址");
             address->clear();
             update();
         });
@@ -148,6 +161,7 @@ struct OnvifPage::Impl {
         const bool idle = !pending;
         query->setEnabled(idle);
         automatic->setEnabled(idle);
+        useCredentials->setEnabled(idle);
         for (auto *control : QList<QWidget *>{host, port, secure, path, otherPort, username, password, table})
             control->setEnabled(idle);
         fetch->setEnabled(idle && table->currentRow() >= 0);
@@ -168,9 +182,11 @@ struct OnvifPage::Impl {
         autoPlay = false;
         cancel();
         if (resetAccount) {
+            const QSignalBlocker blockUser(username), blockPassword(password), blockPort(otherPort);
             username->clear();
             password->clear();
             useCredentials->setChecked(false);
+            otherPort->setChecked(false);
         }
         address->clear();
         deviceUrl.clear();
@@ -240,7 +256,7 @@ struct OnvifPage::Impl {
                 message->setText("响应超过 2 MiB，已停止查询");
             }
         });
-        QObject::connect(reply, &QNetworkReply::finished, owner, [this, reply, method] {
+        QObject::connect(reply, &QNetworkReply::finished, owner, [this, reply, method, profile] {
             if (pending != reply)
                 return;
             pending = nullptr;
@@ -278,9 +294,15 @@ struct OnvifPage::Impl {
                 mediaUrl = deviceUrl.resolved(QUrl(result.endpoint, QUrl::StrictMode));
                 send(Method::Profiles);
                 break;
-            case Method::Profiles:
+            case Method::Profiles: {
+                int firstVideo = -1;
                 for (const auto &p : result.profiles) {
+                    // Some cameras list a talkback-only profile before the actual video profiles.
+                    if (p.audio && !p.video)
+                        continue;
                     const int row = table->rowCount();
+                    if (p.video && firstVideo < 0)
+                        firstVideo = row;
                     table->insertRow(row);
                     int col = 0;
                     for (const QString &value : QStringList{
@@ -288,22 +310,35 @@ struct OnvifPage::Impl {
                              p.width.isEmpty() ? QString() : p.width + " × " + p.height, p.rate, p.bitrate})
                         table->setItem(row, col++, new QTableWidgetItem(value));
                 }
-                if (table->rowCount())
-                    table->setCurrentCell(0, 0);
+                if (!table->rowCount()) {
+                    message->setText("设备未报告可用的视频配置");
+                    break;
+                }
+                table->setCurrentCell(qMax(0, firstVideo), 0);
                 message->setText(QString("已读取 %1 个视频配置").arg(table->rowCount()));
-                if (autoPlay && table->rowCount()) {
-                    send(Method::Stream, table->item(0, 1)->text());
+                if (autoPlay) {
+                    send(Method::Stream, table->item(table->currentRow(), 1)->text());
                     return;
                 }
                 break;
+            }
             case Method::Stream: {
+                if (table->currentRow() < 0 || table->item(table->currentRow(), 1)->text() != profile) {
+                    message->setText("已切换配置，请重新获取流地址");
+                    break;
+                }
                 QUrl uri(result.stream, QUrl::StrictMode);
                 uri.setUserInfo(QString());
                 if (!onvif::permitted(deviceUrl, uri, true, false)) {
                     message->setText("未收到同 IP 的有效 RTSP 地址");
                     break;
                 }
-                address->setText(QString::fromLatin1(uri.toEncoded()));
+                const auto encoded = uri.toEncoded();
+                if (encoded.size() > address->maxLength()) {
+                    message->setText("设备返回的流地址过长，请更换配置");
+                    break;
+                }
+                address->setText(QString::fromLatin1(encoded));
                 message->setText("已移除地址中的账号信息，流地址可能含临时令牌，请勿公开");
                 if (autoPlay) {
                     autoPlay = false;
@@ -335,6 +370,13 @@ OnvifPage::OnvifPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl
 }
 OnvifPage::~OnvifPage() {
     d->cancel();
+}
+void OnvifPage::hideEvent(QHideEvent *event) {
+    if (d->autoPlay && d->pending) {
+        d->invalidate(false);
+        d->message->setText("已离开 ONVIF 页面，自动取流已取消");
+    }
+    QWidget::hideEvent(event);
 }
 void OnvifPage::stopAll() {
     d->invalidate(true);
@@ -398,10 +440,11 @@ int OnvifPage::selfTest() {
                              .arg(server.serverPort());
                 break;
             case Method::Profiles:
-                fields = "<Profiles token=\"p&amp;t\"><Name>Test</Name>"
+                fields = "<Profiles token=\"talkback\"><AudioEncoderConfiguration/></Profiles>"
+                         "<Profiles token=\"p&amp;t\"><Name>Test</Name>"
                          "<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution>"
                          "<Width>640</Width><Height>360</Height></Resolution></VideoEncoderConfiguration>"
-                         "</Profiles>";
+                         "</Profiles><Profiles token=\"sub\"><VideoSourceConfiguration/></Profiles>";
                 break;
             case Method::Stream:
                 if (!req.contains("p&amp;t") || !req.startsWith("POST /media "))
@@ -435,7 +478,7 @@ int OnvifPage::selfTest() {
     QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
         if (ui.pending)
             return;
-        if (invalid || !ui.info->text().contains("FixtureCam") || ui.table->rowCount() != 1 ||
+        if (invalid || !ui.info->text().contains("FixtureCam") || ui.table->rowCount() != 2 ||
             ui.table->item(0, 3)->text() != "640 × 360") {
             qWarning() << ui.message->text();
             loop.exit(3);
@@ -447,9 +490,15 @@ int OnvifPage::selfTest() {
             return;
         }
         if (!autoCheck) {
+            ui.table->setCurrentCell(0, 3);
             ui.transfer->click();
             if (received != 4 || invalid || stream != "rtsp://127.0.0.1:8554/example") {
                 loop.exit(4);
+                return;
+            }
+            ui.table->setCurrentCell(1, 0);
+            if (ui.transfer->isEnabled() || !ui.address->text().isEmpty()) {
+                loop.exit(6);
                 return;
             }
             autoCheck = true;
@@ -458,7 +507,32 @@ int OnvifPage::selfTest() {
             ui.automatic->click();
             return;
         }
-        loop.exit(received == 4 && !invalid && stream == "rtsp://127.0.0.1:8554/example" ? 0 : 4);
+        if (received != 4 || invalid || stream != "rtsp://127.0.0.1:8554/example") {
+            loop.exit(4);
+            return;
+        }
+        ui.useCredentials->setChecked(true);
+        ui.username->setText("new-user");
+        if (!ui.address->text().isEmpty() || ui.transfer->isEnabled() || ui.fetch->isEnabled() ||
+            ui.table->rowCount() || ui.useCredentials->isChecked()) {
+            loop.exit(7);
+            return;
+        }
+        ui.otherPort->setChecked(true);
+        page.setHost("127.0.0.2");
+        if (!ui.password->text().isEmpty() || ui.otherPort->isChecked()) {
+            loop.exit(8);
+            return;
+        }
+        page.setHost("127.0.0.1");
+        ui.automatic->click();
+        if (!ui.pending || !ui.autoPlay) {
+            loop.exit(9);
+            return;
+        }
+        QHideEvent hide;
+        page.hideEvent(&hide);
+        loop.exit(!ui.pending && !ui.autoPlay && ui.automatic->isEnabled() ? 0 : 9);
     });
     poll.start(20);
     QTimer::singleShot(5000, &loop, [&loop] { loop.exit(5); });

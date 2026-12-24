@@ -18,6 +18,7 @@ class MonitorPanel final : public QScrollArea {
     void present(const QString &address, bool matched, bool busy, int algorithm,
                  const QMap<int, QByteArray> &readings, int changed);
     void showStatus(const QString &text);
+    void showWarning(const QString &text);
     QSpinBox *velocity, *addressId;
 
   signals:
@@ -26,22 +27,24 @@ class MonitorPanel final : public QScrollArea {
     void moveLens(int direction);
     void releaseLens();
     void parameters();
+    void overview();
     void regions();
     void fenceRequested();
 
   protected:
+    bool event(QEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
     void hideEvent(QHideEvent *e) override;
 
   private:
     QTableWidget *readingsTable = nullptr;
-    QLabel *info, *telemetry;
+    QLabel *info, *telemetry, *warning;
     QComboBox *mode, *picture;
     QCheckBox *categories[4];
     QSpinBox *wiper;
     QButtonGroup *gate;
     QWidget *disc;
-    QPushButton *query, *fence, *writeMode, *writeClasses, *writePicture, *writeWiper;
+    QPushButton *summary, *query, *fence, *writeMode, *writeClasses, *writePicture, *writeWiper;
     QPushButton *zoomIn, *zoomOut;
     QString previousAddress;
     bool wasMatched = false;
