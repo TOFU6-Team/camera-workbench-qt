@@ -56,6 +56,7 @@ struct OnvifPage::Impl {
         password->setMaxLength(1024);
         query = new QPushButton("查询设备");
         auto *clear = new QPushButton("取消并清除");
+        clear->setObjectName("onvifClear");
         grid->addWidget(new QLabel("设备"), 0, 0);
         grid->addWidget(host, 0, 1);
         grid->addWidget(port, 0, 2);
@@ -464,9 +465,36 @@ int OnvifPage::selfTest() {
         });
     });
     OnvifPage page;
-    page.setHost("127.0.0.1");
     auto &ui = *page.d;
+    auto *clear = page.findChild<QPushButton *>("onvifClear");
+    page.resize(891, 534);
+    page.show();
+    if (!clear || !clear->isVisible() || ui.fetch->isEnabled() || ui.transfer->isEnabled())
+        return 10;
+    for (auto *button : {ui.query, ui.automatic, ui.fetch, ui.transfer, clear}) {
+        if (!button->isVisible() || !page.rect().contains(button->geometry()))
+            return 10;
+    }
+    ui.query->click();
+    if (ui.pending || !ui.message->text().contains("IPv4"))
+        return 11;
+    ui.secure->click();
+    if (!ui.secure->isChecked() || ui.port->value() != 443)
+        return 12;
+    ui.secure->click();
+    if (ui.port->value() != 80)
+        return 12;
+    page.setHost("127.0.0.1");
     ui.port->setValue(server.serverPort());
+    ui.username->setText("user&test");
+    ui.automatic->click();
+    if (ui.pending || !ui.message->text().contains("同时填写"))
+        return 13;
+    ui.path->setText("missing-slash");
+    ui.query->click();
+    if (ui.pending || !ui.message->text().contains("服务路径"))
+        return 14;
+    ui.path->setText("/onvif/device_service");
     ui.username->setText("user&test");
     ui.password->setText(secret);
     QEventLoop loop;
@@ -496,6 +524,15 @@ int OnvifPage::selfTest() {
                 loop.exit(4);
                 return;
             }
+            ui.useCredentials->click();
+            ui.transfer->click();
+            const QUrl authenticated(stream);
+            if (authenticated.userName() != "user&test" || authenticated.password() != secret ||
+                ui.address->text() != "rtsp://127.0.0.1:8554/example") {
+                loop.exit(15);
+                return;
+            }
+            ui.useCredentials->click();
             ui.table->setCurrentCell(1, 0);
             if (ui.transfer->isEnabled() || !ui.address->text().isEmpty()) {
                 loop.exit(6);
@@ -511,28 +548,48 @@ int OnvifPage::selfTest() {
             loop.exit(4);
             return;
         }
-        ui.useCredentials->setChecked(true);
+        ui.useCredentials->click();
         ui.username->setText("new-user");
         if (!ui.address->text().isEmpty() || ui.transfer->isEnabled() || ui.fetch->isEnabled() ||
             ui.table->rowCount() || ui.useCredentials->isChecked()) {
             loop.exit(7);
             return;
         }
-        ui.otherPort->setChecked(true);
+        ui.otherPort->click();
+        if (!ui.otherPort->isChecked()) {
+            loop.exit(16);
+            return;
+        }
         page.setHost("127.0.0.2");
         if (!ui.password->text().isEmpty() || ui.otherPort->isChecked()) {
             loop.exit(8);
             return;
         }
         page.setHost("127.0.0.1");
+        ui.username->setText("user&test");
+        ui.password->setText(secret);
+        ui.query->click();
+        if (!ui.pending || ui.query->isEnabled() || ui.automatic->isEnabled() ||
+            ui.host->isEnabled() || !clear->isEnabled()) {
+            loop.exit(17);
+            return;
+        }
+        clear->click();
+        if (ui.pending || !ui.query->isEnabled() || !ui.username->text().isEmpty() ||
+            !ui.password->text().isEmpty() || !ui.message->text().contains("已清除")) {
+            loop.exit(18);
+            return;
+        }
         ui.automatic->click();
         if (!ui.pending || !ui.autoPlay) {
             loop.exit(9);
             return;
         }
-        QHideEvent hide;
-        page.hideEvent(&hide);
-        loop.exit(!ui.pending && !ui.autoPlay && ui.automatic->isEnabled() ? 0 : 9);
+        page.hide();
+        loop.exit(!ui.pending && !ui.autoPlay && ui.automatic->isEnabled() &&
+                          ui.message->text().contains("自动取流已取消")
+                      ? 0
+                      : 9);
     });
     poll.start(20);
     QTimer::singleShot(5000, &loop, [&loop] { loop.exit(5); });

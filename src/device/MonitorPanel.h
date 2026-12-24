@@ -30,6 +30,7 @@ class MonitorPanel final : public QScrollArea {
     void overview();
     void regions();
     void fenceRequested();
+    void drawFenceRequested();
 
   protected:
     bool event(QEvent *event) override;
@@ -38,13 +39,16 @@ class MonitorPanel final : public QScrollArea {
 
   private:
     QTableWidget *readingsTable = nullptr;
+    QTableWidget *positions;
+    QPushButton *record;
+    QLabel *mosaic;
     QLabel *info, *telemetry, *warning;
     QComboBox *mode, *picture;
     QCheckBox *categories[4];
     QSpinBox *wiper;
     QButtonGroup *gate;
     QWidget *disc;
-    QPushButton *summary, *query, *fence, *writeMode, *writeClasses, *writePicture, *writeWiper;
+    QPushButton *summary, *query, *fence, *drawFence, *writeMode, *writeClasses, *writePicture, *writeWiper;
     QPushButton *zoomIn, *zoomOut;
     QString previousAddress;
     bool wasMatched = false;

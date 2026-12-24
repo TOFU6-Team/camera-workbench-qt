@@ -16,6 +16,7 @@ static bool until(const std::function<bool()> &ok, int ms = 35000) {
 }
 
 int main(int argc, char **argv) {
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     QTemporaryDir tmp;
     if (!tmp.isValid() || argc != 4)
@@ -43,7 +44,8 @@ int main(int argc, char **argv) {
     // Space remaining after the window header, navigation and status bar at 1024 × 640.
     auto *status = page.findChild<QLabel *>("aiStatus");
     auto *save = page.findChild<QPushButton *>("aiSave");
-    if (!save || !status || !status->text().contains("48M"))
+    if (!save || !status || !status->text().contains("48M") ||
+        source->count() != VideoPage::ChannelCount + 3 || save->isEnabled() || halt->isEnabled())
         return 20;
     for (auto size : {QSize(891, 534), QSize(1147, 614)}) {
         page.resize(size);
@@ -59,8 +61,54 @@ int main(int argc, char **argv) {
                     return error(22);
         }
     }
+    source->setCurrentIndex(source->count() - 1);
+    if (!status->text().contains(QString("通道 %1 ").arg(VideoPage::ChannelCount)) ||
+        page.analyzeChannel(0) || page.analyzeChannel(VideoPage::ChannelCount + 1))
+        return error(23);
     source->setCurrentIndex(1);
     page.resize(1150, 780);
+    auto chooseFile = [&](QPushButton *key, const QString &path) {
+        if (!key || !key->isVisible() || !key->isEnabled())
+            return false;
+        QTimer interact;
+        QElapsedTimer elapsed;
+        elapsed.start();
+        bool attempted = false;
+        QObject::connect(&interact, &QTimer::timeout, &page, [&] {
+            auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!dialog || elapsed.elapsed() > 4000)
+                qFatal("File selection failed");
+            if (attempted)
+                return;
+            auto *field = dialog->findChild<QLineEdit *>("fileNameEdit");
+            if (!field)
+                qFatal("Missing file name field");
+            attempted = true;
+            if (path.isEmpty())
+                return dialog->reject();
+            field->setText(QDir::toNativeSeparators(path));
+            QMetaObject::invokeMethod(dialog, "accept");
+        });
+        interact.start(40);
+        key->click();
+        return attempted;
+    };
+    auto browse = [&](const QString &name, const QString &path) {
+        auto *edit = page.findChild<QLineEdit *>(name);
+        edit->clear();
+        auto *button = edit->parentWidget()->findChild<QPushButton *>();
+        return chooseFile(button, path) && QFileInfo(edit->text()) == QFileInfo(path);
+    };
+    QPushButton *pause = nullptr;
+    for (auto *button : page.findChildren<QPushButton *>())
+        if (button->text() == "暂停取帧")
+            pause = button;
+    if (!pause || pause->isEnabled())
+        return error(24);
+    page.findChild<QLineEdit *>("aiModel")->clear();
+    start->click();
+    if (!status->text().contains("请选择本机模型") || !start->isEnabled() || halt->isEnabled())
+        return error(25);
     page.findChild<QLineEdit *>("aiPython")->setText(app.arguments().at(1));
     auto *preset = page.findChild<QPushButton *>("aiThree");
     if (!preset)
@@ -82,6 +130,13 @@ int main(int argc, char **argv) {
         return error(11);
     if (!page.grab().save(output.filePath("demo.png")))
         return error(12);
+    const auto json = tmp.filePath("检测结果.json");
+    if (!chooseFile(save, {}) || !chooseFile(save, json))
+        return error(26);
+    QFile snapshot(json);
+    if (!snapshot.open(QIODevice::ReadOnly) ||
+        QJsonDocument::fromJson(snapshot.readAll()).object() != page.currentResult())
+        return error(27);
     // Exercise an actual untrained OBB checkpoint through the full Qt-to-PyTorch path.
     auto *task = page.findChild<QComboBox *>("aiTask");
     auto *conf = page.findChild<QDoubleSpinBox *>("aiConfidence");
@@ -102,13 +157,14 @@ int main(int argc, char **argv) {
     task->setCurrentIndex(task->findData("detect"));
     conf->setValue(.25);
     source->setCurrentIndex(0);
-    page.findChild<QLineEdit *>("aiModel")->setText(input.filePath("矩形.onnx"));
-    page.findChild<QLineEdit *>("aiPlugin")
-        ->setText(app.applicationDirPath() + "/adapters/example_custom.py");
-    page.findChild<QLineEdit *>("aiLabels")->setText(input.filePath("labels.txt"));
+    backend->setCurrentIndex(backend->findData("custom"));
+    if (!browse("aiModel", input.filePath("矩形.onnx")) ||
+        !browse("aiPlugin", app.applicationDirPath() + "/adapters/example_custom.py") ||
+        !browse("aiLabels", input.filePath("labels.txt")) ||
+        !browse("aiPicture", input.filePath("图像.png")) ||
+        !browse("aiPython", app.arguments().at(1)) || save->isEnabled() || !page.currentResult().isEmpty())
+        return error(28);
     page.findChild<QLineEdit *>("aiVersion")->setText("check-01");
-    page.findChild<QLineEdit *>("aiPicture")->setText(input.filePath("图像.png"));
-    page.findChild<QLineEdit *>("aiPython")->setText(app.arguments().at(1));
     page.findChild<QSpinBox *>("aiSize")->setValue(32);
     for (const auto &which : QStringList{"onnx", "custom"}) {
         backend->setCurrentIndex(backend->findData(which));
@@ -139,6 +195,9 @@ int main(int argc, char **argv) {
     if (page.currentResult().value("id").toInt() != 1)
         return error(6);
     halt->click();
+    if (halt->isEnabled() || pause->isEnabled() || !start->isEnabled() || !source->isEnabled() ||
+        !status->text().contains("已停止"))
+        return error(29);
     if (!QStandardPaths::findExecutable("ffmpeg").isEmpty()) {
         auto *mode = video.findChild<QComboBox *>("videoMode");
         mode->setCurrentIndex(3);
@@ -150,7 +209,24 @@ int main(int argc, char **argv) {
             return error(7);
         if (!page.grab().save(output.filePath("live.png")))
             return 8;
-        page.stop();
+        if (page.runningChannel() != 1 || !pause->isEnabled() || source->isEnabled() ||
+            backend->isEnabled() || preset->isEnabled() || start->isEnabled())
+            return error(30);
+        pause->click();
+        if (pause->text() != "继续取帧" || !status->text().contains("已暂停"))
+            return error(31);
+        // Allow any frame already submitted to complete before checking the pause.
+        until([] { return false; }, 350);
+        const int frozen = page.currentResult().value("id").toInt();
+        until([] { return false; }, 550);
+        if (page.currentResult().value("id").toInt() != frozen)
+            return error(32);
+        pause->click();
+        if (pause->text() != "暂停取帧" || !until([&] {
+                return page.currentResult().value("id").toInt() > frozen;
+            }, 4000))
+            return error(33);
+        halt->click();
         video.stopAll();
         if (!start->isEnabled())
             return 9;

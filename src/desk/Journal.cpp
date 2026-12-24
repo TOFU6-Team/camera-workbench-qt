@@ -1,6 +1,6 @@
 #include "Journal.h"
 #include "LogReport.h"
-#include <QPrintDialog>
+#include <QPrintPreviewDialog>
 #include <QPrinter>
 #include <algorithm>
 
@@ -124,6 +124,10 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         tools->addWidget(save, 2, 0);
         auto *del = button("删除所选", "journalDelete", 3, 0);
         auto *clear = button("清空筛选结果", "journalClear", 3, 1);
+        if (!(store.permissions & 64)) {
+            del->hide();
+            clear->hide();
+        }
         pane->addLayout(tools);
         pane->addStretch();
         auto *hint = new QLabel("导出和打印包含符合条件的全部日志。日期未勾选时不限制该端。");
@@ -606,16 +610,21 @@ void Journal::printLogs(bool pdf) {
         QPrinter printer(QPrinter::HighResolution);
         printer.setPageOrientation(QPageLayout::Landscape);
         printer.setDocName("TOFU6指挥系统 · 操作日志");
-        QPrintDialog dialog(&printer, this);
-        if (dialog.exec() != QDialog::Accepted)
-            return;
-        ok = LogReport::render(printer, query(true));
+        QPrintPreviewDialog dialog(&printer, this);
+        dialog.setObjectName("tablePreview");
+        dialog.setWindowTitle("打印预览 · 操作日志");
+        ok = true;
+        connect(&dialog, &QPrintPreviewDialog::paintRequested, &dialog,
+                [&](QPrinter *target) { ok = LogReport::render(*target, query(true)); });
+        dialog.exec();
     }
     if (!ok)
         QMessageBox::warning(this, "输出失败", "请检查日志、文件路径或打印机状态。");
 }
 
 void Journal::deleteLogs(bool filtered) {
+    if (!(store.permissions & 64))
+        return;
     if (!logs || !validRange()) {
         refresh();
         return;

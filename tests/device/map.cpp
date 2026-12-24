@@ -1,7 +1,10 @@
 // Runs an offscreen Atlas with isolated settings, a temporary SQLite store and local XYZ fixtures.
 #include "desk/Fleet.h"
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <array>
 #include <cmath>
+#include <utility>
 
 namespace {
 const QPointF reported(28.656551, 32.925012); // Longitude, latitude.
@@ -127,6 +130,128 @@ bool quadrants(const QImage &image, bool withChild) {
     }
     return true;
 }
+bool waitFor(std::function<bool()> ready) {
+    QElapsedTimer timer;
+    timer.start();
+    while (!ready() && timer.elapsed() < 3500) {
+        QApplication::processEvents(QEventLoop::AllEvents, 20);
+        QThread::msleep(5);
+    }
+    return ready();
+}
+
+bool exerciseOnline(Store &store, QDir out) {
+    QTcpServer server;
+    if (!server.listen(QHostAddress::LocalHost, 0))
+        return false;
+    const QColor color("#ed30d4");
+    QImage tile(256, 256, QImage::Format_RGB32);
+    tile.fill(color);
+    QBuffer png;
+    png.open(QIODevice::ReadWrite);
+    if (!tile.save(&png, "PNG"))
+        return false;
+    QList<QByteArray> paths;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (auto *peer = server.nextPendingConnection()) {
+            QObject::connect(peer, &QTcpSocket::readyRead, peer, [&, peer] {
+                if (!peer->canReadLine())
+                    return;
+                auto path = peer->readLine().split(' ').value(1);
+                paths << path;
+                peer->readAll();
+                const auto body = path.startsWith("/invalid/") ? QByteArray("invalid") : png.data();
+                peer->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/png\r\nContent-Length: " +
+                            QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                peer->disconnectFromHost();
+            });
+        }
+    });
+    Profile marker;
+    marker.name = "Test IPC";
+    marker.kind = "IPC";
+    marker.ip = "127.0.0.1";
+    marker.located = true;
+    marker.lon = reported.x();
+    marker.lat = reported.y();
+    if (!store.save(marker))
+        return false;
+    View v(store, out);
+    v.atlas.setHome(reported.x(), reported.y(), 3);
+    auto *home = v.atlas.findChild<QAbstractButton *>("mapHome");
+    auto *online = v.atlas.findChild<QAbstractButton *>("mapOnline");
+    auto *refresh = v.atlas.findChild<QAbstractButton *>("mapRefresh");
+    auto *credit = v.atlas.findChild<QLabel *>("mapCoverage");
+    auto *status = v.atlas.findChild<QLabel *>("mapStatus");
+    if (!online || !credit || !home || !refresh || !status)
+        return false;
+    const QString base = QString("http://127.0.0.1:%1/").arg(server.serverPort());
+    auto configure = [&](QString pattern, bool invalid = false) {
+        bool opened = false, rejected = false;
+        QTimer::singleShot(0, &v.atlas, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *url = dialog->findChild<QLineEdit *>("mapTemplate");
+            auto *label = dialog->findChild<QLineEdit *>("mapAttribution");
+            auto *load = dialog->findChild<QAbstractButton *>("mapLoadOnline");
+            auto *error = dialog->findChild<QLabel *>("mapTemplateError");
+            if (url && label && load && error) {
+                opened = true;
+                url->setText(base + pattern);
+                label->setText("模拟 XYZ");
+                load->click();
+                rejected = dialog->isVisible() && !error->text().isEmpty();
+            }
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        online->click();
+        return opened && rejected == invalid;
+    };
+    if (!configure("missing/{x}/{y}.png", true) || !v.offline->isChecked() || !paths.isEmpty())
+        return false;
+    if (!configure("tiles/{z}/{x}/{y}.png") ||
+        !waitFor([&] { return credit->text() == "模拟 XYZ"; }) ||
+        !paths.contains("/tiles/3/4/3.png"))
+        return false;
+    auto image = v.capture("online-z3", 3, reported);
+    if (image.isNull() || !closeColor(image.pixelColor(image.rect().center() + QPoint(56, 56)), color) ||
+        !closeColor(image.pixelColor(image.rect().center()), QColor("#ea524a")))
+        return false;
+    v.atlas.grab().save(out.filePath("online-panel.png"));
+    auto requests = paths.size();
+    refresh->click();
+    if (!waitFor([&] { return paths.size() > requests && credit->text() == "模拟 XYZ"; }))
+        return false;
+    v.level->setValue(13);
+    if (!waitFor([&] {
+            for (const auto &path : std::as_const(paths))
+                if (path.startsWith("/tiles/13/"))
+                    return credit->text() == "模拟 XYZ";
+            return false;
+        }))
+        return false;
+    v.grid->click();
+    if (!numberedGrid(v.capture("grid-after-online", 3, reported)))
+        return false;
+    if (!configure("invalid/{z}/{x}/{y}.png") ||
+        !waitFor([&] { return v.offline->isChecked() && status->text().contains("失败"); }) ||
+        !geographical(v.capture("online-fallback", 3, reported)))
+        return false;
+    v.atlas.grab().save(out.filePath("online-error.png"));
+    v.atlas.showLocation(3, 4, 4);
+    home->click();
+    if (v.level->value() != 3 || qAbs(v.lon->value() - reported.x()) > 0.00001)
+        return false;
+    View reopened(store, out);
+    if (!reopened.offline->isChecked() || qAbs(reopened.lat->value() - reported.y()) > 0.00001)
+        return false;
+    reopened.atlas.resetHome();
+    if (!store.remove(store.profiles().first().id))
+        return false;
+    return qAbs(reopened.lon->value()) < .00001 && qAbs(reopened.lat->value()) < .00001;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -162,6 +287,9 @@ int main(int argc, char **argv) {
             return 6;
     }
 
+    if (!exerciseOnline(store, out))
+        return 15;
+    qInfo() << "PASS loopback online XYZ, attribution, refresh, invalid replies, fallback, custom home";
     const auto root = work.filePath("tiles");
     QImage image(256, 256, QImage::Format_RGB32);
     image.fill(Qt::red);

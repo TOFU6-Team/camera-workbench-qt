@@ -130,7 +130,7 @@ bool Access::restore(Store &store, Access &a) {
         return false;
     for (auto &p : store.profiles()) {
         auto candidate = from(p);
-        if (candidate.identity() != key || !p.validate().isEmpty())
+        if (!p.enabled || candidate.identity() != key || !p.validate().isEmpty())
             continue;
         a = candidate;
         if (a.needsLogin()) {
@@ -385,8 +385,10 @@ QUrl discovery::address(const QByteArray &packet, const QString &sender, const Q
     return !xml.hasError() && relates == id && match ? service : QUrl{};
 }
 
-QUrl discovery::choose(QWidget *parent) {
+static QList<QUrl> findEndpoints(QWidget *parent, bool multiple) {
+    using discovery::address;
     QDialog dialog(parent);
+    dialog.setObjectName("discoveryDialog");
     dialog.setWindowTitle("搜索设备 · ONVIF");
     dialog.resize(560, 388);
     QVBoxLayout layout(&dialog);
@@ -411,7 +413,8 @@ QUrl discovery::choose(QWidget *parent) {
     matches.horizontalHeader()->setStretchLastSection(true);
     matches.setColumnWidth(0, 150);
     matches.setSelectionBehavior(QAbstractItemView::SelectRows);
-    matches.setSelectionMode(QAbstractItemView::SingleSelection);
+    matches.setSelectionMode(multiple ? QAbstractItemView::ExtendedSelection
+                                      : QAbstractItemView::SingleSelection);
     matches.setEditTriggers(QAbstractItemView::NoEditTriggers);
     layout.addWidget(&matches);
     QLabel note(adapters.count() ? "请选择有权使用的本地网络。只发送一次 ONVIF 发现请求，不附带账号。"
@@ -420,7 +423,11 @@ QUrl discovery::choose(QWidget *parent) {
     layout.addWidget(&note);
     QDialogButtonBox buttons(QDialogButtonBox::Cancel);
     buttons.button(QDialogButtonBox::Cancel)->setText("取消");
-    auto *pick = buttons.addButton("选择设备", QDialogButtonBox::AcceptRole);
+    auto *pick = buttons.addButton(multiple ? "添加选中" : "选择设备", QDialogButtonBox::AcceptRole);
+    if (multiple) {
+        auto *all = buttons.addButton("全选", QDialogButtonBox::ActionRole);
+        QObject::connect(all, &QPushButton::clicked, &matches, &QTableWidget::selectAll);
+    }
     pick->setEnabled(false);
     layout.addWidget(&buttons);
     QUdpSocket socket;
@@ -487,7 +494,17 @@ QUrl discovery::choose(QWidget *parent) {
     QObject::connect(&buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     QObject::connect(&matches, &QTableWidget::cellDoubleClicked, &dialog, &QDialog::accept);
-    if (dialog.exec() == QDialog::Accepted && matches.currentRow() >= 0)
-        return QUrl(matches.item(matches.currentRow(), 1)->text());
-    return {};
+    QList<QUrl> answer;
+    if (dialog.exec() == QDialog::Accepted) {
+        for (int i = 0; i < matches.rowCount(); ++i)
+            if (matches.item(i, 0)->isSelected())
+                answer << QUrl(matches.item(i, 1)->text());
+    }
+    return answer;
+}
+QUrl discovery::choose(QWidget *parent) {
+    return findEndpoints(parent, false).value(0);
+}
+QList<QUrl> discovery::chooseSeveral(QWidget *parent) {
+    return findEndpoints(parent, true);
 }

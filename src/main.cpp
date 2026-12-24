@@ -1,3 +1,4 @@
+#include "desk/Operators.h"
 #include "desk/Workbench.h"
 #include "desk/Fleet.h"
 #include "desk/ConsoleStyle.h"
@@ -180,10 +181,15 @@ int main(int argc, char **argv) {
         qWarning() << store.error;
         return 1;
     }
+    if (!checking && !Operators::login(store))
+        return 0;
     Workbench window(store, initial, checking);
     if (checking)
         return window.check(args.at(1)) ? 0 : 1;
-    window.show();
+    if (QSettings().value("desktop/full", false).toBool())
+        window.showFullScreen();
+    else
+        window.show();
     if (mode == "--map")
         window.findChild<Atlas *>()->showLocation(args[1].toDouble(), args[2].toDouble(), args[3].toInt());
     return app.exec();

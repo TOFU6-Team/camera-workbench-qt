@@ -1,4 +1,6 @@
 #include "Fleet.h"
+#include "Access.h"
+#include "TableOutput.h"
 #include "WorldLayer.h"
 #include "ConsoleStyle.h"
 #include <algorithm>
@@ -14,23 +16,116 @@ Fleet::Fleet(Store &s) : store(s) {
     filter->addItem("全部", QStringLiteral(""));
     filter->addItem("摄像机 IPC", "IPC");
     filter->addItem("录像机 NVR", "NVR");
+    filter->addItem("广域光电搜索器", "GSS");
     search->setPlaceholderText("按名称、地址或分组搜索");
     auto *create = new QPushButton("新增设备");
     auto *importer = new QPushButton("导入 JSON");
     auto *exporter = new QPushButton("导出档案");
+    exporter->setToolTip("仅导出当前筛选的设备，包含地址和坐标。");
     create->setObjectName("fleetNew");
+    importer->setObjectName("fleetImport");
+    exporter->setObjectName("fleetExport");
     tools->addWidget(filter);
     tools->addWidget(search, 1);
     tools->addWidget(create);
     tools->addWidget(importer);
     tools->addWidget(exporter);
+    auto *bulk = new QHBoxLayout;
+    auto button = [this, bulk](QString title, QString key, auto fn) {
+        auto *b = new QPushButton(title);
+        b->setObjectName(key);
+        bulk->addWidget(b);
+        connect(b, &QPushButton::clicked, this, fn);
+    };
+    button("撤销编辑", "fleetUndo", [this] { resetEditor(); });
+    button("清空筛选结果", "fleetClear", [this] {
+        const auto entries = visibleRecords();
+        if (entries.isEmpty()) {
+            hint->setText("当前筛选没有设备。");
+            return;
+        }
+        if (!canDiscard())
+            return;
+        if (QMessageBox::question(
+                this, "移除本机设备",
+                QString("移除当前筛选下的 %1 条「%2」档案和对应启动配置？历史告警和媒体保留。")
+                    .arg(entries.size())
+                    .arg(filter->currentText()),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+            return;
+        if (!store.removeBatch(entries))
+            QMessageBox::warning(this, "移除失败", store.error);
+        else
+            resetEditor();
+    });
+    bulk->addStretch();
+    button("批量发现", "fleetBatch", [this] {
+        const auto entries = discovery::chooseSeveral(this);
+        if (entries.isEmpty())
+            return;
+        QSet<QString> seen;
+        for (const auto &p : store.profiles())
+            seen << p.ip << p.name;
+        QJsonArray batch;
+        QStringList hosts;
+        for (const auto &url : entries) {
+            if (seen.contains(url.host()))
+                continue;
+            Profile p;
+            p.ip = p.name = url.host();
+            p.kind = filter->currentData().toString();
+            if (p.kind.isEmpty())
+                p.kind = "IPC";
+            p.group = "ONVIF";
+            p.note = url.toString(QUrl::RemoveQuery | QUrl::RemoveFragment | QUrl::RemoveUserInfo);
+            batch << p.toJson();
+            hosts << p.ip;
+            seen << p.ip;
+        }
+        if (batch.isEmpty()) {
+            hint->setText("所选地址已有同名或同地址档案。");
+            return;
+        }
+        auto message = QString("将添加 %1 条本机档案，跳过已有地址。请在接入前核对端口和码流。\n%2")
+                           .arg(batch.size())
+                           .arg(hosts.mid(0, 10).join("  "));
+        if (QMessageBox::question(this, "批量添加", message, QMessageBox::Yes | QMessageBox::No,
+                                  QMessageBox::No) != QMessageBox::Yes)
+            return;
+        if (!store.importProfiles(batch))
+            QMessageBox::warning(this, "添加失败", store.error);
+        else
+            hint->setText(QString("已添加 %1 条档案，未自动连接。").arg(batch.size()));
+    });
+    button("搜索设备", "fleetDiscover", [this] {
+        if (!canDiscard())
+            return;
+        auto endpoint = discovery::choose(this);
+        if (endpoint.isEmpty())
+            return;
+        tree->setCurrentItem(nullptr);
+        fill({});
+        updateActions();
+        host->setText(endpoint.host());
+        name->setText(endpoint.host());
+        name->setFocus();
+        hint->setText("已填入发现的地址。核对类型和端口后保存。");
+    });
+    button("打印", "fleetPrint", [this] { report(0); });
+    button("PDF", "fleetPdf", [this] { report(1); });
+    button("Excel", "fleetExcel", [this] { report(2); });
     v->addLayout(tools);
+    v->addLayout(bulk);
     auto *split = new QSplitter;
     v->addWidget(split, 1);
     tree = new QTreeWidget;
     tree->setObjectName("fleetTree");
-    tree->setColumnCount(3);
-    tree->setHeaderLabels({"名称 / 分组", "IPv4", "类型"});
+    tree->setColumnCount(5);
+    tree->setHeaderLabels({"名称 / 分组", "设备地址", "类型", "厂家", "产品代号"});
+    tree->header()->setStretchLastSection(false);
+    tree->header()->setMinimumSectionSize(76);
+    tree->setColumnWidth(3, 78);
+    tree->setColumnWidth(4, 86);
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     tree->setColumnWidth(1, 140);
     tree->setColumnWidth(2, 60);
@@ -49,11 +144,20 @@ Fleet::Fleet(Store &s) : store(s) {
     name->setObjectName("fleetName");
     host->setObjectName("fleetIp");
     kind->setObjectName("fleetKind");
-    kind->addItems({"IPC", "NVR"});
+    kind->addItems({"IPC", "NVR", "GSS"});
     form->addRow("名称", name);
     form->addRow("类型", kind);
     form->addRow("分组", group);
     form->addRow("IPv4", host);
+    vendor = new QLineEdit;
+    model = new QLineEdit;
+    note = new QLineEdit;
+    enabled = new QCheckBox("启用档案");
+    enabled->setObjectName("fleetEnabled");
+    form->addRow("厂家", vendor);
+    form->addRow("产品代号", model);
+    form->addRow("备注", note);
+    form->addRow("", enabled);
     port = new QSpinBox;
     data = new QSpinBox;
     for (auto *field : {port, data})
@@ -92,6 +196,7 @@ Fleet::Fleet(Store &s) : store(s) {
     QStringList actions = {"设备控制", "48M 管理", "主码流", "子码流", "地图定位", "ONVIF"};
     for (int i = 0; i < actions.size(); i++) {
         auto *b = new QPushButton(actions[i]);
+        b->setObjectName("fleetAction" + QString::number(i));
         grid->addWidget(b, i / 2, i % 2);
         connect(b, &QPushButton::clicked, this, [this, i] { route(i); });
     }
@@ -179,15 +284,22 @@ Fleet::Fleet(Store &s) : store(s) {
             QMessageBox::warning(this, "读取失败", "请使用小于 8 MiB 的 JSON 文件。");
             return;
         }
-        if (!store.importProfiles(QJsonDocument::fromJson(f.readAll()).array()))
+        const auto batch = QJsonDocument::fromJson(f.readAll()).array();
+        if (!store.importProfiles(batch))
             QMessageBox::warning(this, "未导入任何条目", store.error);
+        else {
+            filter->setCurrentIndex(0);
+            search->clear();
+            hint->setText(QString("已导入 %1 条档案。").arg(batch.size()));
+        }
     });
     connect(exporter, &QPushButton::clicked, this, [this] {
-        auto path = QFileDialog::getSaveFileName(this, "导出全部设备档案", "devices.json", "JSON (*.json)");
+        auto path =
+            QFileDialog::getSaveFileName(this, "导出当前筛选的设备档案", "devices.json", "JSON (*.json)");
         if (path.isEmpty())
             return;
         QJsonArray rows;
-        for (const auto &p : store.profiles())
+        for (const auto &p : visibleRecords())
             rows.append(p.toJson());
         QSaveFile file(path);
         auto bytes = QJsonDocument(rows).toJson();
@@ -200,6 +312,43 @@ Fleet::Fleet(Store &s) : store(s) {
     fill({});
     refresh();
 }
+QList<Profile> Fleet::visibleRecords() const {
+    QList<Profile> result;
+    const auto type = filter->currentData().toString();
+    for (const auto &p : store.profiles())
+        if ((type.isEmpty() || p.kind == type) &&
+            (p.group + " " + p.name + " " + p.ip).contains(search->text().trimmed(), Qt::CaseInsensitive))
+            result.append(p);
+    return result;
+}
+void Fleet::resetEditor() {
+    auto selected = selectedId();
+    for (const auto &p : store.profiles())
+        if (p.id == selected) {
+            fill(p);
+            updateActions();
+            return;
+        }
+    fill({});
+    updateActions();
+}
+void Fleet::report(int mode) {
+    tableoutput::Rows rows;
+    for (const auto &p : visibleRecords()) {
+        QStringList details{p.group, p.vendor, p.model, p.enabled ? "启用" : "停用",
+                            QString("端口 %1 / %2").arg(p.control).arg(p.data)};
+        if (p.located)
+            details << QString("%1, %2").arg(p.lon, 0, 'f', 6).arg(p.lat, 0, 'f', 6);
+        details << p.note;
+        details.removeAll(QString());
+        rows.append({QString::number(p.id), p.name, p.kind, p.ip, details.join("   ")});
+    }
+    if (!tableoutput::write(
+            this, store.db,
+            {"设备档案", {"编号", "名称", "类型", "设备地址", "分组、厂家、型号、状态、端口及备注"}}, rows,
+            mode))
+        QMessageBox::warning(this, "设备档案", "输出失败，请检查文件和打印设置。");
+}
 void Fleet::setKindFilter(const QString &type) {
     filter->setCurrentIndex(qMax(0, filter->findData(type)));
 }
@@ -211,9 +360,9 @@ bool Fleet::dirty() const {
     return editor().toJson() != baseline;
 }
 bool Fleet::canDiscard() {
-    return !dirty() || QMessageBox::question(this, "未保存的修改", "要放弃当前档案的修改吗？",
-                                             QMessageBox::Yes | QMessageBox::No,
-                                             QMessageBox::No) == QMessageBox::Yes;
+    return !dirty() ||
+           QMessageBox::question(this, "未保存的修改", "要放弃当前档案的修改吗？",
+                                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
 }
 void Fleet::updateActions() {
     const bool selected = id && selectedId() == id;
@@ -230,7 +379,11 @@ void Fleet::fill(const Profile &p) {
     id = p.id;
     name->setText(p.name);
     const auto type = p.id ? p.kind : filter->currentData().toString();
-    kind->setCurrentText(type == "NVR" ? QStringLiteral("NVR") : QStringLiteral("IPC"));
+    kind->setCurrentText(type.isEmpty() ? "IPC" : type);
+    vendor->setText(p.vendor);
+    model->setText(p.model);
+    note->setText(p.note);
+    enabled->setChecked(p.enabled);
     group->setText(p.group);
     host->setText(p.ip);
     port->setValue(p.control);
@@ -252,6 +405,10 @@ Profile Fleet::editor() const {
     p.ip = host->text().trimmed();
     p.name = name->text().trimmed();
     p.group = group->text().trimmed();
+    p.vendor = vendor->text().trimmed();
+    p.model = model->text().trimmed();
+    p.note = note->text().trimmed();
+    p.enabled = enabled->isChecked();
     p.kind = kind->currentText();
     p.control = port->value();
     p.data = data->value();
@@ -264,9 +421,13 @@ Profile Fleet::editor() const {
 }
 void Fleet::route(int action) {
     auto p = editor();
-    auto issue = p.validate();
+    auto issue = p.enabled ? p.validate() : QString("该档案已停用。");
     if (!issue.isEmpty()) {
         QMessageBox::information(this, "设备档案", issue);
+        return;
+    }
+    if (action == 4 && dirty()) {
+        hint->setText("请先保存更新后的坐标，再定位。");
         return;
     }
     emit selected(p, action);
@@ -289,8 +450,10 @@ void Fleet::refresh() {
             top->setFlags(top->flags() & ~Qt::ItemIsSelectable);
             top->setExpanded(true);
         }
-        auto *row = new QTreeWidgetItem(groups[key], QStringList{p.name, p.ip, p.kind});
+        auto *row = new QTreeWidgetItem(
+            groups[key], QStringList{p.name, p.ip, p.enabled ? p.kind : QString("停用"), p.vendor, p.model});
         row->setData(0, Qt::UserRole, p.id);
+        row->setToolTip(0, (p.vendor + " " + p.model + " " + p.note).toHtmlEscaped());
         if (id == p.id) {
             tree->setCurrentItem(row);
             if (!keep || editor().toJson() == p.toJson())
@@ -305,6 +468,12 @@ void Fleet::refresh() {
 }
 
 static constexpr double pi = 3.14159265358979323846;
+#include "OnlineTiles.h"
+
+static bool validHome(double lon, double lat, int level) {
+    return std::abs(lon) <= 180 && std::abs(lat) <= 85.051128 && level >= 2 && level <= 20;
+}
+
 QPointF Atlas::project(double lat, double lon) {
     return {(lon + 180) / 360, (1 - std::asinh(std::tan(lat * pi / 180)) / pi) / 2};
 }
@@ -358,18 +527,30 @@ class TileCanvas final : public QWidget {
     int minZoom = 1, maxZoom = 20, nativeZoom = 20, homeZoom = 3;
     QPointF homeCenter{.5, .5};
     bool imagery = true;
+    OnlineTiles online;
+    int maxLevel() const { return online.active() ? 20 : maxZoom; }
     QSet<int> sparseLevels;
     std::function<void()> changed;
     void view(QPointF point, int level) {
         center = point;
-        zoom = qBound(minZoom, level, maxZoom);
+        zoom = qBound(minZoom, level, maxLevel());
         clamp();
         limitDetail();
         update();
         if (changed)
             changed();
     }
-    void home() { view(homeCenter, homeZoom); }
+    void home() {
+        QSettings settings;
+        bool okX, okY;
+        const auto lon = settings.value("map/homeLongitude").toDouble(&okX);
+        const auto lat = settings.value("map/homeLatitude").toDouble(&okY);
+        const auto level = settings.value("map/homeZoom").toInt();
+        if (okX && okY && validHome(lon, lat, level))
+            view(Atlas::project(lat, lon), level);
+        else
+            view(homeCenter, homeZoom);
+    }
     void load(const QString &path) {
         root = path;
         setProperty("tileRoot", path);
@@ -480,7 +661,7 @@ class TileCanvas final : public QWidget {
         return -1;
     }
     void limitDetail() {
-        if (!imagery || zoom <= world.lastLevel() + 2)
+        if (online.active() || !imagery || zoom <= world.lastLevel() + 2)
             return;
         if (localLevel(center, zoom) >= 0)
             return;
@@ -493,12 +674,13 @@ class TileCanvas final : public QWidget {
     double scale() const { return 256. * (1 << zoom); }
     QPointF offset() const { return QPointF(width() * .5, height() * .5) - center * scale(); }
     void adjust(int dz, QPointF mouse) {
-        const int level = qBound(minZoom, zoom + dz, maxZoom);
+        const int level = qBound(minZoom, zoom + dz, maxLevel());
         if (level == zoom)
             return;
         const QPointF focus = (mouse - offset()) / scale();
         const QPointF point = focus - (mouse - QPointF(width() * .5, height() * .5)) / (256. * (1 << level));
-        if (imagery && level > zoom && level > world.lastLevel() + 2 && localLevel(point, level) < 0) {
+        if (!online.active() && imagery && level > zoom && level > world.lastLevel() + 2 &&
+            localLevel(point, level) < 0) {
             if (info)
                 info("当前位置没有更细的离线影像，可导入该区域的 XYZ 瓦片");
             return;
@@ -527,6 +709,8 @@ class TileCanvas final : public QWidget {
         const bool globalOnly = sparseLevels.contains(zoom);
         bool anyLocal = false, anyWorld = false, enlarged = false;
         int lowest = zoom;
+        if (online.active())
+            online.reserveVisible((width() / 256 + 2) * (height() / 256 + 2));
         g.setRenderHint(QPainter::SmoothPixmapTransform, true);
         for (int column = xmin; column <= xmin + width() / 256 + 1; ++column)
             for (int y = ymin; y <= ymin + height() / 256 + 1; ++y) {
@@ -543,6 +727,12 @@ class TileCanvas final : public QWidget {
                     g.drawText(tile.adjusted(8, 5, -8, -5), Qt::AlignTop | Qt::AlignLeft,
                                QString("%1/%2/%3").arg(zoom).arg(x).arg(y));
                     continue;
+                }
+                if (online.active()) {
+                    if (const auto *tileImage = online.tile(zoom, x, y)) {
+                        g.drawPixmap(tile, *tileImage);
+                        continue;
+                    }
                 }
                 const QPixmap *image = nullptr;
                 int shift = 0;
@@ -583,11 +773,12 @@ class TileCanvas final : public QWidget {
                     g.restore();
                 }
             }
-        const auto title = !imagery    ? QString("坐标网格")
-                           : !anyLocal ? QString("全球概览")
-                           : anyWorld  ? QString("局部＋全球概览")
-                           : enlarged  ? QString("本地影像 · 放大")
-                                       : QString("本地影像");
+        const auto title = online.active() ? QString(anyWorld || anyLocal ? "在线加载中" : "在线地图")
+                           : !imagery      ? QString("坐标网格")
+                           : !anyLocal     ? QString("全球概览")
+                           : anyWorld      ? QString("局部＋全球概览")
+                           : enlarged      ? QString("本地影像 · 放大")
+                                           : QString("本地影像");
         QString explanation;
         if (imagery && anyWorld) {
             explanation = "全球概览 · NASA Earth Observatory\nBlue Marble 2004 / 08";
@@ -599,13 +790,15 @@ class TileCanvas final : public QWidget {
                 explanation += "\n\n";
             explanation += QString("局部使用第 %1 级影像放大。").arg(lowest);
         }
+        if (online.active())
+            explanation = online.credit + (anyLocal || anyWorld ? "\n正在加载，暂用离线影像补齐。" : "");
         if (coverage && lastSummary != title + explanation) {
             lastSummary = title + explanation;
             coverage(title, explanation);
         }
         g.setRenderHint(QPainter::Antialiasing);
         for (const auto &p : devices)
-            if (p.located) {
+            if (p.enabled && p.located) {
                 auto px = marker(p);
                 g.setPen(QPen(Qt::white, 2));
                 g.setBrush(QColor("#ea524a"));
@@ -689,6 +882,8 @@ Atlas::Atlas(Store &s) {
         return b;
     };
     auto *local = nav("离 线 地 图", console::Map);
+    auto *online = nav("在 线 地 图", console::Network);
+    online->setObjectName("mapOnline");
     auto *grid = nav("坐 标 网 格", console::Target);
     local->setObjectName("mapOffline");
     grid->setObjectName("mapGrid");
@@ -754,7 +949,9 @@ Atlas::Atlas(Store &s) {
     auto *feed = new QPushButton("显示选择设备视频");
     auto *find = new QPushButton("查找最近设备");
     auto *reset = new QPushButton("返回地图中心");
+    reset->setObjectName("mapHome");
     auto *reload = new QPushButton("重新刷新地图");
+    reload->setObjectName("mapRefresh");
     for (auto *b : {go, display, open, feed, find, reset, reload})
         v->addWidget(b);
     v->addStretch();
@@ -768,6 +965,11 @@ Atlas::Atlas(Store &s) {
         layer->setText(title);
         credit->setText(note);
     };
+    auto *failure = new QLabel;
+    failure->setObjectName("mapStatus");
+    failure->setWordWrap(true);
+    failure->hide();
+    v->addWidget(failure);
     auto *where = new QLabel;
     where->setWordWrap(true);
     where->setTextFormat(Qt::PlainText);
@@ -776,22 +978,39 @@ Atlas::Atlas(Store &s) {
     canvas->choose = [this](Profile p) { emit selected(p, 0); };
     canvas->changed = [=] {
         QSignalBlocker guard(level);
-        level->setRange(canvas->minZoom, canvas->maxZoom);
+        level->setRange(canvas->minZoom, canvas->maxLevel());
         level->setValue(canvas->zoom);
         auto point = unproject(canvas->center);
         lon->setValue(point.x());
         lat->setValue(point.y());
         nearby->clear();
     };
-    auto showLayer = [=](bool images) {
+    auto showLayer = [=](bool images, bool useNetwork = false) {
+        if (!useNetwork)
+            canvas->online.stop();
+        where->clear();
+        failure->hide();
         canvas->imagery = images;
+        canvas->zoom = qMin(canvas->zoom, canvas->maxLevel());
         canvas->lastSummary.clear();
         canvas->limitDetail();
         canvas->changed();
-        layer->setToolTip(canvas->root);
-        (images ? local : grid)->setChecked(true);
+        layer->setToolTip(useNetwork ? QString() : canvas->root);
+        (useNetwork ? online : images ? local : grid)->setChecked(true);
         canvas->update();
     };
+    canvas->online.changed = [this] { canvas->update(); };
+    canvas->online.failed = [showLayer, failure] {
+        showLayer(true);
+        failure->setText("在线地图加载失败，已切回离线地图。请检查网络、图源授权和缩放范围。");
+        failure->show();
+    };
+    connect(online, &QToolButton::clicked, this, [=] {
+        if (canvas->online.configure(this))
+            showLayer(true, true);
+        else
+            (canvas->online.active() ? online : canvas->imagery ? local : grid)->setChecked(true);
+    });
     connect(local, &QToolButton::clicked, this, [showLayer] { showLayer(true); });
     connect(overview, &QPushButton::clicked, this, [this, showLayer] {
         showLayer(true);
@@ -803,6 +1022,11 @@ Atlas::Atlas(Store &s) {
     connect(level, &QSpinBox::valueChanged, this, [go] { go->click(); });
     connect(reset, &QPushButton::clicked, this, [this] { canvas->home(); });
     connect(reload, &QPushButton::clicked, this, [this, showLayer] {
+        if (canvas->online.active()) {
+            canvas->online.refresh();
+            canvas->update();
+            return;
+        }
         canvas->load(localMap());
         showLayer(true);
     });
@@ -823,7 +1047,7 @@ Atlas::Atlas(Store &s) {
         canvas->devices.clear();
         list->clear();
         for (const auto &p : s.profiles())
-            if (p.located) {
+            if (p.enabled && p.located) {
                 canvas->devices << p;
                 list->addItem(p.name, p.id);
             }
@@ -874,6 +1098,24 @@ Atlas::Atlas(Store &s) {
     });
     canvas->load(localMap());
     showLayer(true);
+}
+
+void Atlas::setHome(double longitude, double latitude, int level) {
+    if (!validHome(longitude, latitude, level))
+        return;
+    QSettings settings;
+    settings.setValue("map/homeLongitude", longitude);
+    settings.setValue("map/homeLatitude", latitude);
+    settings.setValue("map/homeZoom", level);
+    canvas->home();
+}
+
+void Atlas::resetHome() {
+    QSettings settings;
+    settings.remove("map/homeLongitude");
+    settings.remove("map/homeLatitude");
+    settings.remove("map/homeZoom");
+    canvas->home();
 }
 
 void Atlas::showLocation(double longitude, double latitude, int zoom) {

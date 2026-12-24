@@ -1,3 +1,4 @@
+#include "Operators.h"
 #include "Workbench.h"
 #include "ConsoleStyle.h"
 #include "ai/LocalAIPage.h"
@@ -10,10 +11,11 @@
 #include "device/DeviceWire.h"
 
 namespace {
-const QStringList pages = {"视频监控",   "设备参数", "48M 管理", "摄像机管理", "ONVIF",
-                           "目标与告警", "电子地图", "日志查询", "本地识别",   "视频回放"};
-const QStringList keys = {"video",  "device", "tofu", "fleet",    "onvif",
-                          "events", "map",    "logs", "local-ai", "review"};
+const QStringList pages = {"视频监控",   "设备参数",   "48M 管理",       "摄像机管理", "ONVIF",
+                           "目标与告警", "电子地图",   "日志查询",       "本地识别",   "视频回放",
+                           "基本设置",   "录像机管理", "广域光电搜索器", "用户管理",   "其他设置"};
+const QStringList keys = {"video",    "device", "tofu",  "fleet", "onvif",  "events", "map",  "logs",
+                          "local-ai", "review", "basic", "nvr",   "search", "users",  "other"};
 QToolButton *tab(const QString &text, console::Symbol icon, bool top = true) {
     auto *button = new QToolButton;
     button->setObjectName("goto" + text);
@@ -78,19 +80,21 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     second->setStyleSheet("font-size:12px;color:#d0d7df");
     name->addWidget(title);
     name->addWidget(second);
+    subtitle = second;
     header->addLayout(name, 1);
     auto nav = [&](int n, const QString &text, console::Symbol glyph) {
         auto *b = tab(text, glyph);
         headings[n] = b;
         header->addWidget(b);
-        connect(b, &QToolButton::clicked, this, [this, n] { setPage(n); });
+        connect(b, &QToolButton::clicked, this, [this, n] { setPage(n == 3 ? lastOptions : n); });
     };
     nav(0, "视频监控", console::Live);
     nav(9, "视频回放", console::Replay);
     nav(6, "电子地图", console::Map);
     nav(7, "日志查询", console::Log);
     nav(3, "系统设置", console::Settings);
-    header->addWidget(console::clockPanel());
+    extraClock = console::clockPanel();
+    header->addWidget(extraClock);
     base->addWidget(mast);
     auto *center = new QHBoxLayout;
     center->setSpacing(1);
@@ -98,16 +102,38 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     side = new QFrame;
     side->setObjectName("side");
     side->setFixedWidth(132);
-    auto *subnav = new QVBoxLayout(side);
-    subnav->setSpacing(5);
-    subnav->setContentsMargins(7, 8, 7, 8);
+    auto *navArea = new QScrollArea(side);
+    auto *sideFrame = new QVBoxLayout(side);
+    sideFrame->setContentsMargins(0, 0, 0, 0);
+    sideFrame->addWidget(navArea);
+    navArea->setFrameShape(QFrame::NoFrame);
+    navArea->setWidgetResizable(true);
+    navArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *navContent = new QWidget;
+    navArea->setWidget(navContent);
+    auto *subnav = new QVBoxLayout(navContent);
+    subnav->setSpacing(3);
+    subnav->setContentsMargins(3, 4, 3, 4);
     auto section = [&](int i, console::Symbol glyph) {
         auto *b = tab(pages[i], glyph, false);
+        b->setFixedSize(116, 40);
+        b->setIconSize({20, 20});
+        b->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        if (i == 12) {
+            b->setIconSize({14, 14});
+            b->setStyleSheet("font-size:12px;padding:1px;");
+        }
+        b->setEnabled(Operators::allowed(store.permissions, i));
         sections[i] = b;
         subnav->addWidget(b);
         connect(b, &QToolButton::clicked, this, [this, i] { setPage(i); });
     };
+    section(10, console::Settings);
+    section(11, console::Replay);
     section(3, console::Camera);
+    section(12, console::Scan);
+    section(13, console::Tree);
+    section(14, console::Network);
     section(1, console::Settings);
     section(4, console::Network);
     section(2, console::Rig);
@@ -118,6 +144,14 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     subnav->addWidget(back);
     connect(back, &QPushButton::clicked, this, [this] { setPage(0); });
     center->addWidget(side);
+    for (auto i = headings.begin(); i != headings.end(); ++i)
+        i.value()->setEnabled(Operators::allowed(store.permissions, i.key()));
+    if (!(store.permissions & 1)) {
+        back->setText("返回首页");
+        disconnect(back, nullptr, this, nullptr);
+        connect(back, &QPushButton::clicked, this,
+                [this] { setPage(Operators::landing(store.permissions)); });
+    }
     stack = new QStackedWidget;
     center->addWidget(stack, 1);
     video = new VideoPage;
@@ -136,6 +170,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     layout->setContentsMargins(0, 0, 0, 0);
     devices = buildDevices();
     controls = device->createMonitorPanel(monitor);
+    device->setMonitorFrameProvider([this](const QString &ip) -> QImage {
+        return video->selectedHost() == ip ? video->previewFrame(video->selectedChannel()) : QImage();
+    });
     controls->setMinimumWidth(259);
     controls->setMaximumWidth(325);
     devices->setMinimumWidth(233);
@@ -151,8 +188,23 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         scroll->setWidget(w);
         stack->addWidget(scroll);
     }
-    for (int i = 0; i < 9; ++i) {
-        auto *shortCut = new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i + 1)), this);
+    for (auto *w : QList<QWidget *>{buildPreferences(), new Operators(s), buildSerial()}) {
+        auto *scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidget(w);
+        stack->addWidget(scroll);
+    }
+    for (int i = 0; i < 10; ++i) {
+        auto *shortCut =
+            new QShortcut(QKeySequence::fromString(QSettings()
+                                                       .value("desktop/key" + QString::number(i),
+                                                              QString("Ctrl+%1").arg((i + 1) % 10))
+                                                       .toString(),
+                                                   QKeySequence::PortableText),
+                          this);
+        navigation << shortCut;
+        shortCut->setEnabled(Operators::allowed(store.permissions, i));
         connect(shortCut, &QShortcut::activated, this, [this, i] { setPage(i); });
     }
     auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
@@ -187,6 +239,29 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     connect(fleet, &Fleet::selected, this, &Workbench::route);
     connect(atlas, &Atlas::selected, this, &Workbench::route);
     connect(&s, &Store::devicesChanged, this, &Workbench::renderProfiles);
+    connect(&s, &Store::devicesChanged, this, [this] {
+        for (const auto &profile : store.profiles()) {
+            if (profile.enabled)
+                continue;
+            if (Access::from(profile).startup)
+                Access::forgetStartup();
+            for (auto it = linkedChannels.begin(); it != linkedChannels.end();)
+                if (it.value().device.id == profile.id)
+                    it = linkedChannels.erase(it);
+                else
+                    ++it;
+            if (current.id == profile.id) {
+                cancelAccess();
+                authenticatedHost.clear();
+                unbind();
+                device->stopAll();
+                tofu->stopAll();
+                current = {};
+                session->setText("未连接设备");
+                report("档案停用，已断开控制及数据会话。正在播放的视频可在通道内单独停止。");
+            }
+        }
+    });
     connect(&s, &Store::deviceRemoved, this, [this](const Profile &p) {
         Access::forgetProfile(p);
         for (auto it = linkedChannels.begin(); it != linkedChannels.end();) {
@@ -346,6 +421,8 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         analyze->setText(ch ? "停止识别" : "本地识别");
         report(msg);
     });
+    if (!Operators::allowed(store.permissions, initial))
+        initial = Operators::landing(store.permissions);
     setPage(initial);
     renderProfiles();
     if (test)
@@ -357,7 +434,8 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             resize(qMin(1600, size.width() - 38), qMin(1020, size.height() - 68));
         }
         store.log("系统", "启动 " + pages.value(initial));
-        if (initial == 0 && !QSettings().value("access/start").toString().isEmpty()) {
+        if (initial == 0 && store.permissions == 127 &&
+            !QSettings().value("access/start").toString().isEmpty()) {
             Access a;
             if (Access::restore(store, a))
                 connectPlan(a);
@@ -394,10 +472,8 @@ QWidget *Workbench::buildDevices() {
         fleet->setKindFilter("IPC");
         setPage(3);
     });
-    menu->addAction("录像机管理", this, [this] {
-        fleet->setKindFilter("NVR");
-        setPage(3);
-    });
+    menu->addAction("录像机管理", this, [this] { setPage(11); });
+    menu->addAction("广域光电搜索器", this, [this] { setPage(12); });
     menu->addAction("ONVIF 取流", this, [this] { setPage(4); });
     menu->addAction("本地识别设置", this, [this] { setPage(8); });
     menu->addAction("停止当前通道", video, &VideoPage::stopCurrent);
@@ -408,6 +484,11 @@ QWidget *Workbench::buildDevices() {
     });
     connect(menu, &QMenu::aboutToShow, this,
             [clear] { clear->setEnabled(!QSettings().value("access/start").toString().isEmpty()); });
+    if (!(store.permissions & 16)) {
+        for (auto *action : menu->actions())
+            if (action->text() != "停止当前通道")
+                action->setVisible(false);
+    }
     tools->setMenu(menu);
     bar->addWidget(tools);
     body->addLayout(bar);
@@ -565,7 +646,8 @@ void Workbench::renderProfiles() {
     root->setIcon(0, console::symbol(console::Tree));
     QMap<QString, QTreeWidgetItem *> groups;
     for (auto &p : store.profiles()) {
-        if (!(p.name + " " + p.ip + " " + p.group).contains(search->text().trimmed(), Qt::CaseInsensitive))
+        if (!p.enabled ||
+            !(p.name + " " + p.ip + " " + p.group).contains(search->text().trimmed(), Qt::CaseInsensitive))
             continue;
         auto *parent = root;
         if (!p.group.isEmpty()) {
@@ -595,8 +677,9 @@ void Workbench::report(const QString &text, bool alarm) {
     if (alarm)
         message->setForeground(QColor("#ffc58c"));
     view->setItem(0, 1, message);
-    if (view->rowCount() > 100)
-        view->removeRow(100);
+    const int limit = alarm ? alarmLimit : messageLimit;
+    while (view->rowCount() > limit)
+        view->removeRow(limit);
     view->scrollToTop();
 }
 void Workbench::lookup() {
@@ -622,6 +705,8 @@ void Workbench::enroll(Profile p, bool edit, int stream) {
         QList<Profile> matches;
         if (!keyword.isEmpty())
             for (const auto &item : store.profiles()) {
+                if (!item.enabled)
+                    continue;
                 if (!p.ip.isEmpty() ? item.ip == p.ip
                                     : (item.name + " " + item.group + " " + item.ip)
                                           .contains(keyword, Qt::CaseInsensitive))
@@ -637,6 +722,10 @@ void Workbench::enroll(Profile p, bool edit, int stream) {
             search->setFocus();
             return;
         }
+    }
+    if (!p.enabled) {
+        report("该档案已停用，请先在系统设置中启用");
+        return;
     }
     auto a = Access::from(p);
     if (stream >= 0) {
@@ -797,10 +886,28 @@ void Workbench::route(const Profile &p, int action) {
 void Workbench::setPage(int i) {
     if (i < 0 || i >= pages.size())
         return;
+    if (!Operators::allowed(store.permissions, i)) {
+        statusBar()->showMessage("当前操作员无此页面权限", 4500);
+        return;
+    }
     if (immersive && i != page)
         setImmersive(false);
     page = i;
-    stack->setCurrentIndex(i == 9 ? 0 : i);
+    if (i == 11 || i == 12 || i == 3)
+        fleet->setKindFilter(i == 11 ? "NVR" : i == 12 ? "GSS" : "IPC");
+    if (i == 3 || i >= 10)
+        lastOptions = i;
+    if (sections.contains(i) && i != 2) {
+        auto *button = sections[i];
+        if (auto *scroll = side->findChild<QScrollArea *>())
+            scroll->ensureWidgetVisible(button, 0, 2);
+    }
+    stack->setCurrentIndex(i == 9               ? 0
+                           : i == 10            ? 9
+                           : i == 11 || i == 12 ? 3
+                           : i == 13            ? 10
+                           : i == 14            ? 11
+                                                : i);
     side->setVisible(sections.contains(i) && i != 2);
     headings.value(i, headings[3])->setChecked(true);
     if (sections.contains(i))
@@ -917,7 +1024,7 @@ bool Workbench::check(const QString &dir) {
     route(p, 4);
     statusBar()->showMessage("本机合成数据  ·  离屏界面测试");
     show();
-    for (int i = 0; i < stack->count(); ++i) {
+    for (int i = 0; i < pages.size(); ++i) {
         setPage(i);
         QApplication::processEvents();
         if (i == 2) {
@@ -937,7 +1044,7 @@ bool Workbench::check(const QString &dir) {
                 return false;
             }
         }
-        if (stack->currentIndex() != i || !grab().save(QDir(dir).filePath(keys[i] + ".png")))
+        if (page != i || !grab().save(QDir(dir).filePath(keys[i] + ".png")))
             return false;
     }
     setPage(9);
@@ -946,6 +1053,6 @@ bool Workbench::check(const QString &dir) {
         return false;
     events->showAlarm();
     close();
-    qInfo() << "PASS 10 pages, SQLite rollback, classification, alarm, map, CSV escaping";
+    qInfo() << "PASS 15 pages, SQLite rollback, classification, alarm, map, CSV escaping";
     return true;
 }

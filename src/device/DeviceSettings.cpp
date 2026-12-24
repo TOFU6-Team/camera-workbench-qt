@@ -54,7 +54,7 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
                 {6, "点选跟踪"}});
         for (const auto &name : {"中心 X", "中心 Y", "宽度", "高度"})
             value(name, 0);
-        r.detail = "后四项是待发送的图像像素坐标，设备只返回模式。关闭 AI 和目标识别时坐标置零。";
+        r.detail = "后四项是待发送的图像像素坐标，设备只返回模式。关闭 AI、目标识别和自动跟踪时坐标置零。";
         break;
     case 0x0B05: {
         r.writeCode = 0x0B06;
@@ -202,7 +202,7 @@ QByteArray pack(int query, const QByteArray &response, const QList<int> &v) {
     case 0x0B09:
         p += char(v[0]);
         for (int i = 1; i < 5; ++i)
-            p += be16(v[0] <= 2 ? 0 : v[i]);
+            p += be16(v[0] <= 3 ? 0 : v[i]);
         break;
     case 0x0B05:
         p += char(v[0] + 2 * v[1] + 4 * v[2] + 8 * v[3]);

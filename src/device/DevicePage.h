@@ -1,6 +1,8 @@
 #pragma once
+#include <QImage>
 #include <QWidget>
 #include <QStringList>
+#include <functional>
 
 class DevicePanel;
 class DevicePage final : public QWidget {
@@ -12,6 +14,7 @@ class DevicePage final : public QWidget {
     QWidget *createMonitorPanel(QWidget *parent);
     bool connectFromMonitor(const QString &ip, int port, const QString &user, const QString &password);
     void setMonitorTarget(const QString &ip);
+    void setMonitorFrameProvider(std::function<QImage(const QString &)> provider);
   public slots:
     void setHost(const QString &ip);
     void setPort(int port);

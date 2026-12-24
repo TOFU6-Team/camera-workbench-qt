@@ -3,7 +3,7 @@
 #include <QtGui>
 #include <array>
 
-bool LogReport::pdf(const QString &file, QSqlQuery query) {
+bool LogReport::pdf(const QString &file, QSqlQuery query, const Columns &fields) {
     QSaveFile out(file);
     if (!out.open(QIODevice::WriteOnly))
         return false;
@@ -13,8 +13,8 @@ bool LogReport::pdf(const QString &file, QSqlQuery query) {
         writer.setPageSize(QPageSize(QPageSize::A4));
         writer.setPageOrientation(QPageLayout::Landscape);
         writer.setPageMargins({13, 12, 13, 12}, QPageLayout::Millimeter);
-        writer.setTitle("TOFU6指挥系统 · 操作日志");
-        if (!render(writer, query))
+        writer.setTitle("TOFU6指挥系统 · " + fields.name);
+        if (!render(writer, std::move(query), fields))
             return false;
     }
     return out.commit();
@@ -22,7 +22,7 @@ bool LogReport::pdf(const QString &file, QSqlQuery query) {
 
 // Identical pagination for the PDF and the native print dialog. Each row is
 // laid out before painting, including the continuation of a very long note.
-bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query) {
+bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query, const Columns &fields) {
     if (!query.isActive() || device.width() <= 0 || device.height() <= 0)
         return false;
     QPainter painter(&device);
@@ -34,7 +34,9 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query) {
     if (height < 240)
         return false;
     const std::array<int, 6> columns{0, 74, 279, 390, 543, 1100};
-    QStringList titles{"ID", "本机时间", "模块", "来源", "日志内容"};
+    const auto &titles = fields.titles;
+    if (titles.size() != 5)
+        return false;
     const auto created = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm");
     int y = 0, page = 0;
     auto font = [&](int px, bool strong = false) {
@@ -51,7 +53,7 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query) {
         painter.scale(scale, scale);
         painter.setPen(QColor("#1e3749"));
         font(23, true);
-        painter.drawText(QRect(0, 0, 750, 42), Qt::AlignVCenter, "TOFU6指挥系统   /   操作日志");
+        painter.drawText(QRect(0, 0, 750, 42), Qt::AlignVCenter, "TOFU6指挥系统   /   " + fields.name);
         font(13);
         painter.drawText(QRect(650, 0, 450, 42), Qt::AlignVCenter | Qt::AlignRight, "导出时间   " + created);
         painter.fillRect(0, 50, 1100, 32, QColor("#286385"));
@@ -128,6 +130,6 @@ bool LogReport::render(QPagedPaintDevice &device, QSqlQuery query) {
         }
     }
     if (!count)
-        painter.drawText(QRect(0, 98, 1100, 40), Qt::AlignCenter, "当前筛选范围内无日志");
+        painter.drawText(QRect(0, 98, 1100, 40), Qt::AlignCenter, "当前筛选范围内无记录");
     return painter.end() && !query.lastError().isValid();
 }

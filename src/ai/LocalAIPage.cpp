@@ -136,7 +136,7 @@ struct LocalAIPage::Impl {
         bar->addWidget(new QLabel("画面来源"));
         source->setObjectName("aiSource");
         source->addItems({"本地图片", "48M 当前预览", "本地回放画面"});
-        for (int i = 1; i <= 16; ++i)
+        for (int i = 1; i <= VideoPage::ChannelCount; ++i)
             source->addItem(QString("视频监控  ·  CH %1").arg(i, 2, 10, QChar('0')));
         source->setCurrentIndex(1);
         bar->addWidget(source, 1);
@@ -638,7 +638,7 @@ LocalAIPage::~LocalAIPage() {
     stop();
 }
 bool LocalAIPage::analyzeChannel(int channel) {
-    if (channel < 1 || channel > 16 || d->worker.running())
+    if (channel < 1 || channel > VideoPage::ChannelCount || d->worker.running())
         return false;
     d->three->click();
     if (d->backend->currentData() != "onnx" || !QFileInfo(absolute(d->model)).isFile() ||

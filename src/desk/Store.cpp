@@ -3,8 +3,8 @@
 #include <cmath>
 
 QString Profile::validate() const {
-    if (name.trimmed().isEmpty() || name.size() > 80 || group.size() > 80 ||
-        !QStringList{"IPC", "NVR"}.contains(kind))
+    if (name.trimmed().isEmpty() || name.size() > 80 || group.size() > 80 || vendor.size() > 100 ||
+        model.size() > 100 || note.size() > 512 || !QStringList{"IPC", "NVR", "GSS"}.contains(kind))
         return "请检查设备名称、分组和类型。";
     QHostAddress addr(ip);
     if (ip.split('.').size() != 4 || addr.protocol() != QAbstractSocket::IPv4Protocol ||
@@ -27,9 +27,9 @@ QString Profile::validate() const {
     return {};
 }
 QJsonObject Profile::toJson() const {
-    return {{"name", name},       {"ip", ip},   {"type", kind},       {"group", group},
-            {"main", main},       {"sub", sub}, {"control", control}, {"data", data},
-            {"located", located}, {"lat", lat}, {"lon", lon}};
+    return {{"name", name}, {"ip", ip},           {"type", kind},       {"group", group},   {"main", main},
+            {"sub", sub},   {"control", control}, {"data", data},       {"vendor", vendor}, {"model", model},
+            {"note", note}, {"enabled", enabled}, {"located", located}, {"lat", lat},       {"lon", lon}};
 }
 Profile Profile::fromJson(const QJsonObject &o) {
     Profile p;
@@ -42,6 +42,10 @@ Profile Profile::fromJson(const QJsonObject &o) {
     p.control = o["control"].toInt(8888);
     p.data = o["data"].toInt(8089);
     p.located = o["located"].toBool();
+    p.vendor = o["vendor"].toString().trimmed();
+    p.model = o["model"].toString().trimmed();
+    p.note = o["note"].toString().trimmed();
+    p.enabled = o["enabled"].toBool(true);
     p.lat = o["lat"].toDouble();
     p.lon = o["lon"].toDouble();
     return p;
@@ -55,19 +59,22 @@ Store::Store(const QString &path) {
         return;
     }
     QSqlQuery q(db);
-    const QStringList ddl = {"PRAGMA journal_mode=WAL",
-                             "CREATE TABLE IF NOT EXISTS device (id INTEGER PRIMARY KEY, name TEXT NOT NULL "
-                             "UNIQUE, profile TEXT NOT NULL)",
-                             "CREATE TABLE IF NOT EXISTS diary (id INTEGER PRIMARY KEY, stamp TEXT, module "
-                             "TEXT, source TEXT, note TEXT)",
-                             "CREATE TABLE IF NOT EXISTS event (id INTEGER PRIMARY KEY, stamp TEXT, source "
-                             "TEXT, kind TEXT, frame TEXT, data BLOB, ack INTEGER DEFAULT 0)",
-                             "CREATE TABLE IF NOT EXISTS hourly (hour TEXT,source TEXT,kind TEXT,class_id "
-                             "INTEGER,amount INTEGER NOT NULL,"
-                             "PRIMARY KEY(hour,source,kind,class_id))",
-                             "CREATE INDEX IF NOT EXISTS event_idx ON event(stamp, source)",
-                             "CREATE INDEX IF NOT EXISTS event_kind_stamp ON event(kind, stamp)",
-                             "CREATE INDEX IF NOT EXISTS diary_idx ON diary(stamp)"};
+    const QStringList ddl = {
+        "PRAGMA journal_mode=WAL",
+        "CREATE TABLE IF NOT EXISTS local_operator(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE "
+        "NOCASE, salt BLOB, verifier BLOB,rights INTEGER NOT NULL, note TEXT, active INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS device (id INTEGER PRIMARY KEY, name TEXT NOT NULL "
+        "UNIQUE, profile TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS diary (id INTEGER PRIMARY KEY, stamp TEXT, module "
+        "TEXT, source TEXT, note TEXT)",
+        "CREATE TABLE IF NOT EXISTS event (id INTEGER PRIMARY KEY, stamp TEXT, source "
+        "TEXT, kind TEXT, frame TEXT, data BLOB, ack INTEGER DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS hourly (hour TEXT,source TEXT,kind TEXT,class_id "
+        "INTEGER,amount INTEGER NOT NULL,"
+        "PRIMARY KEY(hour,source,kind,class_id))",
+        "CREATE INDEX IF NOT EXISTS event_idx ON event(stamp, source)",
+        "CREATE INDEX IF NOT EXISTS event_kind_stamp ON event(kind, stamp)",
+        "CREATE INDEX IF NOT EXISTS diary_idx ON diary(stamp)"};
     for (const QString &s : ddl)
         if (!q.exec(s)) {
             error = q.lastError().text();
@@ -127,12 +134,14 @@ bool Store::importProfiles(const QJsonArray &list) {
         };
         if (!v.isObject())
             return reject("JSON 对象");
-        for (auto key : {"name", "ip", "group", "type", "main", "sub"})
+        for (auto key : {"name", "ip", "group", "type", "main", "sub", "vendor", "model", "note"})
             if (o.contains(key) && !o.value(key).isString())
                 return reject(key);
         for (auto key : {"control", "data"})
             if (o.contains(key) && (o.value(key).toInt() < 1 || o.value(key).toInt() > 65535))
                 return reject(key);
+        if (o.contains("enabled") && !o["enabled"].isBool())
+            return reject("enabled");
         if (o.contains("located") && !o.value("located").isBool())
             return reject("located");
         for (auto key : {"lat", "lon"})
@@ -158,19 +167,48 @@ bool Store::importProfiles(const QJsonArray &list) {
     return true;
 }
 bool Store::remove(int id) {
+    for (const auto &p : profiles())
+        if (p.id == id)
+            return removeBatch({p});
+    return fail("未删除档案，请重新选择。");
+}
+bool Store::removeBatch(const QList<Profile> &expected) {
+    if (expected.isEmpty() || !db.transaction())
+        return fail("未选中档案或无法开启事务。");
     QSqlQuery q(db);
-    Profile removed;
-    for (const auto &item : profiles())
-        if (item.id == id) {
-            removed = item;
-            break;
+    q.prepare("DELETE FROM device WHERE id=? AND profile=?");
+    QHash<int, Profile> current;
+    for (const auto &p : profiles())
+        current.insert(p.id, p);
+    for (const auto &p : expected) {
+        if (!p.id || !current.contains(p.id) || current.value(p.id).toJson() != p.toJson()) {
+            db.rollback();
+            return fail("档案在确认期间发生了变化，已撤回整批删除。");
         }
-    q.prepare("DELETE FROM device WHERE id=?");
-    q.addBindValue(id);
-    if (!q.exec() || q.numRowsAffected() != 1)
-        return fail("未删除档案，请重新选择。");
-    emit deviceRemoved(removed);
-    log("设备档案", "移除本机档案", removed.ip);
+        // Re-read the exact JSON stored by older clients, including their omitted fields.
+        QSqlQuery check(db);
+        check.prepare("SELECT profile FROM device WHERE id=?");
+        check.addBindValue(p.id);
+        if (!check.exec() || !check.next()) {
+            db.rollback();
+            return fail("档案已移除");
+        }
+        q.bindValue(0, p.id);
+        q.bindValue(1, check.value(0));
+        check.finish();
+        if (!q.exec() || q.numRowsAffected() != 1) {
+            db.rollback();
+            return fail("移除失败，已撤回整批删除。");
+        }
+    }
+    if (!db.commit()) {
+        db.rollback();
+        return fail(db.lastError().text());
+    }
+    for (const auto &p : expected)
+        emit deviceRemoved(p);
+    log("设备档案", QString("移除 %1 条本机档案").arg(expected.size()),
+        expected.size() == 1 ? expected.first().ip : QString{});
     emit devicesChanged();
     return true;
 }
@@ -183,7 +221,7 @@ void Store::log(const QString &area, const QString &text, const QString &device)
     q.addBindValue(stamp());
     q.addBindValue(area);
     q.addBindValue(device.isNull() ? QStringLiteral("") : device);
-    q.addBindValue(text.left(1024));
+    q.addBindValue((operatorName.isEmpty() ? text : "[" + operatorName + "] " + text).left(1024));
     if (!q.exec()) {
         fail(q.lastError().text());
         return;

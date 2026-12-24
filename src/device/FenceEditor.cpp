@@ -1,0 +1,312 @@
+#include "FenceEditor.h"
+#include <QtWidgets>
+#include <QtEndian>
+#include <functional>
+
+namespace CameraWire {
+namespace {
+QByteArray encodeZone(const QPolygon &points) {
+    QByteArray bytes(228, 0);
+    if (!points.isEmpty())
+        qToLittleEndian<qint32>(1, bytes.data());
+    for (int i = 0; i < points.size(); ++i) {
+        char *slot = bytes.data() + 4 + 12 * i;
+        qToLittleEndian<qint32>(i + 1, slot);
+        qToLittleEndian<qint32>(points[i].x(), slot + 4);
+        qToLittleEndian<qint32>(points[i].y(), slot + 8);
+    }
+    return bytes;
+}
+
+bool valid(const QPolygon &points) {
+    const int n = points.size();
+    if (n < 3 || n > 6)
+        return false;
+    for (int i = 0; i < n; ++i) {
+        const auto &p = points[i];
+        const auto a = points[(i + 1) % n] - p, b = points[(i + n - 1) % n] - p;
+        if (qint64(a.x()) * b.y() == qint64(a.y()) * b.x())
+            return false;
+        const QLineF edge(p, points[(i + 1) % n]);
+        for (int j = i + 2; j < n; ++j) {
+            if (i == 0 && j == n - 1)
+                continue;
+            if (edge.intersects(QLineF(points[j], points[(j + 1) % n])) == QLineF::BoundedIntersection)
+                return false;
+        }
+    }
+    return true;
+}
+
+QString describe(const QPolygon &points) {
+    QStringList text;
+    for (auto point : points)
+        text << QString("(%1, %2)").arg(point.x()).arg(point.y());
+    return text.isEmpty() ? QString("无围栏") : text.join("   ");
+}
+
+class Canvas final : public QWidget {
+  public:
+    explicit Canvas(const QImage &image, const QPolygon &zone) : frame(image), original(zone) {
+        setMinimumSize(420, 200);
+        setObjectName("fenceCanvas");
+        setCursor(Qt::CrossCursor);
+    }
+    QImage frame;
+    QPolygon original, draft;
+    QSize source;
+    std::function<void()> changed;
+    int selectionSize = -1;
+    QPoint anchor{-1, -1};
+    QRect selection;
+
+    QRect target() const {
+        const QSize extent = frame.size().scaled(size(), Qt::KeepAspectRatio);
+        return QRect((width() - extent.width()) / 2, (height() - extent.height()) / 2,
+                     extent.width(), extent.height());
+    }
+
+    bool fits() const {
+        if (source.isEmpty())
+            return false;
+        for (auto point : original)
+            if (!QRect(QPoint(0, 0), source).contains(point))
+                return false;
+        return true;
+    }
+
+    QPoint mapPoint(QMouseEvent *event) const {
+        const QRect area = target();
+        const auto p = event->position().toPoint();
+        if (!fits() || !area.contains(p))
+            return QPoint(-1, -1);
+        return QPoint(int(qint64(p.x() - area.x()) * source.width() / area.width()),
+                      int(qint64(p.y() - area.y()) * source.height() / area.height()));
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        anchor = QPoint(-1, -1);
+        const auto point = mapPoint(event);
+        if (event->button() != Qt::LeftButton || point.x() < 0)
+            return;
+        if (selectionSize >= 0) {
+            anchor = point;
+            const QPoint pad(selectionSize / 2, selectionSize / 2);
+            selection = QRect(point - pad, QSize(selectionSize, selectionSize));
+            if (!QRect(QPoint(), source).contains(selection))
+                selection = {};
+            changed();
+        } else if (draft.size() < 6 && !draft.contains(point)) {
+            draft << point;
+            changed();
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override {
+        if (selectionSize == 0 && (event->buttons() & Qt::LeftButton))
+            resizeBox(mapPoint(event));
+    }
+    void mouseReleaseEvent(QMouseEvent *event) override {
+        if (selectionSize == 0 && event->button() == Qt::LeftButton)
+            resizeBox(mapPoint(event));
+    }
+    void resizeBox(QPoint end) {
+        selection = end.x() < 0 || anchor.x() < 0 ? QRect() : QRect(anchor, end).normalized();
+        changed();
+    }
+
+    void paintEvent(QPaintEvent *) override {
+        const QRect area = target();
+        QPainter paint(this);
+        paint.fillRect(rect(), QColor("#1e2229"));
+        paint.setRenderHint(QPainter::SmoothPixmapTransform);
+        paint.drawImage(area, frame);
+        if (!fits())
+            return;
+        paint.setRenderHint(QPainter::Antialiasing);
+        auto outline = [&](const QPolygon &zone, QColor color) {
+            QPolygonF scaled;
+            for (auto point : zone)
+                scaled << QPointF(area.x() + double(point.x()) * area.width() / source.width(),
+                                  area.y() + double(point.y()) * area.height() / source.height());
+            paint.setPen(QPen(color, 2));
+            paint.setBrush(Qt::NoBrush);
+            if (scaled.size() >= 3)
+                paint.drawPolygon(scaled);
+            else if (scaled.size() == 2)
+                paint.drawPolyline(scaled);
+            paint.setBrush(color);
+            for (auto point : scaled)
+                paint.drawEllipse(point, 4, 4);
+        };
+        outline(original, QColor("#ffc457"));
+        outline(draft, QColor("#28e2e2"));
+        if (!selection.isEmpty())
+            outline(QPolygon(selection), QColor("#28e2e2"));
+    }
+};
+} // namespace
+
+bool pickBox(QWidget *parent, const QImage &snapshot, QList<int> &values) {
+    QDialog dialog(parent);
+    dialog.setObjectName("monitorSelection");
+    dialog.setWindowTitle("核对跟踪区域");
+    dialog.resize(640, 480);
+    auto *layout = new QVBoxLayout(&dialog);
+    const int side = values.at(3);
+    layout->addWidget(new QLabel(side ? QString("核对原图宽高后，点选 %1 × %1 像素区域的中心。").arg(side)
+                                      : QString("核对原图宽高后，拖动鼠标框选区域。")));
+    auto *line = new QHBoxLayout;
+    layout->addLayout(line);
+    auto input = [&](const QString &title, const QString &key) {
+        auto *s = new QSpinBox;
+        s->setObjectName(key);
+        s->setRange(0, 65535);
+        s->setSpecialValueText("请填写");
+        line->addWidget(new QLabel(title));
+        line->addWidget(s);
+        return s;
+    };
+    auto *w = input("原图宽", "boxWidth");
+    auto *h = input("高", "boxHeight");
+    line->addStretch();
+    auto *canvas = new Canvas(snapshot, {});
+    canvas->setObjectName("boxCanvas");
+    canvas->selectionSize = side;
+    layout->addWidget(canvas, 1);
+    auto *status = new QLabel;
+    layout->addWidget(status);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    canvas->changed = [=] {
+        const auto box = canvas->selection;
+        const bool valid = box.width() > 1 && box.height() > 1;
+        buttons->button(QDialogButtonBox::Ok)->setEnabled(valid);
+        status->setText(!valid ? QString("仅适用于未裁切的同机视频，请在画面范围内选择。")
+                     : QString("中心 (%1, %2)     范围 %3 × %4").arg(box.center().x()).arg(box.center().y())
+                           .arg(box.width()).arg(box.height()));
+        canvas->update();
+    };
+    for (auto *spin : {w, h})
+        QObject::connect(spin, &QSpinBox::valueChanged, &dialog, [=] {
+            canvas->source = QSize(w->value(), h->value());
+            canvas->selection = {};
+            canvas->changed();
+        });
+    canvas->changed();
+    if (dialog.exec() != QDialog::Accepted || canvas->selection.isEmpty())
+        return false;
+    const auto box = canvas->selection;
+    values = {values.first(), box.center().x(), box.center().y(), box.width(), box.height()};
+    return true;
+}
+
+bool singleFence(const QByteArray &reply, QPolygon &points) {
+    points.clear();
+    if (reply.size() != 229 || reply.at(0) != 0)
+        return false;
+    const char *data = reply.constData() + 1;
+    for (int i = 0; i < 6; ++i) {
+        const auto *slot = data + 4 + 12 * i;
+        if (!qFromLittleEndian<qint32>(slot))
+            break;
+        const auto x = qFromLittleEndian<qint32>(slot + 4), y = qFromLittleEndian<qint32>(slot + 8);
+        if (x < 0 || y < 0 || x > 65535 || y > 65535)
+            return false;
+        points << QPoint(x, y);
+    }
+    // Exact round trip also rejects unknown flags, skipped slots and populated trailing zones.
+    return (points.isEmpty() || valid(points)) && reply.mid(1) == encodeZone(points);
+}
+
+QByteArray editFence(QWidget *parent, const QString &host, const QImage &snapshot,
+                     const QPolygon &existing, QString &change) {
+    QDialog dialog(parent);
+    dialog.setWindowTitle("绘制围栏 · " + host);
+    dialog.setObjectName("fenceEditor");
+    dialog.resize(700, 520);
+    auto *layout = new QVBoxLayout(&dialog);
+    auto *tip = new QLabel("请核对主码流原始尺寸，勿使用裁切或拼接画面。黄色为设备原围栏，青色为草稿。"
+                          "请顺序点选 3–6 个顶点。协议已在模拟设备验证，尚未验证实机。");
+    tip->setWordWrap(true);
+    layout->addWidget(tip);
+    auto *line = new QHBoxLayout;
+    auto dimension = [&](const QString &label, const QString &key) {
+        auto *n = new QSpinBox;
+        n->setRange(0, 65535);
+        n->setSpecialValueText("请填写");
+        n->setObjectName(key);
+        line->addWidget(new QLabel(label));
+        line->addWidget(n);
+        return n;
+    };
+    auto *w = dimension("主码流宽", "fenceWidth");
+    auto *h = dimension("高", "fenceHeight");
+    line->addStretch();
+    layout->addLayout(line);
+    auto *canvas = new Canvas(snapshot, existing);
+    layout->addWidget(canvas, 1);
+    auto *status = new QLabel;
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    auto *bar = new QHBoxLayout;
+    layout->addLayout(bar);
+    auto button = [&](const QString &name, const QString &key) {
+        auto *keyButton = new QPushButton(name);
+        keyButton->setObjectName(key);
+        keyButton->setAutoDefault(false);
+        bar->addWidget(keyButton);
+        return keyButton;
+    };
+    auto *undo = button("撤销一点", "fenceUndo");
+    auto *reset = button("重新绘制", "fenceReset");
+    auto *clear = button("清除围栏…", "fenceClear");
+    bar->addStretch();
+    auto *save = button("应用围栏…", "fenceSave");
+    auto *cancel = button("取消", "fenceCancel");
+    canvas->changed = [=] {
+        const bool ready = canvas->fits();
+        const auto &points = canvas->draft;
+        status->setText(!ready ? QString("请填写能够容纳原围栏的主码流宽高。")
+                               : points.isEmpty() ? "当前区域    " + describe(existing)
+                               : QString("草稿    %1%2").arg(describe(points),
+                                      valid(points) ? "" : "    不能交叉或连续三点共线"));
+        undo->setEnabled(!points.isEmpty());
+        reset->setEnabled(!points.isEmpty());
+        save->setEnabled(ready && points != existing && valid(points));
+        clear->setEnabled(ready && !existing.isEmpty());
+        canvas->update();
+    };
+    for (auto *input : {w, h})
+        QObject::connect(input, &QSpinBox::valueChanged, &dialog, [=] {
+            canvas->source = QSize(w->value(), h->value());
+            canvas->draft.clear();
+            canvas->changed();
+        });
+    QObject::connect(undo, &QPushButton::clicked, &dialog, [=] {
+        if (!canvas->draft.isEmpty())
+            canvas->draft.removeLast();
+        canvas->changed();
+    });
+    QObject::connect(reset, &QPushButton::clicked, &dialog, [=] {
+        canvas->draft.clear();
+        canvas->changed();
+    });
+    QObject::connect(save, &QPushButton::clicked, &dialog, &QDialog::accept);
+    QObject::connect(clear, &QPushButton::clicked, &dialog, [&] { dialog.done(2); });
+    QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    canvas->changed();
+    const int result = dialog.exec();
+    if (!canvas->fits() || (result != 2 && result != QDialog::Accepted))
+        return {};
+    const QPolygon next = result == 2 ? QPolygon{} : canvas->draft;
+    if (next == existing || (result != 2 && !valid(next)))
+        return {};
+    change = QString("主码流  %1 × %2\n原围栏  %3\n%4")
+                 .arg(w->value()).arg(h->value()).arg(describe(existing),
+                      next.isEmpty() ? "清除设备当前围栏" : "新围栏  " + describe(next));
+    return encodeZone(next);
+}
+} // namespace CameraWire

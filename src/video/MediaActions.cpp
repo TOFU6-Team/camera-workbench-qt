@@ -1,0 +1,173 @@
+#include "MediaReview.h"
+#include <QtWidgets>
+#include <QPrintPreviewDialog>
+#include <QPrinter>
+
+namespace media {
+namespace {
+bool drawReport(QPagedPaintDevice &device, const QStringList &paths) {
+    QPainter painter(&device);
+    if (!painter.isActive() || paths.isEmpty())
+        return false;
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    for (int n = 0; n < paths.size(); ++n) {
+        if (n && !device.newPage())
+            return false;
+        QImageReader reader(paths[n]);
+        const auto size = reader.size();
+        if (size.isEmpty() || qint64(size.width()) * size.height() > 200000000)
+            return false;
+        reader.setAutoTransform(true);
+        if (qMax(size.width(), size.height()) > 2400)
+            reader.setScaledSize(size.scaled(2400, 2400, Qt::KeepAspectRatio));
+        const auto image = reader.read();
+        if (image.isNull())
+            return false;
+        const QFileInfo file(paths[n]);
+        const int w = device.width(), h = device.height(), pad = w / 22;
+        QFont font = painter.font();
+        font.setPixelSize(w / 30);
+        painter.setFont(font);
+        painter.setPen(QColor("#203849"));
+        painter.drawText(QRect(pad, pad, w - 2 * pad, pad), Qt::AlignLeft, "TOFU6 指挥系统 · 图片报告");
+        font.setPixelSize(w / 50);
+        painter.setFont(font);
+        painter.drawText(QRect(pad, 2 * pad, w - 2 * pad, pad), Qt::AlignLeft,
+                         painter.fontMetrics().elidedText(file.fileName(), Qt::ElideMiddle, w - 2 * pad));
+        painter.drawText(QRect(pad, h - 2 * pad, w - 2 * pad, pad), Qt::AlignLeft,
+                         "文件修改时间  " + file.lastModified().toString("yyyy-MM-dd HH:mm:ss"));
+        painter.drawText(QRect(pad, h - 2 * pad, w - 2 * pad, pad), Qt::AlignRight,
+                         QString("%1 / %2").arg(n + 1).arg(paths.size()));
+        const QRect area(pad, 3 * pad, w - 2 * pad, h - 6 * pad);
+        QRect target(QPoint(), image.size().scaled(area.size(), Qt::KeepAspectRatio));
+        target.moveCenter(area.center());
+        painter.drawImage(target, image);
+    }
+    return painter.end();
+}
+} // namespace
+
+bool Review::photosOnly() const {
+    return kind->currentIndex() == 2 || kind->currentIndex() == 4;
+}
+
+QStringList Review::checkedFiles(bool all) const {
+    QStringList paths;
+    for (int row = 0; row < files->rowCount(); ++row) {
+        auto *item = files->item(row, 0);
+        if (item && (all || item->checkState() == Qt::Checked))
+            paths << item->data(Qt::UserRole).toString();
+    }
+    if (!all && paths.isEmpty() && !location.isEmpty())
+        paths << location;
+    return paths;
+}
+
+void Review::syncMediaActions() {
+    const bool images = photosOnly() && !video;
+    const bool selected = !checkedFiles().isEmpty();
+    const bool listed = files->currentRow() >= 0;
+    save->setEnabled(selected && !exporting);
+    remove->setEnabled(selected && !exporting && (listed || location.isEmpty()));
+    clearList->setEnabled(files->rowCount() && !exporting);
+    pdf->setVisible(images);
+    print->setVisible(images);
+    pdf->setEnabled(selected);
+    print->setEnabled(selected);
+    speed->setVisible(images);
+    speedLabel->setVisible(images);
+    rate->setVisible(!images);
+    prev->setToolTip(images ? "上一张" : "上一个");
+    next->setToolTip(images ? "下一张" : "下一个");
+    prev->setAccessibleName(prev->toolTip());
+    next->setAccessibleName(next->toolTip());
+    progress->setRange(0, images ? qMax(0, files->rowCount() - 1) : 10000);
+    progress->setEnabled(images ? files->rowCount() > 1 : duration > 0);
+    toggle->setEnabled(images ? files->rowCount() > 1 : video);
+    toggle->setText((slides.isActive() || channel.active()) ? "暂停" : "播放");
+    updateTime();
+}
+
+void Review::report(bool toPrinter) {
+    const auto paths = checkedFiles();
+    if (paths.isEmpty() || !photosOnly())
+        return;
+    slides.stop();
+    syncMediaActions();
+    if (toPrinter) {
+        QPrinter printer(QPrinter::HighResolution);
+        printer.setDocName("TOFU6 图片报告");
+        QPrintPreviewDialog preview(&printer, this);
+        preview.setWindowTitle("图片报告打印预览");
+        connect(&preview, &QPrintPreviewDialog::paintRequested, this, [this, paths](QPrinter *p) {
+            if (!drawReport(*p, paths))
+                notice->setText("打印预览失败，请检查图片");
+        });
+        preview.exec();
+        return;
+    }
+    auto destination = QFileDialog::getSaveFileName(this, "保存图片报告", "TOFU6-图片报告.pdf", "PDF (*.pdf)");
+    if (destination.isEmpty())
+        return;
+    if (!destination.endsWith(".pdf", Qt::CaseInsensitive))
+        destination += ".pdf";
+    QSaveFile output(destination);
+    bool ok = output.open(QIODevice::WriteOnly);
+    if (ok) {
+        QPdfWriter writer(&output);
+        writer.setResolution(180);
+        writer.setTitle("TOFU6 图片报告");
+        ok = drawReport(writer, paths);
+    }
+    notice->setText(ok && output.commit() ? QString("已保存 %1 页图片报告").arg(paths.size())
+                                          : QString("报告失败，请检查图片或目录"));
+}
+
+void Review::moveToBin(bool all) {
+    const auto items = checkedFiles(all);
+    if (items.isEmpty() || exporting)
+        return;
+    slides.stop();
+    syncMediaActions();
+    QMessageBox prompt(QMessageBox::Question, all ? "清空当前查询" : "删除所选文件",
+                       QString("将%1的 %2 个本地文件移入各自目录下的 .tofu6-trash 文件夹？\n"
+                               "右键列表可撤销本次操作。正在录像的文件会跳过。")
+                           .arg(all ? "当前查询结果" : "所选").arg(items.size()),
+                       QMessageBox::Yes | QMessageBox::Cancel, this);
+    prompt.button(QMessageBox::Yes)->setText("移入回收站");
+    prompt.button(QMessageBox::Cancel)->setText("取消");
+    prompt.setDefaultButton(QMessageBox::Cancel);
+    if (prompt.exec() != QMessageBox::Yes)
+        return;
+    if (items.contains(location))
+        clearMedia();
+    moved.clear();
+    for (const auto &item : items) {
+        const QFileInfo file(item);
+        if (!file.isFile() || file.isSymLink() || (recording && recording(item)))
+            continue;
+        const auto bin = file.dir().filePath(".tofu6-trash");
+        if (QFileInfo(bin).isSymLink() || !QDir().mkpath(bin))
+            continue;
+        const auto destination = QDir(bin).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces)
+                                                    + "-" + file.fileName());
+        if (QFile::rename(item, destination))
+            moved.append(qMakePair(destination, item));
+    }
+    refresh();
+    notice->setText(QString("移入回收站 %1 / %2 个").arg(moved.size()).arg(items.size()));
+}
+
+void Review::restore() {
+    int restored = 0;
+    for (int i = int(moved.size()) - 1; i >= 0; --i) {
+        const auto &pair = moved.at(i);
+        if (!QFileInfo(pair.first).isSymLink() && QFile::rename(pair.first, pair.second)) {
+            moved.removeAt(i);
+            ++restored;
+        }
+    }
+    refresh();
+    notice->setText(QString("已恢复 %1 个，未恢复 %2 个").arg(restored).arg(moved.size()));
+}
+} // namespace media

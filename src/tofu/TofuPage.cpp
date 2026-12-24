@@ -70,6 +70,7 @@ class Canvas : public QGraphicsView {
     QList<QPolygonF> zones;
     QPolygonF drawing;
     bool drawMode = false;
+    std::function<void(bool)> drawingChanged;
     bool displayBoxes = true, displayZones = true, crosshair = true;
     bool tracks = true;
     int category = All;
@@ -147,6 +148,8 @@ class Canvas : public QGraphicsView {
     }
     void startDrawing(bool enable) {
         drawMode = enable;
+        if (drawingChanged)
+            drawingChanged(enable);
         if (enable)
             drawing.clear();
         setDragMode(enable ? NoDrag : ScrollHandDrag);
@@ -372,6 +375,8 @@ class TofuPage::Impl : public QObject {
     QComboBox *mode = new QComboBox;
     QTableWidget *paramTable = new QTableWidget(0, 2);
     QTableWidget *times = new QTableWidget(0, 2);
+    QTableWidget *guidance = new QTableWidget(0, 2);
+    quint64 guideCount = 0;
     QList<QLineEdit *> identity;
     QLabel *readAt = new QLabel;
     QLabel *position = new QLabel;
@@ -521,7 +526,9 @@ class TofuPage::Impl : public QObject {
         library->setPopupMode(QToolButton::InstantPopup);
         menu->addAction("打开图像目录…", this, [this] { chooseFolder(); });
         menu->addAction("导入 8089…", this, [this] { importFile(); });
+        menu->addAction("画面另存为 PNG…", this, [this] { exportPreview(); });
         menu->addAction("全部 CSV…", this, [this] { exportCsv(); });
+        menu->addAction("引导记录 CSV…", this, [this] { exportGuidance(); });
         menu->addSeparator();
         menu->addAction("合成演示", this, [this] {
             emit q->manualDataSession();
@@ -616,7 +623,8 @@ class TofuPage::Impl : public QObject {
         table->setColumnWidth(0, 72);
         table->setColumnWidth(1, 49);
         table->setAlternatingRowColors(true);
-        g->addWidget(table, 1);
+        g->addWidget(table, 2);
+        g->addWidget(times, 1);
         connect(table, &QTableWidget::currentCellChanged, this, [this] {
             if (onlineView)
                 follow->setChecked(false);
@@ -626,6 +634,7 @@ class TofuPage::Impl : public QObject {
             rebuild(onlineView && follow->isChecked());
         });
         g->addWidget(button("打开图像目录…", [this] { chooseFolder(); }));
+        g->addWidget(button("导出筛选结果 CSV…", [this] { exportCsv(true); }));
         g->addWidget(button("导出全部 CSV…", [this] { exportCsv(); }));
         tabs->setObjectName("tofuPages");
         tabs->addTab(controls(), "控制/参数");
@@ -767,8 +776,18 @@ class TofuPage::Impl : public QObject {
         form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         form->setHorizontalSpacing(24);
         form->addRow("开启 / 关闭", bandToggle);
-        for (auto *field : {irStart, irEnd})
+        irStart->setObjectName("tofuIRStart");
+        irEnd->setObjectName("tofuIREnd");
+        for (auto *field : {irStart, irEnd}) {
+            const auto key = "tofu/" + field->objectName();
+            const auto saved = QSettings().value(key).toTime();
+            if (saved.isValid())
+                field->setTime(saved);
             field->setDisplayFormat("HH:mm:ss");
+            connect(field, &QTimeEdit::timeChanged, this, [key](const QTime &time) {
+                QSettings().setValue(key, time);
+            });
+        }
         form->addRow("红外运行开始时间", irStart);
         form->addRow("红外运行结束时间", irEnd);
         layout->addWidget(group);
@@ -899,7 +918,11 @@ class TofuPage::Impl : public QObject {
         speed->setRange(0, 63);
         connect(slide, &QSlider::valueChanged, speed, &QSpinBox::setValue);
         connect(speed, &QSpinBox::valueChanged, slide, &QSlider::setValue);
-        speed->setValue(13);
+        speed->setObjectName("tofuSpeed");
+        speed->setValue(QSettings().value("tofu/handSpeed", 13).toInt());
+        connect(speed, &QSpinBox::valueChanged, this, [](int value) {
+            QSettings().setValue("tofu/handSpeed", value);
+        });
         auto *top = new QHBoxLayout;
         top->addWidget(arm);
         top->addWidget(label("速度"));
@@ -978,7 +1001,12 @@ class TofuPage::Impl : public QObject {
         auto *grid = new QGridLayout(shield);
         grid->setContentsMargins(6, 7, 6, 3);
         grid->setSpacing(4);
-        grid->addWidget(button("开始绘制区域", [this] {
+        auto *draw = button("开始绘制区域", [this] {
+            if (canvas->drawMode) {
+                canvas->startDrawing(false);
+                note("已结束绘制。写入区域前请核对草稿");
+                return;
+            }
             if (canvas->previewImage.isNull()) {
                 note("请先接收设备图像或打开本地图片");
                 return;
@@ -992,7 +1020,11 @@ class TofuPage::Impl : public QObject {
             }
             canvas->startDrawing(true);
             note("左键选取 3–8 点，右键撤销，双击结束");
-        }), 0, 0);
+        });
+        canvas->drawingChanged = [draw](bool active) {
+            draw->setText(active ? "结束绘制区域" : "开始绘制区域");
+        };
+        grid->addWidget(draw, 0, 0);
         grid->addWidget(button("清空区域", [this] {
             confirm(15, {{"ControlType", "SetIgnoreArea"}, {"IgnoreArea", QJsonObject{{"AreaItem", 0}}}},
                     "清空设备的屏蔽区域");
@@ -1001,9 +1033,11 @@ class TofuPage::Impl : public QObject {
         hide->setCheckable(true);
         connect(hide, &QPushButton::toggled, this, [this, hide](bool hidden) {
             canvas->displayZones = !hidden;
+            QSettings().setValue("tofu/showShieldArea", !hidden);
             hide->setText(hidden ? "显示区域" : "隐藏区域");
             canvas->viewport()->update();
         });
+        hide->setChecked(!QSettings().value("tofu/showShieldArea", true).toBool());
         grid->addWidget(hide, 0, 2);
         grid->addWidget(button("取消绘制", [this] {
             canvas->drawing.clear();
@@ -1042,7 +1076,12 @@ class TofuPage::Impl : public QObject {
         times->setObjectName("tofuTimes");
         paramTable->setHorizontalHeaderLabels({"参数名", "参数值"});
         times->setHorizontalHeaderLabels({"序号", "接收时间"});
-        for (auto *t : {paramTable, times}) {
+        guidance->setObjectName("tofuGuidance");
+        guidance->setHorizontalHeaderLabels({"序号", "引导时间"});
+        guidance->setColumnWidth(0, 67);
+        guidance->setMinimumHeight(76);
+        guidance->setToolTip("最近 10 条 Track=1 上报，双击查看同图号的缓存图像");
+        for (auto *t : {paramTable, times, guidance}) {
             t->setEditTriggers(QAbstractItemView::NoEditTriggers);
             t->setSelectionMode(QAbstractItemView::SingleSelection);
             t->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1067,20 +1106,24 @@ class TofuPage::Impl : public QObject {
             tabs->setCurrentIndex(4);
             value->setFocus();
         });
-        connect(times, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
-            const auto n = times->item(row, 0)->data(Qt::UserRole).toULongLong();
-            for (int k = 0; k < table->rowCount(); ++k) {
-                auto index = table->item(k, 0)->data(Qt::UserRole).toInt();
-                if (index >= 0 && index < frames.size() && frames[index].sequence == n) {
-                    follow->setChecked(false);
-                    table->setCurrentCell(k, 0);
+        for (auto *history : {times, guidance})
+            connect(history, &QTableWidget::cellDoubleClicked, this, [this, history](int row, int) {
+                auto *item = history->item(row, 0);
+                if (!item)
                     return;
+                const auto n = item->data(Qt::UserRole).toULongLong();
+                for (int k = 0; k < table->rowCount(); ++k) {
+                    const int index = table->item(k, 0)->data(Qt::UserRole).toInt();
+                    if (n && index >= 0 && index < frames.size() && frames[index].sequence == n) {
+                        follow->setChecked(false);
+                        table->setCurrentCell(k, 0);
+                        return;
+                    }
                 }
-            }
-            note("当前类别未包含此帧，请检查目标筛选");
-        });
+                note("未找到同帧图像，请检查接收状态、缓存和目标筛选");
+            });
         body->addWidget(paramTable, 2);
-        body->addWidget(times, 1);
+        body->addWidget(guidance, 1);
         controlScroll->setWidgetResizable(true);
         controlScroll->setWidget(container);
         controlScroll->setFrameShape(QFrame::NoFrame);
@@ -1171,6 +1214,8 @@ class TofuPage::Impl : public QObject {
         initFields();
         key->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         key->setMinimumContentsLength(14);
+        key->setObjectName("tofuField");
+        value->setObjectName("tofuNewValue");
         value->setPlaceholderText("填写单项新值");
         layout->addWidget(key);
         layout->addWidget(value);
@@ -1389,6 +1434,26 @@ class TofuPage::Impl : public QObject {
         socket.connectToHost(QHostAddress(hostName), quint16(activePort));
     }
 
+    void recordGuidance(const QString &id, const QJsonObject &obj, quint64 sequence) {
+        // The original signalTrack is emitted per tracked object, independent of JPEG timing.
+        const auto objects = obj.value("Object").toObject();
+        for (auto it = objects.constBegin(); it != objects.constEnd(); ++it) {
+            if (it.value().toObject().value("Track").toInt() != 1)
+                continue;
+            guidance->insertRow(0);
+            auto *number = new QTableWidgetItem(QString::number(++guideCount));
+            number->setData(Qt::UserRole, sequence);
+            number->setData(Qt::UserRole + 1, id);
+            number->setData(Qt::UserRole + 2, it.key());
+            number->setToolTip(QString("图号 %1 · 目标 %2").arg(id, it.key()));
+            guidance->setItem(0, 0, number);
+            const auto time = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
+            guidance->setItem(0, 1, new QTableWidgetItem(time));
+            if (guidance->rowCount() > 10)
+                guidance->removeRow(10);
+        }
+    }
+
     void receiveInfo(const QString &id, const QJsonObject &obj) {
         if (!sawMessage && !sawPicture)
             channel("已收业务帧 · 等待图像");
@@ -1406,6 +1471,7 @@ class TofuPage::Impl : public QObject {
                 auto &frame = frames[i];
                 if (frame.id != id)
                     continue;
+                recordGuidance(id, obj, frame.sequence);
                 attach(frame, obj);
                 if (frame.hasInfo && autoPaths.contains(id)) {
                     const auto path = autoPaths.take(id);
@@ -1415,6 +1481,7 @@ class TofuPage::Impl : public QObject {
                 rebuild(onlineView && follow->isChecked());
                 return;
             }
+            recordGuidance(id, obj, 0);
             // Keep only annotations whose JPEG has not arrived yet.
             if (!infos.contains(id))
                 infoOrder << id;
@@ -1481,6 +1548,11 @@ class TofuPage::Impl : public QObject {
         f.size = imageSize(jpeg);
         if (infos.contains(id)) {
             attach(f, infos.take(id));
+            for (int i = 0; i < guidance->rowCount(); ++i) {
+                auto *number = guidance->item(i, 0);
+                if (!number->data(Qt::UserRole).toULongLong() && number->data(Qt::UserRole + 1) == id)
+                    number->setData(Qt::UserRole, f.sequence);
+            }
             infoOrder.removeOne(id);
         }
         bool saveFailed = false;
@@ -1536,6 +1608,8 @@ class TofuPage::Impl : public QObject {
         ++galleryGeneration;
         lastImage = 0;
         times->setRowCount(0);
+        guidance->setRowCount(0);
+        guideCount = 0;
         shots = 0;
         infos.clear();
         autoPaths.clear();
@@ -1596,10 +1670,16 @@ class TofuPage::Impl : public QObject {
             if (followLive || (prior ? f.sequence == prior : i == old))
                 selected = row;
         }
-        counts->setText(QString("%1 帧   ·   %2 个框   ·   显示 %3 帧")
-                            .arg(frames.size())
-                            .arg(count)
-                            .arg(table->rowCount()));
+        int tracked = 0, lost = 0;
+        for (const auto &f : std::as_const(frames))
+            for (const auto &target : f.targets)
+                if (category == All || target.label == category) {
+                    tracked += int(target.tracked);
+                    lost += int(target.lost);
+                }
+        counts->setText(QString("共 %1 帧 · %2 个框 · 筛选 %3 帧\n当前筛选  跟踪 %4  丢失 %5")
+                            .arg(frames.size()).arg(count).arg(table->rowCount()).arg(tracked).arg(lost));
+        times->setVisible(onlineView);
         if (table->rowCount())
             table->setCurrentCell(qMax(0, selected), 0);
         render();
@@ -1684,12 +1764,57 @@ class TofuPage::Impl : public QObject {
         else
             note("已保存 " + base + ".jpg");
     }
-    void exportCsv() {
-        if (frames.isEmpty())
+    void exportPreview() {
+        if (canvas->previewImage.isNull()) {
+            note("当前没有可另存的画面");
             return;
-        const auto path = QFileDialog::getSaveFileName(q, "导出全部目标", "targets.csv", "CSV (*.csv)");
+        }
+        const auto picture = canvas->viewport()->grab();
+        auto path = QFileDialog::getSaveFileName(q, "保存当前可见画面", "preview.png", "PNG (*.png)");
+        if (path.isEmpty())
+            return;
+        QSaveFile output(path);
+        const bool ok = output.open(QIODevice::WriteOnly) && picture.save(&output, "PNG") && output.commit();
+        note(ok ? "已保存 " + path : "画面保存失败");
+    }
+
+    void saveCsv(const QByteArray &bytes, const QString &title, const QString &name) {
+        const auto path = QFileDialog::getSaveFileName(q, title, name, "CSV (*.csv)");
         if (!path.isEmpty())
-            note(writeFile(path, csv(frames), false) ? "已导出 " + path : "导出失败");
+            note(writeFile(path, bytes, false) ? "已导出 " + path : "导出失败");
+    }
+    void exportGuidance() {
+        if (!guidance->rowCount()) {
+            note("未收到跟踪引导记录");
+            return;
+        }
+        QByteArray text = QByteArray::fromHex("efbbbf") + QStringLiteral("序号,引导时间,图号,目标序号\r\n").toUtf8();
+        for (int i = 0; i < guidance->rowCount(); ++i) {
+            const auto *item = guidance->item(i, 0);
+            text += QString("%1,%2,%3,%4\r\n")
+                        .arg(item->text(), guidance->item(i, 1)->text(),
+                             item->data(Qt::UserRole + 1).toString(), item->data(Qt::UserRole + 2).toString())
+                        .toUtf8();
+        }
+        saveCsv(text, "导出最近引导记录", "guidance.csv");
+    }
+    void exportCsv(bool filtered = false) {
+        if (frames.isEmpty()) {
+            note("当前没有可导出的图像");
+            return;
+        }
+        if (!filtered) {
+            saveCsv(csv(frames), "导出全部目标", "targets.csv");
+            return;
+        }
+        QList<Frame> selected;
+        for (int row = 0; row < table->rowCount(); ++row) {
+            auto f = frames.at(table->item(row, 0)->data(Qt::UserRole).toInt());
+            if (canvas->category != All)
+                f.targets.removeIf([this](const Target &t) { return t.label != canvas->category; });
+            selected << f;
+        }
+        saveCsv(csv(selected), "导出筛选结果", "filtered.csv");
     }
     void chooseFolder() {
         const auto folderPath = QFileDialog::getExistingDirectory(q, "读取 JPEG 与同帧 TXT");

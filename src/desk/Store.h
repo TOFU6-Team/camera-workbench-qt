@@ -4,7 +4,8 @@
 
 struct Profile {
     int id = 0;
-    QString name, ip, kind, group, main, sub;
+    QString name, ip, kind, group, main, sub, vendor, model, note;
+    bool enabled = true;
     int control = 8888, data = 8089;
     double lat = 0, lon = 0;
     bool located = false;
@@ -23,6 +24,9 @@ class Store : public QObject {
     bool save(Profile p);
     bool importProfiles(const QJsonArray &list);
     bool remove(int id);
+    bool removeBatch(const QList<Profile> &expected);
+    QString operatorName;
+    int permissions = 127;
     void log(const QString &area, const QString &text, const QString &device = {});
     static QMap<int, qint64> counts(const QJsonObject &info, bool stats);
     bool ingest(const QString &source, const QJsonObject &info, qint64 *eventId = nullptr);

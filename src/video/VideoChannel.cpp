@@ -480,7 +480,7 @@ QString Channel::snapshot(const QString &directory, bool fromAlarm) {
     return file.fileName();
 }
 
-AlarmResult Channel::react(const QString &directory, bool capture, int seconds) {
+AlarmResult Channel::react(const QString &directory, bool capture, int seconds, const QString &movieFolder) {
     AlarmResult action;
     if (!ready() || current.mode == Source::Local)
         return action;
@@ -499,7 +499,7 @@ AlarmResult Channel::react(const QString &directory, bool capture, int seconds) 
         }
     } else if (!alarmMovieTime.isValid() || alarmMovieTime.elapsed() >= 3000) {
         alarmMovieTime.start();
-        if (record(directory, true)) {
+        if (record(movieFolder.isEmpty() ? directory : movieFolder, true)) {
             alarmStop.start(delay);
             action.started = true;
         }

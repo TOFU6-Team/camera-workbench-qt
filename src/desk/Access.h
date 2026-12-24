@@ -19,4 +19,5 @@ struct Access {
 namespace discovery {
 QUrl address(const QByteArray &packet, const QString &sender, const QString &id);
 QUrl choose(QWidget *parent);
+QList<QUrl> chooseSeveral(QWidget *parent);
 } // namespace discovery

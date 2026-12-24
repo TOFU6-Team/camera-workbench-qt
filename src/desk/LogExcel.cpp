@@ -55,8 +55,8 @@ class Archive {
     bool finish() {
         const auto end = file.pos();
         const quint32 size = quint32(end - offset - 30 - name.size());
-        const QByteArray common = word(20) + word(0) + word(0) + word(0) + word(33) +
-                                  dword(~crc) + dword(size) + dword(size) + word(name.size()) + word(0);
+        const QByteArray common = word(20) + word(0) + word(0) + word(0) + word(33) + dword(~crc) +
+                                  dword(size) + dword(size) + word(name.size()) + word(0);
         directory += dword(0x02014b50) + word(20) + common + QByteArray(10, '\0') + dword(offset) + name;
         ++entries;
         return file.seek(offset) && put(dword(0x04034b50) + common + name) && file.seek(end);
@@ -99,24 +99,29 @@ QByteArray text(const QString &value) {
 }
 
 bool parts(Archive &zip) {
-    return zip.add("[Content_Types].xml", R"(<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+    return zip.add("[Content_Types].xml",
+                   R"(<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
 <Default Extension="xml" ContentType="application/xml"/>
 <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
 <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
 <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
 </Types>)") &&
-           zip.add("_rels/.rels", R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+           zip.add("_rels/.rels",
+                   R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>)") &&
-           zip.add("xl/workbook.xml", R"(<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+           zip.add("xl/workbook.xml",
+                   R"(<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-<sheets><sheet name="系统日志" sheetId="1" r:id="rId1"/></sheets></workbook>)") &&
-           zip.add("xl/_rels/workbook.xml.rels", R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<sheets><sheet name="明细" sheetId="1" r:id="rId1"/></sheets></workbook>)") &&
+           zip.add("xl/_rels/workbook.xml.rels",
+                   R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
 <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
 <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 </Relationships>)") &&
-           zip.add("xl/styles.xml", R"(<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+           zip.add("xl/styles.xml",
+                   R"(<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <fonts count="2"><font><sz val="11"/><color rgb="FF24354A"/><name val="Calibri"/></font>
 <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts>
 <fills count="4"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>
@@ -133,7 +138,7 @@ bool parts(Archive &zip) {
 }
 } // namespace
 
-bool LogReport::excel(const QString &file, QSqlQuery query) {
+bool LogReport::excel(const QString &file, QSqlQuery query, const Columns &fields) {
     Archive zip(file);
     // SQLite positions a forward-only query at AfterLastRow when the selection is empty.
     if (!query.isActive() || !query.isSelect() || query.record().count() < 5 || query.isValid() ||
@@ -146,7 +151,9 @@ bool LogReport::excel(const QString &file, QSqlQuery query) {
 <col min="1" max="1" width="14" customWidth="1"/><col min="2" max="2" width="28" customWidth="1"/>
 <col min="3" max="3" width="17" customWidth="1"/><col min="4" max="4" width="25" customWidth="1"/>
 <col min="5" max="5" width="86" customWidth="1"/></cols><sheetData>)";
-    const QStringList titles{"ID", "本机时间", "模块", "来源", "日志内容"};
+    const auto &titles = fields.titles;
+    if (titles.size() != 5)
+        return false;
     int row = 0;
     do {
         if (++row > 1048576)

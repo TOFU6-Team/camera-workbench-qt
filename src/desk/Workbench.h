@@ -39,6 +39,14 @@ class Workbench final : public QMainWindow {
     QMap<int, Access> linkedChannels;
     void bindServices(const Access &a);
     QWidget *buildDevices();
+    QWidget *buildPreferences();
+    QWidget *buildSerial();
+    QList<QShortcut *> navigation;
+    int messageLimit = 100, alarmLimit = 100;
+    void editShortcuts();
+    QWidget *extraClock;
+    QLabel *subtitle;
+    int lastOptions = 10;
     void renderProfiles();
     void report(const QString &text, bool alarm = false);
     void route(const Profile &item, int action);

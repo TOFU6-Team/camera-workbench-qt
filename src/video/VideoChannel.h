@@ -50,12 +50,13 @@ class Channel final : public QObject {
     qint64 playbackMs() const;
     qint64 recordingMs() const;
     QString snapshot(const QString &directory, bool fromAlarm = false);
-    AlarmResult react(const QString &directory, bool capture, int seconds);
+    AlarmResult react(const QString &directory, bool capture, int seconds, const QString &movieFolder = {});
     bool automatic() const { return alarmStop.isActive(); }
     void cancelAlarm();
     bool record(const QString &directory, bool fromAlarm = false);
     void stopRecording();
     QString lastMovie() const { return movie; }
+    QString writingFile() const { return output.isOpen() ? output.fileName() : QString(); }
 
   signals:
     void frame(const QImage &image);

@@ -361,12 +361,20 @@ struct VideoPage::Impl {
         area->addWidget(strip);
         tabs->addTab(monitor, "视频监看");
         review = new media::Review;
+        review->recording = [this](const QString &file) {
+            for (auto *tile : tiles) {
+                const auto writing = tile->channel.writingFile();
+                if (!writing.isEmpty() && QFileInfo(writing) == QFileInfo(file))
+                    return true;
+            }
+            return false;
+        };
         QObject::connect(review, &media::Review::showStatistics, page, &VideoPage::showStatistics);
         review->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
         tabs->addTab(review, "本地回放");
         tabs->tabBar()->hide();
         folder = QSettings().value("video/folder", defaultFolder()).toString();
-        review->setFolder(folder);
+        review->setFolder(folder, true);
         QObject::connect(tabs, &QTabWidget::currentChanged, page, [this](int index) {
             tabs->updateGeometry();
             if (index == 1) {
@@ -394,13 +402,7 @@ struct VideoPage::Impl {
             tools->addWidget(btn);
             layouts.append(btn);
             QObject::connect(btn, &QToolButton::clicked, page, [this, count] {
-                zoom = false;
-                if (this->count() != count)
-                    split->setCurrentIndex(split->findData(count));
-                else if (count != 1 && selected() >= count)
-                    selector->setCurrentIndex(0);
-                else
-                    arrange();
+                showGroup(count, count == 1 ? first : 0);
             });
         }
         const int initial = split->findData(QSettings().value("video/layout", 4).toInt());
@@ -409,7 +411,7 @@ struct VideoPage::Impl {
             previousSplit = count();
         selector = new QComboBox;
         selector->setObjectName("videoSelector");
-        for (int i = 1; i <= 16; ++i)
+        for (int i = 1; i <= VideoPage::ChannelCount; ++i)
             selector->addItem(QString("通道 %1").arg(i));
         auto *layoutControls = new QHBoxLayout;
         layoutControls->addWidget(selector);
@@ -448,6 +450,9 @@ struct VideoPage::Impl {
         alarmPhoto = new QCheckBox("告警抓图");
         alarmMovie = new QCheckBox("告警短录");
         seconds = new QSpinBox;
+        alarmPhoto->setObjectName("videoAlarmPhoto");
+        alarmMovie->setObjectName("videoAlarmMovie");
+        seconds->setObjectName("videoAlarmSeconds");
         seconds->setRange(5, 300);
         seconds->setValue(15);
         seconds->setSuffix(" 秒");
@@ -463,6 +468,7 @@ struct VideoPage::Impl {
         auto *commands = new QHBoxLayout;
         options->addLayout(commands);
         auto *choose = new QPushButton("保存目录…");
+        choose->setObjectName("videoChooseFolder");
         auto *browse = new QPushButton("打开目录");
         auto *pick = new QPushButton("选择 FFmpeg…");
         auto *stopButton = new QPushButton("全部停止");
@@ -505,18 +511,18 @@ struct VideoPage::Impl {
         QObject::connect(end, &QToolButton::clicked, page, &VideoPage::stopCurrent);
         QObject::connect(full, &QToolButton::clicked, page, &VideoPage::fullscreenRequested);
 
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < VideoPage::ChannelCount; ++i) {
             auto *tile = new Tile(i + 1, monitor);
             tiles.append(tile);
             tile->select = [this, i] { selector->setCurrentIndex(i); };
             tile->maximize = [this] {
                 if (count() == 1) {
-                    split->setCurrentIndex(split->findData(previousSplit));
+                    showGroup(previousSplit, first);
                     return;
                 }
                 zoom = !zoom;
-                if (!zoom && selected() >= count())
-                    selector->setCurrentIndex(0);
+                if (!zoom && !inGroup())
+                    selector->setCurrentIndex(first);
                 arrange();
             };
             tile->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -530,6 +536,25 @@ struct VideoPage::Impl {
                 menu.addAction("抓图", photo, &QToolButton::click)->setEnabled(photo->isEnabled());
                 menu.addAction(rec->toolTip(), rec, &QToolButton::click)->setEnabled(rec->isEnabled());
                 menu.addAction(full->toolTip(), full, &QToolButton::click);
+                menu.addSeparator();
+                menu.addAction("全部抓图", allPhotos, &QPushButton::click)->setEnabled(allPhotos->isEnabled());
+                menu.addAction("全部停止", page, &VideoPage::stopAll);
+                menu.addSeparator();
+                for (const int n : {4, 6, 8, 9, 13, 16}) {
+                    auto *group = menu.addMenu(QString("切换到%1画面").arg(n));
+                    const int limit = (n == 4 || n == 6) ? 36 : VideoPage::ChannelCount;
+                    auto add = [this, group, n](int base) {
+                        const auto text = QString("通道%1–通道%2").arg(base + 1).arg(base + n);
+                        auto *entry = group->addAction(text, page, [this, n, base] { showGroup(n, base); });
+                        entry->setObjectName(QString("videoGroup%1From%2").arg(n).arg(base + 1));
+                        entry->setCheckable(true);
+                        entry->setChecked(count() == n && first == base && !zoom);
+                    };
+                    for (int base = 0; base + n <= limit; base += n)
+                        add(base);
+                    if (n == 13)
+                        add(51); // The original last 13-tile page is channels 52–64.
+                }
                 menu.exec(tile->mapToGlobal(p));
             });
             QObject::connect(&tile->channel, &Channel::status, page, [this, i](const QString &s, bool err) {
@@ -573,17 +598,12 @@ struct VideoPage::Impl {
             });
         }
         QObject::connect(split, &QComboBox::currentIndexChanged, page, [this] {
-            zoom = false;
-            QSettings().setValue("video/layout", count());
-            if (count() != 1)
-                previousSplit = count();
-            if (count() != 1 && selected() >= count())
-                selector->setCurrentIndex(0);
-            arrange();
+            if (!changingGroup)
+                showGroup(count(), count() == 1 ? first : 0);
         });
         QObject::connect(selector, &QComboBox::currentIndexChanged, page, [this] {
             location->clear();
-            if (selected() >= count())
+            if (count() != 1 && !inGroup())
                 zoom = true;
             mode->setCurrentIndex(int(tiles[selected()]->input));
             retry->setChecked(tiles[selected()]->autoRetry);
@@ -667,16 +687,16 @@ struct VideoPage::Impl {
                 if (!tile->channel.ready())
                     continue;
                 ++total;
-                if (!tile->channel.snapshot(folder).isEmpty())
+                if (!tile->channel.snapshot(directory("photo")).isEmpty())
                     ++captured;
             }
             note->setText(QString("全部抓图    已保存 %1 / %2 张").arg(captured).arg(total));
         });
-        QObject::connect(photo, &QToolButton::clicked, page, [this] { current().snapshot(folder); });
+        QObject::connect(photo, &QToolButton::clicked, page, [this] { current().snapshot(directory("photo")); });
         QObject::connect(rec, &QToolButton::clicked, page, [this] {
             if (current().recording()) {
                 current().stopRecording();
-            } else if (current().record(folder)) {
+            } else if (current().record(directory("video"))) {
                 note->setText("正在录制。实时源会使用第二条视频连接。");
                 emit page->activity(QString("通道 %1 开始录像").arg(selected() + 1));
             }
@@ -688,7 +708,7 @@ struct VideoPage::Impl {
                 return;
             folder = path;
             QSettings().setValue("video/folder", folder);
-            review->setFolder(folder);
+            review->setFolder(folder, true);
             note->setText("保存目录    " + QDir::toNativeSeparators(folder));
         });
         QObject::connect(browse, &QPushButton::clicked, page, [this] {
@@ -722,6 +742,11 @@ struct VideoPage::Impl {
         arrange();
         if (media::tool("ffmpeg").isEmpty())
             note->setText("未找到 FFmpeg，安装后重启或选择本机 FFmpeg。图片仍可浏览。");
+    }
+
+    QString directory(const QString &key) const {
+        const auto custom = QSettings().value("media/" + key).toString().trimmed();
+        return custom.isEmpty() ? folder : custom;
     }
 
     int selected() const { return selector->currentIndex(); }
@@ -780,10 +805,27 @@ struct VideoPage::Impl {
         return launched;
     }
 
+    bool inGroup() const { return selected() >= first && selected() < first + count(); }
+
+    void showGroup(int n, int base) {
+        // Keep the basic settings split selector in sync without re-entering this slot.
+        QScopedValueRollback<bool> guard(changingGroup, true);
+        split->setCurrentIndex(split->findData(n));
+        zoom = false;
+        first = base;
+        if (n != 1)
+            previousSplit = n;
+        QSettings().setValue("video/layout", n);
+        if (n != 1 && !inGroup())
+            selector->setCurrentIndex(first);
+        else
+            arrange();
+    }
+
     void arrange() {
         while (auto *item = grid->takeAt(0))
             delete item;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < VideoPage::ChannelCount; ++i) {
             tiles[i]->hide();
             tiles[i]->setSelected(i == selected());
         }
@@ -793,7 +835,7 @@ struct VideoPage::Impl {
             grid->setRowStretch(row, row < side ? 1 : 0);
             grid->setColumnStretch(row, row < side ? 1 : 0);
         }
-        int idx = 0;
+        int idx = first;
         for (const auto &cell : cells(n)) {
             auto *tile = tiles[n == 1 ? selected() : idx++];
             grid->addWidget(tile, cell.row, cell.col, cell.span, cell.span);
@@ -848,8 +890,8 @@ struct VideoPage::Impl {
     QSpinBox *seconds;
     QLabel *note, *summary;
     QString folder, preferred;
-    int previousSplit = 4;
-    bool zoom = false, awaitingIdle = false, stoppingAll = false;
+    int first = 0, previousSplit = 4;
+    bool zoom = false, awaitingIdle = false, stoppingAll = false, changingGroup = false;
 };
 
 VideoPage::VideoPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl>(this)) {
@@ -943,9 +985,9 @@ void VideoPage::openSource(const QString &url) {
     d->tabs->setCurrentIndex(0);
     if (!channelIdle(selectedChannel())) {
         int free = 0;
-        while (free < 16 && !channelIdle(free + 1))
+        while (free < ChannelCount && !channelIdle(free + 1))
             ++free;
-        if (free == 16) {
+        if (free == ChannelCount) {
             d->note->setText("所有通道均在使用");
             return;
         }
@@ -967,7 +1009,7 @@ void VideoPage::alarm(const QString &ip) {
         auto &channel = d->tiles.at(i)->channel;
         if (!channel.ready() || !channel.source().matchesIPv4(ip))
             continue;
-        const auto action = channel.react(d->folder, capture, seconds);
+        const auto action = channel.react(d->directory("alarmPhoto"), capture, seconds, d->directory("alarmVideo"));
         if (action.started) {
             const QString text = QString("通道 %1 已启动告警短录，%2 秒后结束").arg(i + 1).arg(seconds);
             d->note->setText(text);

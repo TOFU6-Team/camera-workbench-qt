@@ -2,6 +2,7 @@
 
 #include "VideoChannel.h"
 #include <QWidget>
+#include <functional>
 
 class QBoxLayout;
 class QCheckBox;
@@ -18,12 +19,13 @@ class Review final : public QWidget {
     Q_OBJECT
   public:
     explicit Review(QWidget *parent = nullptr);
-    void setFolder(const QString &directory);
+    void setFolder(const QString &directory, bool configured = false);
     void setTool(const QString &path) { preferred = path; }
     QImage previewFrame() const { return current; }
     void refresh();
     void stop();
     void clearMedia();
+    std::function<bool(const QString &)> recording;
 
   signals:
     void showStatistics();
@@ -37,13 +39,22 @@ class Review final : public QWidget {
     void resizeEvent(QResizeEvent *event) override;
     bool eventFilter(QObject *watched, QEvent *event) override;
     void draw(const QImage &image);
+    bool photosOnly() const;
+    void syncMediaActions();
+    QStringList checkedFiles(bool all = false) const;
+    void report(bool print);
+    void moveToBin(bool all);
+    void restore();
 
     Channel channel;
     QProcess probe;
+    QTimer slides;
+    QList<QPair<QString, QString>> moved;
     QString folder, preferred, location;
     QImage current;
     qint64 duration = 0, position = 0;
-    bool video = false, exporting = false;
+    bool video = false, exporting = false, configuredFolders = false;
+    QString defaultFolder;
     QBoxLayout *controls;
     QWidget *rail;
     QLabel *path, *surface, *notice, *clock, *end, *total;
@@ -51,7 +62,8 @@ class Review final : public QWidget {
     QDateEdit *day, *until;
     QCheckBox *byDay;
     QComboBox *kind, *rate, *channelNumber;
-    QPushButton *toggle, *save;
-    QSlider *progress;
+    QPushButton *toggle, *save, *pdf, *print, *remove, *clearList, *prev, *next;
+    QSlider *progress, *speed;
+    QLabel *speedLabel;
 };
 } // namespace media

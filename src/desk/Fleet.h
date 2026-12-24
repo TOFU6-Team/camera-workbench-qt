@@ -12,7 +12,12 @@ class Fleet final : public QWidget {
 
   private:
     Store &store;
-    QLineEdit *search;
+    QLineEdit *search, *vendor, *model, *note;
+    QCheckBox *enabled;
+    QList<Profile> visibleRecords() const;
+    void report(int mode);
+    void resetEditor();
+
     QTreeWidget *tree;
     QComboBox *kind, *filter;
     QPushButton *save, *remove;
@@ -38,6 +43,8 @@ class Atlas final : public QWidget {
     Q_OBJECT
   public:
     explicit Atlas(Store &s);
+    void setHome(double longitude, double latitude, int level);
+    void resetHome();
     void locate(const Profile &p);
     void showLocation(double longitude, double latitude, int zoom);
     static QPointF project(double lat, double lon);

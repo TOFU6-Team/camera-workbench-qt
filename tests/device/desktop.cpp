@@ -186,7 +186,7 @@ int main(int argc, char **argv) {
     VERIFY(store.save(second));
     VERIFY(!searchNow(item.ip) && window.statusBar()->currentMessage().contains("多个档案"));
     lookup->clear();
-    VERIFY(open("系统设置"));
+    VERIFY(open("系统设置") && open("摄像机管理"));
     auto *list = window.findChild<QTreeWidget *>("fleetTree");
     auto *name = window.findChild<QLineEdit *>("fleetName");
     auto *remove = window.findChild<QPushButton *>("fleetRemove");

@@ -26,7 +26,10 @@ bool waitFor(const std::function<bool()> &done, int timeout = 8000) {
     } while (false)
 } // namespace
 
+#include "review_controls.h"
+
 int main(int argc, char **argv) {
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
     QTemporaryDir folder;
@@ -34,7 +37,11 @@ int main(int argc, char **argv) {
     app.setApplicationName("front");
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, folder.path());
-    REQUIRE(folder.isValid() && argc == 4);
+    REQUIRE(folder.isValid());
+    REQUIRE(checkReviewControls() == 0);
+    if (argc == 2 && QString::fromLatin1(argv[1]) == "--controls")
+        return 0;
+    REQUIRE(argc == 4);
     const int port = QString::fromLatin1(argv[1]).toUShort();
     const int denied = QString::fromLatin1(argv[2]).toUShort();
     REQUIRE(port && denied);
@@ -53,7 +60,7 @@ int main(int argc, char **argv) {
     page.show();
     spin(70);
     REQUIRE(page.width() == 660 && page.selectedChannel() == 1);
-    REQUIRE(page.channelIdle(1) && !page.channelIdle(0) && !page.channelIdle(17));
+    REQUIRE(page.channelIdle(1) && !page.channelIdle(0) && page.channelIdle(64) && !page.channelIdle(65));
     auto button = [&page](QString name) { return page.findChild<QToolButton *>(name); };
     REQUIRE(button("videoLayout4")->isChecked());
     auto *tabs = page.findChild<QTabWidget *>("videoTabs");

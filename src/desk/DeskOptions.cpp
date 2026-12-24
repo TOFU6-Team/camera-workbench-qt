@@ -1,0 +1,455 @@
+#include "Workbench.h"
+#include "Fleet.h"
+#include "ai/LocalAIPage.h"
+#include "video/VideoPage.h"
+#include "Operators.h"
+#include "Journal.h"
+#include <QKeySequenceEdit>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+namespace {
+QPushButton *cmd(QString caption, QString key) {
+    auto *button = new QPushButton(caption);
+    button->setObjectName(key);
+    return button;
+}
+QHBoxLayout *bar(std::initializer_list<QWidget *> children) {
+    auto *layout = new QHBoxLayout;
+    for (auto *w : children)
+        layout->addWidget(w);
+    return layout;
+}
+QStringList serialList() {
+    QStringList result;
+#ifdef Q_OS_WIN
+    wchar_t buffer[1024];
+    for (int i = 1; i <= 256; ++i) {
+        auto p = QString("COM%1").arg(i);
+        if (QueryDosDeviceW(reinterpret_cast<LPCWSTR>(p.utf16()), buffer, 1024))
+            result << p;
+    }
+#else
+    QDir directory("/dev");
+    for (const auto &name : directory.entryList({"cu.*", "ttyUSB*", "ttyACM*", "ttyS*", "ttyAMA*", "rfcomm*"},
+                                                QDir::System | QDir::Files, QDir::Name))
+        result << directory.absoluteFilePath(name);
+#endif
+    return result;
+}
+} // namespace
+void Workbench::editShortcuts() {
+    QDialog dialog(this);
+    dialog.setWindowTitle("快捷键设置");
+    dialog.setObjectName("shortcutEditor");
+    auto *v = new QVBoxLayout(&dialog);
+    auto *form = new QFormLayout;
+    v->addLayout(form);
+    QList<QKeySequenceEdit *> edits;
+    QStringList names{"视频监控",   "设备参数", "48M 管理", "摄像机管理", "ONVIF",
+                      "目标与告警", "电子地图", "日志查询", "本地识别",   "视频回放"};
+    for (int i = 0; i < navigation.size(); ++i) {
+        auto *e = new QKeySequenceEdit(navigation[i]->key());
+        e->setObjectName("pageShortcut" + QString::number(i));
+        form->addRow(names[i], e);
+        edits << e;
+    }
+    auto *note = new QLabel("使用带修饰键的组合，或 F1 至 F12。留空取消该快捷键。");
+    v->addWidget(note);
+    auto *save = cmd("保存", "keysSave"), *reset = cmd("恢复默认", "keysDefault"),
+         *cancel = cmd("取消", "keysCancel");
+    v->addLayout(bar({save, reset, cancel}));
+    connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    connect(reset, &QPushButton::clicked, &dialog, [&] {
+        for (int i = 0; i < edits.size(); ++i)
+            edits[i]->setKeySequence(QKeySequence(QString("Ctrl+%1").arg((i + 1) % 10)));
+    });
+    connect(save, &QPushButton::clicked, &dialog, [&] {
+        QSet<QString> used;
+        for (auto *edit : edits) {
+            const auto seq = edit->keySequence();
+            if (seq.isEmpty())
+                continue;
+            auto text = seq.toString(QKeySequence::PortableText);
+            auto combo = seq[0];
+            if (seq.count() != 1 || used.contains(text) || combo.key() == Qt::Key_Escape ||
+                (combo.keyboardModifiers() == Qt::NoModifier &&
+                 (combo.key() < Qt::Key_F1 || combo.key() > Qt::Key_F12)) ||
+                seq.matches(QKeySequence::Quit) == QKeySequence::ExactMatch || seq == QKeySequence::Copy ||
+                seq == QKeySequence::Paste || seq == QKeySequence::Cut) {
+                edit->setFocus();
+                note->setText("快捷键重复、被系统占用或格式无效。");
+                return;
+            }
+            used.insert(text);
+        }
+        for (int i = 0; i < edits.size(); ++i) {
+            auto seq = edits[i]->keySequence();
+            navigation[i]->setKey(seq);
+            QSettings().setValue("desktop/key" + QString::number(i),
+                                 seq.toString(QKeySequence::PortableText));
+        }
+        store.log("系统", "更新页面快捷键");
+        dialog.accept();
+    });
+    dialog.exec();
+}
+QWidget *Workbench::buildSerial() {
+    auto *w = new QWidget;
+    w->setObjectName("serialSettings");
+    auto *v = new QVBoxLayout(w);
+    auto *box = new QGroupBox("串口配置");
+    auto *grid = new QGridLayout(box);
+    v->addWidget(box);
+    QList<QComboBox *> ports, rates;
+    QSettings cfg;
+    for (int i = 0; i < 4; ++i) {
+        auto suffix = QString(QChar('A' + i));
+        auto *port = new QComboBox, *baud = new QComboBox;
+        ports << port;
+        rates << baud;
+        port->setEditable(true);
+        port->setObjectName("serialPort" + suffix);
+        baud->setObjectName("serialRate" + suffix);
+        baud->addItems({"1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200", "230400",
+                        "460800", "921600"});
+        port->setEditText(cfg.value("serial/port" + suffix).toString());
+        baud->setCurrentText(cfg.value("serial/rate" + suffix, i == 2 ? "115200" : "9600").toString());
+        grid->addWidget(new QLabel("通信串口 " + suffix), i, 0);
+        grid->addWidget(port, i, 1);
+        grid->addWidget(new QLabel("波特率 " + suffix), i, 2);
+        grid->addWidget(baud, i, 3);
+    }
+    grid->setColumnStretch(1, 3);
+    grid->setColumnStretch(3, 1);
+    auto *scan = cmd("刷新本机串口", "serialRefresh"), *save = cmd("保存配置", "serialSave"),
+         *undo = cmd("撤销", "serialUndo");
+    v->addLayout(bar({scan, save, undo}));
+    auto *hint = new QLabel;
+    hint->setWordWrap(true);
+    v->addWidget(hint);
+    auto *info =
+        new QLabel("可保存 A 至 D 四路端口与波特率。仅做本机配置和端口枚举，不会打开串口或向外设发指令。");
+    info->setWordWrap(true);
+    v->addWidget(info);
+    v->addStretch();
+    auto refresh = [=] {
+        auto list = serialList();
+        int absent = 0;
+        for (auto *e : ports) {
+            auto selected = e->currentText().trimmed();
+            e->clear();
+            e->addItem("");
+            e->addItems(list);
+            e->setEditText(selected);
+            if (!selected.isEmpty() && !list.contains(selected))
+                ++absent;
+        }
+        hint->setText(QString("识别到 %1 个串口，配置中有 %2 个当前不可见。").arg(list.size()).arg(absent));
+    };
+    connect(scan, &QPushButton::clicked, w, refresh);
+    connect(undo, &QPushButton::clicked, w, [=] {
+        for (int i = 0; i < 4; ++i) {
+            auto key = QString(QChar('A' + i));
+            ports[i]->setEditText(QSettings().value("serial/port" + key).toString());
+            rates[i]->setCurrentText(
+                QSettings().value("serial/rate" + key, i == 2 ? "115200" : "9600").toString());
+        }
+        refresh();
+    });
+    connect(save, &QPushButton::clicked, w, [=] {
+        QSet<QString> used;
+        for (auto *p : ports) {
+            QString path = p->currentText().trimmed();
+            if (path.isEmpty())
+                continue;
+            if (used.contains(path) ||
+                !QRegularExpression(R"(^(COM[1-9][0-9]{0,3}|/dev/[\w.+-]+)$)").match(path).hasMatch()) {
+                hint->setText("请检查端口格式，四路不能重复。");
+                p->setFocus();
+                return;
+            }
+            used.insert(path);
+        }
+        QSettings settings;
+        for (int i = 0; i < 4; ++i) {
+            auto key = QString(QChar('A' + i));
+            settings.setValue("serial/port" + key, ports[i]->currentText().trimmed());
+            settings.setValue("serial/rate" + key, rates[i]->currentText());
+        }
+        settings.sync();
+        if (settings.status() != QSettings::NoError) {
+            hint->setText("配置写入失败");
+            return;
+        }
+        store.log("系统", "保存串口配置");
+        refresh();
+        hint->setText("已保存。" + hint->text());
+    });
+    refresh();
+    return w;
+}
+QWidget *Workbench::buildPreferences() {
+    auto *w = new QWidget;
+    w->setObjectName("basicSettings");
+    auto *root = new QHBoxLayout(w);
+    auto *left = new QVBoxLayout, *right = new QVBoxLayout;
+    root->addLayout(left, 1);
+    root->addLayout(right, 1);
+    auto panel = [](QVBoxLayout *target, QString label) {
+        auto *box = new QGroupBox(label);
+        auto *f = new QFormLayout(box);
+        f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        f->setVerticalSpacing(4);
+        f->setContentsMargins(7, 6, 7, 6);
+        target->addWidget(box);
+        return f;
+    };
+    root->setContentsMargins(7, 4, 7, 4);
+    left->setSpacing(5);
+    right->setSpacing(5);
+    auto *common = panel(left, "常规设置");
+    QSettings cfg;
+    auto *caption =
+        new QLineEdit(cfg.value("desktop/subtitle", "TOFU6 Video Management Platform").toString());
+    caption->setMaxLength(48);
+    caption->setObjectName("desktopSubtitle");
+    common->addRow("副标题", caption);
+    subtitle->setTextFormat(Qt::PlainText);
+    auto label = [=] {
+        subtitle->setText(subtitle->fontMetrics().elidedText(caption->text(), Qt::ElideRight, 260));
+        subtitle->setToolTip(caption->text().toHtmlEscaped());
+    };
+    label();
+    connect(caption, &QLineEdit::editingFinished, w, [=] {
+        label();
+        QSettings().setValue("desktop/subtitle", caption->text());
+    });
+    auto toggle = [w](QFormLayout *f, QString label, QString key, bool initial, auto action) {
+        auto *box = new QCheckBox(label);
+        box->setObjectName(key);
+        box->setChecked(QSettings().value(key, initial).toBool());
+        f->addRow(box);
+        action(box->isChecked());
+        connect(box, &QCheckBox::toggled, w, [key, action](bool on) {
+            QSettings().setValue(key, on);
+            action(on);
+        });
+        return box;
+    };
+    auto *clockFlag = toggle(common, "右上角时间和系统信息", "desktop/showClock", true,
+                             [this](bool on) { extraClock->setVisible(on); });
+    auto *fullFlag = toggle(common, "启动后全屏", "desktop/full", false, [](bool) {});
+    auto merge = [=](QFormLayout *layout, QCheckBox *a, QCheckBox *b) {
+        auto first = layout->takeRow(a), second = layout->takeRow(b);
+        delete first.fieldItem;
+        delete second.fieldItem;
+        layout->addRow(bar({a, b}));
+    };
+    merge(common, clockFlag, fullFlag);
+    auto *limit = new QSpinBox, *alarms = new QSpinBox;
+    for (auto *edit : {limit, alarms}) {
+        auto key = edit == limit ? "desktop/messages" : "desktop/alarms";
+        edit->setObjectName(key);
+        edit->setRange(1, 2000);
+        edit->setValue(cfg.value(key, 100).toInt());
+        edit->setSuffix(" 行");
+        auto update = [=](int n) {
+            if (edit == limit)
+                messageLimit = n;
+            else
+                alarmLimit = n;
+            auto *t = edit == limit ? messages : alerts;
+            if (t->rowCount() > n)
+                t->setRowCount(n);
+        };
+        update(edit->value());
+        connect(edit, &QSpinBox::valueChanged, w, [=](int n) {
+            update(n);
+            QSettings().setValue(key, n);
+        });
+    }
+    common->addRow("窗口信息", limit);
+    common->addRow("图文警情", alarms);
+    auto *keys = cmd("快捷键设置", "shortcutSettings"), *restart = cmd("软件重启", "appRestart");
+    common->addRow(bar({keys, restart}));
+    connect(keys, &QPushButton::clicked, this, &Workbench::editShortcuts);
+    connect(restart, &QPushButton::clicked, w, [this] {
+        if (QMessageBox::question(this, "软件重启",
+                                  "结束当前连接和录像并重新打开指挥系统？请先保存正在编辑的内容。",
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes ||
+            checking)
+            return;
+        stop();
+        QSettings().sync();
+        if (QProcess::startDetached(QCoreApplication::applicationFilePath(), QStringList{}))
+            close();
+        else
+            QMessageBox::warning(this, "启动失败", "请手动重新打开程序。");
+    });
+    auto *vid = panel(left, "视频参数");
+    auto *split = video->findChild<QComboBox *>("videoSplit");
+    auto *choice = new QComboBox;
+    choice->setObjectName("basicSplit");
+    for (int i = 0; i < split->count(); ++i)
+        choice->addItem(split->itemText(i), split->itemData(i));
+    choice->setCurrentIndex(split->currentIndex());
+    connect(choice, &QComboBox::currentIndexChanged, split, &QComboBox::setCurrentIndex);
+    connect(split, &QComboBox::currentIndexChanged, choice, &QComboBox::setCurrentIndex);
+    vid->addRow("监控分屏", choice);
+    for (const auto &key : QStringList{"videoAlarmPhoto", "videoAlarmMovie"}) {
+        auto *target = video->findChild<QCheckBox *>(key);
+        if (!target)
+            continue;
+        auto *b = toggle(vid, target->text(), "desktop/" + key, false,
+                         [target](bool on) { target->setChecked(on); });
+        connect(target, &QCheckBox::toggled, b, &QCheckBox::setChecked);
+    }
+    auto *grab = w->findChild<QCheckBox *>("desktop/videoAlarmPhoto"),
+         *record = w->findChild<QCheckBox *>("desktop/videoAlarmMovie");
+    if (grab && record)
+        merge(vid, grab, record);
+    auto *duration = video->findChild<QSpinBox *>("videoAlarmSeconds");
+    if (duration) {
+        auto *time = new QSpinBox;
+        time->setObjectName("alarmDuration");
+        time->setRange(5, 300);
+        time->setSuffix(" 秒");
+        vid->addRow("告警保存时间", time);
+        time->setValue(cfg.value("desktop/alarmSeconds", 15).toInt());
+        duration->setValue(time->value());
+        connect(duration, &QSpinBox::valueChanged, time, &QSpinBox::setValue);
+        connect(time, &QSpinBox::valueChanged, w, [duration](int value) {
+            duration->setValue(value);
+            QSettings().setValue("desktop/alarmSeconds", value);
+        });
+    }
+    auto *paths = panel(left, "保存文件路径");
+    QStringList folders{"正常图片", "正常视频", "告警图片", "告警视频"},
+        ids{"photo", "video", "alarmPhoto", "alarmVideo"};
+    for (int i = 0; i < 4; ++i) {
+        auto key = "media/" + ids[i];
+        auto *field = new QLineEdit(cfg.value(key).toString());
+        field->setObjectName(key);
+        field->setReadOnly(true);
+        field->setPlaceholderText("使用视频默认目录");
+        auto *pick = cmd("…", ids[i] + "Browse"), *clear = cmd("重置", ids[i] + "Reset");
+        pick->setToolTip("选择" + folders[i] + "目录");
+        paths->addRow(folders[i], bar({field, pick, clear}));
+        connect(pick, &QPushButton::clicked, w, [=] {
+            auto path =
+                QFileDialog::getExistingDirectory(this, "选择" + folders[i] + "保存目录", field->text());
+            if (path.isEmpty())
+                return;
+            QTemporaryFile probe(QDir(path).filePath(".tofu-check-XXXXXX"));
+            if (!probe.open()) {
+                QMessageBox::warning(this, "保存目录", "目录不可写。");
+                return;
+            }
+            QSettings().setValue(key, path);
+            field->setText(path);
+            field->setToolTip(path.toHtmlEscaped());
+        });
+        connect(clear, &QPushButton::clicked, w, [=] {
+            QSettings().remove(key);
+            field->clear();
+            field->setToolTip({});
+        });
+    }
+    auto *map = panel(right, "地图配置");
+    auto *lon = new QDoubleSpinBox, *lat = new QDoubleSpinBox;
+    auto *zoom = new QSpinBox;
+    for (auto *f : {lon, lat}) {
+        const double edge = f == lon ? 180 : 85.051128;
+        f->setDecimals(6);
+        f->setRange(-edge, edge);
+        f->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    }
+    lon->setObjectName("homeLongitude");
+    lat->setObjectName("homeLatitude");
+    zoom->setRange(2, 20);
+    zoom->setObjectName("homeZoom");
+    auto read = [=] {
+        lon->setValue(atlas->findChild<QDoubleSpinBox *>("mapLongitude")->value());
+        lat->setValue(atlas->findChild<QDoubleSpinBox *>("mapLatitude")->value());
+        zoom->setValue(atlas->findChild<QSpinBox *>("mapZoom")->value());
+    };
+    read();
+    map->addRow("中心经度", lon);
+    map->addRow("中心纬度", lat);
+    map->addRow("缩放级别", zoom);
+    auto *here = cmd("读取当前地图", "homeRead"), *save = cmd("保存中心", "homeSave"),
+         *reset = cmd("恢复默认", "homeReset");
+    map->addRow(bar({here, save, reset}));
+    auto *feedback = new QLabel;
+    feedback->setWordWrap(true);
+    map->addRow(feedback);
+    connect(here, &QPushButton::clicked, w, [=] {
+        read();
+        feedback->setText("已读取。点保存中心后生效。");
+    });
+    connect(save, &QPushButton::clicked, w, [=] {
+        atlas->setHome(lon->value(), lat->value(), zoom->value());
+        feedback->setText("已保存地图中心和缩放级别。");
+    });
+    connect(reset, &QPushButton::clicked, w, [=] {
+        atlas->resetHome();
+        read();
+        feedback->setText("已恢复地图默认中心。");
+    });
+    auto *ai = panel(right, "本地识别");
+    for (int i : {1, 2}) {
+        QString key = "localModel/channel" + QString::number(i);
+        auto *path = new QLineEdit(cfg.value(key).toString());
+        path->setReadOnly(true);
+        path->setPlaceholderText("选择 .onnx 或 .pt");
+        path->setObjectName(key);
+        auto *pick = cmd("…", key + "Pick"), *use = cmd("打开", key + "Open"),
+             *clear = cmd("清除", key + "Clear");
+        ai->addRow(QString("通道 %1").arg(i), bar({path, pick, use, clear}));
+        use->setEnabled(!path->text().isEmpty());
+        connect(pick, &QPushButton::clicked, w, [=] {
+            const auto file =
+                QFileDialog::getOpenFileName(this, "选择本地模型", {}, "模型文件 (*.onnx *.pt)");
+            if (file.isEmpty())
+                return;
+            path->setText(file);
+            path->setToolTip(file.toHtmlEscaped());
+            QSettings().setValue(key, file);
+            use->setEnabled(true);
+        });
+        connect(clear, &QPushButton::clicked, w, [=] {
+            QSettings().remove(key);
+            path->clear();
+            path->setToolTip({});
+            use->setEnabled(false);
+        });
+        connect(use, &QPushButton::clicked, w, [=] {
+            if (!QFileInfo(path->text()).isFile()) {
+                QMessageBox::information(this, "本地识别", "模型文件已移动或不可读。");
+                return;
+            }
+            localAI->stop();
+            auto *backend = localAI->findChild<QComboBox *>("aiBackend");
+            backend->setCurrentIndex(backend->findData(
+                path->text().endsWith(".pt", Qt::CaseInsensitive) ? "ultralytics" : "onnx"));
+            localAI->findChild<QLineEdit *>("aiModel")->setText(path->text());
+            localAI->findChild<QComboBox *>("aiSource")->setCurrentIndex(2 + i);
+            setPage(8);
+        });
+    }
+    auto *tip = new QLabel(
+        "打开后核对通道、模型和输入尺寸，点“加载并运行”开始本地推理。厂商 .engine 文件需对应运行环境。");
+    tip->setWordWrap(true);
+    ai->addRow(tip);
+    auto *runtime = panel(right, "软件信息");
+    runtime->addRow("当前版本", new QLabel(QString("TOFU6  %1    Qt %2").arg(WORKBENCH_VERSION, qVersion())));
+    auto *location = cmd("打开本机数据目录", "openDatabaseFolder");
+    runtime->addRow(location);
+    connect(location, &QPushButton::clicked, w, [this] {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(store.db.databaseName()).absolutePath()));
+    });
+    left->addStretch();
+    right->addStretch();
+    return w;
+}

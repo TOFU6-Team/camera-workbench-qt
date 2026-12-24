@@ -148,11 +148,19 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
 
     auto *row = fieldset(upper, "AI 模式");
     mode = options(0x0B09, "monitorAI");
+    // Box and gate are different pointer gestures sharing the 05 wire value.
+    mode->removeItem(mode->findData(4));
+    mode->setItemText(mode->findData(5), "框选跟踪");
+    mode->addItem("波门跟踪", 5);
+    mode->setItemData(mode->count() - 1, true, Qt::UserRole + 1);
+    mode->addItem("动目标跟踪（扩展）", 4);
+    mode->setToolTip("设备回报 05 时无法区分框选与波门，默认显示框选。");
     row->addWidget(mode, 3);
     row->addWidget(writeMode = action("应用", "monitorSetAI"), 1);
     connect(writeMode, &QPushButton::clicked, this, [this] {
-        const auto size = gate->checkedId();
-        emit modify(0x0B09, {mode->currentData().toInt(), 0, 0, size, size});
+        const int code = mode->currentData().toInt();
+        const int size = mode->currentData(Qt::UserRole + 1).toBool() ? gate->checkedId() : code == 6 ? 20 : 0;
+        emit modify(0x0B09, {code, 0, 0, size, size});
     });
 
     row = fieldset(upper, "识别类型");
@@ -175,14 +183,18 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     gate = new QButtonGroup(this);
     for (int n : {16, 32, 64, 128}) {
         auto *r = new QRadioButton(QString::number(n));
+        r->setObjectName("monitorGate" + QString::number(n));
         r->setToolTip("像素，供跟踪坐标确认时使用");
         gate->addButton(r, n);
         r->setChecked(n == 128);
         row->addWidget(r, 1);
     }
     row = fieldset(upper, "检测区域设置");
-    auto *area = action("绘制屏蔽区域", "monitorRegions");
+    auto *area = action("屏蔽区域", "monitorRegions");
     row->addWidget(fence = action("读取围栏", "monitorFence"), 1);
+    row->addWidget(drawFence = action("绘制围栏", "monitorDrawFence"), 1);
+    drawFence->setToolTip("先读取当前围栏，再点选主码流图像。清除操作也在此处。");
+    connect(drawFence, &QPushButton::clicked, this, &MonitorPanel::drawFenceRequested);
     row->addWidget(area, 1);
     connect(fence, &QPushButton::clicked, this, &MonitorPanel::fenceRequested);
     connect(area, &QPushButton::clicked, this, &MonitorPanel::regions);
@@ -208,11 +220,29 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     row->addWidget(params);
     connect(params, &QPushButton::clicked, this, &MonitorPanel::parameters);
 
-    layout->addWidget(heading("云台控制"));
+    auto *tabs = new QHBoxLayout;
+    auto *motion = action("云台控制", "monitorMotion");
+    auto *panorama = action("预置全景", "monitorPanorama");
+    auto *group = new QButtonGroup(this);
+    for (auto *button : {motion, panorama}) {
+        button->setCheckable(true);
+        button->setStyleSheet("QPushButton:checked { color:white; background:#417da1; }");
+        group->addButton(button);
+        tabs->addWidget(button);
+    }
+    motion->setChecked(true);
+    layout->addLayout(tabs);
+    auto *stack = new QStackedWidget;
+    layout->addWidget(stack, 1);
+    auto *controls = new QWidget;
+    stack->addWidget(controls);
+    auto *controlLayout = new QVBoxLayout(controls);
+    controlLayout->setContentsMargins(0, 0, 0, 0);
+    controlLayout->setSpacing(0);
     auto *bottom = new QVBoxLayout;
     bottom->setContentsMargins(10, 6, 10, 8);
     bottom->setSpacing(5);
-    layout->addLayout(bottom);
+    controlLayout->addLayout(bottom);
     disc = new Ring(content);
     bottom->addWidget(disc, 0, Qt::AlignHCenter);
     auto press = [this](QPushButton *key, int direction) {
@@ -295,6 +325,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     bottom->addWidget(telemetry);
     const QStringList titles{"模型选项", "算法版本", "软件 / 型号", "波段", "固件版本", "设备名称"};
     readingsTable = new QTableWidget(titles.size(), 2);
+    readingsTable->setObjectName("monitorReadings");
     readingsTable->setHorizontalHeaderLabels({"设备信息", "当前读数"});
     readingsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     readingsTable->setColumnWidth(0, 91);
@@ -309,7 +340,71 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
         readingsTable->setItem(i, 0, new QTableWidgetItem(titles[i]));
         readingsTable->setItem(i, 1, new QTableWidgetItem("—"));
     }
-    layout->addWidget(readingsTable, 1);
+    controlLayout->addWidget(readingsTable, 1);
+    auto *local = new QWidget;
+    stack->addWidget(local);
+    connect(motion, &QPushButton::clicked, stack, [stack] { stack->setCurrentIndex(0); });
+    connect(panorama, &QPushButton::clicked, this, [this, stack] {
+        emit releaseLens();
+        stack->setCurrentIndex(1);
+    });
+    auto *view = new QVBoxLayout(local);
+    view->setSpacing(4);
+    view->addWidget(new QLabel("本次会话 · 仅本地记录，不控制云台"));
+    positions = new QTableWidget(0, 2);
+    positions->setObjectName("monitorPositions");
+    positions->setHorizontalHeaderLabels({"时间", "上报姿态"});
+    positions->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    positions->setColumnWidth(0, 77);
+    positions->verticalHeader()->hide();
+    positions->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    positions->setSelectionBehavior(QAbstractItemView::SelectRows);
+    positions->setSelectionMode(QAbstractItemView::SingleSelection);
+    positions->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    positions->setMinimumHeight(68);
+    view->addWidget(positions, 2);
+    auto *buttons = new QHBoxLayout;
+    buttons->addWidget(record = action("记录最近上报位置", "monitorRecord"));
+    auto *remove = action("删除记录", "monitorDelete");
+    buttons->addWidget(remove);
+    view->addLayout(buttons);
+    remove->setEnabled(false);
+    connect(positions, &QTableWidget::itemSelectionChanged, this, [this, remove] {
+        remove->setEnabled(!positions->selectedItems().isEmpty());
+    });
+    connect(remove, &QPushButton::clicked, this, [this] { positions->removeRow(positions->currentRow()); });
+    connect(record, &QPushButton::clicked, this, [this] {
+        if (positions->rowCount() >= 100)
+            positions->removeRow(99);
+        positions->insertRow(0);
+        positions->setItem(0, 0, new QTableWidgetItem(QTime::currentTime().toString("HH:mm:ss")));
+        positions->setItem(0, 1, new QTableWidgetItem(telemetry->toolTip()));
+        positions->resizeRowToContents(0);
+        positions->selectRow(0);
+    });
+    mosaic = new QLabel("尚未加载拼接图");
+    mosaic->setObjectName("monitorMosaic");
+    mosaic->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    mosaic->setMinimumHeight(66);
+    mosaic->setAlignment(Qt::AlignCenter);
+    view->addWidget(mosaic, 1);
+    auto *load = action("加载拼接图", "monitorLoad");
+    view->addWidget(load);
+    connect(load, &QPushButton::clicked, this, [this] {
+        const auto file = QFileDialog::getOpenFileName(this, "加载拼接图", {},
+            "全景图 (*.png *.jpg *.jpeg *.bmp)", nullptr, QFileDialog::DontUseNativeDialog);
+        if (file.isEmpty())
+            return;
+        QImageReader reader(file);
+        const auto size = reader.size();
+        if (size.isEmpty() || qint64(size.width()) * size.height() > 64000000)
+            return mosaic->setText("无法读取，图片上限为 6400 万像素");
+        reader.setScaledSize(size.scaled(mosaic->size(), Qt::KeepAspectRatio));
+        const auto image = reader.read();
+        if (image.isNull())
+            return mosaic->setText("拼接图读取失败");
+        mosaic->setPixmap(QPixmap::fromImage(image));
+    });
     present({}, false, false, 0, {}, 0);
 }
 
@@ -350,6 +445,11 @@ void MonitorPanel::showStatus(const QString &text) {
 void MonitorPanel::present(const QString &address, bool matched, bool busy, int algorithm,
                            const QMap<int, QByteArray> &readings, int changed) {
     const bool reset = address != previousAddress || wasMatched != matched || !changed;
+    if (address != previousAddress || wasMatched != matched) {
+        positions->setRowCount(0);
+        mosaic->setText("尚未加载拼接图");
+    }
+    record->setEnabled(matched && readings.contains(0x0C08));
     previousAddress = address;
     wasMatched = matched;
     auto value = [&](int code) {
@@ -363,6 +463,7 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, int 
     summary->setEnabled(matched && (readings.contains(0x0B1E) || readings.contains(0x0E05)));
     query->setEnabled(matched && !busy);
     fence->setEnabled(matched && !busy);
+    drawFence->setEnabled(matched && !busy);
     for (const auto pair : {qMakePair(0x0B09, mode), qMakePair(0x0B20, picture)}) {
         const auto property = value(pair.first);
         if (reset || changed == pair.first || property.fields.isEmpty())

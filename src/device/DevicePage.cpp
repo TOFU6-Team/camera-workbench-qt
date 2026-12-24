@@ -1,6 +1,7 @@
 #include "DevicePage.h"
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
+#include "FenceEditor.h"
 #include "MonitorPanel.h"
 #include <QApplication>
 #include <QClipboard>
@@ -55,6 +56,7 @@ QPlainTextEdit *viewer() {
 
 class DevicePanel : public QWidget {
   public:
+    std::function<QImage(const QString &)> frameProvider;
     explicit DevicePanel(DevicePage *parent) : QWidget(parent), owner(parent) {
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -224,6 +226,16 @@ class DevicePanel : public QWidget {
             emit owner->parametersRequested();
         });
         connect(monitor, &MonitorPanel::regions, owner, &DevicePage::regionsRequested);
+        connect(monitor, &MonitorPanel::drawFenceRequested, this, [this] {
+            if (!matches() || moving || pendingQuery || !session.idle())
+                return;
+            if (!loggedIn) {
+                warn(0x0B17, "修改围栏前请登录设备。匿名会话只能读取围栏。");
+                return;
+            }
+            fenceRequest = generation;
+            fetch(0x0B17);
+        });
         connect(monitor, &MonitorPanel::fenceRequested, this, [this] {
             if (!matches() || moving || pendingQuery || !session.idle())
                 return;
@@ -341,7 +353,7 @@ class DevicePanel : public QWidget {
     QPointer<MonitorPanel> monitor;
     QString monitorTarget;
     bool fromMonitor = false;
-    quint64 generation = 0;
+    quint64 generation = 0, fenceRequest = 0;
     QLineEdit *host = new QLineEdit, *user = new QLineEdit, *password = new QLineEdit;
     QSpinBox *port = spin(1, 65535, 8888);
     QPushButton *quick = button("查询模型"), *persistent = button("建立会话");
@@ -553,14 +565,22 @@ class DevicePanel : public QWidget {
         if (!property.writable() || property.fields.size() != numbers.size())
             return;
         const quint64 before = generation;
-        if (code == 0x0B09 && numbers[0] > 2) {
+        const bool selecting = code == 0x0B09 && numbers[0] > 3;
+        const auto image = selecting && frameProvider ? frameProvider(connectedHost) : QImage();
+        if (selecting && !image.isNull()) {
+            if (!pickBox(monitor, image, numbers) || before != generation || !matches() ||
+                !monitor->isVisible() || !frameProvider || frameProvider(connectedHost).isNull())
+                return;
+        } else if (selecting) {
             QDialog dialog(monitor);
             dialog.setWindowTitle("确认图像坐标");
             auto *form = new QFormLayout(&dialog);
             form->addRow(caption("请按设备原始图像填写像素坐标。"));
             QList<QSpinBox *> input;
             for (int i = 1; i < 5; ++i) {
-                auto *item = spin(0, 65535, numbers[i]);
+                auto *item = spin(i >= 3 ? 1 : 0, 65535, numbers[i]);
+                if (i >= 3 && numbers[3] > 0)
+                    item->setReadOnly(true);
                 input << item;
                 form->addRow(property.fields[i].title, item);
             }
@@ -581,7 +601,7 @@ class DevicePanel : public QWidget {
             const auto n = numbers[i];
             if (n < field.low || n > field.high || (!field.choices.isEmpty() && !field.choices.contains(n)))
                 return;
-            if (n != field.value || (code == 0x0B09 && numbers[0] > 2)) {
+            if (n != field.value || selecting) {
                 const auto text = [&](int v) { return field.choices.value(v, QString::number(v)); };
                 changes << field.title + "    " + text(field.value) + " → " + text(n);
             }
@@ -591,6 +611,31 @@ class DevicePanel : public QWidget {
             return;
         }
         submit(code, property.writeCode, original, numbers, changes, true);
+    }
+
+    void openFence(quint64 revision) {
+        auto ready = [&] {
+            return revision == generation && matches() && loggedIn && monitor && monitor->isVisible() &&
+                   !moving && !pendingQuery && session.idle();
+        };
+        if (!ready())
+            return;
+        const auto previous = cache.value(0x0B17);
+        QPolygon original;
+        if (!singleFence(previous, original)) {
+            warn(0x0B17, "多组围栏或未识别的区域数据。已保留原设置，只允许查看。");
+            return;
+        }
+        const auto image = frameProvider ? frameProvider(connectedHost) : QImage();
+        if (image.isNull()) {
+            warn(0x0B17, "请先打开同一设备的视频，再绘制围栏。");
+            return;
+        }
+        QString change;
+        const auto payload = editFence(monitor, connectedHost, image, original, change);
+        if (payload.isEmpty() || !ready() || cache.value(0x0B17) != previous)
+            return;
+        confirm(0x0B17, 0x0B16, previous, payload, {change}, true);
     }
 
     void writeSetting() {
@@ -627,6 +672,11 @@ class DevicePanel : public QWidget {
             status->setText("参数组合无效，请检查范围与顺序。");
             return;
         }
+        confirm(code, writeCode, original, payload, changes, front);
+    }
+
+    void confirm(int code, int writeCode, const QByteArray &original, const QByteArray &payload,
+                 const QStringList &changes, bool front) {
         const auto before = generation;
         const auto modelId = algorithm;
         if (QMessageBox::question(
@@ -635,7 +685,9 @@ class DevicePanel : public QWidget {
                     .arg(connectedHost, commandName(code), changes.join('\n')),
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
             return;
-        if (before != generation || !session.idle() || cache.value(code) != original ||
+        if (before != generation || !session.idle() || moving || cache.value(code) != original ||
+            (code == 0x0B17 && (!loggedIn || !monitor || !monitor->isVisible() ||
+                                !frameProvider || frameProvider(connectedHost).isNull())) ||
             (front && (!matches() || !monitor)) || (code == 0x0B05 && modelId != algorithm)) {
             logLine("会话或读数已变化，请重新读取。");
             return;
@@ -754,6 +806,7 @@ class DevicePanel : public QWidget {
         cache.clear();
         queryFrames.clear();
         lastError.clear();
+        fenceRequest = 0;
         warn(0, {});
         speed->setValue(13);
         algorithm = 0;
@@ -834,8 +887,8 @@ class DevicePanel : public QWidget {
 
     void receive(int code, const QByteArray &p, const QString &err, const QByteArray &frame) {
         const auto name = commandName(code);
-        const bool writing =
-            pendingQuery && decode(pendingQuery, cache.value(pendingQuery), algorithm).writeCode == code;
+        const bool writing = pendingQuery == 0x0B17 ? code == 0x0B16
+                             : pendingQuery && decode(pendingQuery, cache.value(pendingQuery), algorithm).writeCode == code;
         bool verified = true;
         if (!err.isEmpty()) {
             if (pendingBand && (writing || code == pendingQuery)) {
@@ -923,7 +976,7 @@ class DevicePanel : public QWidget {
                 for (const auto &f : setting.fields)
                     now << f.value;
                 const bool equal = code == 0x0B09   ? p.at(1) == expected.at(0)
-                                   : code == 0x0B10 ? p.mid(1) == expected
+                                   : (code == 0x0B10 || code == 0x0B17) ? p.mid(1) == expected
                                                     : pack(code, p, now) == expected;
                 logLine(name + (equal ? " 读回一致" : " 读回与发送值不同，请核实"));
                 verified = equal;
@@ -937,6 +990,14 @@ class DevicePanel : public QWidget {
                 showSetting();
         }
         syncMonitor(code);
+        if (code == 0x0B17 && fenceRequest) {
+            const auto revision = fenceRequest;
+            fenceRequest = 0;
+            if (err.isEmpty())
+                QTimer::singleShot(0, this, [this, revision] { openFence(revision); });
+            else
+                warn(code, "未能读取围栏，未启动绘制。");
+        }
         if (err.isEmpty() && (code == 0x0E05 || code == 0x0B1E || code == 0x0B13))
             emit owner->controlReading(connectedHost, code, p);
         for (int i = 0; i < catalogList->count(); ++i) {
@@ -969,6 +1030,9 @@ bool DevicePage::connectFromMonitor(const QString &ip, int port, const QString &
 }
 void DevicePage::setMonitorTarget(const QString &ip) {
     panel->target(ip);
+}
+void DevicePage::setMonitorFrameProvider(std::function<QImage(const QString &)> provider) {
+    panel->frameProvider = std::move(provider);
 }
 void DevicePage::requestBand(const QString &ip, int band) {
     panel->requestBand(ip, band);

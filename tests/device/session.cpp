@@ -6,10 +6,18 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QElapsedTimer>
+#include <QDialogButtonBox>
+#include <QFileDialog>
+#include <QTemporaryDir>
+#include <QPlainTextEdit>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMessageBox>
+#include <QMouseEvent>
+#include <QRadioButton>
+#include <QSlider>
+#include <QtEndian>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
@@ -140,7 +148,7 @@ bool monitorChecks() {
     auto *type = panel->findChild<QCheckBox *>("monitorClass0");
     auto *pip = panel->findChild<QComboBox *>("monitorPip");
     auto *rain = panel->findChild<QSpinBox *>("monitorWiper");
-    auto *table = panel->findChild<QTableWidget *>();
+    auto *table = panel->findChild<QTableWidget *>("monitorReadings");
     auto *fence = button("monitorFence");
     auto *overview = button("monitorOverview");
     auto *warning = panel->findChild<QLabel *>("monitorWarning");
@@ -206,6 +214,30 @@ bool monitorChecks() {
         !overview->isEnabled() || !manualUp->isEnabled() || id->value() != 7 || peer->bytesAvailable())
         return false;
 
+    for (int n : {16, 32, 64, 128}) {
+        auto *gate = panel->findChild<QRadioButton *>("monitorGate" + QString::number(n));
+        gate->click();
+        if (!gate->isChecked())
+            return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        auto *box = panel->findChild<QCheckBox *>("monitorClass" + QString::number(i));
+        if (!box->isVisible())
+            continue;
+        const bool old = box->isChecked();
+        box->click();
+        if (box->isChecked() == old)
+            return false;
+        box->click();
+    }
+    auto *speed = panel->findChild<QSlider *>();
+    speed->setValue(19);
+    for (int d : {12, 8, 10, 4, 0, 2, 20, 16, 18, 64}) {
+        button(!d ? "motionStop" : d == 64 ? "monitorZoomOut" : "motion" + QString::number(d))->click();
+        if (!expect(0x0D0C, pelco(7, d, 19)) || (d && !expect(0x0D0C, pelco(7, 0, 0))))
+            return false;
+    }
+    speed->setValue(13);
     zoom->click();
     if (!expect(0x0D0C, pelco(7, 32, 13)) || !expect(0x0D0C, pelco(7, 0, 0)))
         return false;
@@ -264,6 +296,9 @@ bool monitorChecks() {
     mode->setCurrentIndex(mode->findData(2));
     if (!write(apply, 0x0B0A, "020000000000000000", 0x0B09, "0002") || mode->currentData().toInt() != 2)
         return false;
+    mode->setCurrentIndex(mode->findData(3));
+    if (!write(apply, 0x0B0A, "030000000000000000", 0x0B09, "0003"))
+        return false;
     type->click();
     if (!write(button("monitorSetClasses"), 0x0B06, "0400", 0x0B05, "000400") || type->isChecked())
         return false;
@@ -302,6 +337,177 @@ bool monitorChecks() {
     overview->click();
     if (opened != 2 || page.findChild<QTabWidget *>()->currentIndex() != 0)
         return false;
+    int regions = 0;
+    QObject::connect(&page, &DevicePage::regionsRequested, &page, [&] { ++regions; });
+    button("monitorRegions")->click();
+    button("monitorParameters")->click();
+    if (opened != 3 || regions != 1 || page.findChild<QTabWidget *>()->currentIndex() != 1)
+        return false;
+    button("monitorRefresh")->click();
+    if (!expect(0x0B1E))
+        return false;
+    peer->write(example(0x0B1E));
+    for (const auto &read : reads) {
+        if (read.first == 0x0B13 || read.first == 0x0B34)
+            continue;
+        if (!expect(read.first, read.first == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
+            return false;
+        peer->write(encode(read.first, read.second));
+    }
+    if (!waitFor([&] { return !warning->isVisible() && type->isEnabled() && type->isChecked(); }))
+        return false;
+    QImage snapshot(640, 360, QImage::Format_RGB32);
+    snapshot.fill(Qt::darkBlue);
+    page.setMonitorFrameProvider([&](const QString &device) { return device == ip ? snapshot : QImage(); });
+    button("monitorPanorama")->click();
+    auto *positions = panel->findChild<QTableWidget *>("monitorPositions");
+    button("monitorRecord")->click();
+    if (up->isVisible() || positions->rowCount() != 1 || !positions->item(0, 1)->text().contains("水平"))
+        return false;
+    button("monitorDelete")->click();
+    QTemporaryDir folder;
+    const auto file = folder.filePath("test.png");
+    if (!snapshot.save(file))
+        return false;
+    QTimer::singleShot(40, &page, [file] {
+        auto *chooser = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+        if (!chooser)
+            qFatal("Missing panorama chooser");
+        chooser->findChild<QLineEdit *>("fileNameEdit")->setText(file);
+        QMetaObject::invokeMethod(chooser, "accept");
+    });
+    button("monitorLoad")->click();
+    if (positions->rowCount() || panel->findChild<QLabel *>("monitorMosaic")->pixmap().isNull() ||
+        peer->bytesAvailable())
+        return false;
+    button("monitorMotion")->click();
+    for (const int side : {0, 20, 128}) {
+        const int code = side == 20 ? 6 : 5;
+        mode->setCurrentIndex(side == 128 ? mode->findText("波门跟踪") : mode->findData(code));
+        QTimer respond;
+        QByteArray expected;
+        QObject::connect(&respond, &QTimer::timeout, &page, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            if (auto *msg = qobject_cast<QMessageBox *>(dialog))
+                return msg->button(QMessageBox::Yes)->click();
+            if (dialog->objectName() != "monitorSelection")
+                return dialog->reject();
+            auto *canvas = dialog->findChild<QWidget *>("boxCanvas");
+            const QSize fitted = snapshot.size().scaled(canvas->size(), Qt::KeepAspectRatio);
+            dialog->findChild<QSpinBox *>("boxWidth")->setValue(fitted.width());
+            dialog->findChild<QSpinBox *>("boxHeight")->setValue(fitted.height());
+            const QPoint origin((canvas->width() - fitted.width()) / 2, (canvas->height() - fitted.height()) / 2);
+            for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+                const auto point = origin + (type == QEvent::MouseButtonPress ? QPoint(120, 110) : QPoint(200, 170));
+                QMouseEvent input(type, point, canvas->mapToGlobal(point), Qt::LeftButton,
+                                  Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(canvas, &input);
+            }
+            expected = QByteArray(1, char(code));
+            for (int n : {side ? 119 : 160, side ? 109 : 140, side ? side : 81, side ? side : 61})
+                expected += QByteArray(1, 0) + char(n);
+            dialog->findChild<QDialogButtonBox *>()->button(QDialogButtonBox::Ok)->click();
+        });
+        respond.start(15);
+        apply->click();
+        respond.stop();
+        if (expected.isEmpty() || !expect(0x0B0A, expected))
+            return false;
+        peer->write(encode(0x0B0A, QByteArray(1, 0)));
+        if (!expect(0x0B09))
+            return false;
+        peer->write(encode(0x0B09, QByteArray(1, 0) + char(code)));
+        if (!waitFor([&] { return apply->isEnabled(); }) || mode->currentData().toInt() != code)
+            return false;
+    }
+    auto *draw = button("monitorDrawFence");
+    if (!draw || !draw->isEnabled())
+        return false;
+    QByteArray zones(229, 0);
+    zones[77] = 1;
+    draw->click();
+    if (!expect(0x0B17))
+        return false;
+    peer->write(encode(0x0B17, zones));
+    if (!waitFor([&] { return warning->text().contains("多组围栏"); }) || peer->bytesAvailable())
+        return false;
+    zones[77] = 0;
+    for (int step = 0; step < 3; ++step) {
+        draw->click();
+        if (!expect(0x0B17))
+            return false;
+        QTimer respond;
+        bool visited = false, confirmed = false;
+        QByteArray expected(228, 0);
+        QObject::connect(&respond, &QTimer::timeout, &page, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            if (auto *confirm = qobject_cast<QMessageBox *>(dialog)) {
+                confirmed = confirm->text().contains(ip) && confirm->text().contains("围栏");
+                confirm->button(QMessageBox::Yes)->click();
+                return;
+            }
+            if (dialog->objectName() != "fenceEditor")
+                return dialog->reject();
+            visited = true;
+            auto click = [&](const QString &key) {
+                auto *b = dialog->findChild<QPushButton *>(key);
+                if (!b || !b->isEnabled())
+                    qFatal("Unavailable fence control %s", qPrintable(key));
+                b->click();
+            };
+            if (step == 0)
+                return click("fenceCancel");
+            dialog->findChild<QSpinBox *>("fenceWidth")->setValue(1920);
+            dialog->findChild<QSpinBox *>("fenceHeight")->setValue(1080);
+            if (step == 2)
+                return click("fenceClear");
+            auto *canvas = dialog->findChild<QWidget *>("fenceCanvas");
+            const QSize fitted = snapshot.size().scaled(canvas->size(), Qt::KeepAspectRatio);
+            const QPoint origin((canvas->width() - fitted.width()) / 2, (canvas->height() - fitted.height()) / 2);
+            auto point = [&](int x, int y) {
+                const QPoint p = origin + QPoint(x, y);
+                QMouseEvent press(QEvent::MouseButtonPress, p, canvas->mapToGlobal(p),
+                                  Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(canvas, &press);
+            };
+            point(40, 30);
+            click("fenceUndo");
+            point(50, 30);
+            click("fenceReset");
+            expected[0] = 1;
+            int i = 0;
+            for (auto p : {QPoint(30, 30), QPoint(210, 60), QPoint(100, 160)}) {
+                point(p.x(), p.y());
+                char *slot = expected.data() + 4 + 12 * i;
+                qToLittleEndian<qint32>(++i, slot);
+                qToLittleEndian<qint32>(p.x() * 1920 / fitted.width(), slot + 4);
+                qToLittleEndian<qint32>(p.y() * 1080 / fitted.height(), slot + 8);
+            }
+            click("fenceSave");
+        });
+        respond.start(15);
+        peer->write(encode(0x0B17, zones));
+        if (!waitFor([&] { return visited; }))
+            return false;
+        if (step == 0) {
+            if (peer->bytesAvailable() || confirmed)
+                return false;
+            continue;
+        }
+        if (!confirmed || !expect(0x0B16, expected))
+            return false;
+        peer->write(encode(0x0B16, QByteArray(1, 0)));
+        if (!expect(0x0B17))
+            return false;
+        zones = QByteArray(1, 0) + expected;
+        peer->write(encode(0x0B17, zones));
+        if (!waitFor([&] { return draw->isEnabled(); }) || warning->isVisible())
+            return false;
+    }
     QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
     if (!expect(0x0D0C, pelco(7, 8, 13)))
         return false;
@@ -346,6 +552,7 @@ int main(int argc, char **argv) {
     int bandWrites = 0, combination = 0x25;
     QList<int> bandResults;
     QByteArray pending;
+    QList<int> motions;
     DevicePage page;
     page.setHost("127.0.0.1");
     page.setPort(listener.serverPort());
@@ -405,7 +612,7 @@ int main(int argc, char **argv) {
                 if (code == 0x0A02)
                     ++logout;
                 if (code == 0x0D0C) {
-                    if (p != pelco(0, controls ? 0 : 8, 13))
+                    if (motions.isEmpty() || p != pelco(0, motions.takeFirst(), 13))
                         qFatal("Incorrect PTZ action");
                     ++controls;
                 }
@@ -476,15 +683,31 @@ int main(int argc, char **argv) {
     if (bandWrites != 3 || bandResults != QList<int>{-1, -1, -3, -2, 1, -2, -2})
         return 13;
     tabs->setCurrentIndex(2);
-    press("↑");
-    if (!waitFor([&] { return controls == 2; }))
+    press("读取串口 ID");
+    if (!waitFor([&] { return reads == 32 && page.findChild<QPushButton *>("deviceMotion8")->isEnabled(); }))
+        return 7;
+    for (int d : {12, 8, 10, 4, 0, 2, 20, 16, 18, 32, 64}) {
+        motions << d;
+        if (d)
+            motions << 0;
+        page.findChild<QPushButton *>("deviceMotion" + QString::number(d))->click();
+    }
+    if (!waitFor([&] { return controls == 21; }))
         return 7;
     tabs->setCurrentIndex(3);
-    press("0E05 示例");
+    for (auto sample : {"0E05 示例", "0B1E 示例"}) {
+        press(sample);
+        press("解析");
+        for (auto *box : tabs->currentWidget()->findChildren<QPlainTextEdit *>())
+            if (box->toPlainText().isEmpty())
+                return 14;
+    }
+    tabs->setCurrentIndex(0);
+    press("清空日志");
     press("断开 / 取消");
     if (!waitFor([&] { return closed == 1; }))
         return 8;
-    if (connected != 1 || writes != 1 || reads != 31 || logout != 1 || alarms != 4 || controls != 2)
+    if (connected != 1 || writes != 1 || reads != 32 || logout != 1 || alarms != 4 || controls != 21)
         return 9;
     return 0;
 }

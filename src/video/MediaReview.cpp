@@ -1,4 +1,5 @@
 #include "MediaReview.h"
+#include "VideoPage.h"
 #include "desk/ConsoleStyle.h"
 
 #include <QCheckBox>
@@ -11,6 +12,9 @@
 #include <QHeaderView>
 #include <QImageReader>
 #include <QLabel>
+#include <QMenu>
+#include <QDirIterator>
+#include <algorithm>
 #include <QPushButton>
 #include <QSlider>
 #include <QTableWidget>
@@ -73,6 +77,9 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     auto *movies = item("本 地 回 放", console::Replay);
     auto *photos = item("图 片 回 放", console::Camera);
     auto *stats = item("目 标 统 计", console::Target);
+    movies->setObjectName("playbackMovies");
+    photos->setObjectName("playbackPhotos");
+    stats->setObjectName("playbackStats");
     movies->setCheckable(true);
     photos->setCheckable(true);
     movies->setChecked(true);
@@ -118,12 +125,14 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         actions->addWidget(button);
         return button;
     };
-    auto *prev = control("上一个", -1);
+    prev = control("上一个", -1);
+    prev->setObjectName("playbackPrevious");
     toggle = new QPushButton("播放");
     toggle->setObjectName("playbackToggle");
     toggle->setEnabled(false);
     actions->addWidget(toggle);
-    auto *next = control("下一个", 1);
+    next = control("下一个", 1);
+    next->setObjectName("playbackNext");
     actions->addStretch();
     clock = new QLabel("00:00:00");
     timeline->addWidget(clock);
@@ -159,7 +168,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     channelNumber = new QComboBox;
     channelNumber->setObjectName("playbackChannel");
     channelNumber->addItem("所有通道");
-    for (int i = 1; i <= 16; ++i)
+    for (int i = 1; i <= VideoPage::ChannelCount; ++i)
         channelNumber->addItem(QString("通道 %1").arg(i));
     kind = new QComboBox;
     kind->setObjectName("playbackKind");
@@ -182,23 +191,48 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     rows->addWidget(new QLabel("结束日期"), 3, 0);
     rows->addWidget(until, 3, 1);
     rows->addWidget(byDay, 4, 0, 1, 2);
+    speedLabel = new QLabel("1 张/秒");
+    speed = new QSlider(Qt::Horizontal);
+    speed->setRange(1, 10);
+    speed->setObjectName("playbackImageSpeed");
+    speed->setToolTip("图片播放速度，每秒 1 至 10 张");
+    rows->addWidget(speedLabel, 5, 0);
+    rows->addWidget(speed, 5, 1);
     auto *buttons = new QGridLayout;
+    buttons->setSpacing(3);
     auto *choose = new QPushButton("读取目录…");
     auto *browse = new QPushButton("打开文件…");
     auto *reload = new QPushButton("查询");
     auto *reveal = new QPushButton("显示目录");
-    save = new QPushButton("导出…");
+    save = new QPushButton("下载…");
+    save->setToolTip("将勾选项或当前文件复制到本地目录");
+    choose->setObjectName("playbackFolder");
+    browse->setObjectName("playbackBrowse");
+    reload->setObjectName("playbackSearch");
+    reveal->setObjectName("playbackReveal");
     save->setObjectName("playbackExport");
     save->setEnabled(false);
     auto *clear = new QPushButton("重置筛选");
     clear->setObjectName("playbackReset");
     buttons->addWidget(reload, 0, 0);
     buttons->addWidget(save, 0, 1);
-    buttons->addWidget(choose, 1, 0);
-    buttons->addWidget(browse, 1, 1);
-    buttons->addWidget(reveal, 2, 0);
-    buttons->addWidget(clear, 2, 1);
-    rows->addLayout(buttons, 5, 0, 1, 2);
+    remove = new QPushButton("删除…");
+    remove->setObjectName("playbackDelete");
+    clearList = new QPushButton("清空…");
+    clearList->setObjectName("playbackClear");
+    pdf = new QPushButton("报告…");
+    pdf->setObjectName("playbackPdf");
+    print = new QPushButton("打印…");
+    print->setObjectName("playbackPrint");
+    buttons->addWidget(remove, 1, 0);
+    buttons->addWidget(clearList, 1, 1);
+    buttons->addWidget(pdf, 2, 0);
+    buttons->addWidget(print, 2, 1);
+    buttons->addWidget(choose, 3, 0);
+    buttons->addWidget(browse, 3, 1);
+    buttons->addWidget(reveal, 4, 0);
+    buttons->addWidget(clear, 4, 1);
+    rows->addLayout(buttons, 6, 0, 1, 2);
     side->addWidget(filters);
     total = new QLabel;
     total->setAlignment(Qt::AlignCenter);
@@ -245,21 +279,54 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         clearMedia();
         notice->setText("已停止回放");
     });
-    auto *job = new QFutureWatcher<bool>(this);
-    connect(job, &QFutureWatcher<bool>::finished, this, [this, job] {
+    connect(remove, &QPushButton::clicked, this, [this] { moveToBin(false); });
+    connect(clearList, &QPushButton::clicked, this, [this] { moveToBin(true); });
+    connect(pdf, &QPushButton::clicked, this, [this] { report(false); });
+    connect(print, &QPushButton::clicked, this, [this] { report(true); });
+    connect(files, &QTableWidget::itemChanged, this, &Review::syncMediaActions);
+    files->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(files, &QWidget::customContextMenuRequested, this, [this](QPoint pos) {
+        QMenu menu(files);
+        auto mark = [this](Qt::CheckState state) {
+            QSignalBlocker block(files);
+            for (int i = 0; i < files->rowCount(); ++i)
+                files->item(i, 0)->setCheckState(state);
+            syncMediaActions();
+        };
+        menu.addAction("全部勾选", this, [mark] { mark(Qt::Checked); });
+        menu.addAction("取消勾选", this, [mark] { mark(Qt::Unchecked); });
+        menu.addSeparator();
+        menu.addAction("查询全部保存目录", this, [this] {
+            setFolder(defaultFolder, true);
+            refresh();
+        });
+        menu.addAction("撤销上次移入回收站", this, &Review::restore)->setEnabled(!moved.isEmpty());
+        menu.exec(files->viewport()->mapToGlobal(pos));
+    });
+    auto *job = new QFutureWatcher<QPair<int, int>>(this);
+    connect(job, &QFutureWatcherBase::finished, this, [this, job] {
         exporting = false;
-        save->setEnabled(!location.isEmpty());
-        notice->setText(job->result() ? "已导出到所选目录" : "导出失败，请检查重名或写入权限");
+        syncMediaActions();
+        const auto result = job->result();
+        notice->setText(QString("已复制 %1 / %2 个，跳过同名或不可用文件").arg(result.first).arg(result.second));
+        notice->setToolTip(notice->text());
     });
     connect(save, &QPushButton::clicked, this, [this, job] {
-        const QString file = location;
-        const QString directory = QFileDialog::getExistingDirectory(this, "选择导出目录");
-        if (directory.isEmpty() || file.isEmpty())
+        slides.stop();
+        syncMediaActions();
+        const auto paths = checkedFiles();
+        const QString directory = QFileDialog::getExistingDirectory(this, "选择本地下载目录");
+        if (directory.isEmpty() || paths.isEmpty())
             return;
-        const QString output = QDir(directory).filePath(QFileInfo(file).fileName());
         exporting = true;
-        save->setEnabled(false);
-        job->setFuture(QtConcurrent::run([file, output] { return QFile::copy(file, output); }));
+        syncMediaActions();
+        job->setFuture(QtConcurrent::run([paths, directory] {
+            int copied = 0;
+            for (const auto &file : paths)
+                if (QFile::copy(file, QDir(directory).filePath(QFileInfo(file).fileName())))
+                    ++copied;
+            return qMakePair(copied, int(paths.size()));
+        }));
     });
     connect(choose, &QPushButton::clicked, this, [this] {
         const QString dir = QFileDialog::getExistingDirectory(this, "选择媒体目录", folder);
@@ -304,7 +371,30 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     });
     connect(prev, &QPushButton::clicked, this, [this] { changeRow(-1); });
     connect(next, &QPushButton::clicked, this, [this] { changeRow(1); });
+    slides.setInterval(1000);
+    connect(speed, &QSlider::valueChanged, this, [this](int fps) {
+        speedLabel->setText(QString("%1 张/秒").arg(fps));
+        slides.setInterval(1000 / fps);
+    });
+    connect(&slides, &QTimer::timeout, this, [this] {
+        if (files->currentRow() + 1 >= files->rowCount()) {
+            slides.stop();
+            syncMediaActions();
+        } else
+            changeRow(1);
+    });
     connect(toggle, &QPushButton::clicked, this, [this] {
+        if (photosOnly() && !video) {
+            if (slides.isActive())
+                slides.stop();
+            else {
+                if (files->currentRow() < 0 || files->currentRow() + 1 >= files->rowCount())
+                    files->setCurrentCell(0, 0);
+                slides.start();
+            }
+            syncMediaActions();
+            return;
+        }
         if (channel.active())
             pause();
         else
@@ -315,7 +405,9 @@ Review::Review(QWidget *parent) : QWidget(parent) {
             play(channel.playbackMs());
     });
     connect(progress, &QSlider::sliderReleased, this, [this] {
-        if (duration > 0)
+        if (photosOnly() && !video)
+            files->setCurrentCell(progress->value(), 0);
+        else if (duration > 0)
             play(qMin(duration - 1, duration * progress->value() / 10000));
     });
     connect(progress, &QSlider::sliderMoved, this,
@@ -342,9 +434,13 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     auto *timer = new QTimer(this);
     connect(timer, &QTimer::timeout, this, &Review::updateTime);
     timer->start(250);
+    syncMediaActions();
 }
 
-void Review::setFolder(const QString &directory) {
+void Review::setFolder(const QString &directory, bool configured) {
+    if (configured)
+        defaultFolder = directory;
+    configuredFolders = configured;
     folder = directory;
     path->setToolTip(QDir::toNativeSeparators(folder).toHtmlEscaped());
     path->setText(path->fontMetrics().elidedText(QDir::toNativeSeparators(folder), Qt::ElideMiddle,
@@ -352,6 +448,7 @@ void Review::setFolder(const QString &directory) {
 }
 
 void Review::refresh() {
+    slides.stop();
     QSignalBlocker block(files);
     files->setRowCount(0);
     total->setText("共找到 0 个");
@@ -361,12 +458,46 @@ void Review::refresh() {
     }
     const QStringList patterns{"*.mp4",  "*.mov", "*.mkv", "*.avi",  "*.flv", "*.ts", "*.h264",
                                "*.h265", "*.m4v", "*.jpg", "*.jpeg", "*.png", "*.bmp"};
-    const auto listing = QDir(folder).entryInfoList(patterns, QDir::Files | QDir::NoSymLinks, QDir::Time);
+    QStringList roots{folder};
+    if (configuredFolders) {
+        QSettings settings;
+        for (const auto &key : {"media/photo", "media/video", "media/alarmPhoto", "media/alarmVideo"}) {
+            const auto custom = settings.value(key).toString().trimmed();
+            if (!custom.isEmpty() && !roots.contains(custom))
+                roots.append(custom);
+        }
+    }
+    path->setToolTip(roots.join("\n").toHtmlEscaped());
+    QFileInfoList listing;
+    for (const auto &root : roots) {
+        const QDir base(root);
+        listing.append(base.entryInfoList(patterns, QDir::Files | QDir::NoSymLinks, QDir::Time));
+        // Original installations store media in dedicated date/channel trees.
+        for (const auto &name : {"image_normal", "image_alarm", "video_normal", "video_alarm"}) {
+            const QFileInfo tree(base.filePath(name));
+            if (!tree.isDir() || tree.isSymLink())
+                continue;
+            QDirIterator it(tree.absoluteFilePath(), patterns, QDir::Files | QDir::NoSymLinks,
+                            QDirIterator::Subdirectories);
+            while (it.hasNext()) {
+                it.next();
+                listing.append(it.fileInfo());
+            }
+        }
+    }
+    std::stable_sort(listing.begin(), listing.end(), [](const QFileInfo &a, const QFileInfo &b) {
+        return a.lastModified() > b.lastModified();
+    });
     // The original software used Ch1_... and local recordings use [ALARM-]CH01-....
     const QRegularExpression prefix(QString("^(?:ALARM-)?CH0?%1[-_]").arg(channelNumber->currentIndex()),
                                     QRegularExpression::CaseInsensitiveOption);
     const int filter = kind->currentIndex();
+    QSet<QString> seen;
     for (const auto &info : listing) {
+        const auto canonical = info.canonicalFilePath();
+        if (canonical.isEmpty() || canonical.contains("/.tofu6-trash/") || seen.contains(canonical))
+            continue;
+        seen.insert(canonical);
         if (byDay->isChecked() &&
             (day->date() > info.lastModified().date() || until->date() < info.lastModified().date()))
             continue;
@@ -374,7 +505,9 @@ void Review::refresh() {
             continue;
         if (filter && ((filter % 2 == 0) != isPicture(info.fileName())))
             continue;
-        if (filter >= 3 && !info.fileName().startsWith("ALARM-", Qt::CaseInsensitive))
+        const auto relative = info.absoluteFilePath();
+        if (filter >= 3 && !info.fileName().startsWith("ALARM-", Qt::CaseInsensitive) &&
+            !relative.contains("/image_alarm/") && !relative.contains("/video_alarm/"))
             continue;
         int row = files->rowCount();
         if (row >= 5000)
@@ -382,6 +515,7 @@ void Review::refresh() {
         files->insertRow(row);
         auto *cell = new QTableWidgetItem(info.fileName());
         cell->setData(Qt::UserRole, info.absoluteFilePath());
+        cell->setCheckState(Qt::Unchecked);
         cell->setToolTip(info.fileName().toHtmlEscaped() + "\n" +
                          info.lastModified().toString("yyyy-MM-dd HH:mm:ss"));
         files->setItem(row, 0, cell);
@@ -392,6 +526,7 @@ void Review::refresh() {
                                              : QString("共找到 %1 个").arg(files->rowCount()));
     if (files->currentRow() < 0 && !location.isEmpty())
         clearMedia();
+    syncMediaActions();
 }
 
 void Review::changeRow(int increment) {
@@ -401,6 +536,8 @@ void Review::changeRow(int increment) {
 }
 
 void Review::stop() {
+    slides.stop();
+    toggle->setText("播放");
     channel.stop();
     channel.waitForStop(0);
     if (probe.state() != QProcess::NotRunning) {
@@ -422,12 +559,15 @@ void Review::clearMedia() {
     toggle->setEnabled(false);
     save->setEnabled(false);
     progress->setEnabled(false);
-    updateTime();
+    syncMediaActions();
     notice->setText("选择录像或图片开始回放");
 }
 
 void Review::open(const QString &file) {
+    const bool advance = slides.isActive() && isPicture(file);
     stop();
+    if (advance)
+        slides.start();
     position = duration = 0;
     location = file;
     save->setEnabled(!exporting);
@@ -439,7 +579,7 @@ void Review::open(const QString &file) {
     progress->setEnabled(false);
     current = {};
     surface->clear();
-    updateTime();
+    syncMediaActions();
     if (!video) {
         QImageReader reader(file);
         const QSize size = reader.size();
@@ -490,6 +630,13 @@ void Review::pause() {
 void Review::updateTime() {
     if (progress->isSliderDown())
         return;
+    if (photosOnly() && !video) {
+        const int row = files->currentRow();
+        clock->setText(QString("第 %1 张").arg(row + 1));
+        end->setText(QString("共 %1 张").arg(files->rowCount()));
+        progress->setValue(qMax(0, row));
+        return;
+    }
     if (channel.ready())
         position = channel.playbackMs();
     if (duration)
@@ -501,9 +648,11 @@ void Review::updateTime() {
 
 void Review::draw(const QImage &image) {
     current = image;
-    if (!image.isNull())
-        surface->setPixmap(QPixmap::fromImage(image).scaled(surface->contentsRect().size(),
-                                                            Qt::KeepAspectRatio, Qt::FastTransformation));
+    if (!image.isNull()) {
+        const auto bounds = surface->contentsRect().size();
+        const auto target = video ? bounds : image.size().boundedTo(bounds);
+        surface->setPixmap(QPixmap::fromImage(image).scaled(target, Qt::KeepAspectRatio, Qt::FastTransformation));
+    }
 }
 
 void Review::resizeEvent(QResizeEvent *event) {
@@ -514,7 +663,7 @@ void Review::resizeEvent(QResizeEvent *event) {
 
 bool Review::eventFilter(QObject *watched, QEvent *event) {
     if (watched == path && event->type() == QEvent::Resize)
-        setFolder(folder);
+        setFolder(folder, configuredFolders);
     if (watched == surface && event->type() == QEvent::Resize && !current.isNull())
         draw(current);
     return QWidget::eventFilter(watched, event);
