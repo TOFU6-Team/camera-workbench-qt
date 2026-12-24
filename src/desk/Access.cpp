@@ -404,11 +404,12 @@ DiscoveryMatch readMatch(const QByteArray &packet, const QString &sender, const 
             for (const auto &s : xml.readElementText().simplified().split(' ', Qt::SkipEmptyParts)) {
                 if (!Profile::validOnvif(sender, s))
                     continue;
-                const QUrl endpoint(s, QUrl::StrictMode);
-                if (mask == ":80" ? endpoint.port() != -1
+                // The original :80 preset scans the raw XAddr from offset 8.
+                // A literal colon in the path counts, an escaped %3A does not.
+                if (mask == ":80" ? s.indexOf(':', 8) >= 0
                                   : !mask.isEmpty() && mask != "none" && !s.contains(mask))
                     continue;
-                candidate.endpoint = endpoint;
+                candidate.endpoint = QUrl(s, QUrl::StrictMode);
                 break;
             }
         } else if (inside && name == "Scopes") {
@@ -757,6 +758,13 @@ class SearchPane final : public QWidget {
         if (marked)
             marked->setEnabled(false);
     }
+    void beginSingle() {
+        // frmConfigIpcSearch::searchDevice(true) changes SearchClear before
+        // clearing. An explicit user selection still owns the saved preference.
+        if (inlineMode)
+            clean.setCurrentIndex(0);
+        resetList();
+    }
     void updateMarked() {
         for (int row = 0; row < matches.rowCount(); ++row)
             if (matches.item(row, 0)->checkState() == Qt::Checked) {
@@ -840,7 +848,7 @@ class SearchPane final : public QWidget {
                 note.setText("请输入含 IPv4 的 HTTP 或 HTTPS 服务地址，不含账号、密码、参数或片段。");
                 return;
             }
-            resetList();
+            beginSingle();
             remember(host);
             append(url, "手工录入");
             note.setText("已列出服务地址，未联网验证。请核对后选择或添加。");
@@ -899,7 +907,8 @@ class SearchPane final : public QWidget {
             prefs.setValue("discovery/original", originalOnly.isChecked());
             if (!justOne) {
                 prefs.setValue("discovery/interval", delay);
-                prefs.setValue("discovery/clear", clean.currentData().toBool());
+                if (!inlineMode)
+                    prefs.setValue("discovery/clear", clean.currentData().toBool());
             }
         }
         ips.clear();
@@ -908,11 +917,11 @@ class SearchPane final : public QWidget {
                 ips.insert(cell->text());
         single = justOne;
         sent = 0;
-        if (single)
+        if (single) {
+            beginSingle();
             remember(ip);
-        if (single || clean.currentData().toBool()) {
+        } else if (clean.currentData().toBool())
             resetList();
-        }
         destination = fixturePort ? QHostAddress(QHostAddress::LocalHost)
                                   : QHostAddress(single ? ip : "239.255.255.250");
         settings->setEnabled(false);
@@ -965,7 +974,7 @@ class SearchPane final : public QWidget {
         target.addItems(history());
         auto updateAddressMode = [this] {
             const bool manual = target.currentText().trimmed().startsWith("http", Qt::CaseInsensitive);
-            one.setText(manual ? "手工录入" : "搜索单个");
+            one.setText(ui::text(manual ? "手工录入" : inlineMode ? "单播搜索" : "搜索单个"));
             one.setEnabled(!probe.busy() && (manual || adapters.count() > 0));
         };
         connect(&target, &QComboBox::currentTextChanged, this, updateAddressMode);
@@ -973,24 +982,34 @@ class SearchPane final : public QWidget {
         originalOnly.setObjectName("searchOriginal");
         originalOnly.setChecked(prefs.value("discovery/original", false).toBool());
         originalOnly.setToolTip("仅显示发现应答名称含 Littro 或 LSP 的设备。");
+        // setCurrentText alone only edits an editable combo's line edit.
+        // Restore its actual selection too so the popup highlights the active preset.
+        const auto restore = [](QComboBox &box, const QString &value) {
+            box.setCurrentIndex(box.findText(value));
+            if (box.currentIndex() < 0)
+                box.setEditText(value);
+        };
         filter.setEditable(true);
+        filter.setInsertPolicy(QComboBox::NoInsert);
+        filter.setCompleter(nullptr);
         filter.setObjectName("searchFilter");
         filter.addItems({"none", ":80", ":8000", ":2000", ".1."});
-        filter.setCurrentText(prefs.value("discovery/filter", "none").toString());
-        filter.setToolTip("none 不过滤。按原版约定，:80 仅匹配不带端口号的地址。其余按地址片段筛选。");
+        restore(filter, prefs.value("discovery/filter", "none").toString());
+        filter.setToolTip(
+            "none 不过滤。:80 排除指定端口或路径含冒号的地址。其余按地址片段匹配，区分大小写。");
         interval.setObjectName("searchInterval");
         interval.setEditable(true);
         interval.setInsertPolicy(QComboBox::NoInsert);
         interval.setCompleter(nullptr);
         interval.setValidator(new QIntValidator(100, 3000, &interval));
         interval.addItems({"100", "500", "1000", "2000", "3000"});
-        interval.setCurrentText(
-            QString::number(qBound(100, prefs.value("discovery/interval", 500).toInt(), 3000)));
+        restore(interval, QString::number(qBound(100, prefs.value("discovery/interval", 500).toInt(), 3000)));
         clean.setObjectName("searchClear");
         clean.addItem("搜索前清空", true);
         clean.addItem("保留已有结果", false);
         clean.setCurrentIndex(prefs.value("discovery/clear", true).toBool() ? 0 : 1);
-        clean.setToolTip("仅影响搜索全部。搜索单个和手工录入会清空上次结果。");
+        clean.setToolTip(inlineMode ? "单播搜索和手工录入会清空列表，并将本页的下一轮搜索切回搜索前清空。"
+                                    : "仅影响搜索全部。搜索单个和手工录入会清空上次结果。");
         scan.setObjectName("searchAll");
         one.setObjectName("searchOne");
         cancel.setObjectName("searchStop");
@@ -1002,6 +1021,15 @@ class SearchPane final : public QWidget {
             head->setRowStretch(6, 1);
             matches.setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
             scan.setText("广播搜索");
+            // Remember deliberate selections, even if no network request follows.
+            // Programmatic changes on entry or when clearing for a single address
+            // are not edits by the operator.
+            connect(&clean, &QComboBox::activated, this,
+                    [this] { prefs.setValue("discovery/clear", clean.currentData().toBool()); });
+            connect(&filter, &QComboBox::activated, this,
+                    [this] { prefs.setValue("discovery/filter", filter.currentText()); });
+            connect(&interval, &QComboBox::activated, this,
+                    [this] { prefs.setValue("discovery/interval", interval.currentText().toInt()); });
             advanced.setObjectName("searchAdvanced");
             advanced.setChecked(prefs.value("discovery/advanced", false).toBool());
             head->addWidget(&adapters, 0, 0, 1, 2);
@@ -1074,9 +1102,10 @@ class SearchPane final : public QWidget {
             layout.addWidget(settings);
             layout.addWidget(&matches);
         }
-        note.setText(adapters.count()
-                         ? "搜索单个仅联系所填地址。搜索全部会在选定网卡发送四次发现请求，不发送账号。"
-                         : "没有可用网卡。可手工录入 HTTP 或 HTTPS 服务地址。");
+        note.setText(!adapters.count() ? "没有可用网卡。可手工录入 HTTP 或 HTTPS 服务地址。"
+                     : inlineMode
+                         ? "单播搜索仅联系所填地址。广播搜索会在选定网卡发送四次发现请求，不发送账号。"
+                         : "搜索单个仅联系所填地址。搜索全部会在选定网卡发送四次发现请求，不发送账号。");
         note.setWordWrap(true);
         note.setObjectName("searchStatus");
         auto *feedback = new QHBoxLayout;

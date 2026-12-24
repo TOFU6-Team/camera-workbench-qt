@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "DeskPolicy.h"
 #include "Store.h"
 #include <QtConcurrentRun>
@@ -286,8 +287,8 @@ QComboBox *idleChoices(const QString &key, int maximum) {
     if (saved > 0 && saved <= maximum && !levels.contains(saved))
         levels.append(saved);
     for (int n : levels)
-        field->addItem(
-            n > 0 && n % 60 == 0 ? QObject::tr("%1 分钟").arg(n / 60) : QObject::tr("%1 秒钟").arg(n), n);
+        field->addItem(n > 0 && n % 60 == 0 ? ui::text("%1 分钟").arg(n / 60) : ui::text("%1 秒钟").arg(n),
+                       n);
     field->setCurrentIndex(qMax(0, field->findData(saved)));
     QObject::connect(field, &QComboBox::currentIndexChanged, field, [field, key] {
         if (field->currentIndex() >= 0)

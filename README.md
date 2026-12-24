@@ -14,6 +14,8 @@
 
 顶部可切换视频监控、视频回放、电子地图、日志查询和系统设置。首次启动不会扫描或自动连接局域网，不需要厂商二进制、Swift、虚拟机、Docker 或在线账号。三者同名入口均为独立开发的兼容实现。[功能覆盖与差异](docs/coverage.md)列出了支持范围和未完成部分。
 
+0.17.0 版更新[录像机四路回放和双击放大](docs/nvr.md)、[摄像机搜索和重开](docs/onvif.md)、[警情提示音](docs/alarm.md)、[日志查询](docs/local-log-reports.md)及[48M 检测区绘制](docs/review-tofu.md)。英文版仍保留原始设备名和日志正文。检测区绘制只在本机预览，写入屏蔽区是另一项操作。
+
 0.16.0 版补充[档案打印与表格导出](docs/table-export.md)、[空闲计时选项](docs/operating-options.md)、[搜索后添加主辅码流](docs/onvif.md)、[设备日统计同步和单日删除](docs/target-statistics.md)、[按监控通道调用本地模型](docs/local-ai.md)、[切换 SQLite 文件与 ODBC 工作库](docs/database.md)。[专用雨刷七键](docs/wiper.md)只操作本机模拟器。Mac 可运行适配的 ONNX 模型，不能运行 NVIDIA TensorRT 引擎。
 
 0.15.0 版补充[搜索时按设备型号分组](docs/onvif.md)、[屏蔽区绘制与回执](docs/ignore-area.md)、[目标统计六列报表](docs/target-statistics.md)及[日志导出后打开文件](docs/local-log-reports.md)。

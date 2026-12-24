@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "ConsoleStyle.h"
 #ifdef Q_OS_MACOS
 #include <mach/mach.h>
@@ -105,6 +106,45 @@ QIcon symbol(Symbol id) {
         box(2, 8, 20, 16);
         p.drawPolygon(QPolygonF{{22, 13}, {30, 8}, {30, 24}, {22, 19}});
         break;
+    case Search:
+        p.setPen(QPen(QColor("#f0f4f9"), 4, Qt::SolidLine, Qt::RoundCap));
+        circle(13, 13, 9);
+        line(20, 20, 28, 28);
+        break;
+    case Printer:
+        box(8, 3, 16, 9);
+        box(3, 11, 26, 12);
+        line(23, 15, 25, 15);
+        box(8, 19, 16, 10);
+        break;
+    case PdfFile:
+    case Workbook: {
+        p.drawPolygon(QPolygonF{{5, 2}, {19, 2}, {27, 10}, {27, 30}, {5, 30}});
+        p.drawPolyline(QPolygonF{{19, 2}, {19, 10}, {27, 10}});
+        if (id == Workbook) {
+            line(11, 13, 21, 25);
+            line(21, 13, 11, 25);
+        } else {
+            QPainterPath path(QPointF(14, 15));
+            path.cubicTo(9, 2, 23, 8, 11, 23);
+            path.cubicTo(6, 28, 10, 17, 22, 20);
+            path.cubicTo(27, 23, 18, 23, 14, 15);
+            p.drawPath(path);
+        }
+        break;
+    }
+    case Remove:
+        p.setPen(QPen(QColor("#f0f4f9"), 6, Qt::SolidLine, Qt::RoundCap));
+        line(8, 8, 24, 24);
+        line(24, 8, 8, 24);
+        break;
+    case Trash:
+        line(3, 7, 29, 7);
+        box(12, 3, 8, 4);
+        box(7, 7, 18, 22);
+        for (int i : {12, 16, 20})
+            line(i, 12, i, 24);
+        break;
     case Scan:
         circle(13, 13, 9);
         line(20, 20, 29, 29);
@@ -202,7 +242,8 @@ QWidget *clockPanel() {
                     QString("CPU %1%   MEM %2%")
                         .arg(qBound(0, qRound(100. - 100. * (idle - oldIdle) / (total - oldTotal)), 100))
                         .arg(percent));
-                details->setToolTip(now.date().toString("yyyy-MM-dd") + "  ·  内存为活跃、有线和压缩页占比");
+                details->setToolTip(now.date().toString("yyyy-MM-dd") +
+                                    ui::text("  ·  内存为活跃、有线和压缩页占比"));
             }
             oldTotal = total;
             oldIdle = idle;

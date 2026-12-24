@@ -569,6 +569,7 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
 }
 
 #include "discovery_model.h"
+#include "discovery_presets.h"
 } // namespace
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
@@ -648,6 +649,8 @@ int main(int argc, char **argv) {
     spin(100);
     if (!discoveryOptions(s) || !embeddedSearch(s, tmp.filePath("inline.sqlite"), app.arguments()[1]))
         return 6;
+    if (!searchPresets(s, app.arguments()[1]))
+        return 8;
     if (!modelChecks(s, tmp.filePath("models.sqlite"), app.arguments()[1]))
         return 7;
     qInfo() << "Discovery passed: four templates, one address, invalid, filter, deduplication, select, "

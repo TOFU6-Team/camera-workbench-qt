@@ -37,12 +37,21 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
         return true;
     };
     auto pane = [&](int i) { return view->findChild<QLabel *>("nvrPane" + QString::number(i)); };
-    auto choose = [&](int i) {
+    auto choose = [&](int i, QEvent::Type type = QEvent::MouseButtonPress) {
         auto *tile = pane(i);
-        QMouseEvent e(QEvent::MouseButtonPress, tile->rect().center(),
-                      tile->mapToGlobal(tile->rect().center()), Qt::LeftButton, Qt::LeftButton, {});
+        QMouseEvent e(type, tile->rect().center(), tile->mapToGlobal(tile->rect().center()), Qt::LeftButton,
+                      Qt::LeftButton, {});
         QApplication::sendEvent(tile, &e);
+        spin(30);
     };
+    view->resize(850, 530);
+    spin(50);
+    CHECK(view->width() <= 850 && view->height() <= 530);
+    auto *scroll = view->findChild<QScrollArea *>();
+    CHECK(scroll && button("Play")->isVisible());
+    scroll->ensureWidgetVisible(button("Play"));
+    CHECK(scroll->viewport()->rect().contains(button("Play")->mapTo(scroll->viewport(), QPoint(0, 0))));
+    CHECK(view->grab().save(folder + "/nvr-small.png"));
     view->resize(995, 585);
     spin(50);
     auto *host = combo("Host"), *vendor = combo("Vendor"), *mode = combo("Type");
@@ -60,11 +69,13 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     for (int v = 0; v < 6; ++v) {
         vendor->setCurrentIndex(v);
         mode->setCurrentIndex(0);
+        CHECK(combo("Stream")->isEnabled() && !from->isEnabled() && !to->isEnabled());
         CHECK(url->text() == base + (v == 0 ? "/Streaming/Channels/1201"
                                      : v == 1
                                          ? "/cam/realmonitor?channel=12&subtype=0&unicast=true&proto=Onvif"
                                          : "/live?channel=12&stream=0"));
         mode->setCurrentIndex(1);
+        CHECK(combo("Stream")->isEnabled() == (v < 2) && from->isEnabled() && to->isEnabled());
         CHECK(url->text() ==
               base +
                   (v == 0
@@ -91,6 +102,8 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     }
     CHECK(!url->text().contains("check") && click("Save") && click("Play"));
     CHECK(until([&] { return button("Pause")->isEnabled(); }));
+    auto *status = view->findChild<QLabel *>("nvrStatus");
+    CHECK(status && status->text().contains("CH12") && !status->text().contains("等待画面"));
     spin(2400);
     CHECK(pane(1)->accessibleName().contains("录像"));
     CHECK(view->grab().save(folder + "/nvr.png"));
@@ -116,7 +129,38 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     for (int i : {3, 4}) {
         choose(i);
         CHECK(!button("Stop")->isEnabled());
+        number("Channel")->setValue(i + 1);
+        CHECK(click("Play") && until([&] { return button("Pause")->isEnabled(); }));
+        CHECK(pane(i)->hasFocus());
+        CHECK(status->text().contains(QString("CH%1").arg(i + 1)));
     }
+    CHECK(view->grab().save(folder + "/nvr-four.png"));
+    for (int i = 1; i <= 4; ++i) {
+        const auto small = pane(i)->size();
+        choose(i, QEvent::MouseButtonDblClick);
+        CHECK(pane(i)->hasFocus() && pane(i)->width() > small.width() * 1.5 &&
+              pane(i)->height() > small.height() * 1.5);
+        for (int j = 1; j <= 4; ++j)
+            CHECK(pane(j)->isVisible() == (j == i));
+        CHECK(button("Pause")->isEnabled());
+        if (i == 4)
+            CHECK(view->grab().save(folder + "/nvr-large.png"));
+        choose(i, QEvent::MouseButtonDblClick);
+        for (int j = 1; j <= 4; ++j)
+            CHECK(pane(j)->isVisible());
+        CHECK(pane(i)->size() == small && pane(1)->accessibleName().contains("录像"));
+    }
+    CHECK(click("Pause") && button("Continue")->isEnabled());
+    QFile signal(folder + "/disconnect");
+    CHECK(signal.open(QIODevice::WriteOnly));
+    signal.close();
+    CHECK(until([&] { return !button("Continue")->isEnabled(); }));
+    CHECK(!button("Pause")->isEnabled() && !pane(4)->accessibleName().contains("已暂停"));
+    CHECK(!status->text().contains("已暂停") && status->text().contains("CH5"));
+    CHECK(view->grab().save(folder + "/nvr-disconnect.png"));
+    CHECK(click("Stop"));
+    choose(3);
+    CHECK(button("Pause")->isEnabled() && click("Stop"));
     choose(1);
     CHECK(click("Stop") && until([&] { return !button("Stop")->isEnabled(); }));
     choose(2);
@@ -129,6 +173,56 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     QSettings st;
     for (const auto &key : st.allKeys())
         CHECK(!st.value(key).toString().contains("stream@check"));
+    return 0;
+}
+
+int preferences(const Profile &enabled, const Profile &disabled) {
+    Profile second = enabled;
+    second.ip = "127.0.0.3";
+    second.vendor = "Hikvision";
+    const QList<Profile> profiles = {enabled, disabled, second};
+    QSettings settings;
+    settings.setValue("nvr/ip", disabled.ip);
+    settings.setValue("nvr/port", 9000);
+    {
+        Nvr view(profiles);
+        view.show();
+        spin(40);
+        auto *host = view.findChild<QComboBox *>("nvrHost");
+        auto *vendor = view.findChild<QComboBox *>("nvrVendor");
+        auto *user = view.findChild<QLineEdit *>("nvrUser");
+        auto *password = view.findChild<QLineEdit *>("nvrPassword");
+        CHECK(host->count() == 2 && host->currentText() == enabled.ip && vendor->currentIndex() == 1);
+        CHECK(view.findChild<QSpinBox *>("nvrPort")->value() == 554);
+        user->setText("temporary");
+        password->setText("never-save");
+        host->setFocus();
+        QKeyEvent next(QEvent::KeyPress, Qt::Key_Down, {});
+        QApplication::sendEvent(host, &next);
+        CHECK(host->currentText() == second.ip && vendor->currentIndex() == 0);
+        CHECK(user->text().isEmpty() && password->text().isEmpty());
+        CHECK(settings.value("nvr/ip").toString() == second.ip);
+        view.findChild<QComboBox *>("nvrType")->setCurrentIndex(1);
+        vendor->setCurrentIndex(2);
+        view.findChild<QCheckBox *>("nvrSave")->click();
+        user->setText("temporary");
+        password->setText("never-save");
+        view.reject();
+    }
+    {
+        Nvr view(profiles);
+        CHECK(view.findChild<QComboBox *>("nvrHost")->currentText() == second.ip);
+        CHECK(view.findChild<QComboBox *>("nvrHost")->currentIndex() == 1);
+        CHECK(view.findChild<QComboBox *>("nvrVendor")->currentIndex() == 2);
+        CHECK(view.findChild<QComboBox *>("nvrType")->currentIndex() == 1);
+        CHECK(view.findChild<QCheckBox *>("nvrSave")->isChecked());
+        CHECK(view.findChild<QLineEdit *>("nvrUser")->text().isEmpty());
+        CHECK(view.findChild<QLineEdit *>("nvrPassword")->text().isEmpty());
+        for (const auto &key : settings.allKeys())
+            CHECK(!settings.value(key).toString().contains("never-save") &&
+                  !settings.value(key).toString().contains("temporary"));
+    }
+    settings.remove("nvr");
     return 0;
 }
 } // namespace
@@ -152,14 +246,19 @@ int main(int argc, char **argv) {
     profile.ip = "127.0.0.1";
     profile.vendor = "Dahua";
     CHECK(store.save(profile));
+    const Profile active = profile;
     profile.name = "禁用";
     profile.ip = "127.0.0.2";
     profile.enabled = false;
     CHECK(store.save(profile));
+    CHECK(!preferences(active, profile));
+    QSettings().setValue("VideoConfig4/OpenNvrPolicy", 0);
     Workbench win(store, 9, true);
     win.resize(1200, 780);
     win.show();
     spin(85);
+    auto *group = win.findChild<QComboBox *>("cboxOpenNvrPolicy");
+    CHECK(group && group->currentIndex() == 0 && !group->isVisible());
     auto *entry = win.findChild<QToolButton *>("playbackNvr");
     CHECK(entry && entry->isVisible());
     int result = 1;

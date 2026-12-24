@@ -14,12 +14,14 @@ class AudioOutput {
     void setVolume(int percent);
     void stop();
     bool push(const QByteArray &pcm);
+    bool queueAlert(const QByteArray &pcm);
     int volume() const { return gain; }
     bool available() const { return !failed; }
     qint64 bytesSubmitted() const { return submitted; }
 
   private:
     friend class Mixer;
+    bool enqueue(const QByteArray &pcm, int capacity);
     int gain = 0;
     bool failed = false;
     qint64 submitted = 0;

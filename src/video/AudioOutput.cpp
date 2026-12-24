@@ -147,6 +147,19 @@ void AudioOutput::setVolume(int percent) {
 }
 
 bool AudioOutput::push(const QByteArray &pcm) {
+    return enqueue(pcm, maxPending);
+}
+
+// Alerts are finite clips. Never drop their beginning as we would for stale live audio.
+bool AudioOutput::queueAlert(const QByteArray &pcm) {
+    if (pcm.isEmpty() || pcm.size() > 1000 * blockBytes || pcm.size() % blockBytes != 0 || !gain)
+        return false;
+    if (failed)
+        stop();
+    return enqueue(pcm, int(pcm.size()) + maxPending);
+}
+
+bool AudioOutput::enqueue(const QByteArray &pcm, int capacity) {
     if (gain == 0 || failed || pcm.isEmpty())
         return true;
     if (!output) {
@@ -159,8 +172,8 @@ bool AudioOutput::push(const QByteArray &pcm) {
         return false;
     }
     pending.append(pcm);
-    if (pending.size() > maxPending)
-        pending.remove(0, pending.size() - maxPending);
+    if (pending.size() > capacity)
+        pending.remove(0, pending.size() - capacity);
     return true;
 }
 } // namespace media

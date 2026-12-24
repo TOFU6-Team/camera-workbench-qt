@@ -17,7 +17,13 @@ enum Symbol {
     Stop,
     Edit,
     Bolt,
-    Tree
+    Tree,
+    Search,
+    Printer,
+    PdfFile,
+    Workbook,
+    Remove,
+    Trash
 };
 QIcon symbol(Symbol id);
 QPixmap brand(int size = 48);

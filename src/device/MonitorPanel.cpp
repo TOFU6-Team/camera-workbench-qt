@@ -303,7 +303,8 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
         key->setFixedSize(side, side);
         key->move(a.x - side / 2, a.y - side / 2);
         key->setAccessibleName(QString::fromUtf8(a.hint));
-        key->setToolTip(a.direction ? QString::fromUtf8(a.hint) + " · 按住运动，松开停止" : "停止");
+        key->setToolTip(a.direction ? ui::text(QString::fromUtf8(a.hint)) + ui::text(" · 按住运动，松开停止")
+                                    : ui::text("停止"));
         press(key, a.direction);
     }
 

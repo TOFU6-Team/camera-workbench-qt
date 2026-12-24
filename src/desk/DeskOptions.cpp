@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "ConsoleStyle.h"
 #include "Workbench.h"
 #include "Fleet.h"
@@ -151,9 +152,9 @@ QWidget *Workbench::buildSerial() {
                         "460800", "921600"});
         port->setEditText(cfg.value("serial/port" + suffix).toString());
         baud->setCurrentText(cfg.value("serial/rate" + suffix, i == 2 ? "115200" : "9600").toString());
-        grid->addWidget(new QLabel("通信串口 " + suffix), i, 0);
+        grid->addWidget(new QLabel(ui::text("通信串口 %1").arg(suffix)), i, 0);
         grid->addWidget(port, i, 1);
-        grid->addWidget(new QLabel("波特率 " + suffix), i, 2);
+        grid->addWidget(new QLabel(ui::text("波特率 %1").arg(suffix)), i, 2);
         grid->addWidget(baud, i, 3);
     }
     grid->setColumnStretch(1, 3);
@@ -183,7 +184,7 @@ QWidget *Workbench::buildSerial() {
             if (!selected.isEmpty() && !list.contains(selected))
                 ++absent;
         }
-        hint->setText(QString("识别到 %1 个串口，配置中有 %2 个当前不可见。").arg(list.size()).arg(absent));
+        hint->setText(ui::text("识别到 %1 个串口，配置中有 %2 个当前不可见。").arg(list.size()).arg(absent));
     };
     connect(scan, &QPushButton::clicked, w, refresh);
     connect(undo, &QPushButton::clicked, w, [=] {
@@ -308,7 +309,7 @@ QWidget *Workbench::buildPreferences() {
         if (saved > 0 && saved <= 2000 && !values.contains(saved))
             values.append(saved);
         for (int n : values)
-            edit->addItem(n ? tr("%1 行").arg(n) : tr("0 行（自动）"), n);
+            edit->addItem(n ? ui::text("%1 行").arg(n) : tr("0 行（自动）"), n);
         edit->setCurrentIndex(edit->findData(values.contains(saved) ? saved : initial));
         auto *table = alarm ? alerts : messages;
         auto update = [this, alarm, edit, table] {
@@ -578,12 +579,12 @@ QWidget *Workbench::buildPreferences() {
     lat->setObjectName("homeLatitude");
     zoom->setObjectName("cboxMapZoom");
     for (int level = 6; level <= 20; ++level)
-        zoom->addItem(tr("缩放级别 %1").arg(level), level);
+        zoom->addItem(ui::text("缩放级别 %1").arg(level), level);
     zoom->setMaxVisibleItems(15);
     auto showLevel = [zoom](int level) {
         // A world overview may be below the original menu range. Preserve the actual view until edited.
         zoom->setProperty("capturedLevel", qBound(2, level, 20));
-        zoom->setPlaceholderText(tr("缩放级别 %1").arg(qBound(2, level, 20)));
+        zoom->setPlaceholderText(ui::text("缩放级别 %1").arg(qBound(2, level, 20)));
         zoom->setCurrentIndex(zoom->findData(level));
     };
     auto read = [=] {

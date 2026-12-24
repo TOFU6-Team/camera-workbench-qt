@@ -1,4 +1,5 @@
 #include "Journal.h"
+#include "ConsoleStyle.h"
 #include "DeskPolicy.h"
 #include "LogReport.h"
 #include "JournalOutput.h"
@@ -122,7 +123,7 @@ class Histogram : public QWidget {
             p.drawText(14, 23, ui::text("接收时段分布  ·  本地小时"));
         p.drawText(mid + 18, 23, ui::text(split ? "两日类别合计" : "类别计数  ·  原始 Class 编号"));
         if (hours.isEmpty() || totals.isEmpty()) {
-            p.drawText(rect(), Qt::AlignCenter, "当前筛选范围内没有类别数据");
+            p.drawText(rect(), Qt::AlignCenter, ui::text("当前筛选范围内没有类别数据"));
             return;
         }
         qint64 peak = qMax<qint64>(1, *std::max_element(hours.cbegin(), hours.cend()));
@@ -155,7 +156,7 @@ class Histogram : public QWidget {
             auto value = totals.value(sorted[i]);
             const auto name = statistics ? desk::classLabel(sorted[i]) : QString::number(sorted[i]);
             p.drawText(mid + 18, y + 13,
-                       sorted[i] < 0 ? QString("未提供")
+                       sorted[i] < 0 ? ui::text("未提供")
                                      : fontMetrics().elidedText(name, Qt::ElideRight, 70));
             int amount = int(qMax(1, width() - mid - 176) * double(value) / max);
             p.fillRect(mid + 92, y + 3, amount, 10, QColor(i % 2 ? "#399ad2" : "#47b5a8"));
@@ -210,33 +211,34 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     if (logs) {
         auto *side = new QFrame;
         side->setObjectName("side");
-        side->setFixedWidth(243);
+        side->setFixedWidth(ui::english() ? 278 : 243);
         main->addWidget(side);
         auto *pane = new QVBoxLayout(side);
         pane->setSpacing(6);
-        auto *head = new QLabel("本地日志");
-        head->setAlignment(Qt::AlignCenter);
-        head->setProperty("section", true);
-        pane->addWidget(head);
+        auto *extended = new QWidget;
+        auto *extra = new QVBoxLayout(extended);
+        extra->setContentsMargins(0, 0, 0, 0);
+        auto *filters = new QFormLayout;
+        filters->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         auto *form = new QFormLayout;
         form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
         useChannel = new QCheckBox("设备通道");
         useChannel->setObjectName("ckLogCh");
-        useType = new QCheckBox("日志类型");
+        useType = new QCheckBox(ui::english() ? "Log Type" : "日志类型");
         useType->setObjectName("ckLogType");
         logType = new QComboBox;
         logType->setObjectName("cboxLogType");
         for (auto type : {"运行日志", "设备日志", "报警日志", "用户操作"})
             logType->addItem(type, type);
-        form->addRow(useChannel, channel);
+        filters->addRow(useChannel, channel);
         form->addRow(useType, logType);
-        form->addRow("模块", category);
+        filters->addRow("模块", category);
         channel->setEnabled(false);
-        logType->setEnabled(false);
+        // Original controls accept a value before their checkboxes are selected.
+        // Only the checkboxes determine whether a condition enters the query.
         connect(useChannel, &QCheckBox::toggled, channel, &QWidget::setEnabled);
-        connect(useType, &QCheckBox::toggled, logType, &QWidget::setEnabled);
-        fromEnabled = new QCheckBox("开始时间");
-        untilEnabled = new QCheckBox("结束时间");
+        fromEnabled = new QCheckBox(ui::english() ? "Start Date" : "开始时间");
+        untilEnabled = new QCheckBox(ui::english() ? "End Date" : "结束时间");
         fromEnabled->setObjectName("useFrom");
         untilEnabled->setObjectName("useUntil");
         form->addRow(fromEnabled, from);
@@ -246,23 +248,21 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         outputMode->addItems({"原版格式", "完整明细"});
         outputMode->setToolTip(
             "原版表格隐藏通道，报表保留通道。完整明细另含模块、来源和毫秒。CSV 始终导出完整明细。");
-        form->addRow("显示与输出", outputMode);
-        for (auto *d : {from, until}) {
-            d->setEnabled(false);
+        filters->addRow("显示与输出", outputMode);
+        for (auto *d : {from, until})
             d->setMinimumWidth(110);
-        }
-        connect(fromEnabled, &QCheckBox::toggled, from, &QWidget::setEnabled);
-        connect(untilEnabled, &QCheckBox::toggled, until, &QWidget::setEnabled);
         connect(fromEnabled, &QCheckBox::toggled, untilEnabled, &QCheckBox::setChecked);
         connect(untilEnabled, &QCheckBox::toggled, fromEnabled, &QCheckBox::setChecked);
         pane->addLayout(form);
-        pane->addWidget(source);
+        extra->addLayout(filters);
+        extra->addWidget(source);
+        auto *extraTools = new QGridLayout;
         auto *tools = new QGridLayout;
         tools->setVerticalSpacing(3);
         auto button = [&](QString name, QString id, int row, int col) {
             auto *b = new QPushButton(name);
             b->setObjectName(id);
-            tools->addWidget(b, row, col);
+            (row < 3 ? tools : extraTools)->addWidget(b, row % 3, col);
             return b;
         };
         tools->addWidget(search, 0, 0);
@@ -270,11 +270,19 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         auto *pdf = button("PDF", "journalPdf", 1, 0);
         auto *excel = button("XLS", "journalXlsx", 1, 1);
         auto *reset = button("重置", "journalReset", 4, 0);
-        tools->addWidget(save, 4, 1);
-        auto *range = button("按日期删除…", "journalDeleteRange", 2, 0);
-        auto *everything = button("清空全部日志", "journalClearAll", 2, 1);
+        extraTools->addWidget(save, 1, 1);
+        auto *range = button("删除", "journalDeleteRange", 2, 0);
+        auto *everything = button(ui::english() ? "Clear All" : "清空", "journalClearAll", 2, 1);
         auto *del = button("删除所选", "journalDelete", 3, 0);
         auto *clear = button("清空筛选结果", "journalClear", 3, 1);
+        range->setToolTip(ui::text("按日期删除…"));
+        everything->setToolTip(ui::text("清空全部日志"));
+        search->setIcon(console::symbol(console::Search));
+        print->setIcon(console::symbol(console::Printer));
+        pdf->setIcon(console::symbol(console::PdfFile));
+        excel->setIcon(console::symbol(console::Workbook));
+        range->setIcon(console::symbol(console::Remove));
+        everything->setIcon(console::symbol(console::Trash));
         connect(range, &QPushButton::clicked, this, [this] { deleteLogRange(false); });
         connect(everything, &QPushButton::clicked, this, [this] { deleteLogRange(true); });
         if (!(store.permissions & 64)) {
@@ -284,7 +292,31 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
             clear->hide();
         }
         pane->addLayout(tools);
+        auto *more = new QToolButton;
+        more->setObjectName("journalMore");
+        more->setCheckable(true);
+        more->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        more->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        pane->addWidget(more);
+        extra->addLayout(extraTools);
+        pane->addWidget(extended);
+        extended->hide();
         pane->addStretch();
+        auto indicate = [=] {
+            const bool active = useChannel->isChecked() || category->currentIndex() ||
+                                !source->text().isEmpty() || outputMode->currentIndex();
+            more->setArrowType(more->isChecked() ? Qt::DownArrow : Qt::RightArrow);
+            more->setText(ui::text(more->isChecked() ? "收起更多筛选与操作"
+                                   : active          ? "更多筛选与操作（已应用）"
+                                                     : "更多筛选与操作"));
+        };
+        connect(more, &QToolButton::toggled, extended, &QWidget::setVisible);
+        connect(more, &QToolButton::toggled, this, indicate);
+        connect(useChannel, &QCheckBox::toggled, this, indicate);
+        connect(category, &QComboBox::currentIndexChanged, this, indicate);
+        connect(source, &QLineEdit::textChanged, this, indicate);
+        connect(outputMode, &QComboBox::currentIndexChanged, this, indicate);
+        indicate();
         for (auto *b : {excel, pdf, print, save})
             b->setToolTip("导出和打印包含符合条件的全部日志。开始和结束日期同步启用。");
         connect(reset, &QPushButton::clicked, this, [=] {
@@ -299,6 +331,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
             logType->setCurrentIndex(0);
             category->setCurrentIndex(0);
             source->clear();
+            indicate();
             page = 0;
             refresh();
         });
@@ -1154,7 +1187,7 @@ void Journal::refresh() {
         csvButton->setEnabled(!stats);
         rows->setColumnHidden(2, alarm);
         rows->setColumnHidden(4, !alarm);
-        rows->horizontalHeaderItem(3)->setText(alarm ? "告警内容" : "类别编号 × 数量");
+        rows->horizontalHeaderItem(3)->setText(ui::text(alarm ? "告警内容" : "类别编号 × 数量"));
         ack->setVisible(alarm);
     }
     if (!validRange()) {
@@ -1264,13 +1297,13 @@ void Journal::refresh() {
         else {
             const auto details = QJsonDocument::fromJson(q.value(4).toByteArray()).object();
             const auto values = Store::counts(details, stats);
-            const auto alarmText =
-                details.value("ControlType") == "Alarm8089" ? "EB 92 04 设备告警图" : "0C 01 设备告警";
+            const auto alarmText = ui::text(
+                details.value("ControlType") == "Alarm8089" ? "EB 92 04 设备告警图" : "0C 01 设备告警");
             QStringList labels;
             for (auto it = values.cbegin(); it != values.cend(); ++it) {
                 if (visible)
                     labels << QString("%1 × %2")
-                                  .arg(it.key() < 0 ? "未知"
+                                  .arg(it.key() < 0 ? ui::text("未知")
                                        : stats      ? desk::classLabel(it.key())
                                                     : QString::number(it.key()))
                                   .arg(it.value());
@@ -1279,7 +1312,7 @@ void Journal::refresh() {
                      q.value(2).toString(),
                      q.value(3).toString(),
                      alarm ? alarmText : labels.join("    "),
-                     alarm ? (q.value(5).toBool() ? "已确认" : "待确认") : "—",
+                     alarm ? ui::text(q.value(5).toBool() ? "已确认" : "待确认") : "—",
                      channelLabel(number)};
         }
         if (visible) {
@@ -1290,6 +1323,8 @@ void Journal::refresh() {
             if (logs && rows->property("originalLog").toBool())
                 for (int i = 0; i < cells.size(); ++i)
                     rows->item(row, i)->setTextAlignment(Qt::AlignCenter);
+            if (alarm)
+                rows->item(row, 4)->setData(Qt::UserRole, !q.value(5).toBool());
             rows->item(row, 0)->setData(Qt::UserRole, q.value(0));
             rows->item(row, 0)->setData(Qt::UserRole + 1, number);
             if (q.value(0).toLongLong() == oldId)
@@ -1314,22 +1349,22 @@ void Journal::refresh() {
     if (!destination->hasFocus())
         destination->setValue(page + 1);
     position->setText(
-        QString("第 %1 / %2 页    共 %3 条").arg(count ? page + 1 : 0).arg(count ? pages : 0).arg(count));
+        ui::text("第 %1 / %2 页    共 %3 条").arg(count ? page + 1 : 0).arg(count ? pages : 0).arg(count));
     if (logs)
-        summary->setText(QString("本页 %1 条记录  ·  每页 28 条").arg(rows->rowCount()));
+        summary->setText(ui::text("本页 %1 条记录  ·  每页 28 条").arg(rows->rowCount()));
     else if (alarm)
-        summary->setText(QString("本页 %1 条设备告警  ·  确认状态仅保存在本机").arg(rows->rowCount()));
+        summary->setText(ui::text("本页 %1 条设备告警  ·  确认状态仅保存在本机").arg(rows->rowCount()));
     else if (dashboard)
         summary->setText(ui::text(comparing()
                                       ? "合计、小时分布和类别占比只显示查询日。小时趋势对比两天。"
                                       : "按所选日期汇总。已应用的设备日统计优先，报文明细单独保留。"));
     else
-        summary->setText(QString("本页 %1 条报文    筛选合计 %2 %3    ·    %4")
+        summary->setText(ui::text("本页 %1 条报文    筛选合计 %2 %3    ·    %4")
                              .arg(rows->rowCount())
                              .arg(sum)
-                             .arg(stats ? "计数" : "目标框")
-                             .arg(stats ? "按报文合计 161–164，重复上报会重复计入"
-                                        : "同一目标跨帧重复计入，类别显示原始编号"));
+                             .arg(ui::text(stats ? "计数" : "目标框"))
+                             .arg(ui::text(stats ? "按报文合计 161–164，重复上报会重复计入"
+                                                 : "同一目标跨帧重复计入，类别显示原始编号")));
 }
 void Journal::showEvent() {
     auto *item = rows->item(rows->currentRow(), 0);
@@ -1337,7 +1372,7 @@ void Journal::showEvent() {
     auto *lastCell = rows->item(rows->currentRow(), logs ? 3 : 4);
     if (ack)
         ack->setEnabled(selected && lastCell && category->currentData().toString() == "告警" &&
-                        lastCell->text() == "待确认");
+                        lastCell->data(Qt::UserRole).toBool());
     if (!selected || !lastCell) {
         detail->clear();
         return;

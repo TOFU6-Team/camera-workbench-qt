@@ -586,7 +586,7 @@ int main(int argc, char **argv) {
     CHECK(click("eventLast") && dest->value() == 2 && click("eventFirst") && dest->value() == 1);
     dest->setValue(2);
     CHECK(click("eventJump") && checkCsv("event"));
-    CHECK(open("日志查询") && preview("journalPrint") && checkCsv("journal"));
+    CHECK(open("日志查询") && preview("journalPrint") && click("journalMore") && checkCsv("journal"));
     for (auto suffix : {QString("pdf"), QString("xlsx")}) {
         auto path = temp.filePath("journal." + suffix);
         CHECK(file(suffix == "pdf" ? "journalPdf" : "journalXlsx", path));

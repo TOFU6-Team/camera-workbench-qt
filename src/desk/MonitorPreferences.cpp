@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "Workbench.h"
 #include "DeskPolicy.h"
 #include "ConsoleStyle.h"
@@ -67,8 +68,10 @@ void Workbench::signalAlarm() {
     if (alarmRepeat->isActive())
         return;
     alarmSoundsLeft = qBound(0, QSettings().value("desktop/alarmRepeats", 0).toInt(), 100);
-    if (alarmSoundsLeft)
-        alarmRepeat->start(1);
+    if (!alarmSoundsLeft)
+        return;
+    alarmClip.load(desk::AlarmClip::path());
+    alarmRepeat->start(1);
 }
 
 void Workbench::monitorPreferences(QFormLayout *form) {
@@ -104,12 +107,13 @@ void Workbench::monitorPreferences(QFormLayout *form) {
                 n = initial;
         }
         for (int v : options) {
-            const auto text = v == 10000 ? tr("禁用")
-                              : v == -1  ? tr("全部显示")
-                              : sound    ? tr("%1 次").arg(v)
+            const auto text = v == 10000                         ? tr("禁用")
+                              : v == -1                          ? tr("全部显示")
+                              : sound && v == 1 && ui::english() ? QString("1 play")
+                              : sound                            ? ui::text("%1 次").arg(v)
                               : key != "desktop/alarmDisplay" && (v == 60 || v == 120)
-                                  ? tr("%1 分钟").arg(v / 60)
-                                  : tr("%1 秒").arg(v);
+                                  ? ui::text("%1 分钟").arg(v / 60)
+                                  : ui::text("%1 秒").arg(v);
             box->addItem(text, v);
         }
         box->setCurrentIndex(box->findData(n));
@@ -119,20 +123,25 @@ void Workbench::monitorPreferences(QFormLayout *form) {
         return box;
     };
     auto *repeats = levels("desktop/alarmRepeats", "警情提示音", {0, 1, 3, 5, 10, 20, 50, 100}, 0, 100, true);
-    repeats->setToolTip("使用系统提示音，重复间隔 1 秒。播放期间的新警情不叠加。");
+    repeats->setToolTip("按警情音文件时长重复播放，缺少可用文件时使用系统提示音。播放期间的新警情不叠加。");
     alarmRepeat = new QTimer(this);
     alarmRepeat->setObjectName("alarmRepeatTimer");
     alarmRepeat->setSingleShot(true);
+    alarmRepeat->setTimerType(Qt::PreciseTimer);
     connect(alarmRepeat, &QTimer::timeout, this, [this] {
-        if (alarmSoundsLeft <= 0)
+        if (alarmSoundsLeft <= 0) {
+            alarmClip.stop();
             return;
-        if (!checking)
+        }
+        const bool sound = checking ? alarmClip.duration() > 0 : alarmClip.play();
+        if (!checking && !sound)
             QApplication::beep();
         --alarmSoundsLeft;
-        alarmRepeat->start(alarmSoundsLeft ? 1000 : 200);
+        alarmRepeat->start((sound ? alarmClip.duration() : 1000) + (alarmSoundsLeft ? 0 : 200));
     });
     connect(repeats, &QComboBox::currentIndexChanged, this, [this] {
         alarmRepeat->stop();
+        alarmClip.stop();
         alarmSoundsLeft = 0;
     });
     auto *logo = findChild<QLabel *>("headerLogo");
@@ -216,6 +225,40 @@ void Workbench::monitorPreferences(QFormLayout *form) {
     };
     choice("desktop/openPolicy", "双击接入位置",
            {"当前或空闲通道", "首个空闲通道", "当前通道（替换前确认）"});
+    // The original hides both this row and its label. Only the settings reader,
+    // writer and combo access OpenNvrPolicy. It is not a playback command.
+    auto *groupOptions = new QToolButton;
+    groupOptions->setObjectName("nvrPolicyToggle");
+    groupOptions->setText("原版分组设置");
+    groupOptions->setCheckable(true);
+    groupOptions->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    groupOptions->setArrowType(Qt::RightArrow);
+    form->addRow(groupOptions);
+    auto *groupPanel = new QWidget;
+    auto *groupForm = new QFormLayout(groupPanel);
+    groupForm->setContentsMargins(0, 0, 0, 0);
+    auto *groupPolicy = new QComboBox;
+    groupPolicy->setObjectName("cboxOpenNvrPolicy");
+    groupPolicy->addItem("最后空白通道", 0);
+    groupPolicy->addItem("从头清空通道", 1);
+    const QString policyKey = "VideoConfig4/OpenNvrPolicy";
+    bool validIndex = false;
+    const int savedIndex = settings.value(policyKey, 1).toInt(&validIndex);
+    groupPolicy->setCurrentIndex(validIndex && savedIndex == 0 ? 0 : 1);
+    groupForm->addRow("分组双击", groupPolicy);
+    auto *groupHelp = new QLabel("原版隐藏项。只保存本机设置，不会打开或清空通道。");
+    groupHelp->setWordWrap(true);
+    groupForm->addRow(groupHelp);
+    form->addRow(groupPanel);
+    groupPanel->hide();
+    connect(groupOptions, &QToolButton::toggled, groupPanel, [groupOptions, groupPanel](bool shown) {
+        groupOptions->setArrowType(shown ? Qt::DownArrow : Qt::RightArrow);
+        groupPanel->setVisible(shown);
+    });
+    connect(groupPolicy, &QComboBox::currentIndexChanged, this, [policyKey](int index) {
+        if (index == 0 || index == 1)
+            QSettings().setValue(policyKey, index);
+    });
     choice("desktop/stream", "双击默认码流", {"按设备档案", "主码流", "子码流"});
     choice("desktop/language", "语言（重启生效）", {"简体中文", "English"});
     choice("desktop/tablePolicy", "档案编辑方式", {"保留当前操作", "单选按下编辑", "多选双击编辑"});

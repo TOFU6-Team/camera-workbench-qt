@@ -344,7 +344,15 @@ bool external(Store &s, const QDir &out, QString kind) {
         qApp->processEvents();
         if (!logs)
             view.showStatistics();
-        view.findChild<QLineEdit *>("journalFilter")->setText("127.0.0");
+        else {
+            auto *more = view.findChild<QToolButton *>("journalMore");
+            VERIFY(more && more->isVisible());
+            more->click();
+            qApp->processEvents();
+        }
+        auto *filter = view.findChild<QLineEdit *>("journalFilter");
+        VERIFY(filter && filter->isVisible());
+        filter->setText("127.0.0");
         view.refresh();
         auto *rows = view.findChild<QTableWidget *>("journalTable");
         VERIFY(rows && rows->rowCount() > 0);

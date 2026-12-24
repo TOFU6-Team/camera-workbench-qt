@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "MediaReview.h"
 #include <QtWidgets>
 #include <QPrintPreviewDialog>
@@ -80,8 +81,8 @@ void Review::syncMediaActions() {
     const bool manual = files->rowCount() && !slides.isActive();
     prev->setEnabled(manual && files->currentRow() != 0);
     next->setEnabled(manual && files->currentRow() + 1 < files->rowCount());
-    prev->setToolTip(images ? "上一张" : "上一个");
-    next->setToolTip(images ? "下一张" : "下一个");
+    prev->setToolTip(ui::text(images ? "上一张" : "上一个"));
+    next->setToolTip(ui::text(images ? "下一张" : "下一个"));
     prev->setAccessibleName(prev->toolTip());
     next->setAccessibleName(next->toolTip());
     progress->setRange(0, images ? qMax(0, files->rowCount() - 1) : 10000);

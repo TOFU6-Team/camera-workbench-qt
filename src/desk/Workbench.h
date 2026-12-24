@@ -2,6 +2,7 @@
 #include <QtWidgets>
 #include <optional>
 #include "Access.h"
+#include "AlarmClip.h"
 
 class AlarmQueue;
 class Workbench final : public QMainWindow {
@@ -68,6 +69,7 @@ class Workbench final : public QMainWindow {
     QWidget *extraClock, *primaryBar;
     QTimer *alarmRepeat;
     int alarmSoundsLeft = 0;
+    desk::AlarmClip alarmClip;
     void signalAlarm();
     AlarmQueue *alarmQueue = nullptr;
     void openAlarmRow(int row);

@@ -3,6 +3,7 @@
 #include "tofu/Stream.h"
 #include "device/DeviceWire.h"
 #include "device/DevicePage.h"
+#include "desk/ConsoleStyle.h"
 #include "desk/Fleet.h"
 #include <QNetworkProxy>
 #include <QtWidgets>
@@ -200,6 +201,7 @@ int main(int argc, char **argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     QStandardPaths::setTestModeEnabled(true);
+    console::theme();
     TofuPage page;
     page.resize(1320, 800);
     page.show();
@@ -214,6 +216,14 @@ int main(int argc, char **argv) {
         return false;
     };
     auto fileMenu = [&](const QString &item) { return chooseMenu(page, "tofuFileMenu", item); };
+    auto disabledTool = [&](const QString &name) {
+        for (auto *b : page.findChildren<QPushButton *>())
+            if (b->text() == name && b->isVisible())
+                return !b->isEnabled();
+        return false;
+    };
+    for (const auto *name : {"保存本帧", "上一帧", "下一帧", "−", "适配", "+"})
+        VERIFY(disabledTool(name));
     auto uploadMenu = [&](int option) {
         return chooseMenu(page, "tofuUploadMenu", option ? "tofuUploadStart" : "tofuUploadStop");
     };
@@ -272,6 +282,7 @@ int main(int argc, char **argv) {
     VERIFY(!QSettings().contains("tofu/serverIp"));
     editAddress("127.0.0.1");
     VERIFY(fileMenu("tofuDemo") && until([&]{return page.hasPreview();}));
+    VERIFY(disabledTool("上一帧") && !disabledTool("下一帧") && !disabledTool("保存本帧"));
     auto origin = [&] { QString text; page.previewFrame(&text); return text; };
     auto *crop = page.findChild<QLabel *>("tofuPressImage");
     auto *expiry = page.findChild<QTimer *>("tofuPressExpiry");
@@ -352,37 +363,72 @@ int main(int argc, char **argv) {
             }
         return false;
     };
+    auto *pixels = page.findChild<QLabel *>("tofuFencePixels");
+    auto *delay = page.findChild<QTimer *>("tofuVertexDelay");
+    VERIFY(pixels && delay && delay->isSingleShot() && delay->interval() == 300);
+    auto single = [&](const QPointF &p) {
+        pointEvent(QEvent::MouseButtonPress, p);
+        pointEvent(QEvent::MouseButtonRelease, p);
+    };
+    auto vertex = [&](int index, const QPointF &p) {
+        const auto scene = view->mapToScene(view->mapFromScene(p));
+        return QString("%1\u00a0(%2,\u00a0%3)").arg(index).arg(int(scene.x())).arg(int(scene.y()));
+    };
+    auto capture = [&](const QString &name) {
+        const auto path = qEnvironmentVariable("TOFU6_FENCE_CAPTURE");
+        if (path.isEmpty())
+            return true;
+        return QDir().mkpath(path) && page.grab().save(QDir(path).filePath(name + ".png"));
+    };
     VERIFY(click("开始绘制围栏") && !writeMask->isEnabled() && clearFence->isEnabled());
-    const QPointF first(100, 650), second(500, 150);
-    pointEvent(QEvent::MouseButtonPress, first);
-    pointEvent(QEvent::MouseButtonRelease, first);
-    VERIFY(vertices->text() == "0 / 6" && !redAt(first));
+    const QPointF first(100, 650), second(500, 150), third(850, 120);
+    single(first);
+    VERIFY(!delay->isActive() && vertices->text() == "0 / 6" && !redAt(first));
     twice(second);
-    pointEvent(QEvent::MouseMove, first);
-    VERIFY(fenceHint->text().contains("再次双击") && redAt(first) && !redAt(second));
+    VERIFY(!delay->isActive() && vertices->text() == "0 / 6" && !redAt(second) &&
+           fenceHint->text().contains("单击加入顶点"));
+    single(first);
+    VERIFY(delay->isActive() && !redAt(first) && until([&] { return !delay->isActive(); }));
+    pointEvent(QEvent::MouseMove, second);
+    VERIFY(vertices->text() == "1 / 6" && redAt(first) && redAt(second) && redAt((first + second) * .5) &&
+           pixels->text().contains(vertex(1, first)));
+    twice(second);
+    VERIFY(!delay->isActive() && vertices->text() == "0 / 6" && !redAt(first) &&
+           fenceHint->text().contains("不足 3 点") && !pixels->isVisible());
+    VERIFY(click("结束绘制围栏") && drawFence->text() == "开始绘制围栏" && writeMask->isEnabled());
+    VERIFY(click("开始绘制围栏"));
     twice(first);
-    VERIFY(vertices->text() == "1 / 6" && redAt(first));
-    VERIFY(click("结束绘制围栏") && drawFence->text() == "结束绘制围栏" &&
-           fenceHint->text().contains("至少需要 3 个点"));
-    for (const auto p : {second, QPointF(850, 120), QPointF(1260, 320), QPointF(1120, 640), QPointF(820, 710),
-                         QPointF(500, 590)}) {
-        twice(p);
-        twice(p);
-    }
-    VERIFY(vertices->text() == "6 / 6" && !redAt(first) && redAt(second));
-    VERIFY(fenceHint->text().contains("移除最早的点"));
-    VERIFY(click("结束绘制围栏") && drawFence->text() == "开始绘制围栏" && !writeMask->isEnabled());
-    VERIFY(redAt(second) && click("清除本机草稿") && !redAt(second) && writeMask->isEnabled());
+    single({-10, -10});
+    VERIFY(!delay->isActive() && vertices->text() == "0 / 6");
+    for (const auto p : {first, second, third, QPointF(1260, 320), QPointF(1120, 640), QPointF(820, 710)})
+        single(p);
+    VERIFY(until([&] { return vertices->text() == "6 / 6"; }) && fenceHint->text().contains("移除最早的点") &&
+           redAt(first));
+    const QPointF last(500, 590);
+    twice(last);
+    VERIFY(!delay->isActive() && vertices->text() == "6 / 6" && !redAt(first) && redAt(second) &&
+           pixels->isVisible() && pixels->text().contains(vertex(1, second)) &&
+           pixels->text().contains(vertex(6, last)) && !writeMask->isEnabled());
+    VERIFY(fenceHint->text().contains("仅本机预览") && capture("fence-local"));
+    twice(third);
+    VERIFY(vertices->text() == "0 / 6" && !redAt(second));
+    single(first);
+    VERIFY(delay->isActive() && click("清除本机草稿") && !delay->isActive() && writeMask->isEnabled());
     VERIFY(vertices->text() == "0 / 6" && !clearFence->isEnabled());
     VERIFY(click("开始绘制区域") && click("开始绘制围栏") && !click("结束绘制区域"));
     twice(first);
-    twice(first);
-    VERIFY(click("开始绘制区域") && vertices->text() == "0 / 6" && !clearFence->isEnabled() && !redAt(first));
-    VERIFY(click("取消绘制") && click("开始绘制围栏"));
-    twice(first);
-    twice(first);
-    VERIFY(click("下一帧") && until([&] { return origin().startsWith("102"); }));
-    VERIFY(vertices->text() == "0 / 6" && !clearFence->isEnabled() && !redAt(first));
+    single(first);
+    VERIFY(delay->isActive() && click("开始绘制区域") && !delay->isActive() && !redAt(first));
+    VERIFY(click("取消绘制") && click("开始绘制围栏") && click("+"));
+    const QPointF nearCenter(680, 410);
+    twice(nearCenter);
+    single(nearCenter);
+    single({830, 440});
+    twice({725, 490});
+    VERIFY(pixels->text().contains(vertex(1, nearCenter)) && vertices->text() == "3 / 6");
+    VERIFY(click("适配") && redAt(nearCenter) && click("下一帧") &&
+           until([&] { return origin().startsWith("102"); }));
+    VERIFY(vertices->text() == "0 / 6" && !clearFence->isEnabled() && !redAt(nearCenter));
     VERIFY(click("上一帧") && until([&] { return origin().startsWith("101"); }) && click("检测区"));
     VERIFY(!fence->isVisible() && !crop->isVisible());
     speed->setValue(21);
@@ -406,6 +452,7 @@ int main(int argc, char **argv) {
     VERIFY(read(cat).contains(",7,") && !read(cat).contains(",23,") && read(all).contains(",23,"));
     file(raw);
     VERIFY(click("打开图像目录…") && until([&]{return origin().endsWith("本地回放");}));
+    VERIFY(disabledTool("上一帧") && disabledTool("下一帧") && !disabledTool("保存本帧"));
     VERIFY(fileMenu("tofuDemo") && until([&] { return origin().endsWith("合成演示"); }));
     file(raw);
     VERIFY(fileMenu("tofuFileOpen") && until([&] { return origin().endsWith("本地回放"); }));
@@ -485,23 +532,28 @@ int main(int argc, char **argv) {
     VERIFY(dialogs==8 && !peer->bytesAvailable());
     VERIFY(click("读取区域") && until([&]{return peer->bytesAvailable();}) && peer->readAll()==tofu::request(14));
     VERIFY(click("检测区") && click("开始绘制围栏"));
-    for (auto p : {QPointF(18, 22), QPointF(72, 22), QPointF(55, 100)}) {
-        twice(p);
-        twice(p);
-    }
-    VERIFY(vertices->text() == "3 / 6" && click("结束绘制围栏") && !writeMask->isEnabled());
+    twice({19, 23});
+    single({18, 22});
+    single({72, 22});
+    twice({55, 100});
+    VERIFY(vertices->text() == "3 / 6" && !writeMask->isEnabled() && !click("清空区域") &&
+           pixels->text().contains(vertex(3, {55, 100})) && capture("fence-loopback"));
+    VERIFY(click("结束绘制围栏") && !pixels->isVisible() && writeMask->isEnabled());
+    VERIFY(click("开始绘制围栏"));
+    twice({19, 23});
+    single({18, 22});
     VERIFY(click("检测区") && !fence->isVisible() && vertices->text() == "0 / 6" && writeMask->isEnabled());
-    wait(120);
-    VERIFY(!peer->bytesAvailable() && dialogs == 8);
-    qInfo() << "PASS local detection draft, paired double clicks, red preview, rolling 6 vertices, "
-               "mask isolation, frame switch and zero outbound bytes";
+    wait(350);
+    VERIFY(!peer->bytesAvailable() && dialogs == 8 && !delay->isActive() && vertices->text() == "0 / 6");
+    qInfo() << "PASS first double starts, 300 ms single clicks add points, final double closes, red preview,"
+               " rolling 6 vertices, native coordinates, clear, switch, delayed cancel and no outbound bytes";
     VERIFY(click("开始绘制区域"));
-    for (auto point : {QPointF(18,22), QPointF(72,22), QPointF(55,100)}) {
-        const QPointF pos = view->mapFromScene(point);
-        QMouseEvent press(QEvent::MouseButtonPress, pos, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-        QApplication::sendEvent(view->viewport(), &press);
-    }
-    VERIFY(click("结束绘制区域"));
+    twice({17, 23});
+    VERIFY(!writeMask->isEnabled());
+    single({18, 22});
+    single({72, 22});
+    twice({55, 100});
+    VERIFY(writeMask->isEnabled() && !delay->isActive() && !peer->bytesAvailable());
     confirm(false);
     VERIFY(click("写入区域") && dialogs==9 && !peer->bytesAvailable() && click("取消绘制"));
     auto *mode=page.findChild<QComboBox *>("tofuMode");

@@ -1,7 +1,9 @@
 #include "Nvr.h"
+#include "Language.h"
 #include "device/DeviceWire.h"
 #include "video/VideoChannel.h"
 #include <QtWidgets>
+#include <algorithm>
 #include <array>
 
 // The original DVR widget builds a live or timed URL. It never enumerates files on the recorder.
@@ -38,13 +40,21 @@ QString NvrRequest::address() const {
 namespace {
 class Pane : public QLabel {
   public:
-    std::function<void()> activate;
+    std::function<void()> activate, expand;
     QImage image;
     QString caption;
     void mousePressEvent(QMouseEvent *e) override {
         if (e->button() == Qt::LeftButton)
             activate();
         QLabel::mousePressEvent(e);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton) {
+            expand();
+            e->accept();
+            return;
+        }
+        QLabel::mouseDoubleClickEvent(e);
     }
     void paintEvent(QPaintEvent *e) override {
         QLabel::paintEvent(e);
@@ -91,6 +101,7 @@ struct Nvr::Ui {
     Nvr *owner;
     std::array<Session, 4> panes;
     int focus = 0;
+    bool enlarged = false;
     QComboBox *vendor, *kind, *ip, *stream;
     QLineEdit *user, *pwd, *url;
     QSpinBox *port, *channel;
@@ -117,7 +128,15 @@ struct Nvr::Ui {
             s.view->setMinimumSize(130, 95);
             s.view->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
             s.view->setCursor(Qt::PointingHandCursor);
+            s.view->setFocusPolicy(Qt::ClickFocus);
+            s.view->setToolTip("双击放大当前画面，再次双击恢复四画面。");
             s.view->activate = [this, i] { select(i); };
+            s.view->expand = [this, i] {
+                select(i);
+                enlarged = !enlarged;
+                for (int j = 0; j < 4; ++j)
+                    panes[j].view->setVisible(!enlarged || i == j);
+            };
             viewer->addWidget(s.view, i / 2, i % 2);
             QObject::connect(&s.channel, &media::Channel::frame, owner, [this, &s](const QImage &frame) {
                 if (s.paused)
@@ -129,6 +148,8 @@ struct Nvr::Ui {
                     if (s.save && !s.channel.record(outputDir()))
                         s.state += " · 未能保存录像";
                     sync();
+                    if (&s == &panes[focus])
+                        showState();
                 }
                 s.view->update();
             });
@@ -137,16 +158,21 @@ struct Nvr::Ui {
                                  if (warning) {
                                      s.state = why;
                                      sync();
+                                     if (&s == &panes[focus])
+                                         showState();
                                  }
                              });
             QObject::connect(&s.channel, &media::Channel::ended, owner, [this, &s](bool) {
-                if (s.paused)
+                // Only timed playback intentionally closes its connection on pause.
+                if (s.paused && s.request.replay && !s.custom)
                     return;
-                s.pending = false;
+                s.paused = s.pending = false;
                 s.clearCredentials();
-                if (s.state == "回放中" || s.state == "实时" || s.state == "正在连接")
+                if (s.state.startsWith("回放中") || s.state.startsWith("实时") || s.state == "正在连接")
                     s.state = "已停止";
                 sync();
+                if (&s == &panes[focus])
+                    showState();
             });
             QObject::connect(&s.channel, &media::Channel::saved, owner, [this](const QString &file) {
                 status->setText("已保存   " + QDir::toNativeSeparators(file));
@@ -155,8 +181,13 @@ struct Nvr::Ui {
         }
         auto *right = new QWidget;
         right->setMinimumWidth(280);
-        right->setMaximumWidth(350);
-        center->addWidget(right);
+        auto *scroll = new QScrollArea;
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setMinimumWidth(310);
+        scroll->setMaximumWidth(365);
+        scroll->setWidgetResizable(true);
+        scroll->setWidget(right);
+        center->addWidget(scroll);
         auto *options = new QVBoxLayout(right);
         options->setContentsMargins(4, 0, 0, 0);
         title = new QLabel;
@@ -187,11 +218,21 @@ struct Nvr::Ui {
                 ip->addItem(p.ip, p.vendor);
                 ip->setItemData(ip->count() - 1, p.name, Qt::ToolTipRole);
             }
-        ip->setEditText(settings.value("nvr/ip", ip->currentText()).toString());
+        const auto last = settings.value("nvr/ip", ip->currentText()).toString();
+        const bool disabled = std::any_of(profiles.cbegin(), profiles.cend(), [&](const Profile &p) {
+            return p.kind == "NVR" && !p.enabled && p.ip == last;
+        });
+        const bool restoreHost = !disabled && !last.isEmpty() && CameraWire::canonical(last) == last;
+        if (restoreHost) {
+            const int index = ip->findText(last);
+            ip->setCurrentIndex(index);
+            if (index < 0)
+                ip->setEditText(last);
+        }
         ip->lineEdit()->setPlaceholderText("录像机 IPv4");
         port = control(new QSpinBox, "Port", "RTSP 端口");
         port->setRange(1, 65535);
-        port->setValue(settings.value("nvr/port", 554).toInt());
+        port->setValue(restoreHost ? settings.value("nvr/port", 554).toInt() : 554);
         user = control(new QLineEdit, "User", "用户名");
         pwd = control(new QLineEdit, "Password", "密码");
         pwd->setEchoMode(QLineEdit::Password);
@@ -205,6 +246,7 @@ struct Nvr::Ui {
         from = control(new QDateTimeEdit, "Start", "开始时间");
         to = control(new QDateTimeEdit, "End", "结束时间");
         for (auto *t : {from, to}) {
+            t->setLocale(QLocale(::ui::english() ? QLocale::English : QLocale::Chinese));
             t->setDisplayFormat("yyyy-MM-dd HH:mm:ss");
             t->setCalendarPopup(true);
             t->setDateTime(QDate::currentDate().addDays(t == from ? -1 : 0).startOfDay());
@@ -218,7 +260,10 @@ struct Nvr::Ui {
             auto *w = new QPushButton(text);
             w->setAutoDefault(false);
             w->setObjectName("nvr" + key);
-            QObject::connect(w, &QPushButton::clicked, owner, slot);
+            QObject::connect(w, &QPushButton::clicked, owner, [this, slot] {
+                slot();
+                panes[focus].view->setFocus(Qt::OtherFocusReason);
+            });
             line->addWidget(w);
             return w;
         };
@@ -240,7 +285,7 @@ struct Nvr::Ui {
         reset->setObjectName("nvrReset");
         address->addWidget(reset);
         outer->addLayout(address);
-        status = new QLabel("选择画面后播放。账号仅用于本次连接，地址不含密码。");
+        status = new QLabel;
         status->setObjectName("nvrStatus");
         status->setWordWrap(true);
         status->setTextFormat(Qt::PlainText);
@@ -254,12 +299,14 @@ struct Nvr::Ui {
             for (int i = 0; i < vendor->count(); ++i)
                 if (v.contains(vendor->itemData(i).toString()) ||
                     (i == 0 && v.contains("hikvision", Qt::CaseInsensitive)) ||
-                    (i == 1 && v.contains("dahua", Qt::CaseInsensitive))) {
+                    (i == 1 && v.contains("dahua", Qt::CaseInsensitive)) ||
+                    (i == 2 && v.contains("uniview", Qt::CaseInsensitive))) {
                     vendor->setCurrentIndex(i);
                     break;
                 }
         };
-        applyVendor(ip->findText(ip->currentText()));
+        if (!restoreHost || !settings.contains("nvr/vendor") || !settings.contains("nvr/ip"))
+            applyVendor(ip->findText(ip->currentText()));
         QObject::connect(ip, &QComboBox::activated, owner, applyVendor);
         auto endpointChanged = [this] {
             user->clear();
@@ -268,6 +315,30 @@ struct Nvr::Ui {
         };
         QObject::connect(ip, &QComboBox::currentTextChanged, owner, endpointChanged);
         QObject::connect(port, &QSpinBox::valueChanged, owner, endpointChanged);
+        QObject::connect(ip, &QComboBox::currentTextChanged, owner,
+                         [this, applyVendor] { applyVendor(ip->findText(ip->currentText())); });
+        auto remember = [this] {
+            const auto host = ip->currentText().trimmed();
+            if (host.isEmpty() || CameraWire::canonical(host) != host)
+                return;
+            QSettings settings;
+            settings.setValue("nvr/ip", host);
+            settings.setValue("nvr/port", port->value());
+            settings.setValue("nvr/vendor", vendor->currentIndex());
+        };
+        QObject::connect(ip, &QComboBox::activated, owner, remember);
+        QObject::connect(ip->lineEdit(), &QLineEdit::editingFinished, owner, remember);
+        QObject::connect(port, &QSpinBox::valueChanged, owner, remember);
+        QObject::connect(vendor, &QComboBox::currentIndexChanged, owner, [this, remember](int i) {
+            if (ip->currentText().trimmed().isEmpty())
+                QSettings().setValue("nvr/vendor", i);
+            else
+                remember();
+        });
+        QObject::connect(kind, &QComboBox::currentIndexChanged, owner,
+                         [](int i) { QSettings().setValue("nvr/replay", i == 1); });
+        QObject::connect(save, &QCheckBox::toggled, owner,
+                         [](bool on) { QSettings().setValue("nvr/save", on); });
         for (auto *c : {vendor, stream, kind})
             QObject::connect(c, &QComboBox::currentIndexChanged, owner, [this] { updateUrl(); });
         QObject::connect(channel, &QSpinBox::valueChanged, owner, [this] { updateUrl(); });
@@ -309,26 +380,39 @@ struct Nvr::Ui {
         const auto r = request();
         from->setEnabled(r.replay);
         to->setEnabled(r.replay);
+        const bool genericReplay = r.replay && r.vendor >= 2;
+        stream->setEnabled(!genericReplay);
+        stream->setToolTip(genericReplay ? ::ui::text("通用回放模板不区分主子码流。") : QString());
         generated = r.address();
         url->setText(generated);
         url->setCursorPosition(0);
     }
     void select(int index) {
         focus = index;
+        panes[index].view->setFocus(Qt::OtherFocusReason);
         for (int i = 0; i < 4; i++)
             panes[i].view->setStyleSheet(
                 QString("background:#10151b;border:2px solid %1;").arg(i == index ? "#36adf4" : "#363c45"));
-        title->setText(QString("当前选中　画面 %1").arg(index + 1));
+        title->setText(::ui::text("当前选中　画面 %1").arg(index + 1));
         sync();
+        showState();
+    }
+    void showState() {
+        const auto &s = panes[focus];
+        status->setToolTip({});
+        status->setText(s.state.isEmpty() ? ::ui::text("选择画面后播放。账号仅用于本次连接，地址不含密码。")
+                                          : s.view->caption);
     }
     void sync() {
         for (int i = 0; i < 4; ++i) {
             auto &s = panes[i];
-            QString text = QString("画面 %1").arg(i + 1);
+            QString text = ::ui::text("画面 %1").arg(i + 1);
             if (!s.state.isEmpty())
-                text += QString("   CH%1 · %2").arg(s.request.channel).arg(s.paused ? "已暂停" : s.state);
+                text += QString("   CH%1 · %2")
+                            .arg(s.request.channel)
+                            .arg(::ui::text(s.paused ? "已暂停" : s.state));
             if (s.channel.recording())
-                text += " · 录像";
+                text += ::ui::text(" · 录像");
             if (text != s.view->caption) {
                 s.view->caption = text;
                 s.view->update();
@@ -349,6 +433,8 @@ struct Nvr::Ui {
         s.state.clear();
         s.view->update();
         sync();
+        if (i == focus)
+            showState();
     }
     void hold() {
         auto &s = panes[focus];

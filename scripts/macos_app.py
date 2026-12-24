@@ -182,6 +182,7 @@ if __name__ == "__main__":
     ap.add_argument("--build", type=Path, default=ROOT / "build")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--preset", action="store_true", help="include local ONNX preset and standalone Python")
+    ap.add_argument("--alarm-wav", type=Path, help="include your local PCM alarm sound as sound/arming.wav")
     ap.add_argument("--sql-plugins", type=Path, help="directory of matching Qt MySQL, PostgreSQL and ODBC drivers")
     ap.add_argument("--sql-root", type=Path, action="append", default=[], help="additional Homebrew package root")
     args = ap.parse_args()
@@ -192,6 +193,16 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         app = Path(temp) / "Camera.app"
         deploy(app, args.build.absolute() / "bin")
+        if args.alarm_wav:
+            import wave
+            if args.alarm_wav.stat().st_size > 4*1024*1024:
+                ap.error("Alert WAV must fit in 4 MiB")
+            with wave.open(str(args.alarm_wav), "rb") as source:
+                if (source.getsampwidth() not in (1, 2) or source.getnchannels() not in (1, 2) or
+                    not 8000 <= source.getframerate() <= 96000 or
+                    not 0 < source.getnframes() <= source.getframerate() * 10):
+                    ap.error("Use mono or stereo PCM WAV, 8/16 bit, 8–96 kHz, at most 10 seconds")
+            copy(args.alarm_wav, app / "Contents/Resources/sound/arming.wav")
         if args.preset:
             include_preset(app / "Contents/Resources")
         if args.sql_plugins:

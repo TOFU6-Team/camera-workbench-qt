@@ -1603,7 +1603,7 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
         for (const auto &p : s.profiles())
             if (p.enabled && p.validate().isEmpty()) {
                 canvas->devices << p;
-                list->addItem(p.located ? p.name : p.name + "（未定位）", p.id);
+                list->addItem(p.located ? p.name : p.name + ui::text("（未定位）"), p.id);
                 located += p.located;
             }
         list->setCurrentIndex(list->findData(id));

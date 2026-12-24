@@ -55,15 +55,46 @@ int main(int argc, char **argv) {
     const QRegularExpression chinese("[\\x{4e00}-\\x{9fff}]");
     auto button = [&](const QString &id) { return w.findChild<QAbstractButton *>(id); };
     int untranslated = 0;
+    auto checkCaptions = [&](const QString &page) {
+        auto check = [&](QWidget *widget, const QString &caption) {
+            if (caption.contains(chinese))
+                qWarning() << "Untranslated control" << ++untranslated << page << widget->objectName()
+                           << caption;
+        };
+        for (auto *widget : w.findChildren<QWidget *>()) {
+            if (!widget->isVisible())
+                continue;
+            check(widget, widget->toolTip());
+            if (auto *b = qobject_cast<QAbstractButton *>(widget))
+                check(b, b->text());
+            if (auto *label = qobject_cast<QLabel *>(widget))
+                check(label, label->text());
+            if (auto *edit = qobject_cast<QLineEdit *>(widget))
+                check(edit, edit->placeholderText());
+            if (auto *group = qobject_cast<QGroupBox *>(widget))
+                check(group, group->title());
+            if (auto *table = qobject_cast<QTableWidget *>(widget))
+                for (int i = 0; i < table->columnCount(); ++i)
+                    if (auto *h = table->horizontalHeaderItem(i))
+                        check(table, h->text());
+            if (auto *combo = qobject_cast<QComboBox *>(widget))
+                for (int i = 0; i < combo->count(); ++i) {
+                    auto label = combo->itemText(i);
+                    // Preserve the native language name and the user's own camera name.
+                    if ((combo->objectName() == "desktop/language" && label == "简体中文") ||
+                        (combo->objectName() == "mapDevice" && label == profile.name + " (no location)"))
+                        continue;
+                    check(combo, label);
+                }
+        }
+    };
     auto go = [&](const QString &name) {
         auto *b = button("goto" + name);
         if (!b || !b->isVisible() || !b->isEnabled())
             return false;
         b->click();
         wait();
-        for (auto *item : w.findChildren<QAbstractButton *>())
-            if (item->isVisible() && item->text().contains(chinese))
-                qInfo() << "Untranslated control" << ++untranslated << item->objectName() << item->text();
+        checkCaptions(name);
         return true;
     };
     EXPECT(button("goto视频监控")->text() == "Video" && button("goto系统设置")->text() == "Setup");
@@ -79,7 +110,29 @@ int main(int argc, char **argv) {
     }
     w.resize(1440, 880);
     EXPECT(go("电子地图") && snap("map"));
-    EXPECT(go("视频回放") && go("日志查询") && go("系统设置"));
+    store.log("设备控制", "原始操作记录", profile.ip, 1);
+    EXPECT(go("视频回放") && go("日志查询") && button("goto日志查询")->text() == "Message");
+    auto *logs = w.findChild<Journal *>("journalLogs");
+    auto *types = logs->findChild<QComboBox *>("cboxLogType");
+    auto *diary = logs->findChild<QTableWidget *>("journalTable");
+    auto *more = button("journalMore");
+    EXPECT(types && diary && more && !more->isChecked() && snap("log-english"));
+    const QStringList names{"General", "Device", "Alarm", "User Operation"};
+    for (int i = 0; i < names.size(); ++i)
+        EXPECT(types->itemText(i) == names[i]);
+    types->setCurrentIndex(1);
+    EXPECT(types->currentData() == "设备日志" && !button("ckLogType")->isChecked());
+    button("ckLogType")->click();
+    button("journalQuery")->click();
+    wait();
+    EXPECT(diary->rowCount() == 1 && diary->item(0, 5)->text() == "Device" &&
+           diary->item(0, 3)->text() == "原始操作记录");
+    more->click();
+    wait();
+    checkCaptions("log filters");
+    EXPECT(snap("log-filters"));
+    more->click();
+    EXPECT(go("系统设置"));
     EXPECT(go("基本设置") && snap("settings"));
     auto *policy = w.findChild<QComboBox *>("desktop/tablePolicy");
     auto *lang = w.findChild<QComboBox *>("desktop/language");
@@ -99,12 +152,15 @@ int main(int argc, char **argv) {
     events->refresh();
     wait();
     EXPECT(rows && rows->rowCount() == 1 && ack && ack->isVisible());
+    EXPECT(rows->item(0, 4)->text() == "Pending" && rows->item(0, 4)->data(Qt::UserRole).toBool());
+    checkCaptions("alarm");
     rows->selectRow(0);
     wait();
     EXPECT(ack->isEnabled());
     ack->click();
     wait();
-    EXPECT(!ack->isEnabled());
+    EXPECT(!ack->isEnabled() && rows->item(0, 4)->text() == "Acknowledged" &&
+           !rows->item(0, 4)->data(Qt::UserRole).toBool() && snap("alarm-ack"));
     events->showStatistics();
     EXPECT(category->currentData() == "统计" && button("statisticsDelete")->isVisible());
     EXPECT(go("48M 管理") && snap("tofu"));

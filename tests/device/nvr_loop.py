@@ -17,9 +17,15 @@ class Recorder(Session):
         if self.pending.startswith(b"DESCRIBE ") and b"\r\n\r\n" in self.pending:
             target = self.pending.split(b" ", 2)[1].decode()
             url = urlsplit(target)
+            self.fourth = url.path.endswith("/502") or "channel=5&" in url.query
             with self.server.guard:
                 self.server.requests.append(url.path + ("?" + url.query if url.query else ""))
         return super().consume()
+
+    def send_frame(self):
+        if getattr(self, "fourth", False) and self.server.disconnect.exists():
+            raise EOFError
+        super().send_frame()
 
 
 def main(binary, output):
@@ -29,6 +35,7 @@ def main(binary, output):
     old = re.match(rb"ffmpeg version [nN]?[0-4][.]", subprocess.check_output(["ffmpeg", "-version"]))
     with tempfile.TemporaryDirectory() as root, Camera(source, "normal" if old else "auth") as ok, Camera(source, "denied") as bad:
         ok.requests = []
+        ok.disconnect = Path(root) / "disconnect"
         ok.RequestHandlerClass = Recorder
         workers = []
         for srv in (ok, bad):
@@ -52,8 +59,11 @@ def main(binary, output):
             first = prefix + "06z&endtime=20260103T040806z"
             if first not in ok.requests or not any(x.startswith(prefix) and x != first for x in ok.requests):
                 raise ValueError(("replay or continuation time", ok.requests))
-            if "/cam/realmonitor?channel=3&subtype=1&unicast=true&proto=Onvif" not in ok.requests:
-                raise ValueError(("missing second stream", ok.requests))
+        for channel in (3, 4, 5):
+            expected = (f"/Streaming/Channels/{channel}02" if old else
+                        f"/cam/realmonitor?channel={channel}&subtype=1&unicast=true&proto=Onvif")
+            if expected not in ok.requests:
+                raise ValueError(("missing stream", channel, ok.requests))
         captures = sorted(Path(root).glob("*.mp4"), key=lambda p: -p.stat().st_size)
         if not captures:
             raise ValueError("no recording")

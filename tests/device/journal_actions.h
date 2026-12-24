@@ -288,11 +288,20 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     auto *types = logs.findChild<QComboBox *>("cboxLogType");
     auto *modules = logs.findChild<QComboBox *>("journalCategory");
     auto *logsTable = logs.findChild<QTableWidget *>("journalTable");
+    auto *more = logs.findChild<QToolButton *>("journalMore");
+    EXPECT_CHANNEL(more && more->isVisible() && !more->isChecked());
     EXPECT_CHANNEL(useChannel && useType && channels && types && modules && logsTable &&
-                   types->count() == 4 && useChannel->isVisible() && useType->isVisible() &&
-                   !channels->isEnabled() && !types->isEnabled() && logsTable->rowCount() == 7);
+                   types->count() == 4 && !useChannel->isVisible() && !channels->isVisible() &&
+                   !modules->isVisible() && useType->isVisible() && types->isEnabled() &&
+                   !useType->isChecked() && logsTable->rowCount() == 7);
+    types->setCurrentIndex(3);
+    EXPECT_CHANNEL(logsTable->rowCount() == 7 && !useType->isChecked());
+    more->click();
+    QApplication::processEvents();
+    EXPECT_CHANNEL(useChannel->isVisible() && channels->isVisible() && modules->isVisible() &&
+                   !channels->isEnabled());
     auto *filter = logs.findChild<QLineEdit *>("journalFilter");
-    EXPECT_CHANNEL(filter && logsTable->columnCount() == 7);
+    EXPECT_CHANNEL(filter && filter->isVisible() && logsTable->columnCount() == 7);
     filter->setText("值班甲");
     filter->returnPressed();
     EXPECT_CHANNEL(logsTable->rowCount() == 1 && logsTable->item(0, 6)->text() == "值班甲" &&
@@ -316,6 +325,14 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     EXPECT_CHANNEL(!logsTable->rowCount());
     modules->setCurrentIndex(0);
     EXPECT_CHANNEL(logs.grab().save(out.filePath("journal-channel.png")));
+    more->click();
+    QApplication::processEvents();
+    EXPECT_CHANNEL(!useChannel->isVisible() && more->text().contains("已应用") && useChannel->isChecked() &&
+                   logsTable->rowCount() == 1 && logsTable->item(0, 3)->text() == "通道二联动");
+    EXPECT_CHANNEL(logs.grab().save(out.filePath("journal-collapsed.png")));
+    more->click();
+    QApplication::processEvents();
+    EXPECT_CHANNEL(channels->isVisible() && channels->currentData() == 2);
     auto *outputMode = logs.findChild<QComboBox *>("journalOutputMode");
     EXPECT_CHANNEL(outputMode && outputMode->currentIndex() == 0 && logsTable->isColumnHidden(4));
     const auto original = exportFile(logs, "journalXlsx", "journal-original.xlsx");
@@ -331,7 +348,7 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     EXPECT_CHANNEL(logCsv.contains("通道二联动") && logCsv.contains(",\"2\",\"设备日志\"") &&
                    !logCsv.contains("通道二预览"));
     useType->click();
-    EXPECT_CHANNEL(logsTable->rowCount() == 3 && !types->isEnabled());
+    EXPECT_CHANNEL(logsTable->rowCount() == 3 && types->isEnabled() && !useType->isChecked());
     useChannel->click();
     EXPECT_CHANNEL(logsTable->rowCount() == 10 && !channels->isEnabled());
     EXPECT_CHANNEL(value("SELECT count(*) FROM diary WHERE module='用户操作' AND note='导出本地日志' "

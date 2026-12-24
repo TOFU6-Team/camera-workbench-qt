@@ -51,7 +51,17 @@ static bool checkLocalReports(const QString &root, QDir out, const QList<QUrl> &
     };
     LOG_CHECK(start && end && table && mode && mode->currentIndex() == 0);
     LOG_CHECK(start->date() == QDate::currentDate() && end->date() == start->date().addDays(1));
-    LOG_CHECK(!start->isEnabled() && !end->isEnabled() && click("useUntil") && start->isEnabled());
+    auto *from = page.findChild<QCheckBox *>("useFrom");
+    auto *until = page.findChild<QCheckBox *>("useUntil");
+    LOG_CHECK(from && until && !from->isChecked() && !until->isChecked() && start->isEnabled() &&
+              end->isEnabled());
+    LOG_CHECK(!mode->isVisible() && page.grab().save(out.filePath("journal-default.png")));
+    start->setDate(QDate(2035, 1, 2));
+    end->setDate(QDate(2035, 1, 1));
+    LOG_CHECK(click("journalQuery") && table->rowCount() == 28 && !from->isChecked());
+    LOG_CHECK(click("useUntil") && from->isChecked() && until->isChecked());
+    LOG_CHECK(click("useFrom") && !from->isChecked() && !until->isChecked());
+    LOG_CHECK(click("useFrom") && from->isChecked() && until->isChecked());
     start->setDate(QDate(2025, 12, 31));
     end->setDate(QDate(2026, 1, 1));
     LOG_CHECK(click("journalQuery") && table->rowCount() == 28 && table->item(0, 1)->text() == "64");
@@ -250,6 +260,7 @@ static bool checkLocalReports(const QString &root, QDir out, const QList<QUrl> &
         dialog->reject();
     });
     LOG_CHECK(click("journalPrint") && multiPage && audit("打印本地日志") == 1);
+    LOG_CHECK(click("journalMore") && mode->isVisible());
     mode->setCurrentIndex(1);
     LOG_CHECK(!table->isColumnHidden(4) && table->item(0, 1)->text() == "设备控制" &&
               page.grab().save(out.filePath("journal-extended.png")));

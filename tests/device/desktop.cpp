@@ -215,6 +215,11 @@ int main(int argc, char **argv) {
     auto *filter = logs->findChild<QPushButton *>("journalQuery");
     auto *dest = logs->findChild<QSpinBox *>("journalDestination");
     VERIFY(table && search && position && filter && dest);
+    auto *moreLogs = logs->findChild<QToolButton *>("journalMore");
+    VERIFY(moreLogs && moreLogs->isVisible() && !search->isVisible());
+    moreLogs->click();
+    app.processEvents();
+    VERIFY(search->isVisible());
     search->setText("审查记录");
     filter->click();
     VERIFY(table->rowCount() == 28 && position->text().contains("63") && dest->maximum() == 3);

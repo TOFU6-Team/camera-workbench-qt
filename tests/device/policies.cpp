@@ -643,6 +643,34 @@ int main(int argc, char **argv) {
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
     REQUIRE(checkAlarmQueue() == 0);
+    // Optional local reference only. Exercise the same mixer as the monitor with no physical output.
+    const auto reference = qEnvironmentVariable("TOFU6_ALARM_REFERENCE");
+    if (!reference.isEmpty()) {
+        desk::AlarmClip clip;
+        QFile wave(reference);
+        REQUIRE(wave.open(QIODevice::ReadOnly));
+        const auto original = wave.readAll();
+        REQUIRE(original.size() == 176654 && clip.load(reference));
+        REQUIRE(clip.duration() == 1001 && clip.bufferSize() == 193920);
+        REQUIRE(qputenv("SDL_AUDIODRIVER", "dummy"));
+        REQUIRE(clip.play() && waitUntil([&] { return clip.playedBytes() == clip.bufferSize(); }, 2800));
+        REQUIRE(clip.play() && waitUntil([&] { return clip.playedBytes() == 2 * clip.bufferSize(); }, 2800));
+        clip.stop();
+        REQUIRE(!clip.playedBytes());
+        for (int variant = 0; variant < 3; ++variant) {
+            auto invalid = variant ? original : original.left(100);
+            if (variant == 1)
+                invalid[22] = 0;
+            if (variant == 2)
+                invalid.replace(16, 4, QByteArray(4, char(255)));
+            QFile corrupt(folder.filePath("invalid.wav"));
+            REQUIRE(corrupt.open(QIODevice::WriteOnly) && corrupt.write(invalid) == invalid.size());
+            corrupt.close();
+            REQUIRE(!clip.load(corrupt.fileName()) && !clip.duration() && !clip.play());
+        }
+        qInfo() << "PASS original PCM alarm 1001 ms, two full clips on silent audio device, truncation and "
+                   "invalid chunks";
+    }
     REQUIRE(checkDashboard(folder.filePath("dashboard.sqlite"), QDir(app.arguments().at(1))) == 0);
     REQUIRE(checkStitching(folder.filePath("scan.sqlite"), QDir(app.arguments().at(1))) == 0);
     Store store(folder.filePath("settings.db"));
@@ -761,6 +789,26 @@ int main(int argc, char **argv) {
             REQUIRE(QSettings().value(key).toInt() == i);
         }
     }
+    {
+        const QString key = "VideoConfig4/OpenNvrPolicy";
+        auto *group = combo("cboxOpenNvrPolicy");
+        REQUIRE(group && !group->isVisible() && group->count() == 2 && group->currentIndex() == 1 &&
+                !QSettings().contains(key));
+        REQUIRE(press("nvrPolicyToggle") && group->isVisible());
+        REQUIRE(group->itemText(0) == "最后空白通道" && group->itemText(1) == "从头清空通道");
+        for (int i : {0, 1, 0}) {
+            group->setCurrentIndex(i);
+            REQUIRE(group->currentData().toInt() == i && QSettings().value(key, -1).toInt() == i &&
+                    QSettings().value("desktop/openPolicy").toInt() == 0);
+        }
+        for (auto *parent = group->parentWidget(); parent; parent = parent->parentWidget())
+            if (auto *scroll = qobject_cast<QScrollArea *>(parent))
+                scroll->ensureWidgetVisible(group, 24, 110);
+        spin(40);
+        REQUIRE(w.grab().save(app.arguments()[1] + "/nvr-policy.png"));
+        REQUIRE(press("nvrPolicyToggle") && !group->isVisible());
+        qInfo() << "PASS original hidden group double-click setting, both indices and independent storage";
+    }
     combo("desktop/tipSeconds")->setCurrentIndex(1);
     REQUIRE(QSettings().value("desktop/tipSeconds").toInt() == 3);
     const QString testLogin = folder.filePath("test-login");
@@ -875,11 +923,19 @@ int main(int argc, char **argv) {
     combo("desktop/alarmDisplay")->setCurrentIndex(7);
     controller->alarm("127.0.0.1");
     REQUIRE(alerts->rowCount() == before + 2);
-    REQUIRE(repeat->isActive() && waitUntil([&] { return !repeat->isActive(); }) && played == 3);
+    REQUIRE(repeat->isActive() && waitUntil([&] { return !repeat->isActive(); }, 4500) && played == 3);
     combo("desktop/alarmRepeats")->setCurrentIndex(0);
+    combo("desktop/alarmRepeats")->setCurrentIndex(7);
+    controller->alarm("127.0.0.1");
+    REQUIRE(repeat->isActive() && waitUntil([&] { return played == 4; }));
+    combo("desktop/alarmRepeats")->setCurrentIndex(0);
+    REQUIRE(!repeat->isActive());
+    controller->alarm("127.0.0.1");
+    REQUIRE(!repeat->isActive());
+    qInfo() << "PASS alarm repeat gate: three plays, no overlap, cancel 100 and mute subsequent alarms";
     QSqlQuery query(store.db);
     REQUIRE(query.exec("SELECT COUNT(*) FROM event WHERE source='127.0.0.1'") && query.next() &&
-            query.value(0).toInt() == 4);
+            query.value(0).toInt() == 6);
     for (const auto &name : QStringList{"desktop/hidePointer", "idleFull"})
         combo(name)->setCurrentIndex(combo(name)->findData(1));
     REQUIRE(press("goto视频监控"));

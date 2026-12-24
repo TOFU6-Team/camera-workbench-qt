@@ -1,3 +1,4 @@
+#include "desk/Language.h"
 #include "LocalAIPage.h"
 #include "Inference.h"
 #include "tofu/TofuPage.h"
@@ -137,7 +138,7 @@ struct LocalAIPage::Impl {
         source->setObjectName("aiSource");
         source->addItems({"本地图片", "48M 当前预览", "本地回放画面"});
         for (int i = 1; i <= VideoPage::ChannelCount; ++i)
-            source->addItem(QString("视频监控  ·  CH %1").arg(i, 2, 10, QChar('0')));
+            source->addItem(ui::text("视频监控  ·  CH %1").arg(i, 2, 10, QChar('0')));
         source->setCurrentIndex(1);
         bar->addWidget(source, 1);
         fps->setRange(1, 30);
