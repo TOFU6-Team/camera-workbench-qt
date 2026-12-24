@@ -2,6 +2,7 @@
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
 #include <QApplication>
+#include <QClipboard>
 #include <QElapsedTimer>
 #include <QLineEdit>
 #include <QListWidget>
@@ -25,10 +26,99 @@ template <typename Condition> bool waitFor(Condition condition) {
     }
     return condition();
 }
+
+// A TCP accept alone must not unlock control. Exercise reconnects on the same page
+// and reject an unsolicited model frame started before its read request.
+bool connectionChecks() {
+    QTcpServer server;
+    server.setProxy(QNetworkProxy::NoProxy);
+    if (!server.listen(QHostAddress::LocalHost, 0))
+        return false;
+    QStringList statuses;
+    DevicePage page;
+    page.setHost("127.0.0.1");
+    page.setPort(server.serverPort());
+    auto *query = page.findChild<QPushButton *>("deviceQuery");
+    auto *connect = page.findChild<QPushButton *>("deviceConnect");
+    auto *list = page.findChild<QListWidget *>();
+    QObject::connect(&page, &DevicePage::controlStatus, &page,
+                     [&](const QString &ip, int port, const QString &s) {
+                         if (ip != "127.0.0.1" || port != server.serverPort())
+                             qFatal("Status addressed to the wrong endpoint");
+                         statuses << s;
+                     });
+    if (!query || !connect || !list)
+        return false;
+    const auto stale = encode(0x0B1E, QByteArray::fromHex("0014"));
+    auto modelFrame = example(0x0B1E);
+    modelFrame[3] = char(0x34);
+    modelFrame[11] = char(quint8(modelFrame.at(11)) ^ 0x34);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        statuses.clear();
+        (attempt == 1 ? query : connect)->click();
+        if (!waitFor([&] { return server.hasPendingConnections(); }))
+            return false;
+        auto *peer = server.nextPendingConnection();
+        auto expect = [&](int cmd) {
+            auto frame = encode(cmd);
+            return waitFor([&] { return peer->bytesAvailable() >= frame.size(); }) &&
+                   peer->read(frame.size()) == frame;
+        };
+        if (!expect(0x0E05))
+            return false;
+        if (attempt == 3) {
+            page.stopAll();
+            const int count = statuses.size();
+            if (!waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) ||
+                statuses.size() != count || statuses.last() != "已取消" || !query->isEnabled())
+                return false;
+            continue;
+        }
+        if (attempt == 0)
+            peer->write(encode(0x0E05, QByteArray(1, 3)));
+        else
+            peer->write(example(0x0E05) + stale.left(8));
+        if (!expect(0x0B1E))
+            return false;
+        if (attempt == 0)
+            peer->write(encode(0x0B1E, QByteArray(1, 3)));
+        else
+            peer->write(stale.mid(8) + modelFrame);
+        if (attempt == 2) {
+            if (!waitFor([&] { return statuses.contains("匿名会话"); }) || !expect(0x0B09))
+                return false;
+            peer->abort();
+        }
+        if (!waitFor([&] { return query->isEnabled(); }))
+            return false;
+        if (attempt == 0 && (statuses.contains("匿名会话") || statuses.last() != "会话失败" ||
+                             !peer->readAll().isEmpty()))
+            return false;
+        if (attempt == 1) {
+            if (statuses.last() != "查询成功" || !peer->readAll().isEmpty() ||
+                !list->item(1)->text().endsWith("✓"))
+                return false;
+            if (QGuiApplication::platformName() == "offscreen") {
+                for (auto *b : page.findChildren<QPushButton *>())
+                    if (b->text() == "复制结果")
+                        b->click();
+                const auto copy = QApplication::clipboard()->text();
+                if (!copy.contains(QString::fromLatin1(modelFrame.toHex(' ').toUpper())) ||
+                    copy.contains("合成示例"))
+                    return false;
+            }
+        }
+        if (attempt == 2 && statuses.last() != "连接中断")
+            return false;
+    }
+    return true;
+}
 } // namespace
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    if (!connectionChecks())
+        return 14;
     QTcpServer listener;
     listener.setProxy(QNetworkProxy::NoProxy);
     if (!listener.listen(QHostAddress::LocalHost, 0))

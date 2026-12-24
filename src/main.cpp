@@ -1,4 +1,7 @@
 #include "desk/Workbench.h"
+#include "ai/LocalAIPage.h"
+#include <QPushButton>
+#include <QLabel>
 #include "device/DevicePage.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
@@ -62,6 +65,29 @@ int main(int argc, char **argv) {
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, sandbox.path());
         QStandardPaths::setTestModeEnabled(true);
+    }
+    if (mode == "--check-preset") {
+        VideoPage video;
+        TofuPage tofu;
+        LocalAIPage page(&video, &tofu);
+        page.findChild<QPushButton *>("aiThree")->click();
+        auto *start = page.findChild<QPushButton *>("aiStart");
+        start->click();
+        QElapsedTimer clock;
+        clock.start();
+        while (!start->isEnabled() && clock.elapsed() < 45000) {
+            QEventLoop loop;
+            QTimer::singleShot(20, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        const auto result = page.currentResult();
+        const auto boxes = result["detections"].toArray();
+        if (result["origin"] != "local" || result["backend"] != "onnx" || boxes.isEmpty()) {
+            qWarning() << page.findChild<QLabel *>("aiStatus")->text();
+            return 1;
+        }
+        print(QJsonDocument(result).toJson(QJsonDocument::Compact));
+        return 0;
     }
     if (mode == "--check-onvif")
         return OnvifPage::selfTest();

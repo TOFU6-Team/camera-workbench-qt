@@ -1,5 +1,6 @@
 #include "VideoChannel.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
@@ -21,6 +22,7 @@ bool legacyFFmpeg(const QString &exe) {
     if (versions.contains(id))
         return versions.value(id);
     QProcess p;
+    p.setProcessEnvironment(toolEnvironment());
     p.start(exe, {"-version"});
     if (!p.waitForFinished(2500)) {
         p.kill();
@@ -91,6 +93,13 @@ bool closeFragments(const QString &path) {
 }
 } // namespace
 
+QProcessEnvironment toolEnvironment() {
+    // A parent shell's FFREPORT can cause FFmpeg to persist diagnostics, including URLs.
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("FFREPORT");
+    return env;
+}
+
 QString tool(const QString &name, const QString &preferred) {
     QStringList dirs;
     if (!preferred.isEmpty()) {
@@ -100,16 +109,19 @@ QString tool(const QString &name, const QString &preferred) {
         dirs << info.absolutePath();
     }
 #ifdef Q_OS_MACOS
-    dirs << "/opt/homebrew/bin"
-         << "/usr/local/bin"
-         << "/opt/local/bin";
+    dirs << QCoreApplication::applicationDirPath();
 #endif
     if (!dirs.isEmpty()) {
         const QString result = QStandardPaths::findExecutable(name, dirs);
         if (!result.isEmpty())
             return result;
     }
-    return QStandardPaths::findExecutable(name);
+    const auto found = QStandardPaths::findExecutable(name);
+#ifdef Q_OS_MACOS
+    if (found.isEmpty())
+        return QStandardPaths::findExecutable(name, {"/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"});
+#endif
+    return found;
 }
 
 QString clockText(qint64 ms) {
@@ -144,6 +156,19 @@ bool Source::valid() const {
     return url.scheme() == "rtsp" || url.scheme() == "rtsps";
 }
 
+Source Source::withCredentials(const QString &username, const QString &password) const {
+    Source result = *this;
+    result.location.clear();
+    if ((mode != Tcp && mode != Udp) || !valid() || username.isEmpty() || username.contains(':'))
+        return result;
+    QUrl url(location, QUrl::StrictMode);
+    url.setUserName(username, QUrl::DecodedMode);
+    url.setPassword(password, QUrl::DecodedMode);
+    // ffconcat quotes the complete URL with single quotes.
+    result.location = QString::fromLatin1(url.toEncoded().replace("'", "%27"));
+    return result;
+}
+
 bool Source::matchesIPv4(const QString &ip) const {
     if (mode == Demo || mode == Local || ip.isEmpty())
         return false;
@@ -158,7 +183,7 @@ bool Source::matchesIPv4(const QString &ip) const {
 QByteArray Source::manifest() const {
     if (mode == Demo || mode == Local)
         return {};
-    QByteArray input = "ffconcat version 1.0\nfile '" + QUrl(location).toEncoded() + "'\n";
+    QByteArray input = "ffconcat version 1.0\nfile '" + QUrl(location).toEncoded().replace("'", "%27") + "'\n";
     if (legacy)
         return mode == Http ? input : QByteArray{};
     if (mode == Http)
@@ -276,6 +301,7 @@ Channel::Channel(QObject *parent) : QObject(parent) {
     watchdog.setInterval(15000);
     connect(&watchdog, &QTimer::timeout, this,
             [this] { shutdown(false, "15 秒未收到画面，请检查网络和视频地址"); });
+    connect(&player, &QProcess::readyReadStandardError, this, &Channel::readPlayerError);
     connect(&player, &QProcess::readyReadStandardOutput, this, &Channel::pumpFrames);
     connect(&recorder, &QProcess::readyReadStandardOutput, this, &Channel::pumpMovie);
     connect(&player, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
@@ -291,10 +317,13 @@ Channel::Channel(QObject *parent) : QObject(parent) {
     connect(&player, &QProcess::finished, this, [this](int code, QProcess::ExitStatus result) {
         if (stopRequested)
             return;
+        readPlayerError();
         pumpFrames();
         const bool complete =
             current.mode == Source::Local && frames && code == 0 && result == QProcess::NormalExit;
-        shutdown(false, complete ? QString() : QString("视频中断，请检查地址、权限与编码"));
+        if (playerError.isEmpty())
+            playerError = "视频中断，请检查地址、权限与编码";
+        shutdown(false, complete ? QString() : playerError);
     });
     connect(&recorder, &QProcess::finished, this, [this] {
         pumpMovie();
@@ -308,7 +337,9 @@ Channel::~Channel() {
 }
 
 void Channel::launch(QProcess &process, bool recordMode) {
-    process.setStandardErrorFile(QProcess::nullDevice());
+    process.setProcessEnvironment(toolEnvironment());
+    if (recordMode)
+        process.setStandardErrorFile(QProcess::nullDevice());
     process.start(executable, current.arguments(recordMode));
     if (process.state() == QProcess::NotRunning)
         return;
@@ -341,6 +372,7 @@ bool Channel::start(const Source &source, const QString &program) {
     alarmPhotoTime.invalidate();
     alarmMovieTime.invalidate();
     stopRequested = false;
+    playerError.clear();
     current = source;
     current.legacy = old;
     executable = program;
@@ -352,6 +384,24 @@ bool Channel::start(const Source &source, const QString &program) {
     emit status("正在缓冲…", false);
     launch(player, false);
     return active();
+}
+
+void Channel::readPlayerError() {
+    // Never forward FFmpeg output to the GUI or journal. It can contain credentials.
+    const auto line = player.readAllStandardError().toLower();
+    if (stopRequested || !playerError.isEmpty() || current.mode == Source::Local ||
+        current.mode == Source::Demo)
+        return;
+    if (line.contains("401 unauthorized") || line.contains("403 forbidden"))
+        playerError = "视频访问被拒绝，请核对流地址中的账号、密码和预览权限";
+    else if (line.contains("404 not found"))
+        playerError = "未找到视频流，请核对主辅码流路径";
+    else if (line.contains("connection refused"))
+        playerError = "视频端口拒绝连接，请核对取流端口和设备服务";
+    else if (line.contains("timed out") || line.contains("timeout reached"))
+        playerError = "视频连接超时，请检查设备网络和视频端口";
+    else if (line.contains("461 unsupported transport"))
+        playerError = "设备不支持当前传输方式，请尝试切换 RTSP 的 TCP 或 UDP";
 }
 
 void Channel::pumpFrames() {
@@ -382,6 +432,7 @@ void Channel::pumpFrames() {
     if (image.isNull())
         return;
     lastFrame = latest;
+    playerError.clear();
     watchdog.start();
     if (!frames) {
         previewTime.start();

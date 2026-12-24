@@ -9,7 +9,7 @@
 ```sh
 git remote add team "<团队空仓库地址>"
 git push -u team main
-git push team v0.2.0 v0.2.1 v0.2.2 v0.3.0 v0.3.1
+git push team v0.2.0 v0.2.1 v0.2.2 v0.3.0 v0.3.1 v0.3.2
 ```
 
 已从快照克隆的成员，在团队 main 发布之后切换远端。

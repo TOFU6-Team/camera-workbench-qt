@@ -73,7 +73,9 @@ bool Decoder::consumeJson(int type, const QByteArray &body) {
         return true;
     const auto doc = QJsonDocument::fromJson(body);
     auto obj = doc.object();
-    const auto kind = obj.value("ControlType").toString();
+    const auto kind = obj.value("ControlType").toString().trimmed();
+    if (kind != obj.value("ControlType").toString())
+        obj.insert("ControlType", kind);
     if (kind.isEmpty())
         return fail("8089 消息缺少 ControlType 或 JSON 不完整");
     QString id;
@@ -202,15 +204,25 @@ bool Decoder::feed(const QByteArray &chunk) {
             if (isJson) {
                 if (!consumeJson(type, QByteArray(p + 7, n)))
                     return false;
-            } else if (snapshot) {
-                // The separate EB92 format has no confirmed image index. Never pair it with AIInfo.
+            } else if (type == 4) {
+                // Alarm snapshot integrity only covers the seven-byte header, not the image.
+                quint8 sum = 0;
+                for (int i = 0; i < 7; ++i)
+                    sum += quint8(p[i]);
+                if (sum != quint8(p[15 + n]) || quint8(p[16 + n]) != 0xfb ||
+                    quint8(p[17 + n]) != 0x92)
+                    return fail("EB 92 告警图校验或尾标错误");
+                // The extension bytes have no confirmed frame index. Never pair with AIInfo.
                 const QByteArray jpeg(p + 15, n);
-                if (!imageSize(jpeg).isEmpty())
+                if (imageSize(jpeg).isEmpty())
+                    return fail("EB 92 告警图格式或尺寸无效");
+                if (snapshot)
                     snapshot(jpeg);
             }
             pos += size;
         } else
             return fail("未识别的数据头，请核对端口和输入格式");
+        ++packets;
     }
     buffer.remove(0, pos);
     return true;

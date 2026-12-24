@@ -6,6 +6,9 @@
 #include <QCheckBox>
 #include <QSpinBox>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFormLayout>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -170,16 +173,21 @@ struct VideoPage::Impl {
         mode->setObjectName("videoMode");
         mode->addItems({"RTSP / TCP", "RTSP / UDP", "HTTP(S)", "合成源"});
         location = new QLineEdit;
+        location->setObjectName("videoLocation");
         location->setPlaceholderText("输入完整视频地址，连接后清空");
         location->setEchoMode(QLineEdit::Password);
         location->setClearButtonEnabled(true);
         start = new QPushButton("预览");
         start->setObjectName("videoStart");
+        authorized = new QPushButton("带账号预览");
+        authorized->setObjectName("videoAuth");
+        authorized->setToolTip("临时输入 RTSP 账号和密码，替换地址内原有的认证信息");
         stop = new QPushButton("停止");
         for (auto *combo : {split, selector, mode})
             bar->addWidget(combo);
         bar->addWidget(location, 1);
         bar->addWidget(start);
+        bar->addWidget(authorized);
         bar->addWidget(stop);
 
         photo = new QPushButton("抓图");
@@ -252,6 +260,49 @@ struct VideoPage::Impl {
             const Source src{input, input == Source::Demo ? QString() : location->text().trimmed(),
                              selected() + 1};
             if (current().start(src, media::tool("ffmpeg", preferred)))
+                location->clear();
+            update();
+        });
+        QObject::connect(authorized, &QPushButton::clicked, page, [this] {
+            const Source src{tiles[selected()]->input, location->text().trimmed(), selected() + 1};
+            if (!src.valid() || (src.mode != Source::Tcp && src.mode != Source::Udp)) {
+                note->setText("请先输入完整的 RTSP 地址，或从设备档案、ONVIF 选择码流");
+                return;
+            }
+            QDialog prompt(page);
+            prompt.setWindowTitle("本次 RTSP 预览");
+            auto *form = new QFormLayout(&prompt);
+            const auto url = QUrl(src.location);
+            form->addRow("设备", new QLabel(url.host() + ":" + QString::number(url.port(554))));
+            auto *user = new QLineEdit;
+            auto *password = new QLineEdit;
+            user->setObjectName("videoAuthUser");
+            password->setObjectName("videoAuthPassword");
+            password->setEchoMode(QLineEdit::Password);
+            form->addRow("账号", user);
+            form->addRow("密码", password);
+            form->addRow(new QLabel("直接输入原始字符。本次账号将替换地址中的认证信息，不写入档案。"));
+            auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+            auto *submit = buttons->button(QDialogButtonBox::Ok);
+            submit->setText("开始预览");
+            submit->setEnabled(false);
+            QObject::connect(user, &QLineEdit::textChanged, submit, [submit](const QString &text) {
+                submit->setEnabled(!text.isEmpty() && !text.contains(':'));
+            });
+            QObject::connect(buttons, &QDialogButtonBox::accepted, &prompt, &QDialog::accept);
+            QObject::connect(buttons, &QDialogButtonBox::rejected, &prompt, &QDialog::reject);
+            form->addRow(buttons);
+            if (prompt.exec() != QDialog::Accepted)
+                return;
+            if (src.channel != selected() + 1 || src.location != location->text().trimmed() ||
+                src.mode != tiles[selected()]->input) {
+                note->setText("视频源已变化，请重新确认账号");
+                return;
+            }
+            auto input = src.withCredentials(user->text(), password->text());
+            password->clear();
+            user->clear();
+            if (current().start(input, media::tool("ffmpeg", preferred)))
                 location->clear();
             update();
         });
@@ -359,6 +410,8 @@ struct VideoPage::Impl {
     void update() {
         const bool busy = current().active() || current().recording();
         start->setEnabled(!busy);
+        authorized->setEnabled(!busy && (mode->currentIndex() == Source::Tcp ||
+                                        mode->currentIndex() == Source::Udp));
         mode->setEnabled(!busy);
         location->setEnabled(!busy && mode->currentIndex() != Source::Demo);
         stop->setEnabled(busy);
@@ -387,7 +440,7 @@ struct VideoPage::Impl {
     QTabWidget *tabs;
     QComboBox *split, *selector, *mode;
     QLineEdit *location;
-    QPushButton *start, *stop, *photo, *rec, *allPhotos;
+    QPushButton *start, *authorized, *stop, *photo, *rec, *allPhotos;
     QCheckBox *alarmPhoto, *alarmMovie;
     QSpinBox *seconds;
     QLabel *note, *summary;

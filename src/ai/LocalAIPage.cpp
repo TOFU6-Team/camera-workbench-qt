@@ -112,6 +112,7 @@ struct LocalAIPage::Impl {
     qint64 previous = 0;
     QString pendingSource, timestamp;
     bool paused = false;
+    quint64 sourceEpoch = 0, submittedEpoch = 0;
     QPushButton *demo, *three;
     int accepted = 0;
     QElapsedTimer elapsed;
@@ -302,9 +303,19 @@ struct LocalAIPage::Impl {
         three->setToolTip("填入本地人、无人机、鸟检测配置。默认组合的无人机最低置信度为 0.50。");
         QObject::connect(three, &QPushButton::clicked, q, [this] {
             const QString file = "three-1280.onnx";
+            const QDir bin(QCoreApplication::applicationDirPath());
             QDir dir(QDir::current().filePath("local/flight-eval"));
             if (!QFileInfo(dir.filePath(file)).isFile())
-                dir = QDir(QCoreApplication::applicationDirPath() + "/../../local/flight-eval");
+                dir = QDir(bin.filePath("../../local/flight-eval"));
+#ifdef Q_OS_MACOS
+            const QDir embedded(bin.filePath("../Resources/flight-eval"));
+            if (QFileInfo(embedded.filePath(file)).isFile()) {
+                dir = embedded;
+                const auto runtime = QDir::cleanPath(bin.filePath("../Resources/runtime/bin/python3"));
+                if (QFileInfo(runtime).isExecutable())
+                    python->setText(runtime);
+            }
+#endif
             if (!QFileInfo(dir.filePath(file)).isFile())
                 return status->setText("请先按 docs/three-classes.md 安装依赖，在项目目录运行 "
                                        "python scripts/compose_three.py --fetch");
@@ -313,7 +324,7 @@ struct LocalAIPage::Impl {
             if (picture->text().trimmed().isEmpty() && dir.exists("sample.jpg"))
                 picture->setText(dir.absoluteFilePath("sample.jpg"));
             backend->setCurrentIndex(backend->findData("onnx"));
-            model->setText(dir.absoluteFilePath(file));
+            model->setText(QDir::cleanPath(dir.absoluteFilePath(file)));
             plugin->clear();
             labels->clear();
             task->setCurrentIndex(0);
@@ -326,6 +337,17 @@ struct LocalAIPage::Impl {
         });
         auto *presets = new QHBoxLayout;
         presets->addWidget(demo);
+#ifdef Q_OS_MACOS
+        if (QFileInfo(QCoreApplication::applicationDirPath() +
+                      "/../Resources/flight-eval/sample.jpg").isFile()) {
+            demo->setText("试用样图");
+            QObject::disconnect(demo, &QPushButton::clicked, q, nullptr);
+            QObject::connect(demo, &QPushButton::clicked, q, [this] {
+                picture->clear();
+                three->click();
+            });
+        }
+#endif
         presets->addWidget(three);
         right->addLayout(presets);
         buttons->addWidget(start, 1);
@@ -344,6 +366,13 @@ struct LocalAIPage::Impl {
             paused = !paused;
             pause->setText(paused ? "继续取帧" : "暂停取帧");
             status->setText(paused ? "已暂停取帧，已提交的帧将处理完毕" : "取帧已恢复");
+        });
+        QObject::connect(tofu, &TofuPage::previewReset, q, [this] {
+            if (source->currentIndex() == 1) {
+                ++sourceEpoch;
+                reset();
+                status->setText("48M 来源已变化，旧结果已清除");
+            }
         });
         QObject::connect(&sampling, &QTimer::timeout, q, [this] { sample(); });
         QObject::connect(&worker, &ai::Inference::failed, q, [this](const QString &message) {
@@ -377,6 +406,12 @@ struct LocalAIPage::Impl {
             QObject::connect(spin, &QDoubleSpinBox::valueChanged, q, [this] { reset(); });
         enable(false);
         reset();
+#ifdef Q_OS_MACOS
+        if (QFileInfo(QCoreApplication::applicationDirPath() +
+                      "/../Resources/flight-eval/three-1280.onnx").isFile() &&
+            (!QFileInfo(absolute(model)).isFile() || !QFileInfo(python->text()).isExecutable()))
+            three->click();
+#endif
     }
 
     void enable(bool running) {
@@ -473,7 +508,9 @@ struct LocalAIPage::Impl {
         else
             image = video->previewFrame(idx - 2);
         if (image.isNull()) {
-            status->setText("等待来源画面。若预览已停止，左侧保留最后一次结果。");
+            if (!result.isEmpty())
+                reset();
+            status->setText("等待来源画面…");
             return;
         }
         if (image.cacheKey() == previous)
@@ -484,6 +521,7 @@ struct LocalAIPage::Impl {
             image = image.scaled(3100, 3100, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         if (!worker.submit(image))
             return;
+        submittedEpoch = sourceEpoch;
         previous = key;
         pendingSource = source->currentText();
         if (!id.isEmpty())
@@ -495,6 +533,8 @@ struct LocalAIPage::Impl {
     }
 
     void showResult(const ai::Result &r) {
+        if (sourceEpoch != submittedEpoch)
+            return;
         ++accepted;
         preview->frame = r;
         preview->update();

@@ -43,6 +43,7 @@ class Decoder {
     std::function<void(const QByteArray &)> snapshot;
     bool feed(const QByteArray &chunk);
     bool complete() const { return buffer.isEmpty() && pictures.isEmpty(); }
+    quint64 packets = 0;
     QString error;
 
   private:

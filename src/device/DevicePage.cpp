@@ -55,6 +55,12 @@ class DevicePanel : public QWidget {
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
         auto *row = new QHBoxLayout;
+        host->setObjectName("deviceIp");
+        port->setObjectName("devicePort");
+        user->setObjectName("deviceUser");
+        password->setObjectName("devicePassword");
+        quick->setObjectName("deviceQuery");
+        persistent->setObjectName("deviceConnect");
         host->setPlaceholderText("单台相机 IPv4");
         host->setMaxLength(24);
         host->setMinimumWidth(135);
@@ -93,6 +99,7 @@ class DevicePanel : public QWidget {
                 start(true);
             else {
                 stopMotion();
+                userStopped = true;
                 session.close();
             }
         });
@@ -101,9 +108,15 @@ class DevicePanel : public QWidget {
                 if (!connected)
                     start(false);
             });
-        connect(&session, &Session::status, this, [this](const QString &text) { status->setText(text); });
+        connect(&session, &Session::status, this, [this](int code, const QString &text) {
+            status->setText(text);
+            if (!wasOnline && !userStopped)
+                reportStatus(code == 0x0A01 ? "登录中" : "查询中");
+        });
         connect(&session, &Session::response, this, &DevicePanel::receive);
         connect(&session, &Session::online, this, [this] {
+            wasOnline = true;
+            reportStatus(loggedIn ? "已登录" : "匿名会话");
             status->setText("会话已建立    ·    可读取参数。修改设备参数需要逐次确认。");
             enableTools(true);
             for (int q : {0x0B09, 0x0B13, 0x0B34})
@@ -132,7 +145,15 @@ class DevicePanel : public QWidget {
                              : cache.isEmpty() ? QString("无可用读数")
                                                : QString("部分读数可用"))
                           : QString("会话已结束");
-            status->setText(message + (lastError.isEmpty() ? QString() : "    ·    " + lastError));
+            const bool complete = cache.contains(0x0B1E) && cache.contains(0x0E05);
+            if (userStopped)
+                reportStatus(wasOnline ? "已断开" : "已取消");
+            else if (queryOnly)
+                reportStatus(complete ? "查询成功" : cache.isEmpty() ? "查询失败" : "部分读数");
+            else
+                reportStatus(wasOnline ? "连接中断" : "会话失败");
+            status->setText(userStopped ? (wasOnline ? "已断开" : "已取消")
+                                        : message + (lastError.isEmpty() ? QString() : "    ·    " + lastError));
             enableTools(false);
             lockHost(false);
             loggedIn = false;
@@ -197,6 +218,7 @@ class DevicePanel : public QWidget {
     void shutdown() {
         stopMotion();
         password->clear();
+        userStopped = true;
         session.shutdown();
     }
 
@@ -217,7 +239,7 @@ class DevicePanel : public QWidget {
     QTabWidget *tabs = new QTabWidget;
     QPlainTextEdit *journal = viewer();
     QList<QLabel *> values;
-    QMap<int, QByteArray> cache;
+    QMap<int, QByteArray> cache, queryFrames;
     QListWidget *catalogList = new QListWidget;
     QPushButton *read = button("读取此项"), *readAll = button("读取全部"), *apply = button("确认修改…");
     QLabel *note = caption(""), *raw = caption(""), *settingTitle = caption("");
@@ -230,6 +252,7 @@ class DevicePanel : public QWidget {
     QPlainTextEdit *source = new QPlainTextEdit, *result = viewer();
     QString connectedHost, lastError;
     bool connected = false, queryOnly = false, moving = false, loggedIn = false, announced = false;
+    bool userStopped = false, wasOnline = false;
     int activeID = 1, pendingQuery = 0, pendingBand = 0;
     QByteArray expected;
     int algorithm = 0;
@@ -269,14 +292,16 @@ class DevicePanel : public QWidget {
         connect(copy, &QPushButton::clicked, this, [this] {
             QStringList lines;
             for (int code : {0x0E05, 0x0B1E}) {
-                if (!cache.contains(code))
+                if (!queryFrames.contains(code))
                     continue;
-                auto frame = encode(code, cache.value(code));
-                lines << pretty(inspect(frame)) << QString::fromLatin1(frame.toHex(' ').toUpper());
+                const auto frame = queryFrames.value(code);
+                auto report = inspect(frame);
+                report.remove("example");
+                lines << pretty(report) << QString::fromLatin1(frame.toHex(' ').toUpper());
             }
             if (!lines.isEmpty()) {
                 QApplication::clipboard()->setText(lines.join('\n'));
-                status->setText("已复制本次查询字段和两类可用回包");
+                status->setText("已复制本次查询字段和原始有效回包");
             }
         });
         tabs->addTab(page, "设备概览");
@@ -508,6 +533,7 @@ class DevicePanel : public QWidget {
 
     void reset() {
         cache.clear();
+        queryFrames.clear();
         lastError.clear();
         algorithm = 0;
         for (auto *l : values)
@@ -537,13 +563,19 @@ class DevicePanel : public QWidget {
             }
         }
         reset();
+        userStopped = wasOnline = false;
         queryOnly = !keep;
         loggedIn = false;
         password->clear();
         lockHost(true);
         emit owner->hostChanged(connectedHost);
+        reportStatus("连接中");
         status->setText("正在连接 " + connectedHost);
         session.start(connectedHost, quint16(port->value()), login, keep);
+    }
+
+    void reportStatus(const QString &message) {
+        emit owner->controlStatus(connectedHost, port->value(), message);
     }
 
     void logLine(const QString &message) {
@@ -555,6 +587,7 @@ class DevicePanel : public QWidget {
 
     void clearReading(int code) {
         cache.remove(code);
+        queryFrames.remove(code);
         if (code == 0x0B1E) {
             values[0]->setText("—");
             values[2]->setText("—");
@@ -567,7 +600,7 @@ class DevicePanel : public QWidget {
             showSetting();
     }
 
-    void receive(int code, const QByteArray &p, const QString &err) {
+    void receive(int code, const QByteArray &p, const QString &err, const QByteArray &frame) {
         const auto name = commandName(code);
         const bool writing =
             pendingQuery && decode(pendingQuery, cache.value(pendingQuery), algorithm).writeCode == code;
@@ -576,6 +609,8 @@ class DevicePanel : public QWidget {
                 lastError = "波段 " + band(pendingBand) + (writing ? " 设置未确认，" : " 读回失败，") + err;
             } else
                 lastError = (code ? name + "    " : QString()) + err;
+            if (code == 0x0A01)
+                lastError += "，请核对账号、设备权限和控制端口";
             logLine(lastError);
             if (pendingQuery && (writing || code == pendingQuery)) {
                 const int failedBand = pendingBand;
@@ -606,6 +641,8 @@ class DevicePanel : public QWidget {
         } else {
             const int previousAlgorithm = algorithm;
             cache[code] = p;
+            if (code == 0x0E05 || code == 0x0B1E)
+                queryFrames[code] = frame;
             if (code == 0x0E05) {
                 auto list = inspect(encode(code, p)).value("versions").toArray();
                 for (int i = 0; i < 4; ++i)

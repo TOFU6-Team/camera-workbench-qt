@@ -68,7 +68,8 @@ def fragments(nal):
 
 
 class Camera(socketserver.ThreadingTCPServer):
-    def __init__(self, source):
+    def __init__(self, source, scenario="normal"):
+        self.scenario = scenario
         self.frames, self.sdp = source
         self.stop = threading.Event()
         self.sessions = []
@@ -129,7 +130,8 @@ class Session(socketserver.BaseRequestHandler):
             return False
         lines = data[:end].decode("ascii").split("\r\n")
         method = lines[0].split()[0]
-        fields = dict(line.lower().split(":", 1) for line in lines[1:])
+        fields = {key.lower(): value.strip() for key, value in
+                  (line.split(":", 1) for line in lines[1:])}
         size = int(fields.get("content-length", "0"))
         if size < 0:
             raise ValueError("negative content length")
@@ -137,6 +139,18 @@ class Session(socketserver.BaseRequestHandler):
             return False
         del data[:end + size + 4]
         self.trace.append(method)
+        if self.server.scenario == "silent":
+            self.server.stop.wait(25)
+            raise EOFError
+        if self.server.scenario in ("auth", "denied") and method == "DESCRIBE":
+            expected = "Basic " + base64.b64encode(b"view@er:stream@check").decode("ascii")
+            if self.server.scenario == "denied" or fields.get("authorization") != expected:
+                self.trace.append("401")
+                response = ["RTSP/1.0 401 Unauthorized", f"CSeq: {int(fields['cseq'])}",
+                            'WWW-Authenticate: Basic realm="Local test"', "Content-Length: 0", "", ""]
+                self.request.sendall("\r\n".join(response).encode("ascii"))
+                return True
+            self.trace.append("authorized")
         reply = ["RTSP/1.0 200 OK", f"CSeq: {int(fields['cseq'])}"]
         body = b""
         if method == "OPTIONS":
@@ -145,7 +159,7 @@ class Session(socketserver.BaseRequestHandler):
             reply += ["Content-Type: application/sdp", "Content-Base: " + self.server.base]
             body = self.server.sdp
         elif method == "SETUP":
-            transport = fields["transport"]
+            transport = fields["transport"].lower()
             match = re.search(r"interleaved=(\d+)-(\d+)", transport)
             if not match or "rtp/avp/tcp" not in transport:
                 raise ValueError("requires RTSP over TCP")
@@ -178,17 +192,33 @@ class Session(socketserver.BaseRequestHandler):
         self.index += 1
 
 
-def run_client(binary, folder):
-    with Camera(make_source()) as server:
+def run_client(binary, folder, scenario="normal", source=None):
+    with Camera(source or make_source(), scenario) as server:
         worker = threading.Thread(target=server.serve_forever, args=(0.05,))
         worker.start()
         try:
-            env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen", FFREPORT="file=report-%p-%t.log:level=48",
+                       CAMERA_TEST_RTSP_AUTH="1" if scenario in ("auth", "denied") else "0")
+            started = time.monotonic()
             status = subprocess.run([str(binary), "--check-rtsp", str(folder),
                                      str(server.server_address[1])], cwd=folder,
-                                    env=env, timeout=40).returncode
-            if status:
-                raise RuntimeError(f"Qt client exited with status {status}")
+                                    env=env, timeout=40, capture_output=True)
+            elapsed = time.monotonic() - started
+            log = status.stdout + status.stderr
+            if any(value in log for value in (b"stream%40check", b"stream@check", b"sample=local")):
+                raise RuntimeError("Private fixture data in application log")
+            if list(folder.glob("report-*.log")):
+                raise RuntimeError("FFmpeg inherited a report file request")
+            if scenario in ("denied", "silent"):
+                if status.returncode != 5 or not server.sessions or any(folder.iterdir()) or elapsed > 21:
+                    raise RuntimeError(f"Bad {scenario} failure state {status.returncode}, {elapsed:.1f} s")
+                if scenario == "denied" and not any("401" in s for s in server.sessions):
+                    raise RuntimeError("No RTSP authorization challenge")
+                print("PASS", scenario, f"({elapsed:.2f} s)", log.decode("utf-8", "replace").strip())
+                return
+            if status.returncode:
+                raise RuntimeError(f"Qt client exited with status {status.returncode}")
+            print(log.decode("utf-8", "replace").strip())
         finally:
             server.stop.set()
             server.shutdown()
@@ -196,6 +226,8 @@ def run_client(binary, folder):
     for commands in server.sessions:
         print("RTSP", " -> ".join(commands))
     played = [s for s in server.sessions if "PLAY" in s]
+    if scenario == "auth" and any("authorized" not in s or "401" not in s for s in played):
+        raise RuntimeError("Missing authorization in RTSP fixture")
     if len(played) != 2 or any(s.count("PLAY") != 1 or "INVALID" in s
                                or not {"DESCRIBE", "SETUP"}.issubset(s) for s in played):
         raise RuntimeError("Expected two RTSP sessions, one for preview and one for recording")
@@ -237,8 +269,17 @@ def main():
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if any(folder.iterdir()):
         folder = Path(tempfile.mkdtemp(dir=folder))
-    run_client(binary, folder)
+    source = make_source()
+    run_client(binary, folder, source=source)
     inspect(folder)
+    banner = subprocess.check_output(["ffmpeg", "-version"], timeout=10)
+    if not re.match(rb"ffmpeg version [nN]?[0-4][.]", banner):
+        for scenario in ("auth", "denied", "silent"):
+            path = folder / scenario
+            path.mkdir()
+            run_client(binary, path, scenario, source)
+            if scenario == "auth":
+                inspect(path)
     print("PASS: loopback RTSP, snapshot and recording")
 
 

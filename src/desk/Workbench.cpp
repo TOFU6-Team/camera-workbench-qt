@@ -15,10 +15,11 @@ const QStringList titles = {"实时监看与媒体回放", "模型、版本与�
                             "摄像机与录像机",     "ONVIF 设备与码流",     "目标统计与告警",
                             "设备位置",           "本机操作日志",         "本地模型与检测结果"};
 const QStringList keys = {"video", "device", "tofu", "fleet", "onvif", "events", "map", "logs", "local-ai"};
-QPixmap brand() {
-    QPixmap pix(36, 36);
+QPixmap brand(int pixels = 36) {
+    QPixmap pix(pixels, pixels);
     pix.fill(Qt::transparent);
     QPainter p(&pix);
+    p.scale(pixels / 36., pixels / 36.);
     p.setRenderHint(QPainter::Antialiasing);
     p.setBrush(QColor("#29c7a8"));
     p.setPen(Qt::NoPen);
@@ -84,9 +85,11 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     caption->setObjectName("caption");
     top->addWidget(caption, 1);
     link = new QCheckBox("登录后联接 8089");
-    link->setToolTip("仅在持久登录成功后连接同一台设备的数据端口。一次性查询不触发。");
+    link->setObjectName("joinData");
+    link->setToolTip("建立会话并成功登录后连接同一台设备的数据端口。仅查询模型时不启动数据连接。");
     top->addWidget(link);
     auto *stopButton = new QPushButton("全部断开");
+    stopButton->setObjectName("stopAll");
     top->addWidget(stopButton);
     connect(stopButton, &QPushButton::clicked, this, [this] {
         stop();
@@ -138,24 +141,58 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     });
     connect(fleet, &Fleet::selected, this, &Workbench::route);
     connect(atlas, &Atlas::selected, this, &Workbench::route);
+    auto *control = new QLabel("控制  ·  未连接");
+    auto *data = new QLabel("数据  ·  未连接");
+    control->setObjectName("controlState");
+    data->setObjectName("dataState");
+    for (auto *label : {control, data}) {
+        label->setTextFormat(Qt::PlainText);
+        label->setStyleSheet("color:#245362;padding:2px 7px");
+        statusBar()->addPermanentWidget(label);
+    }
+    auto display = [](QLabel *label, QString channel, const QString &ip, int port, const QString &state) {
+        const auto text = QString("%1  %2:%3  ·  %4").arg(channel, ip, QString::number(port), state);
+        label->setToolTip(text);
+        label->setText(label->fontMetrics().elidedText(text, Qt::ElideRight, 360));
+    };
+    connect(device, &DevicePage::controlStatus, this, [control, display](auto ip, int port, auto state) {
+        display(control, "控制", ip, port, state);
+    });
+    connect(tofu, &TofuPage::dataStatus, this, [data, display](auto ip, int port, auto state) {
+        display(data, "数据", ip, port, state);
+    });
     connect(device, &DevicePage::hostChanged, this, [this](const QString &ip) {
         if (ip != current.ip) {
             current = Profile{};
             current.ip = ip;
         }
-        tofu->setHost(ip);
-        tofu->setPort(current.data);
+        if (tofu->currentHost() != ip) {
+            tofu->stopAll();
+            joined = false;
+            tofu->setHost(ip);
+            tofu->setPort(current.data);
+        }
         onvif->setHost(ip);
         session->setText(ip);
     });
-    connect(device, &DevicePage::readyForData, this, [this](const QString &ip) {
-        if (!link->isChecked())
+    auto join = [this] {
+        const auto ip = authenticatedHost;
+        if (ip.isEmpty() || !link->isChecked() || joined)
             return;
         tofu->stopAll();
         tofu->connectDevice(ip, current.ip == ip ? current.data : 8089);
         tofu->setBandSession(ip, true);
         joined = true;
         store.log("设备控制", "持久登录后启动数据通道", ip);
+    };
+    connect(device, &DevicePage::readyForData, this, [this, join](const QString &ip) {
+        authenticatedHost = ip;
+        join();
+    });
+    connect(tofu, &TofuPage::manualDataSession, this, [this] {
+        joined = false;
+        tofu->setBandSession(authenticatedHost, false);
+        link->setChecked(false);
     });
     connect(tofu, &TofuPage::bandRequested, device, &DevicePage::requestBand);
     connect(device, &DevicePage::bandResult, tofu, &TofuPage::bandResult);
@@ -166,9 +203,14 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             joined = false;
         }
     };
-    connect(device, &DevicePage::sessionClosed, this, unbind);
-    connect(link, &QCheckBox::toggled, this, [unbind](bool enabled) {
-        if (!enabled)
+    connect(device, &DevicePage::sessionClosed, this, [this, unbind] {
+        authenticatedHost.clear();
+        unbind();
+    });
+    connect(link, &QCheckBox::toggled, this, [unbind, join](bool enabled) {
+        if (enabled)
+            join();
+        else
             unbind();
     });
     connect(device, &DevicePage::activity, this,
@@ -245,6 +287,7 @@ void Workbench::setPage(int i) {
     navigation->setCurrentRow(i);
 }
 void Workbench::stop() {
+    authenticatedHost.clear();
     localAI->stop();
     tofu->setBandSession(current.ip, false);
     tofu->stopAll();
@@ -262,7 +305,7 @@ void Workbench::closeEvent(QCloseEvent *e) {
     QMainWindow::closeEvent(e);
 }
 bool Workbench::check(const QString &dir) {
-    if (!QDir().mkpath(dir))
+    if (!QDir().mkpath(dir) || !brand(1024).save(QDir(dir).filePath("brand.png")))
         return false;
     Profile p;
     p.name = "模拟设备";

@@ -315,21 +315,36 @@ Session::Session(QObject *parent) : QObject(parent) {
         }
     });
     connect(&heartbeat, &QTimer::timeout, this, [this] {
-        if (!ready())
+        if (!active || !persistent || (!authenticated && !initialized))
             return;
         if (missed >= 3) {
             fail("连续三次未收到心跳");
             return;
         }
         ++missed;
-        socket.write(encode(0x0A03, QByteArray::fromHex("000F")));
+        const auto pulse = encode(0x0A03, QByteArray::fromHex("000F"));
+        if (socket.write(pulse) != pulse.size())
+            fail("心跳发送失败");
     });
     connect(&socket, &QTcpSocket::connected, this, [this] {
         timeout.stop();
         next();
     });
     connect(&socket, &QTcpSocket::readyRead, this, &Session::consume);
-    connect(&socket, &QTcpSocket::errorOccurred, this, [this] { fail("连接中断或无法连接"); });
+    connect(&socket, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError err) {
+        switch (err) {
+        case QAbstractSocket::ConnectionRefusedError:
+            return fail("连接被拒绝，请核对设备地址、控制端口及设备服务");
+        case QAbstractSocket::RemoteHostClosedError:
+            return fail("设备主动断开连接");
+        case QAbstractSocket::SocketAccessError:
+            return fail("网络访问受限，请检查本地网络权限");
+        case QAbstractSocket::SocketTimeoutError:
+            return fail("连接超时，请检查设备电源和网络");
+        default:
+            return fail("连接中断或无法连接，" + socket.errorString());
+        }
+    });
     connect(&socket, &QTcpSocket::disconnected, this, [this] { fail("设备已断开"); });
 }
 
@@ -338,6 +353,7 @@ void Session::start(const QString &ip, quint16 port, const QByteArray &login, bo
         return;
     active = true;
     persistent = keep;
+    identified = false;
     missed = 0;
     if (!login.isEmpty())
         queue.enqueue({0x0A01, login});
@@ -353,8 +369,13 @@ void Session::next() {
     if (queue.isEmpty()) {
         if (persistent) {
             if (!initialized) {
+                if (!authenticated && !identified) {
+                    fail("未取得有效的设备回复，请核对控制端口或使用设备账号登录");
+                    return;
+                }
                 initialized = true;
-                heartbeat.start(5000);
+                if (!heartbeat.isActive())
+                    heartbeat.start(5000);
                 emit online();
             }
         } else
@@ -363,9 +384,12 @@ void Session::next() {
     }
     auto cmd = queue.dequeue();
     current = cmd.first;
-    emit status("发送 " + commandName(current));
+    // Frames already buffered (even partial ones) cannot answer this new request.
+    bufferedBeforeRequest = buffer.size();
+    emit status(current, "发送 " + commandName(current));
     timeout.start(current == 0x0A02 ? 500 : 2000);
-    if (socket.write(encode(current, cmd.second)) < 0)
+    const auto packet = encode(current, cmd.second);
+    if (socket.write(packet) != packet.size())
         fail("发送失败");
 }
 
@@ -435,11 +459,11 @@ void Session::fail(const QString &issue) {
         return;
     const auto code = current;
     if (code != 0x0A02)
-        emit response(code, {}, issue);
+        emit response(code, {}, issue, {});
     cancel();
 }
 
-void Session::resolve(const QByteArray &data, const QString &issue) {
+void Session::resolve(const QByteArray &data, const QString &issue, const QByteArray &frame) {
     const int code = current;
     current = 0;
     timeout.stop();
@@ -447,9 +471,14 @@ void Session::resolve(const QByteArray &data, const QString &issue) {
         cancel();
         return;
     }
-    if (code == 0x0A01)
+    if (code == 0x0A01) {
         authenticated = issue.isEmpty();
-    emit response(code, data, issue);
+        if (authenticated && persistent)
+            heartbeat.start(5000);
+    }
+    if ((code == 0x0E05 || code == 0x0B1E) && issue.isEmpty())
+        identified = true;
+    emit response(code, data, issue, frame);
     if (code == 0x0A01 && !issue.isEmpty())
         cancel();
     else
@@ -464,16 +493,22 @@ void Session::consume() {
     while (active) {
         auto pos = buffer.indexOf(magic);
         if (pos < 0) {
-            buffer = buffer.endsWith(char(0xeb)) ? magic.left(1) : QByteArray();
+            const bool keep = buffer.endsWith(char(0xeb));
+            bufferedBeforeRequest = keep && bufferedBeforeRequest == buffer.size() ? 1 : 0;
+            buffer = keep ? magic.left(1) : QByteArray();
             break;
         }
-        if (pos)
+        if (pos) {
+            bufferedBeforeRequest = qMax<qsizetype>(0, bufferedBeforeRequest - pos);
             buffer.remove(0, pos);
+        }
         if (buffer.size() < 9)
             break;
         const int size = number(buffer, 7) + 12;
         if (buffer.size() < size)
             break;
+        const bool predatesRequest = bufferedBeforeRequest > 0;
+        bufferedBeforeRequest = qMax<qsizetype>(0, bufferedBeforeRequest - size);
         const auto frame = buffer.left(size);
         buffer.remove(0, size);
         const int code = number(frame, 5);
@@ -483,10 +518,11 @@ void Session::consume() {
             problem = error(code, data);
         if (code == 0x0A03 && problem.isEmpty())
             missed = 0;
-        else if (code && code == current)
-            resolve(data, problem);
-        else if (ready() && (code == 0x0C01 || code == 0x0C02 || code == 0x0C08 || code == 0x0D0C))
-            emit response(code, data, problem);
+        else if (code && code == current && !predatesRequest)
+            resolve(data, problem, frame);
+        else if (persistent && (authenticated || initialized) &&
+                 (code == 0x0C01 || code == 0x0C02 || code == 0x0C08 || code == 0x0D0C))
+            emit response(code, data, problem, frame);
     }
 }
 

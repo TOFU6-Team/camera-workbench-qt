@@ -245,6 +245,7 @@ void Review::open(const QString &file) {
     }
     const QString ffprobe = tool("ffprobe", preferred);
     if (!ffprobe.isEmpty()) {
+        probe.setProcessEnvironment(toolEnvironment());
         probe.setStandardErrorFile(QProcess::nullDevice());
         probe.start(ffprobe, {"-v", "error", "-protocol_whitelist", "file", "-show_entries",
                               "format=duration", "-of", "default=nw=1:nk=1", file});

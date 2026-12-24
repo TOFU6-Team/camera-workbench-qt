@@ -43,21 +43,23 @@ class Session final : public QObject {
     void cancel();
     void shutdown();
   signals:
-    void response(int code, const QByteArray &data, const QString &issue);
-    void status(const QString &text);
+    void response(int code, const QByteArray &data, const QString &issue, const QByteArray &frame);
+    void status(int code, const QString &text);
     void online();
     void ended();
 
   private:
     void next();
     void consume();
-    void resolve(const QByteArray &data, const QString &issue = {});
+    void resolve(const QByteArray &data, const QString &issue = {}, const QByteArray &frame = {});
     void fail(const QString &issue);
     QTcpSocket socket;
     QTimer timeout, heartbeat;
     QByteArray buffer;
     QQueue<QPair<int, QByteArray>> queue;
     int current = 0, missed = 0;
+    qsizetype bufferedBeforeRequest = 0;
+    bool identified = false;
     bool active = false, persistent = false, authenticated = false, initialized = false;
 };
 } // namespace CameraWire

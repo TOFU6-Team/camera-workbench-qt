@@ -25,12 +25,18 @@ cd camera-dev
 
 ### macOS
 
+已取得「相机工作台.app」时可以直接打开，参见 [Mac 版首次连接](docs/mac.md)。下列命令用于从源码构建。
+
 安装 Xcode 命令行工具。使用 Homebrew 时可以按以下方式安装依赖并启动。已经有 Qt SDK 的用户可设置 `Qt6_ROOT` 指向包含 `bin` 与 `lib/cmake/Qt6` 的目录。
 
 ```sh
 brew install cmake qtbase ffmpeg
 ./run.sh
 ```
+
+在 macOS 上从本地 Release 构建生成单独的应用，可以在运行一次 `./run.sh --version` 后执行 `python3 scripts/macos_app.py --output build/Camera.app`。需要与当前 Qt 配套的 macdeployqt、qtpaths，以及 FFmpeg、FFprobe。该命令只写入新路径，生成本机临时签名。
+
+本地试验版可另加 `--preset`。此选项需要可重定位的 Python 3.12、ONNX 依赖、已生成的 `local/flight-eval/three-1280.onnx` 和对应的许可样本 130740.jpg（以 sample.jpg 存放）及 local/air-audit/ser_LICENSE。脚本还会启动隔离的检测测试。第三方权重和样图不在 Git 中，分发前请核对各项许可。
 
 ### Ubuntu 22.04 或更新版本
 

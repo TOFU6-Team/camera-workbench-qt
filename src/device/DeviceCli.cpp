@@ -116,7 +116,11 @@ int DevicePage::cli(const QStringList &args) {
         if (interrupted)
             session.cancel();
     });
-    connect(&session, &Session::ended, &loop, &QEventLoop::quit);
+    bool ended = false;
+    connect(&session, &Session::ended, &loop, [&] {
+        ended = true;
+        loop.quit();
+    });
     signalPoll.start(30);
     QJsonObject report{{"ip", ip}, {"loggedIn", false}};
     QStringList lines{ip + "  ·  TCP 8888"};
@@ -128,7 +132,7 @@ int DevicePage::cli(const QStringList &args) {
                 report["modelIssue"] = err;
             else
                 report["issue"] = err;
-            lines << commandName(cmd) + "    " + err;
+            lines << (cmd ? commandName(cmd) : QString("连接")) + "    " + err;
         } else if (cmd == 0x0A01)
             report["loggedIn"] = true;
         else if (cmd == 0x0E05 || cmd == 0x0B1E) {
@@ -143,7 +147,7 @@ int DevicePage::cli(const QStringList &args) {
         }
     });
     session.start(ip, 8888, login, false);
-    if (!interrupted)
+    if (!interrupted && !ended)
         loop.exec();
     std::signal(SIGINT, previous);
 #ifdef SIGBREAK

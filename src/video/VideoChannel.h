@@ -8,6 +8,7 @@
 
 namespace media {
 
+QProcessEnvironment toolEnvironment();
 QString tool(const QString &name, const QString &preferred = {});
 QString clockText(qint64 milliseconds);
 
@@ -20,6 +21,7 @@ struct Source {
     double rate = 1;
     bool legacy = false;
     bool valid() const;
+    Source withCredentials(const QString &username, const QString &password) const;
     bool matchesIPv4(const QString &ip) const;
     QStringList arguments(bool record) const;
     QByteArray manifest() const;
@@ -61,6 +63,7 @@ class Channel final : public QObject {
     void ended(bool natural);
 
   private:
+    void readPlayerError();
     void pumpFrames();
     void pumpMovie();
     void finalize();
@@ -73,7 +76,7 @@ class Channel final : public QObject {
     QElapsedTimer previewTime, recordingTime;
     Source current;
     QByteArray bytes, lastFrame;
-    QString executable, movie;
+    QString executable, movie, playerError;
     QFile output;
     bool stopRequested = false;
     bool writeError = false;

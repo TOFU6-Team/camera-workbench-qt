@@ -22,6 +22,9 @@ class TofuPage final : public QWidget {
     static int selfTest(const QString &directory);
     static QJsonObject unpack(const QString &file, const QString &destination);
   signals:
+    void previewReset();
+    void manualDataSession();
+    void dataStatus(const QString &ip, int port, const QString &status);
     void bandRequested(const QString &ip, int band);
     void detection(const QJsonObject &info);
     void deviceMessage(const QJsonObject &message);

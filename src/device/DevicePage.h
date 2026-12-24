@@ -20,6 +20,7 @@ class DevicePage final : public QWidget {
     void sessionClosed();
     void bandResult(const QString &ip, int band, bool ok);
     void hostChanged(const QString &ip);
+    void controlStatus(const QString &ip, int port, const QString &status);
     void activity(const QString &message);
     void alarm(const QString &ip);
 

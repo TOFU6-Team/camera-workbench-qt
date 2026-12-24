@@ -26,6 +26,7 @@ class Workbench final : public QMainWindow {
     class QCheckBox *link;
     Store &store;
     Profile current;
+    QString authenticatedHost;
     bool joined = false, checking;
     void route(const Profile &item, int action);
     void setPage(int index);

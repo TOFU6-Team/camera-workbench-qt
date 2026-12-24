@@ -21,7 +21,18 @@ int exercise(const QString &directory, quint16 port, bool allChannels = false) {
     const QString folder = QDir(directory).absolutePath();
     std::array<Channel, 16> channels;
     const int count = port ? 1 : (allChannels ? 16 : 4);
-    const QString loopback = QString("rtsp://127.0.0.1:%1/camera").arg(port);
+    const bool auth = port && qEnvironmentVariableIntValue("CAMERA_TEST_RTSP_AUTH") == 1;
+    QString loopback = QString("rtsp://127.0.0.1:%1/camera").arg(port);
+    if (auth) {
+        const Source url{Source::Tcp, loopback + "?sample=local"};
+        loopback = url.withCredentials("view@er", "stream@check").location;
+    }
+    const Source base{Source::Tcp, "rtsp://127.0.0.1/live?ch=1"};
+    const auto encoded = base.withCredentials("old", "unused").withCredentials("view@er", "ab@%#/?'c");
+    if (!encoded.valid() || !encoded.manifest().contains("view%40er:ab%40%25%23%2F%3F%27c@127.0.0.1") ||
+        encoded.manifest().contains("unused") || !encoded.manifest().contains("?ch=1") ||
+        base.withCredentials("new", "not\nvalid").valid())
+        return 22;
     for (const QString &invalid :
          QStringList{"file:///example", "rtsp://a/a\nfile 'x'", "rtsp://a/x%0d", "rtsp://a:65536/test"}) {
         if (Source{Source::Tcp, invalid}.valid())
@@ -54,7 +65,8 @@ int exercise(const QString &directory, quint16 port, bool allChannels = false) {
             }
         });
         const Source src{port ? Source::Tcp : Source::Demo, port ? loopback : QString(), i + 1};
-        if (src.arguments(true).join(" ").contains("127.0.0.1"))
+        if (src.arguments(true).join(" ").contains("127.0.0.1") ||
+            src.arguments(false).join(" ").contains("127.0.0.1"))
             return 3;
         if (!ch.start(src, program))
             return 4;

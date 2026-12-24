@@ -296,6 +296,7 @@ class TofuPage::Impl : public QObject {
     QElapsedTimer lastRx, lastPulse;
     Decoder parser;
     bool requested = false, moving = false;
+    bool sawMessage = false, sawPicture = false;
     QList<Frame> frames;
     QMap<QString, QJsonObject> infos;
     QMap<QString, QString> autoPaths;
@@ -303,7 +304,7 @@ class TofuPage::Impl : public QObject {
     QFutureWatcher<QImage> decode;
     Frame job, displayed;
     int generation = 0;
-    // Switching device profiles stops network work but keeps the current gallery.
+    // Invalidate pending image decodes when a live session ends. Local galleries stay available.
     int galleryGeneration = 0, jobGeneration = 0, jobRow = -1;
     bool pending = false, decoding = false, onlineView = false;
     int activePort = 8089;
@@ -348,6 +349,7 @@ class TofuPage::Impl : public QObject {
         status->setTextFormat(Qt::PlainText);
         root->addLayout(header);
         connect(link, &QPushButton::clicked, this, [this] {
+            emit q->manualDataSession();
             if (requested)
                 shutdown();
             else
@@ -357,6 +359,7 @@ class TofuPage::Impl : public QObject {
         actions->addWidget(button("打开图像目录", [this] { chooseFolder(); }));
         actions->addWidget(button("导入 8089", [this] { importFile(); }));
         actions->addWidget(button("合成演示", [this] {
+            emit q->manualDataSession();
             shutdown();
             replace(examples(), "合成演示");
         }));
@@ -755,6 +758,10 @@ class TofuPage::Impl : public QObject {
         status->setText(text);
         status->setToolTip(text);
     }
+    void channel(const QString &text) {
+        note(text);
+        emit q->dataStatus(hostName, activePort, text);
+    }
     bool send(int type, const QJsonObject &obj = {}) {
         if (socket.state() != QAbstractSocket::ConnectedState) {
             note("请先连接数据通道");
@@ -801,13 +808,17 @@ class TofuPage::Impl : public QObject {
         retry.setSingleShot(true);
         connect(&hold, &QTimer::timeout, this, [this] { release(); });
         connect(&retry, &QTimer::timeout, this, [this] {
-            if (requested)
+            if (requested && reconnect->isChecked())
                 dial();
+        });
+        connect(reconnect, &QCheckBox::toggled, this, [this](bool enabled) {
+            if (!enabled && retry.isActive())
+                shutdown("已取消重连");
         });
         connect(&socket, &QTcpSocket::connected, this, [this] {
             lastRx.start();
             lastPulse.start();
-            note("已连接 · 等待图像");
+            channel("TCP 已连接 · 等待协议数据");
             const auto ticket = generation;
             for (int i = 0; i < 3; ++i)
                 QTimer::singleShot(100 + i * 100, this, [this, i, ticket] {
@@ -816,13 +827,17 @@ class TofuPage::Impl : public QObject {
                 });
         });
         connect(&socket, &QTcpSocket::readyRead, this, [this] {
-            lastRx.start();
             const auto data = socket.readAll();
+            if (!requested || retry.isActive() || data.isEmpty())
+                return;
+            lastRx.start();
+            const bool first = !parser.packets;
             if (!parser.feed(data)) {
-                auto why = parser.error;
-                shutdown();
-                note(why);
+                shutdown(parser.error);
+                return;
             }
+            if (first && parser.packets && !sawMessage && !sawPicture)
+                channel("已收协议帧 · 等待参数或图像");
         });
         connect(&socket, &QTcpSocket::disconnected, this, [this] {
             if (requested)
@@ -848,8 +863,7 @@ class TofuPage::Impl : public QObject {
         if (!requested || retry.isActive())
             return;
         bool again = reconnect->isChecked();
-        shutdown();
-        note(reason + (again ? " · 10 秒后重连" : ""));
+        shutdown(reason + (again ? " · 10 秒后重连" : ""));
         if (again) {
             requested = true;
             refreshControls();
@@ -861,7 +875,8 @@ class TofuPage::Impl : public QObject {
         port->setEnabled(!requested);
         link->setText(requested ? "断开" : "连接");
     }
-    void shutdown() {
+    void shutdown(QString reason = "未连接") {
+        const bool hadSession = requested;
         requested = false;
         dual = false;
         resetBand();
@@ -872,8 +887,18 @@ class TofuPage::Impl : public QObject {
             socket.waitForBytesWritten(150);
         socket.abort();
         refreshControls();
-        note("未连接");
         ++generation;
+        if (onlineView) {
+            replace({}, "数据通道未连接");
+            settings = {};
+            report->clear();
+            value->clear();
+            parser = Decoder();
+        }
+        if (hadSession)
+            channel(reason);
+        else
+            note(reason);
     }
     void begin(const QString &addr, int p) {
         QHostAddress target;
@@ -893,8 +918,9 @@ class TofuPage::Impl : public QObject {
     }
     void dial() {
         refreshControls();
-        replace({}, "实时接收 · " + hostName);
+        replace({}, QString("实时接收 · %1:%2").arg(hostName).arg(activePort));
         onlineView = true;
+        sawPicture = sawMessage = false;
         follow->setVisible(true);
         follow->setChecked(true);
         settings = {};
@@ -906,13 +932,16 @@ class TofuPage::Impl : public QObject {
             receivePicture("snapshot_" + QString::number(shots + 1), jpeg);
         };
         parser.message = [this](const QString &id, const QJsonObject &obj) { receiveInfo(id, obj); };
-        note("连接中…");
+        channel("连接中…");
         lastRx.start();
         clock.start(2000);
         socket.connectToHost(QHostAddress(hostName), quint16(activePort));
     }
 
     void receiveInfo(const QString &id, const QJsonObject &obj) {
+        if (!sawMessage && !sawPicture)
+            channel("已收业务帧 · 等待图像");
+        sawMessage = true;
         emit q->deviceMessage(obj);
         const auto kind = obj.value("ControlType").toString();
         if (kind == "AIInfo") {
@@ -994,11 +1023,13 @@ class TofuPage::Impl : public QObject {
         f.size = imageSize(jpeg);
         if (infos.contains(id))
             attach(f, infos.value(id));
+        bool saveFailed = false;
         if (autosave->isChecked() && !targetFolder.isEmpty()) {
             QString base = basePath(f, targetFolder);
             if (!writeFile(base + ".jpg", jpeg) || (f.hasInfo && !writeFile(base + ".txt", annotations(f)))) {
                 autosave->setChecked(false);
-                note("自动保存失败，请检查磁盘空间");
+                saveFailed = true;
+                autosave->setToolTip("自动保存失败，请检查保存路径与磁盘空间");
             } else if (!f.hasInfo)
                 autoPaths[id] = base + ".txt";
         }
@@ -1015,7 +1046,14 @@ class TofuPage::Impl : public QObject {
         }
         rebuild(follow->isChecked(), prior);
         ++shots;
-        note(QString("已连接 · 收到 %1 帧").arg(shots));
+        if (!sawPicture) {
+            sawPicture = true;
+            channel("已收到图像");
+        }
+        if (saveFailed)
+            note(autosave->toolTip());
+        else
+            note(QString("已连接 · 收到 %1 帧").arg(shots));
     }
 
     int current() const {
@@ -1042,6 +1080,7 @@ class TofuPage::Impl : public QObject {
         canvas->setImage({}, {});
         folder->setText(title);
         folder->setToolTip(title);
+        emit q->previewReset();
         {
             QSignalBlocker stop(filter);
             filter->clear();
@@ -1183,6 +1222,7 @@ class TofuPage::Impl : public QObject {
             load(QDir(parent).filePath("Replay-" + QUuid::createUuid().toString(QUuid::Id128).left(8)), file);
     }
     void load(const QString &path, const QString &file = {}) {
+        emit q->manualDataSession();
         shutdown();
         const int ticket = generation;
         note("正在读取…");
@@ -1217,14 +1257,21 @@ class TofuPage::Impl : public QObject {
 TofuPage::TofuPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl>(this)) {
 }
 TofuPage::~TofuPage() {
+    QSignalBlocker block(this);
     d->shutdown();
 }
 void TofuPage::setHost(const QString &ip) {
+    if (d->requested && QHostAddress(ip) != QHostAddress(d->hostName))
+        d->shutdown();
     if (!d->requested)
         d->host->setText(ip);
 }
 void TofuPage::setPort(int port) {
-    if (!d->requested && port >= 1 && port <= 65535)
+    if (port < 1 || port > 65535)
+        return;
+    if (d->requested && d->activePort != port)
+        d->shutdown();
+    if (!d->requested)
         d->port->setValue(port);
 }
 QString TofuPage::currentHost() const {
@@ -1243,8 +1290,15 @@ void TofuPage::stopAll() {
     d->shutdown();
 }
 QImage TofuPage::previewFrame(QString *frameId) const {
-    if (frameId)
-        *frameId = d->displayed.id;
+    if (frameId) {
+        frameId->clear();
+        if (!d->canvas->previewImage.isNull()) {
+            const QString source = d->onlineView                 ? "设备接收"
+                                   : d->displayed.path.isEmpty() ? "合成演示"
+                                                                 : "本地回放";
+            *frameId = d->displayed.id + " · " + source;
+        }
+    }
     return d->canvas->previewImage;
 }
 bool TofuPage::hasPreview() const {
@@ -1339,6 +1393,28 @@ int TofuPage::selfTest(const QString &directory) {
             return bad("split reads");
     if (!incremental.complete() || imageCount != 2)
         return bad("assembly");
+    QByteArray snap(15, '\0');
+    snap.replace(0, 3, QByteArray::fromHex("eb9204"));
+    qToBigEndian<quint32>(quint32(jpeg.size()), snap.data() + 3);
+    quint8 checksum = 0;
+    for (int i = 0; i < 7; ++i)
+        checksum += quint8(snap.at(i));
+    snap += jpeg + char(checksum) + QByteArray::fromHex("fb92");
+    Decoder alarms;
+    int snapshots = 0;
+    alarms.snapshot = [&](const QByteArray &bytes) { snapshots += int(bytes == jpeg); };
+    if (!alarms.feed(snap.chopped(1)) || alarms.complete() || snapshots ||
+        !alarms.feed(snap.right(1) + request(17)) || !alarms.complete() || snapshots != 1 ||
+        alarms.packets != 2)
+        return bad("alarm snapshot boundaries");
+    for (int pos : {1, 2, 3}) {
+        auto broken = snap;
+        broken[broken.size() - pos] = char(quint8(broken.at(broken.size() - pos)) ^ 1);
+        Decoder rejected;
+        rejected.snapshot = alarms.snapshot;
+        if (rejected.feed(broken) || snapshots != 1)
+            return bad("alarm snapshot validation");
+    }
     Decoder invalid;
     auto corrupt = a.first();
     corrupt[corrupt.size() - 4] = char(quint8(corrupt.at(corrupt.size() - 4)) ^ 1);
@@ -1375,7 +1451,12 @@ int TofuPage::selfTest(const QString &directory) {
     });
     QTimer::singleShot(850, &eventLoop, &QEventLoop::quit);
     page.connectDevice("127.0.0.1", server.serverPort());
+    if (page.hasPreview() || !p.frames.isEmpty() || !page.previewFrame().isNull())
+        return bad("demo during dial");
     eventLoop.exec();
+    QString origin;
+    if (page.previewFrame(&origin).isNull() || !origin.endsWith("设备接收") || origin.contains("127.0.0.1"))
+        return bad("live preview source");
     if (p.frames.size() != 2 || p.frames[0].targets.size() != 1 || !p.frames[1].targets.isEmpty() ||
         notifications != 1 || p.settings.value("Tofu6ExpectedSize").toInt() != 48)
         return bad("live matching");
@@ -1446,6 +1527,75 @@ int TofuPage::selfTest(const QString &directory) {
     page.stopAll();
     if (p.schedule.active() || p.bandReady() || writes.size() != 2)
         return bad("disconnect");
+    if (page.hasPreview() || !p.frames.isEmpty() || !p.settings.isEmpty() || !p.report->toPlainText().isEmpty())
+        return bad("stale data after disconnect");
+
+    // Exercise a real TCP close, automatic redial and incomplete packet disposal.
+    QTcpServer dataServer;
+    if (!dataServer.listen(QHostAddress::LocalHost, 0))
+        return bad("second loopback bind");
+    auto until = [](auto predicate) {
+        QElapsedTimer elapsed;
+        elapsed.start();
+        while (!predicate() && elapsed.elapsed() < 2500) {
+            QEventLoop wait;
+            QTimer::singleShot(10, &wait, &QEventLoop::quit);
+            wait.exec();
+        }
+        return predicate();
+    };
+    QStringList status;
+    int manual = 0, resets = 0;
+    connect(&page, &TofuPage::previewReset, &eventLoop, [&] { ++resets; });
+    connect(&page, &TofuPage::manualDataSession, &eventLoop, [&] { ++manual; });
+    connect(&page, &TofuPage::dataStatus, &eventLoop, [&](const QString &host, int port, const QString &msg) {
+        if (host == ip && port == dataServer.serverPort())
+            status << msg;
+    });
+    page.setHost(ip);
+    page.setPort(dataServer.serverPort());
+    p.reconnect->setChecked(true);
+    p.link->click();
+    if (manual != 1 || !until([&] { return dataServer.hasPendingConnections(); }))
+        return bad("manual 8089");
+    auto *sender = dataServer.nextPendingConnection();
+    sender->write(request(17));
+    if (!until([&] { return p.parser.packets == 1; }) || status.size() != 3 ||
+        !status.last().contains("协议帧") || page.hasPreview())
+        return bad("heartbeat only");
+    sender->write(request(5, {{"ControlType", " ImageSetting "}, {"MaxVisFL", 25}}));
+    if (!until([&] { return p.settings.contains("MaxVisFL"); }) || !status.last().contains("业务帧"))
+        return bad("normalized control type");
+    sender->write(snap + snap + a.first());
+    if (!until([&] { return p.shots == 2 && page.hasPreview(); }) ||
+        status.count("已收到图像") != 1 || p.parser.complete() || resets != 1)
+        return bad("alarm on wire");
+    sender->disconnectFromHost();
+    if (!until([&] { return p.retry.isActive(); }) || page.hasPreview() || !p.parser.complete() ||
+        !p.settings.isEmpty() || !status.last().contains("重连") || resets != 2)
+        return bad("peer closure");
+    p.retry.start(10);
+    if (!until([&] { return dataServer.hasPendingConnections(); }))
+        return bad("redial");
+    sender = dataServer.nextPendingConnection();
+    sender->write(snap);
+    if (!until([&] { return p.shots == 1 && page.hasPreview(); }))
+        return bad("image after redial");
+    sender->disconnectFromHost();
+    if (!until([&] { return p.retry.isActive(); }))
+        return bad("redial pending");
+    p.reconnect->setChecked(false);
+    if (p.requested || p.retry.isActive() || !p.host->isEnabled())
+        return bad("cancel pending redial");
+    page.connectDevice(ip, dataServer.serverPort());
+    page.setHost(other);
+    if (p.requested || page.currentHost() != other)
+        return bad("change host");
+    page.connectDevice(ip, dataServer.serverPort());
+    page.setPort(server.serverPort());
+    if (p.requested || p.port->value() != server.serverPort())
+        return bad("change port");
+    qInfo() << "PASS 8089 alarm integrity, progress signals, disconnect, retry and profile changes";
     qInfo() << "PASS 48M dual-band timing, matching sessions, acknowledgement and cancellation";
     qInfo() << "PASS 48M: JPEG assembly, annotations, CSV, input validation, local TCP and PTZ stop";
     return 0;
