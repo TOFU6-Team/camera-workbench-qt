@@ -1,0 +1,163 @@
+#include "DeviceSettings.h"
+#include "DevicePage.h"
+#include "DeviceWire.h"
+
+#include <QDateTime>
+#include <QEventLoop>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <csignal>
+#include <cstdio>
+#ifdef Q_OS_WIN
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+volatile std::sig_atomic_t interrupted = 0;
+void interrupt(int) {
+    interrupted = 1;
+}
+
+bool interactive() {
+#ifdef Q_OS_WIN
+    return _isatty(_fileno(stdin)) != 0;
+#else
+    return isatty(fileno(stdin)) != 0;
+#endif
+}
+
+void printLine(const QByteArray &text, FILE *out = stdout) {
+    std::fwrite(text.constData(), 1, size_t(text.size()), out);
+    std::fputc('\n', out);
+}
+} // namespace
+
+int DevicePage::cli(const QStringList &args) {
+    using namespace CameraWire;
+    QStringList options = args;
+    const bool json = options.removeAll("--json") > 0;
+    const QString verb = options.isEmpty() ? QString() : options.takeFirst();
+    auto output = [json](const QJsonObject &report, const QString &text) {
+        printLine(json ? QJsonDocument(report).toJson(QJsonDocument::Compact) : text.toUtf8());
+    };
+    auto problem = [&](const QString &text) {
+        if (json)
+            output({{"issue", text}, {"full", false}, {"loggedIn", false}}, text);
+        else
+            printLine(text.toUtf8(), stderr);
+        return 2;
+    };
+    if (verb == "--self-test-device") {
+        if (!test() || !testSettings())
+            return 1;
+        printLine("PASS 8888 frame encoding, decoding, 256 model values, checksum and Pelco-D stop");
+        return 0;
+    }
+    if (verb == "demo" && options.isEmpty()) {
+        const auto m = inspect(example(0x0B1E));
+        const auto v = inspect(example(0x0E05));
+        output({{"example", true}, {"replies", QJsonArray{m, v}}}, pretty(m) + "\n" + pretty(v));
+        return 0;
+    }
+    QFile input;
+    if (verb == "inspect") {
+        auto text = options.join(' ');
+        if (options.isEmpty()) {
+            if (interactive() || !input.open(stdin, QIODevice::ReadOnly))
+                return problem("请提供回包");
+            const auto bytes = input.read(262145);
+            if (bytes.size() > 262144)
+                return problem("输入过长");
+            text = QString::fromLatin1(bytes);
+        }
+        const auto result = inspect(fromHex(text));
+        if (result.contains("issue"))
+            return problem(result["issue"].toString());
+        output(result, pretty(result));
+        return 0;
+    }
+    if (verb != "query" || options.isEmpty())
+        return problem("请提供命令和相机 IPv4 地址");
+    const auto ip = canonical(options.takeFirst());
+    if (ip.isEmpty())
+        return problem("请提供单台设备的 IPv4 地址");
+    QByteArray login;
+    if (!options.isEmpty()) {
+        if (options.size() != 3 || options[0] != "--user" || options[2] != "--password-stdin")
+            return problem("账号登录需要 --user NAME --password-stdin");
+        if (interactive() || !input.open(stdin, QIODevice::ReadOnly))
+            return problem("密码请通过标准输入管道提供");
+        QByteArray line = input.readLine(8196);
+        if (line.endsWith('\n'))
+            line.chop(1);
+        if (line.endsWith('\r'))
+            line.chop(1);
+        const auto value = QString::fromUtf8(line);
+        if (value.toUtf8() != line)
+            return problem("密码输入应为 UTF-8 文本");
+        login = loginPayload(ip, options[1], value);
+        line.fill(0);
+        if (login.isEmpty())
+            return problem("账号和密码不能为空且应为 Latin-1 可表示字符");
+    }
+
+    Session session;
+    QEventLoop loop;
+    QTimer signalPoll;
+    interrupted = 0;
+    const auto previous = std::signal(SIGINT, interrupt);
+#ifdef SIGBREAK
+    const auto previousBreak = std::signal(SIGBREAK, interrupt);
+#endif
+    connect(&signalPoll, &QTimer::timeout, &loop, [&] {
+        if (interrupted)
+            session.cancel();
+    });
+    connect(&session, &Session::ended, &loop, &QEventLoop::quit);
+    signalPoll.start(30);
+    QJsonObject report{{"ip", ip}, {"loggedIn", false}};
+    QStringList lines{ip + "  ·  TCP 8888"};
+    connect(&session, &Session::response, &loop, [&](int cmd, const QByteArray &p, const QString &err) {
+        if (!err.isEmpty()) {
+            if (cmd == 0x0E05)
+                report["versionIssue"] = err;
+            else if (cmd == 0x0B1E)
+                report["modelIssue"] = err;
+            else
+                report["issue"] = err;
+            lines << commandName(cmd) + "    " + err;
+        } else if (cmd == 0x0A01)
+            report["loggedIn"] = true;
+        else if (cmd == 0x0E05 || cmd == 0x0B1E) {
+            const auto frame = inspect(encode(cmd, p));
+            for (const auto &item : {"versions", "algorithmVersion", "combination", "bandText", "modelText"})
+                if (frame.contains(item))
+                    report[item] = frame[item];
+            for (const auto &row : frame["fields"].toArray()) {
+                auto field = row.toObject();
+                lines << field["name"].toString() + "    " + field["value"].toString();
+            }
+        }
+    });
+    session.start(ip, 8888, login, false);
+    if (!interrupted)
+        loop.exec();
+    std::signal(SIGINT, previous);
+#ifdef SIGBREAK
+    std::signal(SIGBREAK, previousBreak);
+#endif
+    if (interrupted)
+        return 130;
+    const bool versions = report.contains("versions"), models = report.contains("combination");
+    if (report.contains("versionIssue") && !models && !report.contains("modelIssue"))
+        report["modelIssue"] = "未读取";
+    report["full"] = versions && models;
+    report["timestamp"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    if (models || versions)
+        lines << "选项和版本无法确定网络架构或当前权重。";
+    output(report, lines.join('\n'));
+    return versions && models ? 0 : versions || models ? 3 : 1;
+}

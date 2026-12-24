@@ -1,0 +1,20 @@
+#pragma once
+
+#include <QWidget>
+#include <memory>
+
+class OnvifPage final : public QWidget {
+    Q_OBJECT
+  public:
+    explicit OnvifPage(QWidget *parent = nullptr);
+    ~OnvifPage() override;
+    void setHost(const QString &ip);
+    void stopAll();
+    static int selfTest();
+  signals:
+    void streamSelected(const QString &url);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> d;
+};

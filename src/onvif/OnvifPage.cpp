@@ -1,0 +1,430 @@
+#include "OnvifPage.h"
+#include "Soap.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QEventLoop>
+#include <QGridLayout>
+#include <QHeaderView>
+#include <QHostAddress>
+#include <QLabel>
+#include <QLineEdit>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QTimer>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QUuid>
+#include <QVBoxLayout>
+
+using onvif::Method;
+
+struct OnvifPage::Impl {
+    explicit Impl(OnvifPage *page) : owner(page) {
+        manager.setProxy(QNetworkProxy::NoProxy);
+        auto *layout = new QVBoxLayout(page);
+        auto *heading = new QLabel("ONVIF  ·  设备资料与媒体配置");
+        QFont font = heading->font();
+        font.setPointSize(qMax(14, font.pointSize() + 3));
+        font.setBold(true);
+        heading->setFont(font);
+        layout->addWidget(heading);
+        auto *description = new QLabel("仅查询指定设备的 ONVIF 服务。服务端口可在相机设置中查看。");
+        description->setWordWrap(true);
+        layout->addWidget(description);
+        auto *grid = new QGridLayout;
+        host = new QLineEdit;
+        host->setPlaceholderText("设备 IPv4");
+        port = new QSpinBox;
+        port->setRange(1, 65535);
+        port->setValue(80);
+        secure = new QCheckBox("HTTPS");
+        path = new QLineEdit("/onvif/device_service");
+        otherPort = new QCheckBox("允许同 IP 媒体服务使用其他端口");
+        username = new QLineEdit;
+        username->setPlaceholderText("ONVIF 用户名，可选");
+        password = new QLineEdit;
+        password->setPlaceholderText("密码");
+        password->setEchoMode(QLineEdit::Password);
+        username->setMaxLength(256);
+        password->setMaxLength(1024);
+        query = new QPushButton("查询设备");
+        auto *clear = new QPushButton("取消并清除");
+        grid->addWidget(new QLabel("设备"), 0, 0);
+        grid->addWidget(host, 0, 1);
+        grid->addWidget(port, 0, 2);
+        grid->addWidget(secure, 0, 3);
+        grid->addWidget(query, 0, 4);
+        grid->addWidget(new QLabel("服务路径"), 1, 0);
+        grid->addWidget(path, 1, 1);
+        grid->addWidget(otherPort, 1, 2, 1, 3);
+        grid->addWidget(new QLabel("账号"), 2, 0);
+        grid->addWidget(username, 2, 1);
+        grid->addWidget(password, 2, 2, 1, 2);
+        grid->addWidget(clear, 2, 4);
+        grid->setColumnStretch(1, 2);
+        layout->addLayout(grid);
+        info = new QLabel;
+        info->setWordWrap(true);
+        info->setTextFormat(Qt::PlainText);
+        info->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        layout->addWidget(info);
+        table = new QTableWidget(0, 6);
+        table->setHorizontalHeaderLabels({"配置名称", "标识", "编码", "分辨率", "帧率上限", "码率 kb/s"});
+        table->setSelectionMode(QAbstractItemView::SingleSelection);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        table->setAlternatingRowColors(true);
+        table->verticalHeader()->hide();
+        table->setShowGrid(false);
+        layout->addWidget(table, 1);
+        auto *actions = new QHBoxLayout;
+        fetch = new QPushButton("获取流地址");
+        address = new QLineEdit;
+        address->setReadOnly(true);
+        address->setPlaceholderText("选择一行配置以获取 RTSP 地址");
+        transfer = new QPushButton("送到视频监看");
+        actions->addWidget(fetch);
+        actions->addWidget(address, 1);
+        actions->addWidget(transfer);
+        layout->addLayout(actions);
+        useCredentials = new QCheckBox("将本次账号用于同一设备的 RTSP 预览");
+        layout->addWidget(useCredentials);
+        message = new QLabel(
+            "用户名与密码均留空时不附加认证。支持 WS-Security UsernameToken，请保持设备时钟同步。");
+        message->setWordWrap(true);
+        message->setTextFormat(Qt::PlainText);
+        layout->addWidget(message);
+        QObject::connect(secure, &QCheckBox::toggled, page, [this](bool tls) {
+            if (port->value() == 80 || port->value() == 443)
+                port->setValue(tls ? 443 : 80);
+            invalidate(true);
+        });
+        QObject::connect(port, &QSpinBox::valueChanged, page, [this] { invalidate(true); });
+        for (auto *entry : {host, path})
+            QObject::connect(entry, &QLineEdit::textChanged, page, [this] { invalidate(true); });
+        QObject::connect(clear, &QPushButton::clicked, page, [this] {
+            invalidate(true);
+            message->setText("已清除账号和本次查询");
+        });
+        QObject::connect(otherPort, &QCheckBox::toggled, page, [this] { invalidate(false); });
+        QObject::connect(query, &QPushButton::clicked, page, [this] { begin(); });
+        QObject::connect(table, &QTableWidget::currentCellChanged, page, [this] {
+            address->clear();
+            update();
+        });
+        QObject::connect(fetch, &QPushButton::clicked, page, [this] {
+            if (table->currentRow() < 0)
+                return;
+            address->clear();
+            send(Method::Stream, table->item(table->currentRow(), 1)->text());
+        });
+        QObject::connect(transfer, &QPushButton::clicked, page, [this] {
+            QUrl url(address->text(), QUrl::StrictMode);
+            if (!onvif::permitted(deviceUrl, url, true, false))
+                return;
+            if (useCredentials->isChecked() && !username->text().isEmpty()) {
+                url.setUserName(username->text());
+                url.setPassword(password->text());
+            }
+            emit owner->streamSelected(QString::fromLatin1(url.toEncoded()));
+        });
+        update();
+    }
+
+    void update() {
+        const bool idle = !pending;
+        query->setEnabled(idle);
+        for (auto *control : QList<QWidget *>{host, port, secure, path, otherPort, username, password, table})
+            control->setEnabled(idle);
+        fetch->setEnabled(idle && table->currentRow() >= 0);
+        transfer->setEnabled(idle && !address->text().isEmpty());
+    }
+
+    void cancel() {
+        if (!pending)
+            return;
+        auto *reply = pending;
+        pending = nullptr;
+        reply->disconnect(owner);
+        reply->abort();
+        reply->deleteLater();
+    }
+
+    void invalidate(bool resetAccount) {
+        cancel();
+        if (resetAccount) {
+            username->clear();
+            password->clear();
+            useCredentials->setChecked(false);
+        }
+        address->clear();
+        deviceUrl.clear();
+        mediaUrl.clear();
+        info->clear();
+        table->setRowCount(0);
+        message->setText("已更新查询条件，请重新读取");
+        update();
+    }
+
+    void begin() {
+        invalidate(false);
+        QHostAddress addressIp(host->text().trimmed());
+        const int first = int(addressIp.toIPv4Address() >> 24);
+        if (addressIp.protocol() != QAbstractSocket::IPv4Protocol ||
+            addressIp.toString() != host->text().trimmed() || first < 1 || first > 223) {
+            message->setText("请输入一台设备的完整 IPv4 地址");
+            return;
+        }
+        if (username->text().isEmpty() != password->text().isEmpty()) {
+            message->setText("请同时填写账号与密码，或全部留空");
+            return;
+        }
+        if (!path->text().startsWith('/') || path->text().startsWith("//") || path->text().contains('?') ||
+            path->text().contains('#')) {
+            message->setText("请输入以 / 开头的设备服务路径");
+            return;
+        }
+        deviceUrl.setScheme(secure->isChecked() ? "https" : "http");
+        deviceUrl.setHost(addressIp.toString());
+        deviceUrl.setPort(port->value());
+        deviceUrl.setPath(path->text());
+        send(Method::Device);
+    }
+
+    void send(Method method, const QString &profile = {}) {
+        const bool media = method == Method::Profiles || method == Method::Stream;
+        const QUrl url = media ? mediaUrl : deviceUrl;
+        if (!onvif::permitted(deviceUrl, url, false, otherPort->isChecked())) {
+            message->setText("设备报告的媒体服务地址与所选设备、协议或允许的端口不符");
+            return;
+        }
+        QNetworkRequest request(url);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+        request.setRawHeader("Content-Type", "application/soap+xml; charset=utf-8; action=\"" +
+                                                 onvif::action(method).toUtf8() + "\"");
+        const QByteArray body = onvif::envelope(method, username->text(), password->text(), profile);
+        auto *reply = manager.post(request, body);
+        pending = reply;
+        message->setText("正在读取 " + onvif::action(method).section('/', -1) + "…");
+        update();
+        reply->setReadBufferSize(2 * 1024 * 1024 + 1);
+        QTimer::singleShot(9000, reply, [this, reply] {
+            if (pending == reply) {
+                cancel();
+                update();
+                message->setText("响应超时，已停止查询");
+            }
+        });
+        QObject::connect(reply, &QNetworkReply::readyRead, owner, [this, reply] {
+            if (reply->bytesAvailable() > 2 * 1024 * 1024) {
+                cancel();
+                update();
+                message->setText("响应超过 2 MiB，已停止查询");
+            }
+        });
+        QObject::connect(reply, &QNetworkReply::finished, owner, [this, reply, method] {
+            if (pending != reply)
+                return;
+            pending = nullptr;
+            reply->deleteLater();
+            update();
+            const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            if (code != 200 || reply->error() != QNetworkReply::NoError) {
+                if (code == 401 || code == 403)
+                    message->setText("设备拒绝访问，请核对 ONVIF 账号、权限和认证方式");
+                else if (code > 0)
+                    message->setText(QString("设备返回 HTTP %1，请检查服务路径、时钟与权限").arg(code));
+                else
+                    message->setText("无法连接 ONVIF 服务，请检查地址、网络和证书");
+                return;
+            }
+            auto result = onvif::parse(method, reply->readAll());
+            if (!result.error.isEmpty()) {
+                message->setText(result.error);
+                return;
+            }
+            switch (method) {
+            case Method::Device:
+                info->setText(
+                    QString("厂商  %1    型号  %2    固件  %3\n序列号  %4    硬件  %5")
+                        .arg(result.info.value("Manufacturer", "—"), result.info.value("Model", "—"),
+                             result.info.value("FirmwareVersion", "—"),
+                             result.info.value("SerialNumber", "—"), result.info.value("HardwareId", "—")));
+                send(Method::Capabilities);
+                break;
+            case Method::Capabilities:
+                if (result.endpoint.isEmpty()) {
+                    message->setText("设备未报告 Media 1 服务");
+                    return;
+                }
+                mediaUrl = deviceUrl.resolved(QUrl(result.endpoint, QUrl::StrictMode));
+                send(Method::Profiles);
+                break;
+            case Method::Profiles:
+                for (const auto &p : result.profiles) {
+                    const int row = table->rowCount();
+                    table->insertRow(row);
+                    int col = 0;
+                    for (const QString &value : QStringList{
+                             p.name, p.token, p.codec,
+                             p.width.isEmpty() ? QString() : p.width + " × " + p.height, p.rate, p.bitrate})
+                        table->setItem(row, col++, new QTableWidgetItem(value));
+                }
+                if (table->rowCount())
+                    table->setCurrentCell(0, 0);
+                message->setText(QString("已读取 %1 个视频配置").arg(table->rowCount()));
+                break;
+            case Method::Stream: {
+                QUrl uri(result.stream, QUrl::StrictMode);
+                uri.setUserInfo(QString());
+                if (!onvif::permitted(deviceUrl, uri, true, false)) {
+                    message->setText("未收到同 IP 的有效 RTSP 地址");
+                    break;
+                }
+                address->setText(QString::fromLatin1(uri.toEncoded()));
+                message->setText("已移除地址中的账号信息，流地址可能含临时令牌，请勿公开");
+                break;
+            }
+            }
+            update();
+        });
+    }
+
+    OnvifPage *owner;
+    QNetworkAccessManager manager;
+    QNetworkReply *pending = nullptr;
+    QUrl deviceUrl, mediaUrl;
+    QLineEdit *host, *path, *username, *password, *address;
+    QSpinBox *port;
+    QCheckBox *secure, *otherPort, *useCredentials;
+    QTableWidget *table;
+    QPushButton *query, *fetch, *transfer;
+    QLabel *info, *message;
+};
+
+OnvifPage::OnvifPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl>(this)) {
+}
+OnvifPage::~OnvifPage() {
+    d->cancel();
+}
+void OnvifPage::stopAll() {
+    d->invalidate(true);
+}
+void OnvifPage::setHost(const QString &ip) {
+    d->host->setText(ip);
+}
+
+int OnvifPage::selfTest() {
+    const QUrl local("http://127.0.0.1:8000/onvif/device_service");
+    if (onvif::permitted(local, QUrl("http://192.0.2.1/media"), false, true) ||
+        onvif::permitted(local, QUrl("http://127.0.0.1:8080/media"), false, false) ||
+        onvif::permitted(local, QUrl("file:///example"), true, true) ||
+        onvif::parse(Method::Device, "<!DOCTYPE invalid><invalid/>").error.isEmpty())
+        return 1;
+    QTcpServer server;
+    if (!server.listen(QHostAddress::LocalHost, 0))
+        return 2;
+    const QString secret = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    int received = 0;
+    bool invalid = false;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        QTcpSocket *socket = server.nextPendingConnection();
+        QObject::connect(socket, &QTcpSocket::readyRead, &server, [&, socket] {
+            const QByteArray req = socket->peek(socket->bytesAvailable());
+            const auto boundary = req.indexOf("\r\n\r\n");
+            if (boundary < 0)
+                return;
+            int length = 0;
+            for (const auto &line : req.left(boundary).split('\n')) {
+                if (line.toLower().startsWith("content-length:"))
+                    length = line.mid(15).trimmed().toInt();
+            }
+            if (req.size() < boundary + 4 + length)
+                return;
+            socket->readAll();
+            if (req.contains(secret.toUtf8()) || !req.contains("#PasswordDigest") ||
+                !req.contains("user&amp;test"))
+                invalid = true;
+            const auto method = static_cast<Method>(received++);
+            const auto uri = onvif::action(method);
+            if (received > 4 || !req.contains(uri.toUtf8())) {
+                invalid = true;
+                return;
+            }
+            QString fields;
+            switch (method) {
+            case Method::Device:
+                fields = "<Model>FixtureCam</Model>";
+                break;
+            case Method::Capabilities:
+                fields = QString("<Capabilities><Media><XAddr>http://127.0.0.1:%1/media</XAddr>"
+                                 "</Media></Capabilities>")
+                             .arg(server.serverPort());
+                break;
+            case Method::Profiles:
+                fields = "<Profiles token=\"p&amp;t\"><Name>Test</Name>"
+                         "<VideoEncoderConfiguration><Encoding>H264</Encoding><Resolution>"
+                         "<Width>640</Width><Height>360</Height></Resolution></VideoEncoderConfiguration>"
+                         "</Profiles>";
+                break;
+            case Method::Stream:
+                if (!req.contains("p&amp;t") || !req.startsWith("POST /media "))
+                    invalid = true;
+                fields = "<MediaUri><Uri>rtsp://127.0.0.1:8554/example</Uri></MediaUri>";
+                break;
+            }
+            const QByteArray reply =
+                QString("<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\"><s:Body>"
+                        "<%1Response xmlns=\"%2\">%3</%1Response></s:Body></s:Envelope>")
+                    .arg(uri.section('/', -1), uri.section('/', 0, -2), fields)
+                    .toUtf8();
+            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/soap+xml\r\n"
+                          "Content-Length: " +
+                          QByteArray::number(reply.size()) + "\r\n\r\n" + reply);
+            socket->disconnectFromHost();
+        });
+    });
+    OnvifPage page;
+    page.setHost("127.0.0.1");
+    auto &ui = *page.d;
+    ui.port->setValue(server.serverPort());
+    ui.username->setText("user&test");
+    ui.password->setText(secret);
+    QEventLoop loop;
+    QTimer poll;
+    bool asked = false;
+    QString stream;
+    QObject::connect(&page, &OnvifPage::streamSelected, &loop, [&](const QString &url) { stream = url; });
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+        if (ui.pending)
+            return;
+        if (invalid || !ui.info->text().contains("FixtureCam") || ui.table->rowCount() != 1 ||
+            ui.table->item(0, 3)->text() != "640 × 360") {
+            qWarning() << ui.message->text();
+            loop.exit(3);
+            return;
+        }
+        if (!asked) {
+            asked = true;
+            ui.fetch->click();
+            return;
+        }
+        ui.transfer->click();
+        loop.exit(received == 4 && !invalid && stream == "rtsp://127.0.0.1:8554/example" ? 0 : 4);
+    });
+    poll.start(20);
+    QTimer::singleShot(5000, &loop, [&loop] { loop.exit(5); });
+    ui.query->click();
+    const int result = loop.exec();
+    if (result == 0)
+        qInfo() << "PASS ONVIF four SOAP operations and stream selection on loopback";
+    return result;
+}

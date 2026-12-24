@@ -1,0 +1,242 @@
+#include "Store.h"
+#include <QHostAddress>
+#include <cmath>
+
+QString Profile::validate() const {
+    if (name.trimmed().isEmpty() || name.size() > 80 || group.size() > 80 ||
+        !QStringList{"IPC", "NVR"}.contains(kind))
+        return "请检查设备名称、分组和类型。";
+    QHostAddress addr(ip);
+    if (ip.split('.').size() != 4 || addr.protocol() != QAbstractSocket::IPv4Protocol ||
+        addr.toString() != ip || !(addr.toIPv4Address() >> 24) || addr.toIPv4Address() >= 0xe0000000u)
+        return "请输入单台设备的 IPv4 地址。";
+    if (control < 1 || control > 65535 || data < 1 || data > 65535)
+        return "端口范围为 1 至 65535。";
+    for (const QString &url : {main, sub}) {
+        if (url.isEmpty())
+            continue;
+        QUrl u(url, QUrl::StrictMode);
+        if (!u.isValid() || u.host().isEmpty() ||
+            !QStringList{"rtsp", "rtsps", "http", "https"}.contains(u.scheme()) || !u.userInfo().isEmpty() ||
+            u.hasQuery() || u.hasFragment() || url.size() > 2048)
+            return "档案只保存无账号、密码、查询参数的 RTSP 或 HTTP 地址。私密地址请在视频页临时输入。";
+    }
+    if (located &&
+        (!std::isfinite(lat) || !std::isfinite(lon) || std::abs(lat) > 85.05112878 || std::abs(lon) > 180))
+        return "地图经纬度超出范围。";
+    return {};
+}
+QJsonObject Profile::toJson() const {
+    return {{"name", name},       {"ip", ip},   {"type", kind},       {"group", group},
+            {"main", main},       {"sub", sub}, {"control", control}, {"data", data},
+            {"located", located}, {"lat", lat}, {"lon", lon}};
+}
+Profile Profile::fromJson(const QJsonObject &o) {
+    Profile p;
+    p.name = o["name"].toString().trimmed();
+    p.ip = o["ip"].toString().trimmed();
+    p.kind = o["type"].toString("IPC");
+    p.group = o["group"].toString();
+    p.main = o["main"].toString().trimmed();
+    p.sub = o["sub"].toString().trimmed();
+    p.control = o["control"].toInt(8888);
+    p.data = o["data"].toInt(8089);
+    p.located = o["located"].toBool();
+    p.lat = o["lat"].toDouble();
+    p.lon = o["lon"].toDouble();
+    return p;
+}
+Store::Store(const QString &path) {
+    db = QSqlDatabase::addDatabase("QSQLITE", QUuid::createUuid().toString());
+    db.setDatabaseName(path);
+    db.setConnectOptions("QSQLITE_BUSY_TIMEOUT=3000");
+    if (!db.open()) {
+        error = db.lastError().text();
+        return;
+    }
+    QSqlQuery q(db);
+    const QStringList ddl = {"PRAGMA journal_mode=WAL",
+                             "CREATE TABLE IF NOT EXISTS device (id INTEGER PRIMARY KEY, name TEXT NOT NULL "
+                             "UNIQUE, profile TEXT NOT NULL)",
+                             "CREATE TABLE IF NOT EXISTS diary (id INTEGER PRIMARY KEY, stamp TEXT, module "
+                             "TEXT, source TEXT, note TEXT)",
+                             "CREATE TABLE IF NOT EXISTS event (id INTEGER PRIMARY KEY, stamp TEXT, source "
+                             "TEXT, kind TEXT, frame TEXT, data BLOB, ack INTEGER DEFAULT 0)",
+                             "CREATE TABLE IF NOT EXISTS hourly (hour TEXT,source TEXT,kind TEXT,class_id "
+                             "INTEGER,amount INTEGER NOT NULL,"
+                             "PRIMARY KEY(hour,source,kind,class_id))",
+                             "CREATE INDEX IF NOT EXISTS event_idx ON event(stamp, source)",
+                             "CREATE INDEX IF NOT EXISTS diary_idx ON diary(stamp)"};
+    for (const QString &s : ddl)
+        if (!q.exec(s)) {
+            error = q.lastError().text();
+            return;
+        }
+}
+QList<Profile> Store::profiles() const {
+    QList<Profile> list;
+    QSqlQuery q(db);
+    q.exec("SELECT id,profile FROM device ORDER BY name COLLATE NOCASE");
+    while (q.next()) {
+        auto p = Profile::fromJson(QJsonDocument::fromJson(q.value(1).toByteArray()).object());
+        p.id = q.value(0).toInt();
+        list.append(p);
+    }
+    return list;
+}
+bool Store::fail(const QString &message) {
+    error = message;
+    emit errorOccurred(error);
+    return false;
+}
+bool Store::write(const Profile &p) {
+    const QString issue = p.validate();
+    if (!issue.isEmpty())
+        return fail(issue);
+    QSqlQuery q(db);
+    q.prepare(p.id ? "UPDATE device SET name=?,profile=? WHERE id=?"
+                   : "INSERT INTO device(name,profile) VALUES(?,?)");
+    q.addBindValue(p.name);
+    q.addBindValue(QString::fromUtf8(QJsonDocument(p.toJson()).toJson(QJsonDocument::Compact)));
+    if (p.id)
+        q.addBindValue(p.id);
+    if (!q.exec() || q.numRowsAffected() != 1)
+        return fail("设备名称不可重复，请检查档案。 " + q.lastError().text());
+    return true;
+}
+bool Store::save(Profile p) {
+    if (!write(p))
+        return false;
+    log("设备档案", p.id ? "修改档案" : "新增档案", p.ip);
+    emit devicesChanged();
+    return true;
+}
+bool Store::importProfiles(const QJsonArray &list) {
+    if (list.isEmpty() || list.size() > 2000)
+        return fail("请导入 1 至 2000 条设备档案。");
+    if (!db.transaction())
+        return fail(db.lastError().text());
+    for (const auto &v : list) {
+        if (!write(Profile::fromJson(v.toObject()))) {
+            db.rollback();
+            return false;
+        }
+    }
+    if (!db.commit()) {
+        db.rollback();
+        return fail(db.lastError().text());
+    }
+    log("设备档案", QString("导入 %1 条档案").arg(list.size()));
+    emit devicesChanged();
+    return true;
+}
+bool Store::remove(int id) {
+    QSqlQuery q(db);
+    q.prepare("DELETE FROM device WHERE id=?");
+    q.addBindValue(id);
+    if (!q.exec() || q.numRowsAffected() != 1)
+        return fail("未删除档案，请重新选择。");
+    log("设备档案", "移除本机档案");
+    emit devicesChanged();
+    return true;
+}
+static QString stamp() {
+    return QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss.zzz");
+}
+void Store::log(const QString &area, const QString &text, const QString &device) {
+    QSqlQuery q(db);
+    q.prepare("INSERT INTO diary(stamp,module,source,note) VALUES(?,?,?,?)");
+    q.addBindValue(stamp());
+    q.addBindValue(area);
+    q.addBindValue(device.isNull() ? QStringLiteral("") : device);
+    q.addBindValue(text.left(1024));
+    if (!q.exec()) {
+        fail(q.lastError().text());
+        return;
+    }
+    emit appended();
+}
+QMap<int, qint64> Store::counts(const QJsonObject &info, bool stats) {
+    QMap<int, qint64> result;
+    const auto objects = info["Object"].toObject();
+    for (auto it = objects.begin(); it != objects.end(); ++it) {
+        auto o = it.value().toObject();
+        int id = o["Class"].toInt(-1);
+        if (stats) {
+            const int count = o["Count"].toInt(-1);
+            if (count >= 0 && info["WorkMode"].toInt(-1) == 1 && id >= 161 && id <= 164)
+                result[id] = count;
+        } else if (o["Points"].isObject())
+            ++result[id];
+    }
+    return result;
+}
+
+bool Store::ingest(const QString &source, const QJsonObject &info) {
+    const QString type = info["ControlType"].toString();
+    QString kind;
+    if (type == "AIInfo") {
+        const QJsonObject objects = info["Object"].toObject();
+        const int n = info["ObjectCount"].toInt(-1);
+        if (n < 0 || n != objects.size() || n > 128)
+            return false;
+        bool counts = false, frames = false;
+        for (auto it = objects.begin(); it != objects.end(); ++it) {
+            auto o = it.value().toObject();
+            counts |= o.contains("Count");
+            frames |= o.contains("Points");
+        }
+        if (counts && !frames) {
+            if (info["WorkMode"].toInt(-1) != 1)
+                return false;
+            kind = "统计";
+        } else if (frames || info.contains("Index"))
+            kind = "逐帧";
+        else
+            return false;
+    } else if (type == "Alarm8888")
+        kind = "告警";
+    else
+        return false;
+    const auto bytes = QJsonDocument(info).toJson(QJsonDocument::Compact);
+    if (bytes.size() > 1024 * 1024)
+        return false;
+    if (!db.transaction())
+        return fail(db.lastError().text());
+    auto rollback = [this](const QSqlQuery &query) {
+        auto reason = query.lastError().text();
+        db.rollback();
+        return fail(reason);
+    };
+    const auto now = stamp();
+    QSqlQuery q(db);
+    q.prepare("INSERT INTO event(stamp,source,kind,frame,data) VALUES(?,?,?,?,?)");
+    for (const auto &v : {now, source, kind, info["Index"].toVariant().toString()})
+        q.addBindValue(v);
+    q.addBindValue(bytes);
+    if (!q.exec())
+        return rollback(q);
+    const auto metrics = counts(info, kind == "统计");
+    QSqlQuery sum(db);
+    sum.prepare("INSERT INTO hourly(hour,source,kind,class_id,amount) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(hour,source,kind,class_id) DO UPDATE SET amount=amount+excluded.amount");
+    for (auto it = metrics.begin(); it != metrics.end(); ++it) {
+        sum.bindValue(0, now.left(13));
+        sum.bindValue(1, source);
+        sum.bindValue(2, kind);
+        sum.bindValue(3, it.key());
+        sum.bindValue(4, it.value());
+        if (!sum.exec())
+            return rollback(sum);
+    }
+    if (!db.commit()) {
+        db.rollback();
+        return fail(db.lastError().text());
+    }
+    emit appended();
+    return true;
+}
+void Store::alarm(const QString &ip) {
+    ingest(ip, {{"ControlType", "Alarm8888"}, {"Command", "0C 01"}});
+    log("告警", "收到 0C 01 通知", ip);
+}

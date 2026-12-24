@@ -1,0 +1,40 @@
+#pragma once
+#include <QtWidgets>
+#include "Store.h"
+
+class Fleet final : public QWidget {
+    Q_OBJECT
+  public:
+    explicit Fleet(Store &s);
+  signals:
+    void selected(const Profile &profile, int action);
+
+  private:
+    Store &store;
+    QLineEdit *search;
+    QTreeWidget *tree;
+    QComboBox *kind;
+    QLineEdit *name, *host, *group, *primary, *secondary;
+    QSpinBox *port, *data;
+    QDoubleSpinBox *lat, *lon;
+    QCheckBox *located;
+    int id = 0;
+    void fill(const Profile &p);
+    void refresh();
+    void route(int action);
+    Profile editor() const;
+};
+
+class Atlas final : public QWidget {
+    Q_OBJECT
+  public:
+    explicit Atlas(Store &s);
+    void locate(const Profile &p);
+    static QPointF project(double lat, double lon);
+    static QPointF unproject(QPointF world);
+  signals:
+    void selected(const Profile &profile, int action);
+
+  private:
+    class TileCanvas *canvas;
+};

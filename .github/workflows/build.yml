@@ -1,0 +1,38 @@
+name: Qt build
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev libqt6sql6-sqlite qt6-qpa-plugins libgl-dev libxkbcommon-dev ffmpeg
+      - if: runner.os == 'macOS'
+        run: |
+          brew install qtbase ffmpeg
+          echo "Qt6_ROOT=$(brew --prefix qtbase)" >> "$GITHUB_ENV"
+      - if: runner.os == 'Windows'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          archives: qtbase
+      - run: python scripts/audit.py
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCAMERA_MEDIA_TESTS=${{ runner.os == 'Windows' && 'OFF' || 'ON' }}
+      - run: cmake --build build --config Release --parallel 3
+      - run: ctest --test-dir build -C Release --output-on-failure

@@ -1,0 +1,71 @@
+# 团队协作
+
+## 共同使用一个 Git 远端
+
+`.bundle` 保存提交和标签，可以直接克隆。它不会接收推送或自动更新。若要持续同步，请用共享磁盘的裸仓库，或在获授权的 GitHub、GitLab、Gitee、公司服务器上建立同一个空仓库。确认进入了本项目根目录，避免把上级设备资料一并发布。
+
+已有本地 origin 的维护者可为团队仓库另取名字。下列命令中的地址需要替换成实际的克隆地址。
+
+```sh
+git remote add team "<团队空仓库地址>"
+git push -u team main
+git push team v0.2.0
+```
+
+已从快照克隆的成员，在团队 main 发布之后切换远端。
+
+```sh
+git remote set-url origin "<同一个团队仓库地址>"
+git fetch origin --tags
+git branch --set-upstream-to=origin/main main
+git pull --ff-only
+```
+
+## 做一次修改
+
+```sh
+git switch main
+git pull --ff-only
+git switch -c feature/stream-status
+# 修改源码和测试
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCAMERA_MEDIA_TESTS=ON
+cmake --build build --config Release --parallel 4
+ctest --test-dir build -C Release --output-on-failure
+git add -p
+git diff --cached
+python3 scripts/audit.py
+git commit -m "说明本次变更及原因"
+git push -u origin HEAD
+```
+
+新增文件使用 `git add 文件名`。Windows 可用 `python` 或 `py -3`。分支推送后在团队平台创建合并请求，列明复现步骤、设备和固件适用范围、测试命令及未验证项。合并后检出 main 并快进拉取。若仓库只在共享磁盘上，维护者可拉取分支、本地审查和合并，再将 main 推回裸仓库。
+
+## 自动化验证
+
+基础测试使用 Qt 及其 SQLite、图像和 offscreen 插件。安装 Python 3.9 或更高版本后，CMake 将自动纳入命令行及本机设备回环。开启 `CAMERA_MEDIA_TESTS` 还需要 FFmpeg 与 ffprobe。第一次运行启动脚本后若仅编译了某个入口，执行测试前请先编译完整项目。CTest 使用回环端口，TCP 8888 必须可用，不会访问实体设备。
+
+| CTest 项目 | 检查点 |
+| --- | --- |
+| device、demo | 帧检查、组合字节、参数编解码、离线演示 |
+| device_session | 图形会话、参数读写、告警、云台释放、波段回读及注销 |
+| verify、check_cli | 20 个本机模拟场景、JSON、标准输入和错误码 |
+| desktop | 八个工作页离屏绘制、档案导入回滚、统计与地图、CSV 转义 |
+| tofu | JPEG 拆分与还原、图号匹配、屏蔽、双机调度、TCP 和停止指令 |
+| onvif | 四个本机 SOAP 操作以及地址限制 |
+| video、rtsp | 四路合成源、告警短录、媒体回放与单路 RTSP 预览/录制 |
+
+截图和媒体保存在构建目录，不会进入 Git。测试图和事件均为合成数据。接入实机后另行核对视频通道数量、设备应答、运动停止、断流恢复与稳定性。
+
+## 代码位置
+
+- [桌面与数据](src/desk) 连接各模块，维护 SQLite、地图、档案、日志和事件。
+- [8888](src/device) 负责设备会话、参数和命令行。[8089](src/tofu) 负责消息流、图像和控制。
+- [视频](src/video) 管理预览、录像、告警及本地文件。[ONVIF](src/onvif) 只处理指定设备的查询。
+- [入口](src/main.cpp) 根据 CMake 目标选择默认页面和测试入口。
+- [工作流](.github/workflows/build.yml) 配置三系统编译及回归测试。托管服务上的执行结果以实际日志为准。
+
+## 共享前检查
+
+遵循 [格式配置](.clang-format)。不要提交账号、设备连接串、真实抓包、私人路径、现场图片、厂商程序或二进制依赖。测试优先在内存中生成数据，明确操作是否会改变设备状态。源码检查只查看 Git 暂存区，发布前须人工检查历史提交和许可。
+
+在 main 上导出新快照可用 `git bundle create ../camera-workbench-qt-new.bundle HEAD refs/heads/main --tags`。再用 `git bundle verify ../camera-workbench-qt-new.bundle` 核对。请为每次分发选择新文件名。

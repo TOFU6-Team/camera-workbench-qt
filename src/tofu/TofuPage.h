@@ -1,0 +1,30 @@
+#pragma once
+
+#include <QJsonObject>
+#include <QWidget>
+#include <memory>
+
+class TofuPage final : public QWidget {
+    Q_OBJECT
+  public:
+    explicit TofuPage(QWidget *parent = nullptr);
+    ~TofuPage() override;
+    void setHost(const QString &ip);
+    void setPort(int port);
+    QString currentHost() const;
+    void connectDevice(const QString &ip, int port = 8089);
+    bool send8089(int type, const QJsonObject &body = {});
+    void setBandSession(const QString &ip, bool ready);
+    void bandResult(const QString &ip, int band, bool ok);
+    void stopAll();
+    static int selfTest(const QString &directory);
+    static QJsonObject unpack(const QString &file, const QString &destination);
+  signals:
+    void bandRequested(const QString &ip, int band);
+    void detection(const QJsonObject &info);
+    void deviceMessage(const QJsonObject &message);
+
+  private:
+    class Impl;
+    std::unique_ptr<Impl> d;
+};

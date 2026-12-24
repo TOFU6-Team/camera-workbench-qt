@@ -1,0 +1,102 @@
+# Camera Workbench Qt
+
+面向 Windows、Ubuntu 和 macOS 的相机客户端，使用 C++17、Qt 6 和 CMake。三种入口共用同一套源码、设备档案和通信实现。应用只依赖 Qt 和系统库，视频功能另调用本机 FFmpeg。Python 只用于部分自动化测试。
+
+| 启动目标 | 默认页面 | 主要用途 |
+| --- | --- | --- |
+| `AI_Smart_camera` | 视频监看 | 多路监控、媒体回放、相机参数、告警和统计 |
+| `Tofu7_48M_Management` | 48M 管理 | 接收图像和目标、绘制屏蔽区、双机波段与 48M 参数 |
+| `camera` | 设备控制 | 单 IP 查询、完整工作台、命令行及自测 |
+
+任意入口都能通过左侧导航切换功能。首次启动不会扫描或自动连接局域网，不需要厂商二进制、Swift、虚拟机、Docker 或在线账号。三者同名入口均为独立开发的兼容实现。[功能覆盖与差异](docs/coverage.md)列出了支持范围和未完成部分。
+
+## 获取源码
+
+已拿到 Git 快照时，进入文件所在目录，在终端执行以下命令。
+
+```sh
+git clone ./camera-workbench-qt.bundle camera-dev
+cd camera-dev
+```
+
+要持续协作，把第一行的快照路径换成团队 Git 地址或共享磁盘上的 `camera-workbench-qt.git`。从当前源码目录可直接从下一步开始。首次配置需要 CMake 3.21 或更高版本、支持 C++17 的编译器、Qt 6.2 或更高版本，包含 Qt Base、SQLite 驱动、JPEG 与平台插件。
+
+## 快速启动
+
+### macOS
+
+安装 Xcode 命令行工具。使用 Homebrew 时可以按以下方式安装依赖并启动。已经有 Qt SDK 的用户可设置 `Qt6_ROOT` 指向包含 `bin` 与 `lib/cmake/Qt6` 的目录。
+
+```sh
+brew install cmake qtbase ffmpeg
+./run.sh
+```
+
+### Ubuntu 22.04 或更新版本
+
+```sh
+sudo apt update
+sudo apt install build-essential cmake qt6-base-dev libqt6sql6-sqlite qt6-qpa-plugins libgl-dev libxkbcommon-dev ffmpeg fonts-noto-cjk
+./run.sh
+```
+
+系统 FFmpeg 4.4 可用于无账号、无查询参数的 RTSP 测试。私密路径、带账号 RTSP 和倍速播放请使用 FFmpeg 5 或更新版本，详见[视频说明](docs/video.md)。
+
+### Windows x64
+
+安装 Visual Studio 2022 的 C++ 桌面开发组件、CMake 和 Qt 6 的 MSVC 2022 x64 组件。在 x64 Native Tools 命令提示符进入项目，将路径改为本机的 Qt 目录。视频功能还需要将 `ffmpeg.exe` 和 `ffprobe.exe` 所在目录加到 PATH。
+
+```bat
+set "Qt6_ROOT=C:\Qt\6.8.3\msvc2022_64"
+run.cmd
+```
+
+若用 MinGW，请选择匹配的 Qt MinGW 套件和编译器，用 Ninja 配置独立构建目录。MSVC 与 MinGW 不应混用同一构建目录。运行时请把所选 Qt 的 bin 目录和对应编译器运行库放入 PATH。
+
+### 选择入口
+
+```sh
+./run.sh AI_Smart_camera
+./run.sh Tofu7_48M_Management
+./run.sh demo --json
+```
+
+Windows 把 `./run.sh` 换为 `run.cmd`。启动脚本调用本地 CMake，支持增量编译，不修改系统设置。
+
+## 使用标准 CMake 构建
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel 4
+```
+
+编译结果均位于 `build/bin/`。如果 CMake 找不到 Qt，可在配置命令末尾加 `-DCMAKE_PREFIX_PATH="你的 Qt 套件目录"`。Qt Creator 可直接打开 [CMakeLists.txt](CMakeLists.txt)。
+
+## 首次使用建议
+
+1. 先运行 `build/bin/camera demo` 查看合成版本和模型回包。打开「48M 管理」可查看五帧合成图像，「视频监看」可选择合成源。合成示例不代表设备读数。
+2. 在「设备控制」输入有权访问的设备 IPv4，按「查询模型」。设备需要登录时填写自己的账号和密码。设备回复中的模型选项、波段与算法版本分别显示，无法由此确定 YOLO 代际或权重文件。
+3. 持续使用双端口时，先勾选「登录后联接 8089」，再用账号「建立会话」。也可单独打开 48M 页，手动连接数据端口。编辑参数前先读取并核对当前值。云台、上传、调度和参数写入会影响设备，首次请在受控环境中操作。
+4. 多设备使用「设备档案」保存名称、分组、端口、不含凭据的主辅流和经纬度。双击档案进入控制页。选择码流后需手动启动预览。
+5. 「目标与告警」分开显示逐帧结果、设备统计与告警。档案、原始 AIInfo、分类汇总、告警确认和操作日志保存在本机应用数据目录的 `workbench.sqlite`。数据库未加密，不会自动清理，请根据现场数据要求管理目录及磁盘空间。导出 JSON/CSV 可能含设备地址和位置。
+6. 「电子地图」使用本机 XYZ 瓦片目录。文件层级为 `z/x/y.jpg` 或 `z/x/y.png`，坐标采用 Web Mercator。可拖动、缩放和双击设备点。无底图时显示坐标网格。
+
+## 命令行示例
+
+```sh
+build/bin/camera --help
+build/bin/camera demo --json
+build/bin/camera inspect "EB 90 00 00 00 0B 1E 00 02 00 25 32 FA 90" --json
+build/bin/camera query 192.0.2.20 --json
+build/bin/camera unpack ./local/session.bin ./local/frames --json
+```
+
+上例 IP 仅用于展示语法。登录脚本可使用 `query IP --user NAME --password-stdin --json`，通过管道传入一行密码。查询退出码为 0 表示两帧均有效，1 表示无读数，2 表示输入错误，3 表示部分读数，130 表示取消。Windows 下可使用 `build\bin\camera.exe`。
+
+## 进一步阅读
+
+- [设备查询与参数协议](docs/device.md) · [48M、图像导入与波段调度](docs/tofu.md)
+- [视频、告警录像及回放](docs/video.md) · [ONVIF](docs/onvif.md)
+- [功能差异与实测范围](docs/coverage.md) · [编译复测与团队协作](CONTRIBUTING.md)
+
+本仓库的原创代码按 [MIT](LICENSE) 许可发布。Qt、FFmpeg 和其他依赖各自使用自身许可。仓库未包含厂商代码、安装包、地图瓦片、模型权重或用户数据。

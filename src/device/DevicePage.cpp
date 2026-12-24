@@ -1,0 +1,681 @@
+#include "DevicePage.h"
+#include "DeviceSettings.h"
+#include "DeviceWire.h"
+#include <QApplication>
+#include <QClipboard>
+#include <QComboBox>
+#include <QDateTime>
+#include <QFormLayout>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QJsonArray>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QTabWidget>
+#include <QVBoxLayout>
+
+using namespace CameraWire;
+
+namespace {
+QLabel *caption(const QString &s) {
+    auto *l = new QLabel(s);
+    l->setTextFormat(Qt::PlainText);
+    l->setWordWrap(true);
+    return l;
+}
+QPushButton *button(const QString &s) {
+    auto *b = new QPushButton(s);
+    b->setAutoDefault(false);
+    return b;
+}
+QSpinBox *spin(int low, int high, int value) {
+    auto *s = new QSpinBox;
+    s->setRange(low, high);
+    s->setValue(value);
+    return s;
+}
+QPlainTextEdit *viewer() {
+    auto *v = new QPlainTextEdit;
+    v->setReadOnly(true);
+    v->setMaximumBlockCount(400);
+    v->setMinimumHeight(70);
+    return v;
+}
+} // namespace
+
+class DevicePanel : public QWidget {
+  public:
+    explicit DevicePanel(DevicePage *parent) : QWidget(parent), owner(parent) {
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(0, 0, 0, 0);
+        auto *row = new QHBoxLayout;
+        host->setPlaceholderText("单台相机 IPv4");
+        host->setMaxLength(24);
+        host->setMinimumWidth(135);
+        user->setPlaceholderText("设备账号（可选）");
+        user->setMaxLength(255);
+        password->setPlaceholderText("密码");
+        password->setEchoMode(QLineEdit::Password);
+        password->setMaxLength(4096);
+        row->addWidget(new QLabel("设备"));
+        row->addWidget(host, 3);
+        row->addWidget(port);
+        row->addWidget(user, 2);
+        row->addWidget(password, 2);
+        row->addWidget(quick);
+        row->addWidget(persistent);
+        layout->addLayout(row);
+        layout->addWidget(status);
+        layout->addWidget(tabs, 1);
+        buildSummary();
+        buildParameters();
+        buildMotion();
+        buildInspector();
+        connect(host, &QLineEdit::textChanged, this, [this] {
+            user->clear();
+            password->clear();
+            reset();
+        });
+        connect(port, &QSpinBox::valueChanged, this, [this] {
+            user->clear();
+            password->clear();
+            reset();
+        });
+        connect(quick, &QPushButton::clicked, this, [this] { start(false); });
+        connect(persistent, &QPushButton::clicked, this, [this] {
+            if (!connected)
+                start(true);
+            else {
+                stopMotion();
+                session.close();
+            }
+        });
+        for (auto *entry : {host, user, password})
+            connect(entry, &QLineEdit::returnPressed, this, [this] {
+                if (!connected)
+                    start(false);
+            });
+        connect(&session, &Session::status, this, [this](const QString &text) { status->setText(text); });
+        connect(&session, &Session::response, this, &DevicePanel::receive);
+        connect(&session, &Session::online, this, [this] {
+            status->setText("会话已建立    ·    可读取参数。修改设备参数需要逐次确认。");
+            enableTools(true);
+            for (int q : {0x0B09, 0x0B13, 0x0B34})
+                session.request(q);
+            if (loggedIn) {
+                announced = true;
+                emit owner->readyForData(connectedHost);
+            }
+        });
+        connect(&session, &Session::ended, this, [this] {
+            moving = false;
+            motionTimer.stop();
+            if (pendingBand) {
+                const int interruptedBand = pendingBand;
+                pendingBand = 0;
+                clearReading(0x0B1E);
+                logLine("会话中断，无法核对目标波段。");
+                emit owner->bandResult(connectedHost, interruptedBand, false);
+            }
+            if (announced) {
+                announced = false;
+                emit owner->sessionClosed();
+            }
+            const auto message =
+                queryOnly ? (cache.contains(0x0B1E) && cache.contains(0x0E05) ? QString("已读到两项回复")
+                             : cache.isEmpty() ? QString("无可用读数")
+                                               : QString("部分读数可用"))
+                          : QString("会话已结束");
+            status->setText(message + (lastError.isEmpty() ? QString() : "    ·    " + lastError));
+            enableTools(false);
+            lockHost(false);
+            loggedIn = false;
+            pendingQuery = 0;
+            pendingBand = 0;
+        });
+        connect(tabs, &QTabWidget::currentChanged, this, [this] { stopMotion(); });
+        connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+            if (state != Qt::ApplicationActive)
+                stopMotion();
+        });
+        enableTools(false);
+    }
+
+    void setHost(const QString &ip) {
+        if (!connected && host->text() != ip)
+            host->setText(ip);
+    }
+    void setPort(int value) {
+        if (!connected && value > 0 && value <= 65535)
+            port->setValue(value);
+    }
+    void requestBand(const QString &ip, int requested) {
+        const auto address = canonical(ip);
+        const auto refuse = [&](const QString &why) {
+            logLine(why);
+            emit owner->bandResult(address.isEmpty() ? ip : address, requested, false);
+        };
+        if (requested != 1 && requested != 2) {
+            refuse("波段请求未发送，编号应为 1 或 2。");
+            return;
+        }
+        if (address.isEmpty() || address != connectedHost || !connected || queryOnly || !announced ||
+            !loggedIn || !session.ready()) {
+            refuse("波段请求未发送，请先在相同 IP 上登录并建立持续会话。");
+            return;
+        }
+        if (!session.idle() || moving || pendingQuery || QApplication::activeModalWidget()) {
+            refuse("波段请求未发送，当前操作尚未结束。");
+            return;
+        }
+        const auto previous = cache.value(0x0B1E);
+        if (previous.size() != 2) {
+            refuse("波段请求未发送，请先成功读取设备的模型与波段。");
+            return;
+        }
+        // 0B1F is shared with the model selector. Only the dual-camera caller
+        // requests a band, and matching the low model nibble is not a confirmation.
+        pendingBand = requested;
+        pendingQuery = 0x0B1E;
+        expected = QByteArray(1, char(requested));
+        if (!session.request(0x0B1F, expected)) {
+            pendingBand = 0;
+            pendingQuery = 0;
+            refuse("波段请求未发送，会话不可用。");
+            return;
+        }
+        enableTools(true);
+        logLine("已请求波段 " + band(requested) + "，等待应答。");
+    }
+
+    void shutdown() {
+        stopMotion();
+        password->clear();
+        session.shutdown();
+    }
+
+  protected:
+    void hideEvent(QHideEvent *e) override {
+        stopMotion();
+        QWidget::hideEvent(e);
+    }
+
+  private:
+    DevicePage *owner;
+    Session session;
+    QLineEdit *host = new QLineEdit, *user = new QLineEdit, *password = new QLineEdit;
+    QSpinBox *port = spin(1, 65535, 8888);
+    QPushButton *quick = button("查询模型"), *persistent = button("建立会话");
+    QLabel *status =
+        caption("输入地址后查询模型与版本，或建立持续会话读取其他参数。请仅在可信网络使用设备账号。");
+    QTabWidget *tabs = new QTabWidget;
+    QPlainTextEdit *journal = viewer();
+    QList<QLabel *> values;
+    QMap<int, QByteArray> cache;
+    QListWidget *catalogList = new QListWidget;
+    QPushButton *read = button("读取此项"), *readAll = button("读取全部"), *apply = button("确认修改…");
+    QLabel *note = caption(""), *raw = caption(""), *settingTitle = caption("");
+    QFormLayout *fields = new QFormLayout;
+    QList<QWidget *> editors;
+    Setting current;
+    QWidget *pad = new QWidget;
+    QSpinBox *ptzId = spin(0, 15, 1), *speed = spin(1, 63, 13);
+    QTimer motionTimer;
+    QPlainTextEdit *source = new QPlainTextEdit, *result = viewer();
+    QString connectedHost, lastError;
+    bool connected = false, queryOnly = false, moving = false, loggedIn = false, announced = false;
+    int activeID = 1, pendingQuery = 0, pendingBand = 0;
+    QByteArray expected;
+    int algorithm = 0;
+
+    void buildSummary() {
+        auto *page = new QWidget;
+        auto *v = new QVBoxLayout(page);
+        auto *grid = new QGridLayout;
+        const QStringList names{"模型选项", "算法版本", "波段", "固件版本", "软件版本 / 设备型号",
+                                "设备名称"};
+        for (int i = 0; i < names.size(); ++i) {
+            auto *box = new QGroupBox(names.at(i));
+            auto *inside = new QVBoxLayout(box);
+            auto *value = caption("—");
+            auto font = value->font();
+            font.setBold(true);
+            font.setPointSizeF(qMax(12., font.pointSizeF() + 1.));
+            value->setFont(font);
+            value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            values << value;
+            inside->addWidget(value);
+            grid->addWidget(box, i / 3, i % 3);
+            grid->setColumnStretch(i % 3, 1);
+        }
+        v->addLayout(grid);
+        v->addWidget(
+            caption("模型编号和算法版本来自设备回复。当前网络结构、YOLO 代际及权重文件仍需设备端核实。"));
+        auto *row = new QHBoxLayout;
+        auto *copy = button("复制结果"), *clear = button("清空日志");
+        row->addWidget(new QLabel("会话日志"));
+        row->addStretch();
+        row->addWidget(copy);
+        row->addWidget(clear);
+        v->addLayout(row);
+        v->addWidget(journal, 1);
+        connect(clear, &QPushButton::clicked, journal, &QPlainTextEdit::clear);
+        connect(copy, &QPushButton::clicked, this, [this] {
+            QStringList lines;
+            for (int code : {0x0E05, 0x0B1E}) {
+                if (!cache.contains(code))
+                    continue;
+                auto frame = encode(code, cache.value(code));
+                lines << pretty(inspect(frame)) << QString::fromLatin1(frame.toHex(' ').toUpper());
+            }
+            if (!lines.isEmpty()) {
+                QApplication::clipboard()->setText(lines.join('\n'));
+                status->setText("已复制本次查询字段和两类可用回包");
+            }
+        });
+        tabs->addTab(page, "设备概览");
+    }
+
+    void buildParameters() {
+        auto *page = new QWidget;
+        auto *h = new QHBoxLayout(page);
+        for (const auto &item : catalog()) {
+            auto *entry =
+                new QListWidgetItem(hex(item.code, 4) + "    " + QString::fromUtf8(item.name), catalogList);
+            entry->setData(Qt::UserRole, item.code);
+        }
+        catalogList->setMinimumWidth(178);
+        catalogList->setMaximumWidth(230);
+        catalogList->setCurrentRow(0);
+        h->addWidget(catalogList);
+        auto *v = new QVBoxLayout;
+        auto *row = new QHBoxLayout;
+        row->addWidget(settingTitle, 1);
+        row->addWidget(read);
+        row->addWidget(readAll);
+        row->addWidget(apply);
+        v->addLayout(row);
+        auto *scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        auto *content = new QWidget;
+        auto *body = new QVBoxLayout(content);
+        body->addWidget(note);
+        fields->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        body->addLayout(fields);
+        raw->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        body->addWidget(raw);
+        body->addStretch();
+        scroll->setWidget(content);
+        v->addWidget(scroll, 1);
+        h->addLayout(v, 1);
+        tabs->addTab(page, "参数读写");
+        connect(catalogList, &QListWidget::currentRowChanged, this, [this] { showSetting(); });
+        connect(read, &QPushButton::clicked, this, [this] { fetch(selected()); });
+        connect(readAll, &QPushButton::clicked, this, [this] {
+            for (const auto &item : catalog())
+                fetch(item.code);
+        });
+        connect(apply, &QPushButton::clicked, this, &DevicePanel::writeSetting);
+        showSetting();
+    }
+
+    int selected() const { return catalogList->currentItem()->data(Qt::UserRole).toInt(); }
+
+    void fetch(int code) {
+        if (!session.request(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()))
+            status->setText("请先建立会话，或等已提交的请求完成。");
+    }
+
+    void showSetting() {
+        editors.clear();
+        while (fields->rowCount())
+            fields->removeRow(0);
+        const int code = selected();
+        settingTitle->setText(commandName(code));
+        apply->setEnabled(false);
+        raw->clear();
+        current = {};
+        if (!cache.contains(code)) {
+            note->setText(session.ready() ? "点击「读取此项」获取当前值。" : "建立会话后可以读取参数。");
+            return;
+        }
+        const auto p = cache.value(code);
+        current = decode(code, p, algorithm);
+        bool editable = session.ready() && current.writable() && !pendingQuery;
+        note->setText(current.detail);
+        raw->setText("载荷    " + QString::fromLatin1(p.toHex(' ').toUpper()));
+        for (const auto &f : current.fields) {
+            QWidget *widget = nullptr;
+            if (f.choices.isEmpty())
+                widget = spin(qMin(f.low, f.value), qMax(f.high, f.value), f.value);
+            else {
+                auto *combo = new QComboBox;
+                for (auto it = f.choices.constBegin(); it != f.choices.constEnd(); ++it)
+                    combo->addItem(it.value(), it.key());
+                if (combo->findData(f.value) < 0)
+                    combo->addItem("未知值 " + QString::number(f.value), f.value);
+                combo->setCurrentIndex(combo->findData(f.value));
+                widget = combo;
+            }
+            widget->setEnabled(editable);
+            editors << widget;
+            fields->addRow(f.title, widget);
+        }
+        apply->setEnabled(editable);
+    }
+
+    void writeSetting() {
+        if (!session.ready() || !current.writable() || pendingQuery)
+            return;
+        if (!session.idle()) {
+            status->setText("读取进行中，请等待本轮读取完毕再提交。");
+            return;
+        }
+        const int code = selected(), writeCode = current.writeCode;
+        const auto original = cache.value(code);
+        QList<int> numbers;
+        QStringList changes;
+        for (int i = 0; i < editors.size(); ++i) {
+            auto *s = qobject_cast<QSpinBox *>(editors.at(i));
+            auto *c = qobject_cast<QComboBox *>(editors.at(i));
+            int n = s ? s->value() : c->currentData().toInt();
+            numbers << n;
+            const auto &f = current.fields.at(i);
+            if (n != f.value)
+                changes << f.title + "    " + QString::number(f.value) + " → " + QString::number(n);
+        }
+        if (changes.isEmpty()) {
+            status->setText("参数没有变化。");
+            return;
+        }
+        const auto payload = pack(code, original, numbers);
+        if (payload.isEmpty()) {
+            status->setText("参数组合无效，请检查范围与顺序。");
+            return;
+        }
+        if (QMessageBox::question(
+                this, "确认修改设备参数",
+                QString("%1  ·  %2\n\n%3\n\n将写入设备并请求读回。请确认设备型号与参数含义。")
+                    .arg(connectedHost, commandName(code), changes.join('\n')),
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+            return;
+        if (!session.idle() || cache.value(code) != original) {
+            status->setText("会话或读数已变化，请重新读取。");
+            return;
+        }
+        if (session.request(writeCode, payload)) {
+            pendingQuery = code;
+            expected = payload;
+            enableTools(true);
+        }
+    }
+
+    void buildMotion() {
+        auto *page = new QWidget;
+        auto *body = new QVBoxLayout(page);
+        auto *h = new QHBoxLayout(pad);
+        auto *grid = new QGridLayout;
+        const QStringList titles{"↖", "↑", "↗", "←", "停止", "→", "↙", "↓", "↘", "变焦 +", "变焦 −"};
+        const QList<int> codes{12, 8, 10, 4, 0, 2, 20, 16, 18, 32, 64};
+        for (int i = 0; i < titles.size(); ++i) {
+            auto *key = button(titles.at(i));
+            key->setMinimumSize(70, 40);
+            grid->addWidget(key, i / 3, i % 3);
+            const int direction = codes.at(i);
+            connect(key, &QPushButton::pressed, this, [this, direction] {
+                stopMotion();
+                activeID = ptzId->value();
+                if (session.control(pelco(activeID, direction, speed->value()))) {
+                    moving = (direction != 0);
+                    if (moving)
+                        motionTimer.start(2000);
+                }
+            });
+            connect(key, &QPushButton::released, this, &DevicePanel::stopMotion);
+        }
+        motionTimer.setSingleShot(true);
+        connect(&motionTimer, &QTimer::timeout, this, &DevicePanel::stopMotion);
+        h->addLayout(grid);
+        auto *options = new QFormLayout;
+        options->addRow("云台 ID", ptzId);
+        options->addRow("速度", speed);
+        auto *check = button("读取串口 ID");
+        connect(check, &QPushButton::clicked, this, [this] { fetch(0x0D08); });
+        options->addRow(check);
+        options->addRow(caption("普通 Pelco-D • TCP 8888\n按住方向或变焦键，松开时发送停止。一次最长 2 "
+                                "秒。请先确认设备支持该格式，保持设备现场可安全停机。"));
+        h->addLayout(options, 1);
+        body->addWidget(pad);
+        body->addStretch();
+        tabs->addTab(page, "云台与镜头");
+    }
+
+    void stopMotion() {
+        if (!moving)
+            return;
+        moving = false;
+        motionTimer.stop();
+        session.control(pelco(activeID, 0, 0));
+    }
+
+    void buildInspector() {
+        auto *page = new QWidget;
+        auto *v = new QVBoxLayout(page);
+        auto *row = new QHBoxLayout;
+        row->addWidget(caption("仅本地解析一帧 8888 回包"), 1);
+        for (int code : {0x0B1E, 0x0E05}) {
+            auto *sample = button(hex(code, 4) + " 示例");
+            row->addWidget(sample);
+            connect(sample, &QPushButton::clicked, this, [this, code] {
+                source->setPlainText(QString::fromLatin1(example(code).toHex(' ').toUpper()));
+                result->setPlainText(pretty(inspect(example(code))));
+            });
+        }
+        auto *go = button("解析");
+        row->addWidget(go);
+        connect(go, &QPushButton::clicked, this,
+                [this] { result->setPlainText(pretty(inspect(fromHex(source->toPlainText())))); });
+        source->setPlaceholderText("粘贴十六进制文本，允许空格和换行。支持 0B 1E 与 0E 05。");
+        connect(source, &QPlainTextEdit::textChanged, result, &QPlainTextEdit::clear);
+        v->addLayout(row);
+        v->addWidget(source, 1);
+        v->addWidget(result, 2);
+        tabs->addTab(page, "离线解析");
+    }
+
+    void lockHost(bool lock) {
+        connected = lock;
+        host->setEnabled(!lock);
+        port->setEnabled(!lock);
+        user->setEnabled(!lock);
+        password->setEnabled(!lock);
+        quick->setEnabled(!lock);
+        persistent->setText(lock ? "断开 / 取消" : "建立会话");
+    }
+
+    void enableTools(bool yes) {
+        read->setEnabled(yes && !pendingQuery);
+        readAll->setEnabled(yes && !pendingQuery);
+        pad->setEnabled(yes);
+        showSetting();
+    }
+
+    void reset() {
+        cache.clear();
+        lastError.clear();
+        algorithm = 0;
+        for (auto *l : values)
+            l->setText("—");
+        for (int i = 0; i < catalogList->count(); ++i) {
+            const auto code = catalogList->item(i)->data(Qt::UserRole).toInt();
+            catalogList->item(i)->setText(hex(code, 4) + "    " + commandName(code));
+        }
+        showSetting();
+        status->setText("等待查询");
+    }
+
+    void start(bool keep) {
+        if (connected)
+            return;
+        connectedHost = canonical(host->text());
+        if (connectedHost.isEmpty()) {
+            status->setText("请输入单台相机的 IPv4 地址。");
+            return;
+        }
+        QByteArray login;
+        if (!user->text().isEmpty() || !password->text().isEmpty()) {
+            login = loginPayload(connectedHost, user->text(), password->text());
+            if (login.isEmpty()) {
+                status->setText("账号和密码需同时填写，并可用 Latin-1 表示。");
+                return;
+            }
+        }
+        reset();
+        queryOnly = !keep;
+        loggedIn = false;
+        password->clear();
+        lockHost(true);
+        emit owner->hostChanged(connectedHost);
+        status->setText("正在连接 " + connectedHost);
+        session.start(connectedHost, quint16(port->value()), login, keep);
+    }
+
+    void logLine(const QString &message) {
+        journal->appendPlainText(QTime::currentTime().toString("HH:mm:ss") + "    " + connectedHost + "    " +
+                                 message);
+        status->setText(message);
+        emit owner->activity(message);
+    }
+
+    void clearReading(int code) {
+        cache.remove(code);
+        if (code == 0x0B1E) {
+            values[0]->setText("—");
+            values[2]->setText("—");
+            algorithm = 0;
+        }
+        if (code == 0x0E05)
+            for (auto index : {1, 3, 4, 5})
+                values[index]->setText("—");
+        if (selected() == code || (code == 0x0B1E && selected() == 0x0B05))
+            showSetting();
+    }
+
+    void receive(int code, const QByteArray &p, const QString &err) {
+        const auto name = commandName(code);
+        const bool writing =
+            pendingQuery && decode(pendingQuery, cache.value(pendingQuery), algorithm).writeCode == code;
+        if (!err.isEmpty()) {
+            if (pendingBand && (writing || code == pendingQuery)) {
+                lastError = "波段 " + band(pendingBand) + (writing ? " 设置未确认，" : " 读回失败，") + err;
+            } else
+                lastError = (code ? name + "    " : QString()) + err;
+            logLine(lastError);
+            if (pendingQuery && (writing || code == pendingQuery)) {
+                const int failedBand = pendingBand;
+                clearReading(pendingQuery);
+                pendingQuery = 0;
+                pendingBand = 0;
+                enableTools(session.ready());
+                if (failedBand)
+                    emit owner->bandResult(connectedHost, failedBand, false);
+            } else if (cache.contains(code))
+                clearReading(code);
+        } else if (code == 0x0A01) {
+            loggedIn = true;
+            logLine("登录成功");
+        } else if (code == 0x0C01) {
+            logLine("收到设备告警");
+            emit owner->alarm(connectedHost);
+        } else if (code == 0x0C02 || code == 0x0C08) {
+            logLine(name + "    " + decode(code, p, algorithm).detail);
+        } else if (code == 0x0D0C) {
+            logLine("云台控制收到应答");
+        } else if (writing) {
+            if (pendingBand)
+                logLine("波段切换已应答，正在复核设备波段与模型。");
+            else
+                logLine(name + " 已应答，准备读回");
+            fetch(pendingQuery);
+        } else {
+            const int previousAlgorithm = algorithm;
+            cache[code] = p;
+            if (code == 0x0E05) {
+                auto list = inspect(encode(code, p)).value("versions").toArray();
+                for (int i = 0; i < 4; ++i)
+                    values[QList<int>{3, 4, 1, 5}.at(i)]->setText(list.at(i).toString());
+            }
+            if (code == 0x0B1E) {
+                algorithm = quint8(p.at(1)) & 15;
+                values[0]->setText(model(algorithm));
+                values[2]->setText(band(quint8(p.at(1)) >> 4));
+                if (selected() == 0x0B05)
+                    showSetting();
+            }
+            if (code == 0x0D08)
+                ptzId->setValue(quint8(p.at(5)) & 15);
+            if (pendingBand && code == 0x0B1E) {
+                const int actual = quint8(p.at(1)) >> 4;
+                QString verification = actual == pendingBand
+                                           ? "波段读回一致，"
+                                           : "波段读回不符，请求 " + band(pendingBand) + "，";
+                verification += "实际 " + band(actual) + "。";
+                if (previousAlgorithm != algorithm)
+                    verification += " 模型编号也已变化，" + hex(previousAlgorithm) + " → " + hex(algorithm) +
+                                    "，请确认固件含义。";
+                logLine(verification);
+                const int completedBand = pendingBand;
+                pendingQuery = 0;
+                pendingBand = 0;
+                enableTools(session.ready());
+                emit owner->bandResult(connectedHost, completedBand, actual == completedBand);
+            } else if (code == pendingQuery) {
+                QList<int> now;
+                const auto setting = decode(code, p, algorithm);
+                for (const auto &f : setting.fields)
+                    now << f.value;
+                const bool equal = code == 0x0B09   ? p.at(1) == expected.at(0)
+                                   : code == 0x0B10 ? p.mid(1) == expected
+                                                    : pack(code, p, now) == expected;
+                logLine(name + (equal ? " 读回一致" : " 读回与发送值不同，请核实"));
+                pendingQuery = 0;
+                enableTools(session.ready());
+            } else
+                logLine(name + " 已读取");
+            if (selected() == code)
+                showSetting();
+        }
+        for (int i = 0; i < catalogList->count(); ++i) {
+            auto *item = catalogList->item(i);
+            if (item->data(Qt::UserRole).toInt() == code)
+                item->setText(hex(code, 4) + "    " + name + (err.isEmpty() ? "   ✓" : "   !"));
+        }
+    }
+};
+
+DevicePage::DevicePage(QWidget *parent) : QWidget(parent), panel(new DevicePanel(this)) {
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(panel);
+}
+DevicePage::~DevicePage() {
+    panel->shutdown();
+}
+void DevicePage::setHost(const QString &ip) {
+    panel->setHost(ip);
+}
+void DevicePage::setPort(int value) {
+    panel->setPort(value);
+}
+void DevicePage::requestBand(const QString &ip, int band) {
+    panel->requestBand(ip, band);
+}
+void DevicePage::stopAll() {
+    panel->shutdown();
+}

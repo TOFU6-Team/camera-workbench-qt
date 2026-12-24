@@ -1,0 +1,23 @@
+#pragma once
+#include <QList>
+#include <QMap>
+#include <QString>
+#include <QUrl>
+
+namespace onvif {
+enum class Method { Device, Capabilities, Profiles, Stream };
+struct Profile {
+    QString name, token, codec, width, height, rate, bitrate;
+};
+struct Response {
+    QMap<QString, QString> info;
+    QList<Profile> profiles;
+    QString endpoint, stream, error;
+};
+
+QString action(Method method);
+QByteArray envelope(Method method, const QString &username, const QString &password,
+                    const QString &profile = {});
+Response parse(Method method, const QByteArray &data);
+bool permitted(const QUrl &device, const QUrl &other, bool video, bool allowPort);
+} // namespace onvif
