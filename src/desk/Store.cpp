@@ -63,6 +63,8 @@ bool Profile::validOnvif(const QString &ip, const QString &endpoint) {
 QString Profile::validate() const {
     if (!onvifEndpoint.isEmpty() && !validOnvif(ip, onvifEndpoint))
         return "ONVIF 服务须为本设备的 HTTP 或 HTTPS 地址，不能包含账号、密码、查询参数或片段。";
+    if (scanDirection < -1 || scanDirection > 1 || (kind == "NVR" && scanDirection != -1))
+        return "请核对档案的云台安装方向。";
     if (!ipcType.isEmpty() && ipcType != "AI-Camera" && ipcType != "Littro-IPC")
         return "请选择有效的摄像机类型。";
     if (name.trimmed().isEmpty() || name.size() > 80 || group.size() > 80 || vendor.size() > 100 ||
@@ -95,6 +97,8 @@ QJsonObject Profile::toJson() const {
                         {"located", located}, {"lat", lat},     {"lon", lon}};
     if (!ipcType.isEmpty())
         profile.insert("ipcType", ipcType);
+    if (scanDirection >= 0)
+        profile.insert("scanReversed", scanDirection == 1);
     if (!onvifEndpoint.isEmpty())
         profile.insert("onvifEndpoint", onvifEndpoint);
     return profile;
@@ -105,6 +109,8 @@ Profile Profile::fromJson(const QJsonObject &o) {
     p.ip = o["ip"].toString().trimmed();
     p.kind = o["type"].toString("IPC");
     p.ipcType = o["ipcType"].toString();
+    if (o["scanReversed"].isBool())
+        p.scanDirection = o["scanReversed"].toBool() ? 1 : 0;
     p.onvifEndpoint = o["onvifEndpoint"].toString().trimmed();
     p.group = o["group"].toString();
     p.main = o["main"].toString().trimmed();
@@ -237,6 +243,8 @@ bool Store::importProfiles(const QJsonArray &list) {
         for (auto key : {"control", "data"})
             if (o.contains(key) && (o.value(key).toInt() < 1 || o.value(key).toInt() > 65535))
                 return reject(key);
+        if (o.contains("scanReversed") && !o["scanReversed"].isBool())
+            return reject("scanReversed");
         if (o.contains("enabled") && !o["enabled"].isBool())
             return reject("enabled");
         if (o.contains("located") && !o.value("located").isBool())

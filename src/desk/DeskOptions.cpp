@@ -1,3 +1,4 @@
+#include "ConsoleStyle.h"
 #include "Workbench.h"
 #include "Fleet.h"
 #include "SerialBridge.h"
@@ -597,7 +598,7 @@ QWidget *Workbench::buildPreferences() {
         });
         connect(use, &QPushButton::clicked, w, [=] {
             if (!QFileInfo(path->text()).isFile()) {
-                QMessageBox::information(this, "本地识别", "模型文件已移动或不可读。");
+                console::information(this, "本地识别", "模型文件已移动或不可读。");
                 return;
             }
             localAI->stop();

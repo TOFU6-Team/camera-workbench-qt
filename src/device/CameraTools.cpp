@@ -1,6 +1,7 @@
 #include "CameraTools.h"
 #include "DeviceWire.h"
 #include "Panorama.h"
+#include "desk/Language.h"
 #include <QtWidgets>
 
 using namespace CameraWire;
@@ -143,13 +144,15 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     connect(scanner, &Panorama::startRequested, this, [this](const QString &parameters) {
         if (!confirm(parameters))
             return;
+        if (!scanner->canBegin())
+            return emit activity(ui::text("视频、姿态或参数已变化，未启动扫描。"));
         label = "全景扫描";
         active = Scan;
         scanner->begin(ptzId);
     });
     connect(scanner, &Panorama::aimRequested, this, [this](int heading) {
         if (!scanner->canAim() ||
-            !confirm(QString("转到拼接图水平角 %1°，俯仰角不变。请确认现场运动范围与停机条件。")
+            !confirm(ui::text("转到拼接图水平角 %1°，俯仰角不变。请确认现场运动范围与停机条件。")
                          .arg(heading / 100., 0, 'f', 2)) ||
             !scanner->canAim())
             return;
@@ -310,6 +313,21 @@ void CameraTools::restoreRows() {
     zoomLabel->setText(QString::number(confirmedSpeed));
 }
 
+void CameraTools::setScanDirection(const QString &ip, int channel, int direction) {
+    const QString host = channel >= 0 ? canonical(ip) : QString();
+    if (host.isEmpty())
+        channel = -1;
+    if (channel < 0 || (direction != 0 && direction != 1))
+        direction = -1;
+    if (scanAddress == host && scanChannel == channel && scanDirection == direction)
+        return;
+    ++revision;
+    scanAddress = host;
+    scanChannel = channel;
+    scanDirection = direction;
+    scanner->clearDevice(scanAddress == address ? scanDirection : -1);
+}
+
 void CameraTools::refresh(QString ip, int head, int camera, bool ready, QByteArray pose, bool fresh) {
     if (address != ip || ptzId != head || lensId != camera) {
         ++revision;
@@ -320,7 +338,7 @@ void CameraTools::refresh(QString ip, int head, int camera, bool ready, QByteArr
         pod->reject();
         feedback->window()->hide();
         feedback->clear();
-        scanner->clearDevice();
+        scanner->clearDevice(scanAddress == address ? scanDirection : -1);
         restoreRows();
     }
     enabled = ready && !address.isEmpty() && head >= 0 && camera >= 0;
@@ -352,8 +370,8 @@ bool CameraTools::confirm(const QString &message) {
         parent = pod;
     return enabled && !busy() &&
            QMessageBox::warning(
-               parent, "确认控制相机",
-               QString("%1　云台 %2　镜头 %3\n%4").arg(address).arg(ptzId).arg(lensId).arg(message),
+               parent, ui::text("确认控制相机"),
+               ui::text("%1　云台 %2　镜头 %3\n%4").arg(address).arg(ptzId).arg(lensId).arg(message),
                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes &&
            enabled && !busy() && revision == generation && parent->isVisible();
 }

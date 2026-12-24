@@ -1,5 +1,9 @@
 #pragma once
 #include "desk/Journal.h"
+#include "tofu/TofuPage.h"
+#include "tofu/Stream.h"
+#include <QTcpServer>
+#include <QTcpSocket>
 
 static bool checkStatisticsActions(const QString &root) {
     Store store(QDir(root).filePath("statistics-actions.sqlite"));
@@ -174,7 +178,7 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
                    value("SELECT sum(amount) FROM hourly WHERE channel=0") == 72 &&
                    value("SELECT sum(amount) FROM hourly WHERE channel=2") == 36 &&
                    value("SELECT count(*) FROM event WHERE channel=55") == 0);
-    auto exportFile = [&](Journal &page, const QString &button, const QString &name) {
+    auto exportFile = [&](QWidget &page, const QString &button, const QString &name) {
         auto *b = page.findChild<QPushButton *>(button);
         if (!b || !b->isEnabled() || !b->isVisible())
             return QByteArray{};
@@ -453,6 +457,151 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
                    value("SELECT sum(amount) FROM hourly WHERE channel=4") == 97);
     compare->click();
     EXPECT_CHANNEL(table->rowCount() == 1 && table->item(0, 0)->text().startsWith("2025-12-31"));
+    {
+        QTcpServer server;
+        EXPECT_CHANNEL(server.listen(QHostAddress::LocalHost, 0));
+        TofuPage device;
+        const int port = server.serverPort();
+        int assigned = 0;
+        page.bindHistory(&device,
+                         [&](const QString &ip, int p) { return ip == first && p == port ? assigned : 0; });
+        auto waitFor = [](std::function<bool()> ready) {
+            QElapsedTimer elapsed;
+            elapsed.start();
+            while (!ready() && elapsed.elapsed() < 2000)
+                QApplication::processEvents(QEventLoop::AllEvents, 10);
+            return ready();
+        };
+        auto *read = page.findChild<QPushButton *>("statisticsReadDevice");
+        auto *saved = page.findChild<QPushButton *>("statisticsDeviceCache");
+        EXPECT_CHANNEL(read && saved && read->isVisible() && saved->isVisible() && read->isEnabled());
+        saved->click();
+        EXPECT_CHANNEL(!page.findChild<QDialog *>("statisticsHistoryDialog"));
+        device.setAutoReconnect(false);
+        device.connectDevice(first, port);
+        EXPECT_CHANNEL(waitFor([&] { return server.hasPendingConnections(); }));
+        auto *peer = server.nextPendingConnection();
+        EXPECT_CHANNEL(peer);
+        read->click(); // No bound channel.
+        EXPECT_CHANNEL(!device.findChild<QDialog *>("tofuHistory"));
+        assigned = 4;
+        read->click(); // TCP alone is insufficient.
+        auto *dlg = device.findChild<QDialog *>("tofuHistory");
+        EXPECT_CHANNEL(dlg && !dlg->isVisible());
+        device.setBandSession(first, true);
+        assigned = 3;
+        read->click();
+        EXPECT_CHANNEL(!dlg->isVisible());
+        assigned = 4;
+        address->setText(second);
+        read->click();
+        EXPECT_CHANNEL(!dlg->isVisible());
+        address->setText(first);
+        read->click();
+        auto *fetch = dlg->findChild<QPushButton *>("tofuHistoryRead");
+        auto *result = dlg->findChild<QTableWidget *>("tofuHistoryRows");
+        auto *status = dlg->findChild<QLabel *>("tofuHistoryStatus");
+        EXPECT_CHANNEL(dlg->isVisible() && fetch && fetch->isVisible() && fetch->isEnabled() && result &&
+                       status && !peer->readAll().contains("TargetCount"));
+        auto *range = dlg->findChild<QCheckBox *>("tofuHistoryRange");
+        auto *day = dlg->findChild<QDateEdit *>("tofuHistoryStart");
+        auto *lastDay = dlg->findChild<QDateEdit *>("tofuHistoryEnd");
+        EXPECT_CHANNEL(range && range->isVisible() && !range->isChecked() && day && lastDay &&
+                       !lastDay->isVisible() && day->date() == QDate::currentDate());
+        day->setDate(QDate(2025, 12, 31));
+        const auto single = tofu::request(
+            0x10, {{"ControlType", "TargetCount"}, {"StartDate", "20251231"}, {"EndDate", "20251231"}});
+        fetch->click();
+        QByteArray incoming;
+        EXPECT_CHANNEL(!range->isEnabled() && waitFor([&] {
+            incoming += peer->readAll();
+            return incoming.contains(single);
+        }));
+        peer->write(tofu::request(0x10, {{"ControlType", "TargetCount"}, {"Content", QJsonArray{}}}));
+        EXPECT_CHANNEL(waitFor([&] { return range->isEnabled(); }) &&
+                       !store.db.tables().contains("device_hourly"));
+        range->click();
+        EXPECT_CHANNEL(lastDay->isVisible() && lastDay->date() == end->date() &&
+                       day->date() == start->date());
+        const auto packet = tofu::request(
+            0x10, {{"ControlType", "TargetCount"}, {"StartDate", "20251230"}, {"EndDate", "20260101"}});
+        auto query = [&] {
+            QByteArray in;
+            fetch->click();
+            return !fetch->isEnabled() && waitFor([&] {
+                in += peer->readAll();
+                return in.contains(packet);
+            }) && in.count(packet) == 1;
+        };
+        auto reply = [&](int amount) {
+            QJsonArray hours;
+            for (int i = 0; i < 24; ++i)
+                hours.append(QString("%1,2,3,4").arg(amount));
+            QJsonArray days;
+            for (const auto &date : {"20260101", "20251231", "20251230"})
+                days.append(QJsonObject{{"date", date}, {"count", hours}});
+            peer->write(tofu::request(0x10, {{"ControlType", "TargetCount"}, {"Content", days}}));
+            return waitFor([&] { return fetch->isEnabled() || status->text().contains("读取条件"); });
+        };
+        EXPECT_CHANNEL(query() && reply(2) && result->rowCount() == 72 &&
+                       result->item(0, 6)->text() == first && result->item(0, 7)->text().toInt() == port &&
+                       result->item(0, 8)->text() == "4");
+        EXPECT_CHANNEL(query() && reply(2) && query() && reply(5));
+        EXPECT_CHANNEL(value("SELECT count(*) FROM device_hourly") == 72 &&
+                       value("SELECT sum(c1) FROM device_hourly WHERE channel=4") == 360 &&
+                       dlg->grab().save(out.filePath("statistics-device.png")));
+        const auto live = exportFile(*dlg, "tofuHistoryExport", "statistics-device.csv");
+        EXPECT_CHANNEL(live.count("\r\n") == 73 && live.contains("2025-12-31,23,5,2,3,4,127.0.0.1,"));
+        EXPECT_CHANNEL(q.exec("CREATE TRIGGER fail_device BEFORE UPDATE ON device_hourly WHEN NEW.hour=22 "
+                              "BEGIN SELECT RAISE(ABORT,'test rollback'); END"));
+        EXPECT_CHANNEL(query() && reply(7) && !result->rowCount() && status->text().contains("保存失败") &&
+                       value("SELECT sum(c1) FROM device_hourly") == 360 &&
+                       q.exec("DROP TRIGGER fail_device"));
+        EXPECT_CHANNEL(query());
+        assigned = 2;
+        EXPECT_CHANNEL(reply(9) && !result->rowCount() && !fetch->isEnabled());
+        auto *target = dlg->findChild<QLabel *>("tofuHistoryContext");
+        EXPECT_CHANNEL(target && target->text().isEmpty() && target->isHidden() && !range->isEnabled() &&
+                       !day->isEnabled() && status->text().contains("重新勾选"));
+        assigned = 4;
+        device.stopAll();
+        device.connectDevice(first, port);
+        EXPECT_CHANNEL(waitFor([&] { return server.hasPendingConnections(); }));
+        peer = server.nextPendingConnection();
+        EXPECT_CHANNEL(peer && !fetch->isEnabled());
+        device.setBandSession(first, true);
+        EXPECT_CHANNEL(waitFor([&] { return status->text().contains("从统计页重新打开"); }) &&
+                       !fetch->isEnabled() && !range->isEnabled() && target->text().isEmpty());
+        fetch->click();
+        EXPECT_CHANNEL(!peer->readAll().contains("TargetCount"));
+        read->click();
+        EXPECT_CHANNEL(fetch->isEnabled() && day->isEnabled() && range->isEnabled() && target->isVisible() &&
+                       target->text().contains(first) && target->text().contains("通道 4") &&
+                       !peer->readAll().contains("TargetCount"));
+        dlg->close();
+        device.stopAll();
+        EXPECT_CHANNEL(value("SELECT sum(c1) FROM device_hourly") == 360 &&
+                       value("SELECT sum(amount) FROM hourly WHERE channel=4") == 97 &&
+                       value("SELECT count(*) FROM event WHERE channel=4") == 1);
+        ch->setCurrentIndex(ch->findData(2));
+        saved->click();
+        EXPECT_CHANNEL(!page.findChild<QDialog *>("statisticsHistoryDialog"));
+        ch->setCurrentIndex(ch->findData(4));
+        compare->click();
+        saved->click();
+        auto *cached = page.findChild<QDialog *>("statisticsHistoryDialog");
+        EXPECT_CHANNEL(cached && cached->isVisible());
+        auto *history = cached->findChild<QTableWidget *>("statisticsHistoryRows");
+        EXPECT_CHANNEL(history && history->rowCount() == 48 &&
+                       cached->grab().save(out.filePath("statistics-history.png")));
+        const auto file = exportFile(*cached, "statisticsHistoryExport", "statistics-history.csv");
+        EXPECT_CHANNEL(file.count("\r\n") == 49 && file.contains("2025-12-30") &&
+                       file.contains("2026-01-01") && !file.contains("2025-12-31") &&
+                       file.contains("127.0.0.1") && file.contains(QByteArray::number(port)));
+        cached->close();
+        qInfo() << "PASS TargetCount bound channel, exact range, replay, replacement, rollback, changed "
+                   "session, separate hourly reports and offline two-day export";
+    }
     qInfo() << "PASS channel migration, rollback, same-address channels, precise deletion, four log types "
                "and reports";
     return true;

@@ -21,6 +21,9 @@ enum Symbol {
 };
 QIcon symbol(Symbol id);
 QPixmap brand(int size = 48);
+QStringList themeNames();
+int themeIndex();
 void theme();
+void information(QWidget *parent, const QString &title, const QString &body);
 QWidget *clockPanel();
 } // namespace console

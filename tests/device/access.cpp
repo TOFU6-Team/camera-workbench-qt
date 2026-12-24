@@ -112,6 +112,31 @@ int main(int argc, char **argv) {
     if (!Access::restore(s, restored) || restored.device.id != a.device.id || restored.data ||
         restored.retry || restored.shared || !restored.video || !restored.control || restored.needsLogin())
         return 4;
+    s.permissions = 1;
+    Access guest = Access::from(a.device);
+    if (Access::restore(s, guest))
+        return 10;
+    bool restricted = false;
+    QTimer::singleShot(5, &app, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog)
+            return;
+        auto *save = dialog->findChild<QCheckBox *>("accessSave");
+        auto *boot = dialog->findChild<QCheckBox *>("accessStartup");
+        auto *submit = dialog->findChild<QPushButton *>("accessConnect");
+        restricted = save && !save->isEnabled() && !save->isChecked() && boot && !boot->isEnabled() &&
+                     !boot->isChecked() && submit && submit->isEnabled();
+        if (restricted)
+            submit->click();
+        if (dialog->isVisible())
+            dialog->reject();
+    });
+    if (!Access::edit(nullptr, s, guest, true) || !restricted || guest.saved || guest.startup)
+        return 11;
+    s.permissions = 127;
+    if (!Access::restore(s, restored))
+        return 12;
+    qInfo() << "PASS monitor-only access uses a temporary session without changing startup credentials";
     restored.sub = true;
     if (restored.url() != "rtsp://127.0.0.1:554/live/2")
         return 5;

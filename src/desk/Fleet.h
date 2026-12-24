@@ -20,7 +20,7 @@ class Fleet final : public QWidget {
     void resetEditor();
 
     QTreeWidget *tree;
-    QComboBox *kind, *filter, *ipcType;
+    QComboBox *kind, *filter, *ipcType, *direction;
     QPushButton *save, *remove;
     QLabel *hint;
     QJsonObject baseline, record;

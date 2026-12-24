@@ -230,8 +230,18 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         ipcType->addItem(name, name);
     ipcType->setToolTip("请按设备档案选择，匹配的设备类型用于主程序屏蔽区。");
     form->addRow("设备类型", ipcType);
+    direction = new QComboBox;
+    direction->setObjectName("fleetScanDirection");
+    direction->addItem("未指定", -1);
+    direction->addItem("正向", 0);
+    direction->addItem("反向", 1);
+    direction->setToolTip("接入匹配通道后用于预置全景。修改方向不会发送运动指令。");
+    form->addRow("云台安装方向", direction);
     connect(kind, &QComboBox::currentTextChanged, this, [this](const QString &text) {
         ipcType->setEnabled(text == "IPC");
+        direction->setEnabled(text != "NVR");
+        if (text == "NVR")
+            direction->setCurrentIndex(0);
         if (text != "IPC")
             ipcType->setCurrentIndex(0);
     });
@@ -588,6 +598,7 @@ void Fleet::fill(const Profile &p) {
     vendor->setText(p.vendor);
     model->setText(p.model);
     ipcType->setCurrentIndex(qMax(0, ipcType->findData(p.ipcType)));
+    direction->setCurrentIndex(qMax(0, direction->findData(p.scanDirection)));
     note->setText(p.note);
     enabled->setChecked(p.enabled);
     group->setText(p.group);
@@ -620,6 +631,8 @@ Profile Fleet::editor() const {
     p.kind = kind->currentText();
     if (p.kind == "IPC")
         p.ipcType = ipcType->currentData().toString();
+    if (p.kind != "NVR")
+        p.scanDirection = direction->currentData().toInt();
     p.control = port->value();
     p.data = data->value();
     p.main = primary->text().trimmed();
@@ -633,7 +646,7 @@ void Fleet::route(int action) {
     auto p = editor();
     auto issue = p.enabled ? p.validate() : QString("该档案已停用。");
     if (!issue.isEmpty()) {
-        QMessageBox::information(this, "设备档案", issue);
+        console::information(this, "设备档案", issue);
         return;
     }
     if (action == 4 && dirty()) {

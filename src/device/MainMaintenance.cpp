@@ -44,6 +44,7 @@ MainMaintenance::MainMaintenance() {
     auto *row = new QHBoxLayout;
     layout->addLayout(row);
     restart = buttons(row, "btnDeviceRestart", "重启设备…");
+    password = buttons(row, "btnModifyPw", "修改设备密码…");
     row->addStretch();
     label("恢复出厂仅支持以下两项显示参数，每次恢复一项并读回。其他设置保持不变。");
     row = new QHBoxLayout;
@@ -120,6 +121,7 @@ void MainMaintenance::refresh() {
                                          .arg(block));
     const bool enabled = s.admin && s.ready && block && operation == None;
     restart->setEnabled(enabled);
+    password->setEnabled(s.admin && s.ready && operation == None);
     item->setEnabled(enabled);
     restore->setEnabled(enabled);
     upgrade->setEnabled(enabled);

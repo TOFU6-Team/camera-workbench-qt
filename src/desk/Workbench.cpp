@@ -184,6 +184,12 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     atlas = new Atlas(s, true, imageMap);
     connect(imageMap, &ImageMap::selected, this, &Workbench::route);
     events = new Journal(s, false);
+    events->bindHistory(tofu, [this](const QString &ip, int port) {
+        if (!joined || !active.control || !monitorSession || authenticatedHost != ip ||
+            active.device.control != current.control)
+            return 0;
+        return eventChannel(ip, port);
+    });
     logs = new Journal(s, true);
     monitor = new QWidget;
     monitor->setObjectName("shell");
@@ -332,7 +338,8 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
                 return old.id == profile.id &&
                        (!profile.enabled || old.ip != profile.ip || old.control != profile.control ||
                         old.data != profile.data || old.kind != profile.kind ||
-                        old.ipcType != profile.ipcType || old.main != profile.main || old.sub != profile.sub);
+                        old.ipcType != profile.ipcType || old.scanDirection != profile.scanDirection ||
+                        old.main != profile.main || old.sub != profile.sub);
             };
             if (!profile.enabled && QSettings().value("access/startId").toInt() == profile.id)
                 Access::forgetStartup();
@@ -591,12 +598,16 @@ QWidget *Workbench::buildDevices() {
     menu->addAction("本地识别设置", this, [this] { setPage(8); });
     menu->addAction("停止当前通道", video, &VideoPage::stopCurrent);
     auto *clear = menu->addAction("取消启动自动接入", this, [this] {
-        if (!checking)
-            Access::forgetStartup();
+        if (store.permissions != 127)
+            return;
+        if (!checking && !Access::forgetStartup())
+            return report("已取消自动接入。系统凭据库删除失败，请手动检查。");
         report("已取消下次启动自动接入");
     });
-    connect(menu, &QMenu::aboutToShow, this,
-            [clear] { clear->setEnabled(!QSettings().value("access/start").toString().isEmpty()); });
+    connect(menu, &QMenu::aboutToShow, this, [this, clear] {
+        clear->setEnabled(store.permissions == 127 &&
+                          !QSettings().value("access/start").toString().isEmpty());
+    });
     if (!(store.permissions & 16)) {
         for (auto *action : menu->actions())
             if (action->text() != "停止当前通道")
@@ -847,7 +858,8 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
             const QString hint = matches.isEmpty() ? "未找到匹配档案，请输入设备 IPv4 地址或点击 ＋ 新增设备"
                                                    : "匹配到多个档案，请在设备列表中选择一项后接入";
             report(hint);
-            statusBar()->showMessage(hint, tipMs);
+            if (tipMs >= 0)
+                statusBar()->showMessage(hint, tipMs);
             search->setFocus();
             return;
         }
@@ -1029,10 +1041,11 @@ void Workbench::displayTarget() {
     const auto ch = video->selectedChannel();
     const auto plan = linkedChannels.constFind(ch);
     if (page == 0 && !ip.isEmpty() && ch == pairedChannel && plan != linkedChannels.cend() && plan->control &&
-        plan->video && plan->device.ip == ip && plan->device.kind == "IPC" && plan->device.id > 0 &&
+        plan->video && plan->device.ip == ip && plan->device.kind != "NVR" && plan->device.id > 0 &&
         plan->device.toJson() == active.device.toJson() && plan->device.id == active.device.id &&
         video->selectedHost() == ip)
-        device->setMonitorDeviceType(ip, plan->device.ipcType, ch);
+        device->setMonitorDeviceType(ip, plan->device.kind == "IPC" ? plan->device.ipcType : QString(), ch,
+                                     plan->device.scanDirection);
     else
         device->setMonitorDeviceType({}, {}, -1);
 }
@@ -1051,7 +1064,7 @@ void Workbench::route(const Profile &p, int action) {
         if (p.located && p.id) {
             atlas->locate(p);
             setPage(6);
-        } else
+        } else if (tipMs >= 0)
             statusBar()->showMessage("请先保存带经纬度的档案", tipMs);
         return;
     }
@@ -1081,7 +1094,9 @@ void Workbench::setPage(int i) {
     if (i < 0 || i >= pages.size())
         return;
     if (!Operators::allowed(store.permissions, i) || (i == 13 && sections[13]->isHidden())) {
-        statusBar()->showMessage("当前操作员无此页面权限", tipMs);
+        report("当前操作员无此页面权限");
+        if (tipMs >= 0)
+            statusBar()->showMessage("当前操作员无此页面权限", tipMs);
         return;
     }
     if (immersive && i != page)

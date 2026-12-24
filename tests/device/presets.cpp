@@ -138,6 +138,88 @@ bool exercise(bool reopen) {
         CHECK(yaw->value() == (value == 100 ? -1.01 : value == -250 ? 2.50 : 0.));
     }
     CHECK(sent.isEmpty());
+    tools->setScanDirection("127.0.0.2", 2, 1);
+    CHECK(!reverse->isChecked() && !scan->isVisible());
+    tools->setScanDirection(ip, 2, 1);
+    CHECK(reverse->isChecked() && !current->isEnabled());
+    scan->show();
+    reverse->click();
+    tools->setScanDirection(ip, 2, 1);
+    CHECK(!reverse->isChecked() && scan->isVisible());
+    tools->setScanDirection(ip, 3, 1);
+    CHECK(reverse->isChecked() && !scan->isVisible());
+    tools->setScanDirection(ip, 3, 0);
+    CHECK(!reverse->isChecked() && sent.isEmpty());
+    auto *style = scan->findChild<QComboBox *>("scanMode");
+    auto *click = scan->findChild<QComboBox *>("scanClickMode");
+    auto *arc = scan->findChild<QDoubleSpinBox *>("scanArc");
+    auto *start = scan->findChild<QPushButton *>("scanStart");
+    auto *fov = scan->findChild<QDoubleSpinBox *>("scanFov");
+    CHECK(style && click && arc && start && fov && style->currentIndex() == 1 && click->currentIndex() == 1);
+    CHECK(!arc->isEnabled() && arc->value() == 360);
+    style->setCurrentIndex(0);
+    arc->setValue(25.5);
+    style->setCurrentIndex(1);
+    CHECK(arc->value() == 360 && !arc->isEnabled());
+    style->setCurrentIndex(0);
+    CHECK(arc->value() == 25.5 && arc->isEnabled());
+    style->setCurrentIndex(1);
+    fov->setValue(45);
+    int stops = 0;
+    bool connected = true;
+    tools->emergencyStop = [&](const QByteArray &body) {
+        if (body.toHex() != "01ff010000000001")
+            qFatal("Unexpected panorama stop");
+        ++stops;
+        return connected;
+    };
+    QString report;
+    QObject::connect(tools, &CameraTools::activity, &window, [&](const QString &text) { report = text; });
+    tools->image = [] { return QImage(640, 360, QImage::Format_RGB32); };
+    const QByteArray pose(14, 0);
+    auto begin = [&](bool allow, bool changeChannel = false, bool changeMode = false, int delay = 10) {
+        scan->show();
+        scan->telemetry(pose);
+        current->click();
+        bool checked = false;
+        QTimer answer;
+        QObject::connect(&answer, &QTimer::timeout, &window, [&] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                checked = box->text().contains("360°") && box->text().contains("手动停止");
+                if (changeChannel)
+                    tools->setScanDirection(ip, 4, 1);
+                if (changeMode)
+                    style->setCurrentIndex(0);
+                box->button(allow ? QMessageBox::Yes : QMessageBox::Cancel)->click();
+            }
+        });
+        answer.start(delay);
+        start->click();
+        return checked;
+    };
+    CHECK(begin(false) && !scan->running() && sent.isEmpty() && !stops);
+    CHECK(begin(true, false, true) && !scan->running() && sent.isEmpty() && !stops);
+    style->setCurrentIndex(1);
+    CHECK(begin(true, false, false, 1700) && !scan->running() && sent.isEmpty() && !stops);
+    CHECK(begin(true, true) && !scan->running() && sent.isEmpty() && !stops && reverse->isChecked());
+    CHECK(begin(true) && scan->running() && sent.size() == 1);
+    tools->setScanDirection(ip, 5, 0);
+    CHECK(!scan->running() && !scan->isVisible() && stops == 1 && !success());
+    sent.clear();
+    CHECK(begin(true) && scan->running() && sent.size() == 1);
+    connected = false;
+    tools->refresh({}, -1, -1, false, {}, false);
+    CHECK(!scan->running() && !start->isEnabled() && stops == 2 && report.contains("未能发送停止"));
+    CHECK(!success() && sent.size() == 1);
+    bind(ip);
+    CHECK(!scan->canAim() && !current->isEnabled() && sent.size() == 1 && stops == 2);
+    connected = true;
+    sent.clear();
+    CHECK(begin(true) && scan->running() && sent.size() == 1);
+    // Simulate a delayed acknowledgement arriving just before the next timer tick.
+    QThread::msleep(1550);
+    CHECK(success() && !scan->running() && sent.size() == 1 && stops == 3);
+    qInfo() << "PASS profile direction, manual override, channel invalidation, cancellation, offline stop";
     return true;
 }
 } // namespace

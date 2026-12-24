@@ -62,18 +62,22 @@ void Access::forgetProfile(const Profile &p) {
         forgetStartup();
     cfg.remove(prefix(p.id).chopped(1));
 }
-void Access::forgetStartup() {
+bool Access::forgetStartup() {
+    bool removed = true;
     QSettings cfg;
     const auto key = cfg.value("access/start").toString();
     cfg.remove("access/start");
     cfg.remove("access/startId");
     if (!key.isEmpty() && cfg.value("access/keychain").toBool()) {
         QString user, secret;
-        credential(Action::Remove, key, user, secret);
+        removed = credential(Action::Remove, key, user, secret);
     }
     cfg.remove("access/keychain");
+    return removed;
 }
 bool Access::restore(Store &store, Access &a) {
+    if (store.permissions != 127)
+        return false;
     const auto key = QSettings().value("access/start").toString();
     if (key.isEmpty())
         return false;
@@ -112,7 +116,10 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         return e;
     };
     auto p = plan.device;
+    const bool admin = store.permissions == 127;
     const bool wasStartup = plan.startup;
+    const auto operatorName = store.operatorName;
+    const bool canSave = admin || ((store.permissions & 16) && !wasStartup);
     auto *ip = field("accessIp", "设备 IP", p.ip, "输入相机的 IPv4 地址");
     auto *name = field("accessName", "设备名称", p.name, "默认使用 IP 地址");
     auto *user = field("accessUser", "登录账号", {}, "支持匿名时可留空");
@@ -156,8 +163,11 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
     auto *main = field("accessMain", "主码流", p.main, "默认 RTSP 554 /live/1");
     auto *sub = field("accessSub", "子码流", p.sub, "默认 RTSP 554 /live/2");
     auto *retry = box("accessRetry", "断线重连", plan.retry);
-    auto *save = box("accessSave", "保存设备", true);
-    auto *boot = box("accessStartup", "启动时自动接入", plan.startup);
+    auto *save = box("accessSave", "保存设备", canSave);
+    save->setEnabled(canSave);
+    auto *boot = box("accessStartup", "启动时自动接入", admin && plan.startup);
+    if (!admin)
+        boot->setToolTip("启动自动接入仅限完整权限管理员");
     auto *autoRow = new QHBoxLayout;
     autoRow->addWidget(retry);
     autoRow->addWidget(save);
@@ -172,10 +182,12 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         shared->setEnabled(video->isChecked());
         main->setEnabled(video->isChecked());
         sub->setEnabled(video->isChecked());
-        boot->setEnabled(save->isChecked());
+        boot->setEnabled(admin && save->isChecked());
         if (!save->isChecked())
             boot->setChecked(false);
-        if (vault::supported()) {
+        if (!admin) {
+            remember->hide();
+        } else if (vault::supported()) {
             remember->setVisible(!test && boot->isChecked() && !user->text().isEmpty());
         } else {
             remember->hide();
@@ -238,6 +250,11 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         a.secret = password->text();
         a.saved = save->isChecked();
         a.startup = boot->isChecked();
+        if (store.operatorName != operatorName || (a.startup && (!admin || store.permissions != 127)) ||
+            (a.saved && (!canSave || !(store.permissions & 16) ||
+                         (store.permissions != 127 &&
+                          (wasStartup || (p.id && QSettings().value("access/startId").toInt() == p.id))))))
+            return fail("当前操作员无权保存此接入设置。请取消并重新打开。");
         if (a.device.ip.isEmpty())
             return fail("请填写单台设备的 IPv4 地址");
         if (!a.control && !a.video && !a.data)
@@ -303,40 +320,77 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
     return dialog.exec() == QDialog::Accepted;
 }
 
-QUrl discovery::address(const QByteArray &packet, const QString &sender, const QString &id) {
-    if (packet.size() > 65535 || CameraWire::canonical(sender) != sender || id.isEmpty())
+namespace {
+struct DiscoveryMatch {
+    QUrl endpoint;
+    QString name;
+};
+
+bool originalName(const QString &name) {
+    return name.contains("Littro", Qt::CaseInsensitive) || name.contains("LSP", Qt::CaseInsensitive);
+}
+
+// A name and service must belong to the same ProbeMatch. Never contact an XAddr to identify it.
+DiscoveryMatch readMatch(const QByteArray &packet, const QString &sender, const QSet<QString> &ids,
+                         const QString &mask = {}, bool originalOnly = false) {
+    if (packet.size() > 65535 || sender.isEmpty() || CameraWire::canonical(sender) != sender || ids.isEmpty())
         return {};
     QXmlStreamReader xml(packet);
     QString relates;
-    bool match = false;
-    QUrl service;
+    DiscoveryMatch result, candidate;
+    bool inside = false;
     while (!xml.atEnd()) {
         const auto type = xml.readNext();
         if (type == QXmlStreamReader::DTD || type == QXmlStreamReader::EntityReference)
             return {};
+        if (xml.isEndElement() && xml.name().toString() == "ProbeMatch") {
+            if (result.endpoint.isEmpty() && !candidate.endpoint.isEmpty() &&
+                (!originalOnly || originalName(candidate.name)))
+                result = candidate;
+            inside = false;
+        }
         if (!xml.isStartElement())
             continue;
         const auto name = xml.name().toString();
-        if (name == "RelatesTo")
+        if (name == "RelatesTo") {
+            if (!relates.isEmpty() || inside)
+                return {};
             relates = xml.readElementText().trimmed();
-        if (name == "ProbeMatch")
-            match = true;
-        if (name == "XAddrs" && match) {
+        } else if (name == "ProbeMatch") {
+            if (inside)
+                return {};
+            candidate = {};
+            inside = true;
+        } else if (inside && name == "XAddrs") {
             for (const auto &s : xml.readElementText().simplified().split(' ', Qt::SkipEmptyParts)) {
-                QUrl endpoint(s, QUrl::StrictMode);
-                if (!endpoint.isValid() || endpoint.host() != sender || !endpoint.userInfo().isEmpty() ||
-                    endpoint.hasFragment() || endpoint.hasQuery() || endpoint.port(1) < 1 ||
-                    (endpoint.scheme() != "http" && endpoint.scheme() != "https"))
+                if (!Profile::validOnvif(sender, s))
                     continue;
-                if (service.isEmpty())
-                    service = endpoint;
+                const QUrl endpoint(s, QUrl::StrictMode);
+                if (mask == ":80" ? endpoint.port() != -1
+                                  : !mask.isEmpty() && mask != "none" && !s.contains(mask))
+                    continue;
+                candidate.endpoint = endpoint;
+                break;
+            }
+        } else if (inside && name == "Scopes") {
+            for (const auto &scope : xml.readElementText().simplified().split(' ', Qt::SkipEmptyParts)) {
+                const QUrl url(scope, QUrl::StrictMode);
+                if (url.scheme() != "onvif" || !url.path().startsWith("/name/"))
+                    continue;
+                candidate.name = url.path().mid(6).simplified().left(128);
+                break;
             }
         }
     }
-    return !xml.hasError() && relates == id && match ? service : QUrl{};
+    return !xml.hasError() && !relates.isEmpty() && ids.contains(relates) ? result : DiscoveryMatch{};
+}
+} // namespace
+
+QUrl discovery::address(const QByteArray &packet, const QString &sender, const QString &id) {
+    return readMatch(packet, sender, {id}).endpoint;
 }
 
-// Two WS-Discovery service types and two with an explicit ReplyTo match the four original probes.
+// The last two service templates include an explicit anonymous ReplyTo.
 static QByteArray probeMessage(const QString &id, int variant) {
     const bool reply = variant >= 2;
     const QString type =
@@ -348,10 +402,10 @@ static QByteArray probeMessage(const QString &id, int variant) {
     return QString(R"(<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"
         xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"
         xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
-        <s:Header><a:MessageID>%1</a:MessageID>%2<a:To s:mustUnderstand="1">urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>
-        <a:Action s:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action></s:Header>
+        <s:Header><a:MessageID>%1</a:MessageID>%2<a:To%5>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>
+        <a:Action%5>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action></s:Header>
         <s:Body><d:Probe><d:Types>%3</d:Types>%4</d:Probe></s:Body></s:Envelope>)")
-        .arg(id, anonymous, type, reply ? "" : "<d:Scopes/>")
+        .arg(id, anonymous, type, reply ? "" : "<d:Scopes/>", reply ? R"( s:mustUnderstand="1")" : "")
         .toUtf8();
 }
 
@@ -361,10 +415,8 @@ class SearchPane final : public QWidget {
     QDialogButtonBox buttons{QDialogButtonBox::Cancel};
     QWidget *settings = new QWidget;
     QSettings prefs;
-    QComboBox adapters, filter;
-    QLineEdit target;
-    QSpinBox interval;
-    QCheckBox clean{"搜索前清空"};
+    QComboBox adapters, filter, target, interval, clean;
+    QCheckBox originalOnly{"仅 Littro / LSP"};
     QPushButton scan{"搜索全部"}, one{"搜索单个"}, cancel{"停止搜索"};
     QTableWidget matches;
     QLabel note;
@@ -374,10 +426,61 @@ class SearchPane final : public QWidget {
     QSet<QString> ids, ips;
     QHostAddress destination;
     int sent = 0;
-    bool single = false;
+    bool single = false, checkNew = true;
     const bool inlineMode;
     const quint16 fixturePort;
     discovery::Import add;
+    static constexpr int historyLimit = 16;
+    QStringList history() const {
+        QStringList recent;
+        auto stored = prefs.value("discovery/history").toStringList();
+        stored.prepend(prefs.value("discovery/address").toString());
+        for (const auto &address : std::as_const(stored)) {
+            if (!address.isEmpty() && CameraWire::canonical(address) == address && !recent.contains(address))
+                recent << address;
+            if (recent.size() >= historyLimit)
+                break;
+        }
+        return recent;
+    }
+    void remember(const QString &ip) {
+        auto recent = history();
+        recent.removeAll(ip);
+        recent.prepend(ip);
+        if (recent.size() > historyLimit)
+            recent.removeLast();
+        if (!fixturePort) {
+            // Never retain a service path, which can contain opaque tokens.
+            prefs.setValue("discovery/address", ip);
+            prefs.setValue("discovery/history", recent);
+        }
+        const auto input = target.currentText();
+        target.clear();
+        target.addItems(recent);
+        target.setEditText(input);
+    }
+    void append(const QUrl &url, const QString &name) {
+        const auto ip = url.host();
+        if (ips.contains(ip) || ips.size() >= 256)
+            return;
+        ips.insert(ip);
+        const int row = matches.rowCount();
+        matches.insertRow(row);
+        if (inlineMode) {
+            auto *check = new QTableWidgetItem;
+            check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            check->setCheckState(checkNew ? Qt::Checked : Qt::Unchecked);
+            matches.setItem(row, 0, check);
+        }
+        const int offset = inlineMode ? 1 : 0;
+        matches.setItem(row, offset, new QTableWidgetItem(ip));
+        auto *service = new QTableWidgetItem(url.toString(QUrl::FullyEncoded));
+        service->setToolTip(service->text());
+        matches.setItem(row, offset + 1, service);
+        matches.setItem(row, offset + 2, new QTableWidgetItem(name));
+        if (!row)
+            matches.setCurrentCell(0, 0);
+    }
     void resetList() {
         matches.setRowCount(0);
         ips.clear();
@@ -415,7 +518,7 @@ class SearchPane final : public QWidget {
         timer.stop();
         socket.close();
         ids.clear();
-        settings->setEnabled(adapters.count() > 0);
+        settings->setEnabled(true);
         cancel.setEnabled(false);
         note.setText(why.isEmpty()
                          ? (ips.isEmpty() ? "没有收到匹配的设备应答。可修改过滤条件或网卡。"
@@ -426,7 +529,8 @@ class SearchPane final : public QWidget {
         if (sent >= 4 || !timer.isActive())
             return;
         const QString id = "uuid:" + QUuid::createUuid().toString(QUuid::WithoutBraces);
-        const auto data = probeMessage(id, sent);
+        // OnvifSearch::search selects SearchDevice2 for the single IPv4 branch.
+        const auto data = probeMessage(id, single ? 1 : sent);
         ids.insert(id);
         if (socket.writeDatagram(data, destination, fixturePort ? fixturePort : 3702) != data.size()) {
             finish("发送失败，请检查网卡和本地网络权限。");
@@ -438,16 +542,44 @@ class SearchPane final : public QWidget {
         note.setText(single ? "等待指定设备应答…" : QString("已发送 %1 / 4 次发现请求，等待应答…").arg(sent));
     }
     void start(bool justOne) {
-        const QString ip = target.text().trimmed();
+        if (timer.isActive())
+            return;
+        const QString ip = target.currentText().trimmed();
+        if (justOne && ip.startsWith("http", Qt::CaseInsensitive)) {
+            const QUrl url(ip, QUrl::StrictMode);
+            static const QRegularExpression endpoint(R"(^https?://([0-9.]+)(?::[0-9]+)?(?:/.*)?$)",
+                                                     QRegularExpression::CaseInsensitiveOption);
+            const auto host = endpoint.match(ip).captured(1);
+            if (!Profile::validOnvif(host, ip) || (fixturePort && host != "127.0.0.1")) {
+                note.setText("请输入含 IPv4 的 HTTP 或 HTTPS 服务地址，不含账号、密码、参数或片段。");
+                return;
+            }
+            resetList();
+            remember(host);
+            append(url, "手工录入");
+            note.setText("已列出服务地址，未联网验证。请核对后选择或添加。");
+            return;
+        }
         if (justOne &&
             (ip.isEmpty() || CameraWire::canonical(ip) != ip || (fixturePort && ip != "127.0.0.1"))) {
             note.setText("请输入单台设备的有效 IPv4 地址。");
             target.setFocus();
             return;
         }
-        if (timer.isActive())
+        const int delay = interval.currentText().toInt();
+        if (!justOne && (delay < 100 || delay > 3000)) {
+            note.setText("发送间隔须为 100 至 3000 毫秒。");
+            interval.setFocus();
             return;
-        const QHostAddress local(adapters.currentData().toString());
+        }
+        const int selected = adapters.findData(adapters.currentText().trimmed());
+        if (selected < 0) {
+            note.setText("请选择当前可用的本机 IPv4 地址。");
+            adapters.setFocus();
+            return;
+        }
+        adapters.setCurrentIndex(selected);
+        const QHostAddress local(adapters.itemData(selected).toString());
         if (local.isNull() || !socket.bind(local, 0)) {
             finish("无法使用该网络，请检查本地网络权限。");
             return;
@@ -464,30 +596,33 @@ class SearchPane final : public QWidget {
         }
         if (!fixturePort) {
             prefs.setValue("discovery/local", local.toString());
-            if (justOne)
-                prefs.setValue("discovery/address", ip);
             prefs.setValue("discovery/filter", filter.currentText().trimmed());
-            prefs.setValue("discovery/interval", interval.value());
-            prefs.setValue("discovery/clear", clean.isChecked());
+            prefs.setValue("discovery/original", originalOnly.isChecked());
+            if (!justOne) {
+                prefs.setValue("discovery/interval", delay);
+                prefs.setValue("discovery/clear", clean.currentData().toBool());
+            }
         }
         single = justOne;
         sent = 0;
-        if (single || clean.isChecked()) {
+        if (single)
+            remember(ip);
+        if (single || clean.currentData().toBool()) {
             resetList();
         }
         destination = fixturePort ? QHostAddress(QHostAddress::LocalHost)
                                   : QHostAddress(single ? ip : "239.255.255.250");
         settings->setEnabled(false);
         cancel.setEnabled(true);
-        timer.start(single ? 1000 : qMax(2000, interval.value() * 4 + 500));
+        timer.start(single ? 1000 : qMax(2000, delay * 4 + 500));
         if (!single)
-            period.start(interval.value());
+            period.start(delay);
         send();
     }
 
   public:
     SearchPane(QDialog *dialog, bool multiple, quint16 port, discovery::Import onAdd)
-        : matches(0, dialog ? 2 : 3), inlineMode(!dialog), fixturePort(port), add(std::move(onAdd)) {
+        : matches(0, dialog ? 3 : 4), inlineMode(!dialog), fixturePort(port), add(std::move(onAdd)) {
         layout.setContentsMargins(0, 0, 0, 0);
         layout.setSpacing(4);
         socket.setProxy(QNetworkProxy::NoProxy);
@@ -495,8 +630,11 @@ class SearchPane final : public QWidget {
         auto *head = new QGridLayout(settings);
         head->setContentsMargins(0, 0, 0, 0);
         adapters.setObjectName("searchLocalIP");
+        adapters.setEditable(true);
+        adapters.setInsertPolicy(QComboBox::NoInsert);
+        adapters.setCompleter(nullptr);
         if (fixturePort)
-            adapters.addItem("模拟网卡 · 127.0.0.1", "127.0.0.1");
+            adapters.addItem("127.0.0.1", "127.0.0.1");
         else
             for (auto nic : QNetworkInterface::allInterfaces()) {
                 if (!(nic.flags() & QNetworkInterface::IsRunning) ||
@@ -506,27 +644,55 @@ class SearchPane final : public QWidget {
                     if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol)
                         continue;
                     const QString ip = entry.ip().toString();
-                    adapters.addItem(nic.humanReadableName() + "  ·  " + ip, ip);
+                    adapters.addItem(ip, ip);
+                    adapters.setItemData(adapters.count() - 1, nic.humanReadableName(), Qt::ToolTipRole);
                     adapters.setItemData(adapters.count() - 1, nic.index(), Qt::UserRole + 1);
                 }
             }
         const int saved = adapters.findData(prefs.value("discovery/local"));
         if (saved >= 0)
             adapters.setCurrentIndex(saved);
-        target.setText(prefs.value("discovery/address").toString());
-        target.setPlaceholderText("输入单台设备的 IPv4");
-        target.setObjectName("searchDeviceIP");
+        connect(&adapters, &QComboBox::editTextChanged, this, [this](const QString &ip) {
+            if (!fixturePort && adapters.findData(ip) >= 0)
+                prefs.setValue("discovery/local", ip);
+        });
+        target.setObjectName("searchDeviceHistory");
+        target.setEditable(true);
+        target.setInsertPolicy(QComboBox::NoInsert);
+        target.setCompleter(nullptr);
+        target.setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        target.setMinimumContentsLength(13);
+        target.lineEdit()->setPlaceholderText("设备 IPv4 或服务地址");
+        target.lineEdit()->setObjectName("searchDeviceIP");
+        target.addItems(history());
+        auto updateAddressMode = [this] {
+            const bool manual = target.currentText().trimmed().startsWith("http", Qt::CaseInsensitive);
+            one.setText(manual ? "手工录入" : "搜索单个");
+            one.setEnabled(manual || adapters.count() > 0);
+        };
+        connect(&target, &QComboBox::currentTextChanged, this, updateAddressMode);
+        updateAddressMode();
+        originalOnly.setObjectName("searchOriginal");
+        originalOnly.setChecked(prefs.value("discovery/original", false).toBool());
+        originalOnly.setToolTip("仅显示发现应答名称含 Littro 或 LSP 的设备。");
         filter.setEditable(true);
         filter.setObjectName("searchFilter");
         filter.addItems({"none", ":80", ":8000", ":2000", ".1."});
         filter.setCurrentText(prefs.value("discovery/filter", "none").toString());
         filter.setToolTip("none 不过滤。按原版约定，:80 仅匹配不带端口号的地址。其余按地址片段筛选。");
         interval.setObjectName("searchInterval");
-        interval.setRange(100, 3000);
-        interval.setSuffix(" 毫秒");
-        interval.setValue(prefs.value("discovery/interval", 500).toInt());
+        interval.setEditable(true);
+        interval.setInsertPolicy(QComboBox::NoInsert);
+        interval.setCompleter(nullptr);
+        interval.setValidator(new QIntValidator(100, 3000, &interval));
+        interval.addItems({"100", "500", "1000", "2000", "3000"});
+        interval.setCurrentText(
+            QString::number(qBound(100, prefs.value("discovery/interval", 500).toInt(), 3000)));
         clean.setObjectName("searchClear");
-        clean.setChecked(prefs.value("discovery/clear", true).toBool());
+        clean.addItem("搜索前清空", true);
+        clean.addItem("保留已有结果", false);
+        clean.setCurrentIndex(prefs.value("discovery/clear", true).toBool() ? 0 : 1);
+        clean.setToolTip("仅影响搜索全部。搜索单个和手工录入会清空上次结果。");
         scan.setObjectName("searchAll");
         one.setObjectName("searchOne");
         cancel.setObjectName("searchStop");
@@ -540,29 +706,33 @@ class SearchPane final : public QWidget {
             head->addWidget(&target, 1, 0, 1, 2);
             head->addWidget(&one, 1, 2);
             head->addWidget(new QLabel("地址过滤"), 2, 0);
-            head->addWidget(&filter, 2, 1, 1, 2);
-            head->addWidget(new QLabel("发送间隔"), 3, 0);
+            head->addWidget(&filter, 2, 1);
+            head->addWidget(&originalOnly, 2, 2);
+            head->addWidget(new QLabel("间隔 (ms)"), 3, 0);
             head->addWidget(&interval, 3, 1);
             head->addWidget(&clean, 3, 2);
         } else {
             head->addWidget(new QLabel("本地网卡"), 0, 0);
-            head->addWidget(&adapters, 0, 1, 1, 3);
+            head->addWidget(&adapters, 0, 1, 1, 2);
+            head->addWidget(&originalOnly, 0, 3);
             head->addWidget(&scan, 0, 4);
             head->addWidget(new QLabel("设备地址"), 1, 0);
             head->addWidget(&target, 1, 1, 1, 3);
             head->addWidget(&one, 1, 4);
             head->addWidget(new QLabel("地址过滤"), 2, 0);
             head->addWidget(&filter, 2, 1);
-            head->addWidget(new QLabel("发送间隔"), 2, 2);
+            head->addWidget(new QLabel("间隔 (ms)"), 2, 2);
             head->addWidget(&interval, 2, 3);
             head->addWidget(&clean, 2, 4);
         }
-        settings->setEnabled(adapters.count() > 0);
+        scan.setEnabled(adapters.count() > 0);
         matches.setObjectName("searchResults");
-        matches.setHorizontalHeaderLabels(inlineMode ? QStringList{"选择", "设备 IP", "ONVIF 服务"}
-                                                     : QStringList{"设备 IP", "ONVIF 服务"});
+        matches.setHorizontalHeaderLabels(inlineMode
+                                              ? QStringList{"选择", "设备 IP", "ONVIF 服务", "发现名称"}
+                                              : QStringList{"设备 IP", "ONVIF 服务", "发现名称"});
         matches.horizontalHeader()->setStretchLastSection(true);
         matches.setColumnWidth(0, inlineMode ? 60 : 150);
+        matches.setColumnWidth(inlineMode ? 2 : 1, 320);
         if (inlineMode)
             matches.setColumnWidth(1, 135);
         matches.setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -586,7 +756,7 @@ class SearchPane final : public QWidget {
         }
         note.setText(adapters.count()
                          ? "搜索单个仅联系所填地址。搜索全部会在选定网卡发送四次发现请求，不发送账号。"
-                         : "没有可用网卡，请返回手动输入 IP。");
+                         : "没有可用网卡。可手工录入 HTTP 或 HTTPS 服务地址。");
         note.setWordWrap(true);
         note.setObjectName("searchStatus");
         layout.addWidget(&note);
@@ -608,6 +778,7 @@ class SearchPane final : public QWidget {
             marked->setObjectName("searchAddChecked");
             marked->setEnabled(false);
             auto markRows = [this](Qt::CheckState state) {
+                checkNew = state == Qt::Checked;
                 for (int i = 0; i < matches.rowCount(); ++i)
                     matches.item(i, 0)->setCheckState(state);
             };
@@ -628,7 +799,6 @@ class SearchPane final : public QWidget {
         pick->setEnabled(false);
         layout.addWidget(&buttons);
         QObject::connect(&one, &QPushButton::clicked, this, [this] { start(true); });
-        QObject::connect(&target, &QLineEdit::returnPressed, this, [this] { start(true); });
         QObject::connect(&scan, &QPushButton::clicked, this, [this] { start(false); });
         QObject::connect(&timer, &QTimer::timeout, this, [this] { finish({}); });
         QObject::connect(&period, &QTimer::timeout, this, [this] { send(); });
@@ -644,31 +814,10 @@ class SearchPane final : public QWidget {
                 if (!timer.isActive() || (single && datagram.senderAddress() != destination) ||
                     ips.contains(ip) || ips.size() >= 256)
                     continue;
-                QUrl url;
-                for (const auto &id : std::as_const(ids)) {
-                    url = discovery::address(datagram.data(), ip, id);
-                    if (!url.isEmpty())
-                        break;
-                }
-                const auto mask = filter.currentText().trimmed();
-                if (url.isEmpty() ||
-                    (mask == ":80" ? url.port() != -1
-                                   : !mask.isEmpty() && mask != "none" && !url.toString().contains(mask)))
-                    continue;
-                ips.insert(ip);
-                int row = matches.rowCount();
-                matches.insertRow(row);
-                if (inlineMode) {
-                    auto *check = new QTableWidgetItem;
-                    check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
-                    check->setCheckState(Qt::Unchecked);
-                    matches.setItem(row, 0, check);
-                }
-                matches.setItem(row, inlineMode ? 1 : 0, new QTableWidgetItem(ip));
-                matches.setItem(row, inlineMode ? 2 : 1,
-                                new QTableWidgetItem(url.toString(QUrl::FullyEncoded)));
-                if (!row)
-                    matches.setCurrentCell(0, 0);
+                const auto match = readMatch(datagram.data(), ip, ids, filter.currentText().trimmed(),
+                                             originalOnly.isChecked());
+                if (!match.endpoint.isEmpty())
+                    append(match.endpoint, match.name);
             }
         });
 

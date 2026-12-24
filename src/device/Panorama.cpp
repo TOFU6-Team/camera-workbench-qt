@@ -1,5 +1,6 @@
 #include "Panorama.h"
 #include "DeviceWire.h"
+#include "desk/Language.h"
 #include <QtWidgets>
 #include <QtEndian>
 #include <cmath>
@@ -9,6 +10,13 @@ constexpr auto scanStyle = "Scan/RunMode";
 constexpr auto clickAction = "Scan/ClickFunction";
 double wrap(double d) {
     return std::remainder(d, 360.);
+}
+double displayedPan(double degrees, bool reverse) {
+    // DbData::getAddrPtzDir uses a 35999 endpoint for positive readings.
+    int raw = qRound(degrees * 100);
+    if (reverse)
+        raw = raw > 0 ? 35999 - raw : -raw;
+    return wrap(raw / 100.);
 }
 } // namespace
 
@@ -52,6 +60,12 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
     mode = new QComboBox;
     mode->setObjectName("scanMode");
     mode->addItems({"单次扫描", "循环扫描"});
+    connect(mode, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index == 1)
+            singleArc = arc->value();
+        arc->setValue(index == 1 ? 360. : singleArc);
+        arc->setEnabled(index != 1);
+    });
     params->addWidget(mode, 3, 3);
     reverse = new QCheckBox("反向航向角");
     reverse->setObjectName("scanReversed");
@@ -70,7 +84,7 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
     params->addWidget(clickMode, 5, 1, 1, 3);
     body->addWidget(options);
     auto *tips = new QLabel("按实测角速度和当前倍率的水平视场角计算采样间隔。请保持画面、倍率和镜头方向一致。"
-                            "云台先转到起点，再向右扫描。循环时每圈重新拼接。");
+                            "单次按指定角度扫描。循环每圈 360°，请确认可以连续转动，并在完成后手动停止。");
     tips->setWordWrap(true);
     body->addWidget(tips);
     preview = new QLabel("等待扫描");
@@ -100,11 +114,7 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
     auto *close = action("关闭", "Close");
     body->addLayout(buttons);
     connect(current, &QPushButton::clicked, this, [this] {
-        // DbData::getAddrPtzDir uses a 35999 endpoint for positive readings.
-        int raw = qRound(pan * 100);
-        if (reverse->isChecked())
-            raw = raw > 0 ? 35999 - raw : -raw;
-        const double heading = wrap(raw / 100.);
+        const double heading = displayedPan(pan, reverse->isChecked());
         if (!poseTime.isValid() || poseTime.elapsed() > 1500 || heading < -179 || tilt < -179)
             return status->setText("请等待有效的姿态上报。");
         yaw->setValue(heading);
@@ -117,15 +127,18 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
         const double step = fov->value() * (1 - overlap->value() / 100.);
         if (fov->value() <= 0 || step / rate->value() < .5)
             return status->setText("请核实视场角、角速度和重叠区域。采样间隔须至少 500 毫秒。");
-        if (!poseTime.isValid() || poseTime.elapsed() > 1500 || !image || image().isNull())
+        if (!canBegin())
             return status->setText("需要同机视频和最近 1.5 秒内的姿态上报。");
-        emit startRequested(
-            QString("%1，起点 %2° / %3°，向右 %4°，速度档 %5。\n请确认运动范围和现场停机条件。")
-                .arg(mode->currentText())
-                .arg(yaw->value())
-                .arg(pitch->value())
-                .arg(arc->value())
-                .arg(speed->value()));
+        QString prompt = ui::text("%1，起点 %2° / %3°，向右 %4°，速度档 %5。\n请确认运动范围和现场停机条件。")
+                             .arg(mode->currentText())
+                             .arg(yaw->value())
+                             .arg(pitch->value())
+                             .arg(scope())
+                             .arg(speed->value());
+        if (mode->currentIndex() == 1)
+            prompt += "\n" + ui::text("循环扫描会反复转动整周，直到手动停止或发生异常。");
+        const QScopedValueRollback<QVariantList> pending(confirming, scanSettings());
+        emit startRequested(prompt);
     });
     connect(close, &QPushButton::clicked, this, &QDialog::reject);
     connect(halt, &QPushButton::clicked, this, [this] { stop("已手动停止。"); });
@@ -157,14 +170,39 @@ void Panorama::updateControls() {
     save->setEnabled(!running() && frameCount >= 2);
 }
 
-void Panorama::clearDevice() {
+double Panorama::scope() const {
+    return mode->currentIndex() == 1 ? 360. : arc->value();
+}
+
+bool Panorama::fresh() const {
+    return poseTime.isValid() && poseTime.elapsed() <= 1500 && image && !image().isNull();
+}
+
+bool Panorama::canBegin() const {
+    return isVisible() && ready && !running() && fresh() &&
+           (confirming.isEmpty() || confirming == scanSettings());
+}
+
+QVariantList Panorama::scanSettings() const {
+    return {mode->currentIndex(), scope(),       yaw->value(),     pitch->value(),
+            speed->value(),       rate->value(), overlap->value(), fov->value(),
+            reverse->isChecked(), zoom,          image().size()};
+}
+
+void Panorama::clearDevice(int direction) {
     stop("设备已变化。");
+    if (thumbnail && !composite.isNull())
+        thumbnail->setText(ui::text("尚未加载拼接图"));
     composite = {};
     frameCount = 0;
     completed = false;
     const QSettings preferences;
-    mode->setCurrentIndex(preferences.value(scanStyle).toString() == "1" ? 1 : 0);
-    clickMode->setCurrentIndex(preferences.value(clickAction).toString() == "1" ? 1 : 0);
+    mode->setCurrentIndex(preferences.value(scanStyle, 1).toString() == "1" ? 1 : 0);
+    clickMode->setCurrentIndex(preferences.value(clickAction, 1).toString() == "1" ? 1 : 0);
+    reverse->setChecked(direction == 1);
+    reverse->setToolTip(direction == 1   ? "设备档案为反向。手动修改只对当前通道生效。"
+                        : direction == 0 ? "设备档案为正向。手动修改只对当前通道生效。"
+                                         : "设备档案未指定方向，请核对后手动选择。");
     poseTime.invalidate();
     preview->setText("等待扫描");
     status->setText("需登录控制会话、读取串口 ID 并接入同机视频。");
@@ -228,13 +266,17 @@ void Panorama::move(State phase, const QByteArray &payload) {
 }
 
 void Panorama::acknowledge() {
+    if (!running() || !waiting)
+        return;
     waiting = false;
+    if (!fresh() || startZoom != zoom)
+        return stop("姿态、倍率或视频发生变化。");
     if (state == AlignPan)
         move(AlignTilt, CameraWire::scanPosition(head, true, qRound(pitch->value() * 100), false));
     else if (state == AlignTilt)
         state = Settling;
     else if (state == Braking) {
-        if (travel >= arc->value()) {
+        if (travel >= scope()) {
             if (mode->currentIndex() == 0) {
                 completed = frameCount >= 2;
                 return stop("单次扫描完成。可单击拼接图查看或定位。", true);
@@ -250,17 +292,17 @@ void Panorama::acknowledge() {
 void Panorama::tick() {
     if (!running())
         return;
-    if (!poseTime.isValid() || poseTime.elapsed() > 1500 || zoom != startZoom || !image || image().isNull())
+    if (!fresh() || zoom != startZoom)
         return stop("姿态、倍率或视频发生变化。");
     if (state == Pointing) {
         if (timeout.elapsed() > 15000 || std::abs(tilt - capturedPitch) > .5)
             return stop("定位超时或俯仰角已变化。");
-        const double heading = capturedReverse ? -pan : pan;
+        const double heading = displayedPan(pan, capturedReverse);
         if (!waiting && observations > beforePoint && std::abs(wrap(heading - destination / 100.)) <= .3)
             stop("已收到目标方向的姿态上报。", true);
         return;
     }
-    const double heading = reverse->isChecked() ? -pan : pan;
+    const double heading = displayedPan(pan, reverse->isChecked());
     if (state == AlignPan || state == AlignTilt || state == Settling) {
         if (timeout.elapsed() > 15000)
             return stop("到达起点超时。");
@@ -285,13 +327,13 @@ void Panorama::tick() {
     if (change < -.3 || change > qMax(3., rate->value() * 2.5) || std::abs(tilt - pitch->value()) > .5)
         return stop("云台方向或角度变化异常。");
     if (change > 0) {
-        travel += change;
+        travel = qRound((travel + change) * 100.) / 100.;
         lastPan = heading;
         timeout.restart();
     }
     if (timeout.elapsed() > 3500)
         return stop("云台未继续转动。");
-    const bool done = travel >= arc->value();
+    const bool done = travel >= scope();
     // Bound every individual move. Between moves, require a stop reply before continuing.
     const bool brake = done || motion.elapsed() >= 1750;
     if (brake && waiting)
@@ -311,7 +353,7 @@ void Panorama::tick() {
     status->setText(QString("第 %1 圈　已扫描 %2° / %3°　%4 帧")
                         .arg(cycles)
                         .arg(travel, 0, 'f', 2)
-                        .arg(arc->value())
+                        .arg(scope())
                         .arg(frameCount));
 }
 
@@ -325,7 +367,7 @@ bool Panorama::capture(double angle) {
         capturedPitch = tilt;
         capturedReverse = reverse->isChecked();
         inputSize = frameSize = frame.size();
-        const auto width = qMin(1280, int(15000. / (1. + arc->value() / fov->value())));
+        const auto width = qMin(1280, int(15000. / (1. + scope() / fov->value())));
         if (width < 24)
             return false;
         frameSize.scale(width, 720, Qt::KeepAspectRatio);

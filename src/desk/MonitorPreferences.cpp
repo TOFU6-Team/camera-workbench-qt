@@ -64,7 +64,7 @@ class FullscreenPointer final : public QObject {
 void Workbench::signalAlarm() {
     if (alarmRepeat->isActive())
         return;
-    alarmSoundsLeft = qBound(0, QSettings().value("desktop/alarmRepeats", 0).toInt(), 10);
+    alarmSoundsLeft = qBound(0, QSettings().value("desktop/alarmRepeats", 0).toInt(), 100);
     if (alarmSoundsLeft)
         alarmRepeat->start(1);
 }
@@ -81,21 +81,42 @@ void Workbench::monitorPreferences(QFormLayout *form) {
             [](int i) { QSettings().setValue("desktop/navStyle", i); });
     auto *theme = new QComboBox;
     theme->setObjectName("desktop/style");
-    theme->addItems({"视频黑", "深蓝", "石墨灰"});
-    theme->setCurrentIndex(qBound(0, settings.value("desktop/style", 0).toInt(), 2));
+    theme->addItems(console::themeNames());
+    theme->setCurrentIndex(console::themeIndex());
     form->addRow("界面皮肤", theme);
     connect(theme, &QComboBox::currentIndexChanged, this, [](int i) {
-        QSettings().setValue("desktop/style", i);
+        if (i < 0)
+            return;
+        QSettings().setValue("desktop/themeIndex", i);
         console::theme();
     });
-    auto *repeats = new QSpinBox;
-    repeats->setRange(0, 10);
-    repeats->setObjectName("desktop/alarmRepeats");
-    repeats->setValue(settings.value("desktop/alarmRepeats", 0).toInt());
-    repeats->setSpecialValueText("关闭");
-    repeats->setSuffix(" 次");
+    auto levels = [&](const QString &key, const QString &title, QList<int> options, int initial, int max,
+                      bool sound = false) {
+        auto *box = new QComboBox;
+        box->setObjectName(key);
+        auto n = settings.value(key, initial).toInt();
+        if (!options.contains(n)) {
+            if (n >= 0 && n <= max)
+                options.append(n); // Retain a previously saved custom value.
+            else
+                n = initial;
+        }
+        for (int v : options) {
+            const auto text = v == 10000            ? tr("禁用")
+                              : v == -1             ? tr("全部显示")
+                              : sound               ? tr("%1 次").arg(v)
+                              : v == 60 || v == 120 ? tr("%1 分钟").arg(v / 60)
+                                                    : tr("%1 秒").arg(v);
+            box->addItem(text, v);
+        }
+        box->setCurrentIndex(box->findData(n));
+        form->addRow(title, box);
+        connect(box, &QComboBox::currentIndexChanged, this,
+                [box, key] { QSettings().setValue(key, box->currentData()); });
+        return box;
+    };
+    auto *repeats = levels("desktop/alarmRepeats", "警情提示音", {0, 1, 3, 5, 10, 20, 50, 100}, 0, 100, true);
     repeats->setToolTip("使用系统提示音，重复间隔 1 秒。播放期间的新警情不叠加。");
-    form->addRow("警情提示音", repeats);
     alarmRepeat = new QTimer(this);
     alarmRepeat->setObjectName("alarmRepeatTimer");
     alarmRepeat->setSingleShot(true);
@@ -107,10 +128,9 @@ void Workbench::monitorPreferences(QFormLayout *form) {
         --alarmSoundsLeft;
         alarmRepeat->start(alarmSoundsLeft ? 1000 : 200);
     });
-    connect(repeats, &QSpinBox::valueChanged, this, [this](int n) {
+    connect(repeats, &QComboBox::currentIndexChanged, this, [this] {
         alarmRepeat->stop();
         alarmSoundsLeft = 0;
-        QSettings().setValue("desktop/alarmRepeats", n);
     });
     auto *logo = findChild<QLabel *>("headerLogo");
     auto *pick = new QPushButton("选择标志…");
@@ -146,7 +166,7 @@ void Workbench::monitorPreferences(QFormLayout *form) {
         QBuffer buffer(&data);
         if (pixels.isNull() || !buffer.open(QIODevice::WriteOnly) ||
             !pixels.scaled(144, 144, Qt::KeepAspectRatio, Qt::SmoothTransformation).save(&buffer, "PNG")) {
-            QMessageBox::information(this, "系统标志", "请选择不超过 3200 万像素的有效本机图片。");
+            console::information(this, "系统标志", "请选择不超过 3200 万像素的有效本机图片。");
             return;
         }
         QSettings().setValue("desktop/logo", data);
@@ -169,15 +189,20 @@ void Workbench::monitorPreferences(QFormLayout *form) {
     auto *hide = time("desktop/hidePointer", "全屏空闲隐藏鼠标", 0, 3600, 0);
     hide->setSpecialValueText("关闭");
     new FullscreenPointer(this, hide);
-    auto *tip = time("desktop/tipSeconds", "状态提示时长", 1, 60, 5);
-    tipMs = 1000 * tip->value();
-    connect(tip, &QSpinBox::valueChanged, this, [this](int n) { tipMs = n * 1000; });
-    auto *gap = time("desktop/alarmDisplay", "警情显示间隔", -1, 3600, -1);
-    gap->setSpecialValueText("全部显示");
+    auto *tip = levels("desktop/tipSeconds", "弹框时间", {0, 3, 5, 10, 20, 30, 60, 120, 10000}, 3, 120);
+    tip->setToolTip("0 秒等待手动关闭。禁用只影响普通提示，操作确认和安全警告仍需处理。");
+    const auto updateTip = [this, tip] {
+        const int seconds = tip->currentData().toInt();
+        tipMs = seconds == 10000 ? -1 : seconds * 1000;
+        statusBar()->clearMessage();
+    };
+    connect(tip, &QComboBox::currentIndexChanged, this, updateTip);
+    updateTip();
+    auto *gap = levels("desktop/alarmDisplay", "警情显示间隔", {0, 1, 5, 10, 30, 60, 300, -1}, 0, 3600);
     gap->setToolTip("0 秒只显示当前通道的设备警情。正数限制左侧列表更新频率。告警入库、抓图和录像不受影响。");
-    alarmGap = gap->value();
-    connect(gap, &QSpinBox::valueChanged, this, [this](int n) {
-        alarmGap = n;
+    alarmGap = gap->currentData().toInt();
+    connect(gap, &QComboBox::currentIndexChanged, this, [this, gap] {
+        alarmGap = gap->currentData().toInt();
         lastAlarm.invalidate();
     });
     auto choice = [&](const QString &key, const QString &title, QStringList items) {

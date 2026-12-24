@@ -149,7 +149,8 @@ bool tablePolicies(const QString &path) {
     add->click();
     ASSERT_OK(name->text().isEmpty() && tree->selectedItems().isEmpty() && !remove->isEnabled());
     QSettings().remove("desktop/tablePolicy");
-    qInfo() << "PASS IPC and GSS table policies, draft isolation, switching, undo and confirmed batch removal";
+    qInfo()
+        << "PASS IPC and GSS table policies, draft isolation, switching, undo and confirmed batch removal";
     return true;
 }
 
@@ -158,6 +159,9 @@ struct Simulator {
     QSet<QString> ids;
     QStringList variants;
     bool silent = false;
+    QString scope = "onvif://www.onvif.org/name/Littro%20Camera";
+    QString extraAddress;
+    QStringList probeBodies;
     void read() {
         while (server.hasPendingDatagrams()) {
             const auto p = server.receiveDatagram();
@@ -179,21 +183,25 @@ struct Simulator {
                 continue;
             ids.insert(id);
             variants.append(type + (xml.contains("ReplyTo") ? "+reply" : ""));
+            probeBodies << (xml.contains("Scopes") && !xml.contains("mustUnderstand")   ? "scope"
+                            : !xml.contains("Scopes") && xml.contains("mustUnderstand") ? "anonymous"
+                                                                                        : "bad");
             if (silent)
                 continue;
             auto reply = [&](QString responseID, QString addr) {
                 const auto packet =
                     QString("<Envelope><Header><RelatesTo>%1</RelatesTo></Header><Body><ProbeMatches>"
-                            "<ProbeMatch><XAddrs>%2</XAddrs></ProbeMatch></ProbeMatches></Body></Envelope>")
-                        .arg(responseID, addr)
+                            "<ProbeMatch><XAddrs>%2</XAddrs><Scopes>%3</Scopes></ProbeMatch>"
+                            "</ProbeMatches></Body></Envelope>")
+                        .arg(responseID, addr, scope)
                         .toUtf8();
                 server.writeDatagram(packet, p.senderAddress(), p.senderPort());
             };
             QString addr = "http://127.0.0.1:8000/onvif/device_service";
             reply(id + "-stale", addr);
             reply(id, "http://127.0.0.2:8000/other");
-            reply(id, addr);
-            reply(id, addr);
+            reply(id, addr + extraAddress);
+            reply(id, addr + extraAddress);
         }
     }
 };
@@ -209,21 +217,24 @@ bool exercise(QDialog *dialog, Simulator &s, bool multi, const QString &dir) {
     auto *ip = dialog->findChild<QLineEdit *>("searchDeviceIP");
     auto *table = dialog->findChild<QTableWidget *>("searchResults");
     auto *mask = dialog->findChild<QComboBox *>("searchFilter");
-    auto *interval = dialog->findChild<QSpinBox *>("searchInterval");
-    auto *clear = dialog->findChild<QCheckBox *>("searchClear");
+    auto *interval = dialog->findChild<QComboBox *>("searchInterval");
+    auto *clear = dialog->findChild<QComboBox *>("searchClear");
     ASSERT_OK(ip && table && mask && interval && clear);
     ip->setText("bad ip");
     ASSERT_OK(tap("One") && b("One")->isEnabled() && !b("Stop")->isEnabled());
     ip->setText("127.0.0.1");
     if (multi) {
-        interval->setValue(120);
+        ASSERT_OK(interval->isEditable() && interval->currentText() == "500" && interval->count() == 5);
+        ASSERT_OK(clear->currentData().toBool() && clear->count() == 2);
+        interval->setCurrentText("120");
         mask->setCurrentText(":8000");
         ASSERT_OK(tap("All") && !b("One")->isEnabled());
         ASSERT_OK(waitUntil([&] { return s.variants.size() == 4 && b("One")->isEnabled(); }));
         ASSERT_OK(s.variants == QStringList({"NetworkVideoTransmitter", "Device", "Device+reply",
                                              "NetworkVideoDisplay+reply"}));
         ASSERT_OK(table->rowCount() == 1);
-        clear->click();
+        ASSERT_OK(s.probeBodies == QStringList({"scope", "scope", "anonymous", "anonymous"}));
+        clear->setCurrentIndex(1);
         s.silent = true;
         ASSERT_OK(tap("All") && waitUntil([&] { return s.ids.size() == 5; }) && tap("Stop"));
         spin(310);
@@ -237,10 +248,111 @@ bool exercise(QDialog *dialog, Simulator &s, bool multi, const QString &dir) {
         mask->setCurrentText(":80");
         ASSERT_OK(tap("One") && waitUntil([&] { return b("One")->isEnabled(); }));
         ASSERT_OK(table->rowCount() == 0 && !b("Pick")->isEnabled());
+        ASSERT_OK(s.variants.last() == "Device" && s.probeBodies.last() == "scope");
         mask->setCurrentText("none");
         ASSERT_OK(tap("One") && waitUntil([&] { return table->rowCount() == 1; }));
     }
     ASSERT_OK(tap("Pick"));
+    return true;
+}
+bool discoveryOptions(Simulator &s) {
+    const auto before = s.ids.size();
+    QTcpServer observer;
+    observer.setProxy(QNetworkProxy::NoProxy);
+    ASSERT_OK(observer.listen(QHostAddress::LocalHost, 0));
+    QStringList seeded{"invalid", "http://user:pass@127.0.0.1/"};
+    for (int i = 2; i <= 23; ++i)
+        seeded << "127.0.0." + QString::number(i);
+    QSettings().setValue("discovery/history", seeded);
+    QSettings().setValue("discovery/address", "127.0.0.3");
+    const QString service = QString("https://127.0.0.1:%1/vendor/service").arg(observer.serverPort());
+    QList<QUrl> accepted;
+    auto accept = [&](const QList<QUrl> &urls) {
+        accepted = urls;
+        return true;
+    };
+    {
+        // Only the known-URL path is exercised in this settings round-trip. No UDP button is activated.
+        QScopedPointer<QWidget> panel(discovery::embedded(accept));
+        panel->show();
+        auto *recent = panel->findChild<QComboBox *>("searchDeviceHistory");
+        auto *add = panel->findChild<QPushButton *>("searchOne");
+        auto *rows = panel->findChild<QTableWidget *>("searchResults");
+        ASSERT_OK(recent && recent->isEditable() && recent->count() == 16);
+        ASSERT_OK(recent->currentText() == "127.0.0.3" && recent->itemText(1) == "127.0.0.2" &&
+                  recent->itemText(2) == "127.0.0.4");
+        for (const auto *bad : {"http://user:pass@127.0.0.1/", "https://127.0.0.1:0/",
+                                "http://127.0.0.1?token=q", "http://127.0.0.1/%0A", "http://127.1/test",
+                                "http://127.0.0.1/#bad", "http://localhost/onvif"}) {
+            recent->setEditText(bad);
+            add->click();
+            ASSERT_OK(!rows->rowCount() && recent->count() == 16);
+        }
+        recent->setEditText(service);
+        ASSERT_OK(!rows->rowCount() && add->text() == "手工录入");
+        add->click();
+        ASSERT_OK(rows->rowCount() == 1 && rows->item(0, 2)->text() == service &&
+                  rows->item(0, 0)->checkState() == Qt::Checked);
+        ASSERT_OK(accepted.isEmpty() && recent->currentText() == service);
+        panel->findChild<QPushButton *>("searchAddCurrent")->click();
+        ASSERT_OK(accepted == QList<QUrl>{QUrl(service)});
+        spin(80);
+        ASSERT_OK(!observer.hasPendingConnections() && s.ids.size() == before);
+    }
+    QScopedPointer<QWidget> panel(discovery::embedded(accept, s.server.localPort()));
+    panel->show();
+    auto combo = [&](QString name) { return panel->findChild<QComboBox *>("search" + name); };
+    auto tap = [&](QString name) { panel->findChild<QPushButton *>("search" + name)->click(); };
+    auto *recent = combo("DeviceHistory");
+    auto *local = combo("LocalIP");
+    auto *rows = panel->findChild<QTableWidget *>("searchResults");
+    auto *original = panel->findChild<QCheckBox *>("searchOriginal");
+    ASSERT_OK(recent->count() == 16 && recent->itemText(0) == "127.0.0.1" &&
+              recent->itemText(1) == "127.0.0.3");
+    for (int i = 0; i < 16; ++i)
+        ASSERT_OK(recent->itemText(i).startsWith("127.0.0."));
+    ASSERT_OK(local && local->isEditable() && local->currentText() == "127.0.0.1" && original);
+    local->setEditText("127.0.0.4");
+    tap("One");
+    local->setEditText("127.0.0.1");
+    for (const auto &invalid : {"", "99", "3001"}) {
+        combo("Interval")->setEditText(invalid);
+        tap("All");
+    }
+    combo("Interval")->setCurrentIndex(0);
+    original->click();
+    QKeyEvent key(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(recent->lineEdit(), &key);
+    spin(80);
+    ASSERT_OK(!rows->rowCount() && s.ids.size() == before && original->isChecked());
+    s.scope = "onvif://www.onvif.org/hardware/LSP onvif://www.onvif.org/name/Generic";
+    tap("One");
+    ASSERT_OK(waitUntil([&] { return s.ids.size() == before + 1; }));
+    spin(80);
+    ASSERT_OK(!rows->rowCount());
+    tap("Stop");
+    s.scope = "onvif://www.onvif.org/name/lIttro%20Camera";
+    s.extraAddress = " https://127.0.0.1:2000/good";
+    combo("Filter")->setCurrentText(":2000");
+    tap("One");
+    ASSERT_OK(waitUntil([&] { return rows->rowCount() == 1; }));
+    ASSERT_OK(rows->item(0, 2)->text() == "https://127.0.0.1:2000/good" &&
+              rows->item(0, 3)->text() == "lIttro Camera" && rows->item(0, 0)->checkState() == Qt::Checked);
+    tap("Stop");
+    tap("Unmark");
+    s.scope = "onvif://www.onvif.org/name/LSP-1";
+    s.extraAddress = " http://127.0.0.1/service";
+    combo("Filter")->setCurrentText(":80");
+    tap("One");
+    ASSERT_OK(waitUntil([&] { return rows->rowCount() == 1; }));
+    ASSERT_OK(rows->item(0, 2)->text() == "http://127.0.0.1/service" &&
+              rows->item(0, 0)->checkState() == Qt::Unchecked);
+    tap("Stop");
+    s.scope = "onvif://www.onvif.org/name/LSP%20Camera";
+    s.extraAddress.clear();
+    QSettings().remove("discovery");
+    qInfo() << "PASS known URL without network, address history and checks, editable adapter and interval, "
+               "scope names, multiple service addresses and new row selection";
     return true;
 }
 bool profileEndpoints(const QString &dbPath) {
@@ -485,7 +597,7 @@ int main(int argc, char **argv) {
     if (!discovery::simulate(nullptr, false, s.server.localPort()).isEmpty())
         return 4;
     spin(100);
-    if (!embeddedSearch(s, tmp.filePath("inline.sqlite"), app.arguments()[1]))
+    if (!discoveryOptions(s) || !embeddedSearch(s, tmp.filePath("inline.sqlite"), app.arguments()[1]))
         return 6;
     qInfo() << "Discovery passed: four templates, one address, invalid, filter, deduplication, select, "
                "cancel, stop";

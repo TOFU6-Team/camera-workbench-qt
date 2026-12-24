@@ -151,11 +151,36 @@ int main(int argc, char **argv) {
     auto *primary = w.findChild<QWidget *>("primaryNavigation");
     auto *secondary = w.findChild<QToolButton *>("goto基本设置");
     REQUIRE(primary && secondary);
-    const auto color = qApp->palette().color(QPalette::Window);
-    for (int i : {1, 2, 0}) {
-        combo("desktop/style")->setCurrentIndex(i);
-        REQUIRE((qApp->palette().color(QPalette::Window) == color) == (i == 0));
+    auto *theme = combo("desktop/style");
+    REQUIRE(theme && theme->count() == 18 && theme->currentIndex() == 2);
+    const QList<QRgb> surfaces{0x1b3149, 0x444444, 0x44494f, 0x1f2026, 0x0e1a32, 0xebecf0,
+                               0x2e2f30, 0xeaf7ff, 0xffffff, 0x616f76, 0xeaf7ff, 0xf0f0f0,
+                               0x464646, 0xcfddee, 0xf0f0f0, 0x041f56, 0x23253e, 0xf5f5f5};
+    for (int i = 0; i < 18; ++i) {
+        theme->setCurrentIndex(i);
+        spin(35);
+        REQUIRE((qApp->palette().color(QPalette::Window).rgb() & 0xffffff) == surfaces[i] &&
+                QSettings().value("desktop/themeIndex").toInt() == i && console::themeIndex() == i);
+        REQUIRE(w.grab().save(app.arguments()[1] + QString("/style-%1.png").arg(i)));
     }
+    theme->setCurrentIndex(2);
+    auto verifyLevels = [&](QString key, const QList<int> &expected) {
+        auto *c = combo(key);
+        if (!c || c->count() != expected.size())
+            return false;
+        for (int i = 0; i < c->count(); ++i) {
+            c->setCurrentIndex(i);
+            if (c->currentData().toInt() != expected[i] ||
+                QSettings().value(key, expected[i]).toInt() != expected[i])
+                return false;
+        }
+        return true;
+    };
+    REQUIRE(verifyLevels("desktop/tipSeconds", {0, 3, 5, 10, 20, 30, 60, 120, 10000}));
+    REQUIRE(verifyLevels("desktop/alarmRepeats", {0, 1, 3, 5, 10, 20, 50, 100}));
+    REQUIRE(verifyLevels("desktop/alarmDisplay", {0, 1, 5, 10, 30, 60, 300, -1}));
+    qInfo()
+        << "PASS all 18 palettes, 9 tip durations, 8 repeat counts and original 7 image intervals plus all";
     for (int i : {0, 1, 3, 2}) {
         combo("desktop/navStyle")->setCurrentIndex(i);
         spin(75);
@@ -196,7 +221,7 @@ int main(int argc, char **argv) {
             REQUIRE(QSettings().value(key).toInt() == i);
         }
     }
-    number("desktop/tipSeconds")->setValue(3);
+    combo("desktop/tipSeconds")->setCurrentIndex(1);
     REQUIRE(QSettings().value("desktop/tipSeconds").toInt() == 3);
     const QString testLogin = folder.filePath("test-login");
     REQUIRE(press("loginStartup") && QFileInfo::exists(testLogin));
@@ -299,19 +324,19 @@ int main(int argc, char **argv) {
         if (repeat->isActive())
             ++played;
     });
-    number("desktop/alarmRepeats")->setValue(2);
-    number("desktop/alarmDisplay")->setValue(0);
+    combo("desktop/alarmRepeats")->setCurrentIndex(2);
+    combo("desktop/alarmDisplay")->setCurrentIndex(0);
     controller->alarm("127.0.0.1");
     REQUIRE(alerts->rowCount() == before);
-    number("desktop/alarmDisplay")->setValue(3);
+    combo("desktop/alarmDisplay")->setCurrentIndex(2);
     controller->alarm("127.0.0.1");
     controller->alarm("127.0.0.1");
     REQUIRE(alerts->rowCount() == before + 1);
-    number("desktop/alarmDisplay")->setValue(-1);
+    combo("desktop/alarmDisplay")->setCurrentIndex(7);
     controller->alarm("127.0.0.1");
     REQUIRE(alerts->rowCount() == before + 2);
-    REQUIRE(repeat->isActive() && waitUntil([&] { return !repeat->isActive(); }) && played == 2);
-    number("desktop/alarmRepeats")->setValue(0);
+    REQUIRE(repeat->isActive() && waitUntil([&] { return !repeat->isActive(); }) && played == 3);
+    combo("desktop/alarmRepeats")->setCurrentIndex(0);
     QSqlQuery query(store.db);
     REQUIRE(query.exec("SELECT COUNT(*) FROM event WHERE source='127.0.0.1'") && query.next() &&
             query.value(0).toInt() == 4);

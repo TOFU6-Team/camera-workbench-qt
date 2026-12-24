@@ -233,6 +233,12 @@ int main(int argc, char **argv) {
     ipc.ip = "127.0.0.1";
     ipc.kind = "IPC";
     ipc.name = "临时终端";
+    CHECK(!ipc.toJson().contains("scanReversed"));
+    ipc.scanDirection = 1;
+    auto badProfile = ipc.toJson();
+    badProfile["scanReversed"] = 1;
+    CHECK(!store.importProfiles({badProfile}));
+    CHECK(Profile::fromJson(ipc.toJson()).scanDirection == 1);
     ipc.located = true;
     ipc.lon = 119.5;
     ipc.lat = 29.0;
@@ -240,6 +246,14 @@ int main(int argc, char **argv) {
     nodes = tree->findItems(ipc.name, Qt::MatchExactly | Qt::MatchRecursive);
     CHECK(nodes.size() == 1);
     tree->setCurrentItem(nodes.first());
+    auto *direction = fleet->findChild<QComboBox *>("fleetScanDirection");
+    CHECK(direction && direction->currentData().toInt() == 1);
+    direction->setCurrentIndex(direction->findData(0));
+    CHECK(click("fleetSave"));
+    nodes = tree->findItems(ipc.name, Qt::MatchExactly | Qt::MatchRecursive);
+    CHECK(nodes.size() == 1);
+    tree->setCurrentItem(nodes.first());
+    CHECK(direction->currentData().toInt() == 0);
     const auto authKey =
         "access/profile-" + QString::number(nodes.first()->data(0, Qt::UserRole).toInt()) + "/auth";
     QSettings().setValue(authKey, true);

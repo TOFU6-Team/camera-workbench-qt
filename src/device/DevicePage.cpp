@@ -1,4 +1,6 @@
 #include "DevicePage.h"
+#include "AccountDialog.h"
+#include <QCryptographicHash>
 #include "CameraTools.h"
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
@@ -190,6 +192,8 @@ class DevicePanel : public QWidget {
         serviceScroll->setWidgetResizable(true);
         serviceScroll->setWidget(maintenance);
         tabs->addTab(serviceScroll, "设备维护");
+        connect(maintenance->findChild<QPushButton *>("btnModifyPw"), &QPushButton::clicked, this,
+                &DevicePanel::changePassword);
         maintenance->session = [this] {
             const bool active =
                 connected && session.ready() && loggedIn && announced && !queryOnly && !userStopped;
@@ -314,6 +318,13 @@ class DevicePanel : public QWidget {
         });
         connect(&session, &Session::ended, this, [this] {
             mixTimer.stop();
+            sessionProof.clear();
+            sessionAccount.clear();
+            if (pendingMaintenance == 0x0A04) {
+                pendingMaintenance = 0;
+                userStopped = true;
+                warn(0x0A04, "未获得改密结果。请先核对设备，不会自动重试。");
+            }
             if (pendingMaintenance == 0x0B33) {
                 pendingMaintenance = 0;
                 userStopped = true;
@@ -511,8 +522,10 @@ class DevicePanel : public QWidget {
         syncMonitor();
     }
 
-    void setMonitorDeviceType(const QString &ip, const QString &type, int channel) {
+    void setMonitorDeviceType(const QString &ip, const QString &type, int channel, int direction) {
         const auto address = canonical(ip);
+        if (monitor)
+            monitor->tools->setScanDirection(address, channel, direction);
         if (address == areaIp && type == areaType && channel == areaChannel)
             return;
         ++areaRevision;
@@ -717,7 +730,8 @@ class DevicePanel : public QWidget {
     QCheckBox *scale = new QCheckBox("按变倍降低速度");
     bool extended = false;
     QPlainTextEdit *source = new QPlainTextEdit, *result = viewer();
-    QString connectedHost, lastError;
+    QString connectedHost, lastError, sessionAccount;
+    QByteArray sessionProof;
     bool connected = false, queryOnly = false, moving = false, loggedIn = false, announced = false;
     bool userStopped = false, wasOnline = false;
     int pendingQuery = 0, pendingBand = 0, pendingMaintenance = 0;
@@ -1183,6 +1197,40 @@ class DevicePanel : public QWidget {
         return matches() && loggedIn && announced && areaIp == connectedHost && areaChannel >= 0 &&
                (areaType == "AI-Camera" || areaType == "Littro-IPC") && !moving && !cameraBusy() &&
                !pendingQuery && !pendingMaintenance && !firmware && !fenceRequest && session.idle();
+    }
+
+    void changePassword() {
+        const quint64 stamp = generation;
+        const auto ip = connectedHost;
+        const auto account = sessionAccount;
+        const int endpoint = port->value();
+        auto valid = [&] {
+            return generation == stamp && !account.isEmpty() && sessionAccount == account &&
+                   user->text() == account && connectedHost == ip && endpoint == port->value() &&
+                   maintenanceAdmin && maintenance->isVisible() && !maintenance->online() &&
+                   maintenance->session().ready;
+        };
+        if (!valid())
+            return;
+        const auto payload =
+            confirmDevicePassword(maintenance, ip, endpoint, account, valid, [&](const QString &old) {
+                const auto login = loginPayload(ip, account, old);
+                return !login.isEmpty() &&
+                       QCryptographicHash::hash(login, QCryptographicHash::Sha256) == sessionProof;
+            });
+        if (payload.isEmpty() || !valid())
+            return;
+        pendingMaintenance = 0x0A04;
+        userStopped = true;
+        sessionProof.clear();
+        if (!session.request(0x0A04, payload)) {
+            pendingMaintenance = 0;
+            session.cancel();
+            warn(0x0A04, "改密未发送，请重新登录。");
+            return;
+        }
+        emit owner->changingPassword(ip, endpoint);
+        enableTools(false);
     }
 
     void changeIgnore(bool clear) {
@@ -1659,6 +1707,9 @@ class DevicePanel : public QWidget {
         fromMonitor = viaMonitor;
         userStopped = wasOnline = false;
         queryOnly = !keep;
+        sessionAccount = keep && !login.isEmpty() ? user->text() : QString{};
+        sessionProof = sessionAccount.isEmpty() ? QByteArray{}
+                                                : QCryptographicHash::hash(login, QCryptographicHash::Sha256);
         loggedIn = false;
         password->clear();
         lockHost(true);
@@ -1704,6 +1755,21 @@ class DevicePanel : public QWidget {
     }
 
     void receive(int code, const QByteArray &p, QString err, const QByteArray &frame) {
+        if (code == 0x0A04) {
+            if (pendingMaintenance != code)
+                return;
+            pendingMaintenance = 0;
+            userStopped = true;
+            const bool ok = err.isEmpty() && p == QByteArray(1, 0);
+            const bool rejected = p.size() == 1 && p.at(0) != 0;
+            const QString result = ok         ? "设备已应答改密成功。请使用新密码重新登录核实。"
+                                   : rejected ? "设备拒绝改密。会话已断开，请核对设备账号。"
+                                              : "未获得改密结果。请先核对设备，不会自动重试。";
+            session.cancel();
+            warn(0x0A04, ok ? QString{} : result);
+            logLine(result);
+            return;
+        }
         if (code == 0x0B33 && pendingMaintenance == code) {
             pendingMaintenance = 0;
             const QString message = err.isEmpty() ? QString("屏蔽区指令已应答，未读回，请核对设备画面。")
@@ -1944,8 +2010,8 @@ bool DevicePage::connectFromMonitor(const QString &ip, int port, const QString &
 void DevicePage::setMonitorTarget(const QString &ip) {
     panel->target(ip);
 }
-void DevicePage::setMonitorDeviceType(const QString &ip, const QString &type, int channel) {
-    panel->setMonitorDeviceType(ip, type, channel);
+void DevicePage::setMonitorDeviceType(const QString &ip, const QString &type, int channel, int direction) {
+    panel->setMonitorDeviceType(ip, type, channel, direction);
 }
 void DevicePage::setMonitorFrameProvider(std::function<QImage(const QString &)> provider) {
     panel->frameProvider = std::move(provider);

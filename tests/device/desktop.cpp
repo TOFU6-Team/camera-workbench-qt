@@ -149,8 +149,12 @@ int main(int argc, char **argv) {
     VERIFY(LogReport::pdf(output.filePath("logs.pdf"), records()));
     VERIFY(LogReport::excel(output.filePath("logs.xlsx"), records()));
     VERIFY(open("视频监控"));
+    auto *display = window.findChild<QComboBox *>("desktop/alarmDisplay");
+    VERIFY(display && display->findData(-1) >= 0);
+    display->setCurrentIndex(display->findData(-1));
     for (int i = 0; i < 36; ++i)
         device->alarm("127.0.0.1");
+    VERIFY(alerts->rowCount() >= 36 && alerts->item(33, 0));
     const auto expected = alerts->item(33, 0)->data(Qt::UserRole).toLongLong();
     VERIFY(expected > 0);
     events->findChild<QLineEdit *>("journalFilter")->setText("no such camera");

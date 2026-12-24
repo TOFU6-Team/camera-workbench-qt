@@ -4,6 +4,10 @@
 #include <QWidget>
 #include <memory>
 
+namespace tofu {
+class TargetHistory;
+}
+
 class TofuPage final : public QWidget {
     Q_OBJECT
   public:
@@ -15,6 +19,7 @@ class TofuPage final : public QWidget {
     void setAlarmUpload(bool enabled);
     void showShieldControls();
     void controlReading(const QString &ip, int code, const QByteArray &payload);
+    tofu::TargetHistory *targetHistory();
     QString currentHost() const;
     int connectedPort() const;
     bool hasPreview() const;

@@ -10,6 +10,7 @@ class Journal : public QWidget {
     static QString csv(QString s);
     void showAlarm(qint64 id = 0);
     void showStatistics();
+    void bindHistory(class TofuPage *device, std::function<int(const QString &, int)> resolve);
     bool saveCsv(const QString &file);
 
   private:
@@ -32,7 +33,9 @@ class Journal : public QWidget {
     QPlainTextEdit *detail = nullptr;
     QTimer *timer;
     class Histogram *chart = nullptr;
-    QWidget *statisticsTools = nullptr;
+    QWidget *statisticsTools = nullptr, *statisticsBar = nullptr;
+    QPushButton *readDevice = nullptr;
+    void viewDeviceHistory();
     QPushButton *deleteStats = nullptr, *clearStats = nullptr;
     QPushButton *csvButton = nullptr;
     void showEvent();

@@ -3,6 +3,7 @@
 #include <QElapsedTimer>
 #include <QImage>
 #include <QTimer>
+#include <QVariant>
 #include <functional>
 
 class QSpinBox;
@@ -20,7 +21,8 @@ class Panorama final : public QDialog {
     bool running() const { return state != Idle; }
     void setReady(bool ready);
     void telemetry(const QByteArray &pose);
-    void clearDevice();
+    void clearDevice(int direction = -1);
+    bool canBegin() const;
     void acknowledge();
     void stop(const QString &message, bool acknowledged = false);
     void begin(int head);
@@ -41,6 +43,10 @@ class Panorama final : public QDialog {
   private:
     enum State { Idle, AlignPan, AlignTilt, Settling, Sweeping, Braking, Pointing };
     void tick();
+    double scope() const;
+    bool fresh() const;
+    QVariantList scanSettings() const;
+    QVariantList confirming;
     void updateControls();
     void drawPreview();
     void selectPoint(const QPointF &position);
@@ -54,7 +60,7 @@ class Panorama final : public QDialog {
     bool capture(double angle);
     State state = Idle;
     int head = 0, zoom = 0, startZoom = 0, frameCount = 0, cycles = 0;
-    double pan = 0, tilt = 0, lastPan = 0, travel = 0, lastCapture = 0;
+    double pan = 0, tilt = 0, lastPan = 0, travel = 0, lastCapture = 0, singleArc = 360;
     QElapsedTimer poseTime, timeout, motion, interval;
     QTimer pulse;
     QImage composite;

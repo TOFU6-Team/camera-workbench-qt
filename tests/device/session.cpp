@@ -79,7 +79,8 @@ bool panoramaPreferences() {
                window.findChild<QComboBox *>("scanMode")->currentIndex() == after &&
                window.findChild<QComboBox *>("scanClickMode")->currentIndex() == after;
     };
-    if (!check(0, Qt::Key_Down, 1) || !check(1, Qt::Key_Up, 0) || !check(0, 0, 0))
+    if (!check(1, 0, 1) || !check(1, Qt::Key_Up, 0) || !check(0, 0, 0) || !check(0, Qt::Key_Down, 1) ||
+        !check(1, 0, 1))
         return false;
     preferences.setValue("Scan/RunMode", 2);
     preferences.setValue("Scan/ClickFunction", -1);
@@ -1153,13 +1154,24 @@ bool cameraActionChecks() {
     CHECK_CAMERA(selected && expect(0x0B36, QByteArray::fromHex("012d005a")) && idle());
     CHECK_CAMERA(confirm(resetReference) && expect(0x0B36, QByteArray(4, 0)) && idle());
     button("monitorPanorama")->click();
+    page.setMonitorDeviceType(ip, "AI-Camera", 1, 1);
     button("monitorScan")->click();
     auto *scanner = panel->findChild<QDialog *>("cameraPanorama");
     auto *scan = button("scanStart");
     auto *current = button("scanCurrent");
     auto number = [&](const QString &id) { return scanner->findChild<QDoubleSpinBox *>("scan" + id); };
     auto *status = scanner->findChild<QLabel *>("scanStatus");
-    CHECK_CAMERA(scanner->isVisible());
+    auto *style = scanner->findChild<QComboBox *>("scanMode");
+    auto *mode = scanner->findChild<QComboBox *>("scanClickMode");
+    auto *reverse = scanner->findChild<QCheckBox *>("scanReversed");
+    CHECK_CAMERA(reverse && reverse->isChecked());
+    reverse->click();
+    page.setMonitorDeviceType(ip, "AI-Camera", 1, 1);
+    CHECK_CAMERA(!reverse->isChecked() && commands.isEmpty());
+    CHECK_CAMERA(scanner->isVisible() && style && mode && style->currentIndex() == 1 &&
+                 mode->currentIndex() == 1 && number("Arc")->value() == 360 && !number("Arc")->isEnabled());
+    style->setCurrentIndex(0);
+    CHECK_CAMERA(number("Arc")->isEnabled() && commands.isEmpty());
     scan->click();
     CHECK_CAMERA(status->text().contains("视场角"));
     number("Fov")->setValue(2);
@@ -1169,6 +1181,7 @@ bool cameraActionChecks() {
     CHECK_CAMERA(waitFor([&] { return current->isEnabled(); }));
     current->click();
     CHECK_CAMERA(number("Yaw")->value() == 0 && number("Pitch")->value() == -1);
+    CHECK_CAMERA(confirm(scan, false) && idle() && commands.isEmpty());
     auto start = [&] {
         pose();
         if (!waitFor([&] { return current->isEnabled() && scan->isEnabled(); }))
@@ -1182,7 +1195,6 @@ bool cameraActionChecks() {
     CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && idle());
     CHECK_CAMERA(status->text().contains("完成") && button("scanSave")->isEnabled());
     snapshot(scanner, "panorama");
-    auto *reverse = scanner->findChild<QCheckBox *>("scanReversed");
     CHECK_CAMERA(reverse && reverse->isVisible() && reverse->isEnabled() && !reverse->isChecked());
     reverse->click();
     current->click();
@@ -1206,8 +1218,8 @@ bool cameraActionChecks() {
     CHECK_CAMERA(!joined.isNull() && joined.width() * 9 == joined.height() * 24 &&
                  joined.pixelColor(0, 10) == QColor(Qt::red) && joined.pixelColor(joined.width() - 1, 10) == QColor(Qt::blue));
     auto *view = scanner->findChild<QLabel *>("scanPreview");
-    auto *mode = scanner->findChild<QComboBox *>("scanClickMode");
     CHECK_CAMERA(view && mode && view->isVisible());
+    mode->setCurrentIndex(0);
     scanner->resize(710, 740);
     QApplication::processEvents();
     auto tap = [&](QPointF at, int choice) {
@@ -1255,17 +1267,36 @@ bool cameraActionChecks() {
     page.setMonitorTarget("127.0.0.2");
     CHECK_CAMERA(!scanner->isVisible() && view->text().contains("等待扫描") && commands.isEmpty());
     page.setMonitorTarget(ip);
+    page.setMonitorDeviceType(ip, "AI-Camera", 2, 0);
     button("monitorScan")->click();
-    CHECK_CAMERA(scanner->isVisible() && mode->currentIndex()==0);
+    CHECK_CAMERA(scanner->isVisible() && mode->currentIndex() == 1 && style->currentIndex() == 1 &&
+                 !reverse->isChecked());
     pan = 0;
-    scanner->findChild<QComboBox *>("scanMode")->setCurrentIndex(1);
+    style->setCurrentIndex(0);
+    CHECK_CAMERA(number("Arc")->isEnabled() && number("Arc")->value() == 1);
+    style->setCurrentIndex(1);
+    CHECK_CAMERA(!number("Arc")->isEnabled() && number("Arc")->value() == 360);
+    number("Fov")->setValue(180);
+    number("Rate")->setValue(60);
+    CHECK_CAMERA(commands.isEmpty());
     CHECK_CAMERA(start());
-    pan = 100;
+    // The single-scan limit was 1 degree. A loop must reach 360 and cross zero before starting again.
+    for (int heading : {12000, 24000, 35000}) {
+        if (heading != 35000)
+            CHECK_CAMERA(!waitFor([&] { return !commands.isEmpty(); }, 540));
+        pan = heading;
+        pose();
+        CHECK_CAMERA(
+            waitFor([&] { return status->text().contains(QString::number(heading / 100.) + ".00°"); }) &&
+            commands.isEmpty());
+    }
+    snapshot(scanner, "panorama-loop");
+    pan = 0;
     pose();
     CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && expect(0x0D0C, packet(0x4b, 0)) && expect(0x0D0C, packet(0x4d, 100)));
-    pan = 0;
     pose();
     CHECK_CAMERA(expect(0x0D0C, packet(2, 8 << 8)));
+    qInfo() << "PASS panorama: confirmed single sweep, 360-degree loop through zero and second lap";
     button("scanStop")->click();
     CHECK_CAMERA(expect(0x0D0C, packet(0, 0)) && idle());
     CHECK_CAMERA(start());

@@ -399,6 +399,9 @@ int main(int argc, char **argv) {
         !until([&] { return state(auxState, "已收到图像") && tofuPage->hasPreview(); }))
         return fail("JPEG display");
     {
+        auto *display = window.findChild<QComboBox *>("desktop/alarmDisplay");
+        if (!display || display->currentData().toInt() != 0 || display->findData(-1) < 0)
+            return fail("original current-channel alarm display default");
         auto *style = window.findChild<QComboBox *>("desktop/imageAlarmStyle");
         auto *save = window.findChild<QCheckBox *>("desktop/videoAlarmPhoto");
         auto *alerts = window.findChild<QTableWidget *>("monitorAlarms");
@@ -409,6 +412,13 @@ int main(int argc, char **argv) {
             return fail("alarm defaults");
         int count = alerts->rowCount();
         auto *controller = window.findChild<DevicePage *>();
+        controller->alarm(profile.ip);
+        if (alerts->rowCount() != count ||
+            !check.exec("SELECT channel FROM event WHERE kind='告警' ORDER BY id DESC LIMIT 1") ||
+            !check.next() || check.value(0).toInt() != 0)
+            return fail("unbound alarm stored but hidden in current channel view");
+        check.finish();
+        display->setCurrentIndex(display->findData(-1));
         controller->alarm(profile.ip);
         if (alerts->rowCount() != ++count)
             return fail("private alarm notification");
@@ -450,6 +460,7 @@ int main(int argc, char **argv) {
         check.finish();
         style->setCurrentIndex(0);
         save->click();
+        display->setCurrentIndex(display->findData(0));
         QSettings().remove("media/alarmPhoto");
         QSettings().remove("desktop/alarmPhotoGap");
         if (aux->bytesAvailable())
@@ -642,6 +653,18 @@ int main(int argc, char **argv) {
         return fail("joined 8888 alarm channel");
     check.finish();
     qInfo() << "PASS event channel follows joined control and AIInfo session, standalone remains unknown";
+    video->showStatistics();
+    if (!clickVisible(window.findChild<QPushButton *>("statisticsReadDevice")))
+        return fail("statistics device action");
+    auto *history = tofuPage->findChild<QDialog *>("tofuHistory");
+    auto *fetch = history ? history->findChild<QPushButton *>("tofuHistoryRead") : nullptr;
+    if (!fetch || !fetch->isEnabled() || !fetch->isVisible())
+        return fail("joined device history dialog");
+    history->close();
+    if (!clickVisible(monitor) || !apply->isEnabled() || !preview->isVisible() || aux->bytesAvailable() ||
+        peer->bytesAvailable())
+        return fail("device history entered without issuing commands");
+    qInfo() << "PASS joined history dialog uses the current paired session and waits for explicit read";
     aux->write(frame);
     if (!until([&] { return state(auxState, "已收到图像"); }))
         return fail("resume preview after event");

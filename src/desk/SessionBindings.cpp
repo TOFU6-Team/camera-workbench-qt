@@ -82,7 +82,7 @@ void Workbench::bindDeviceActions() {
             return report("请先登录同一设备的控制通道，并等待当前操作结束");
         setPage(1);
     });
-    auto stopAddress = [this](const QString &ip, bool maintenance) {
+    auto stopAddress = [this](const QString &ip, bool maintenance, int changedPort = 0) {
         if (ip.isEmpty())
             return;
         if (restart && restart->plan.device.ip == ip)
@@ -103,9 +103,22 @@ void Workbench::bindDeviceActions() {
         if (manual)
             tofu->stopAll();
         video->stopHost(ip);
+        if (changedPort) {
+            for (const auto &profile : store.profiles()) {
+                if (profile.ip == ip && profile.control == changedPort && Access::from(profile).startup) {
+                    if (!Access::forgetStartup())
+                        return report("改密已提交。已取消自动接入。系统凭据库删除失败，请手动检查。");
+                    break;
+                }
+            }
+            report("改密已提交。已停止该地址的预览和自动接入，请等待设备应答。");
+            return;
+        }
         report(ip + (maintenance ? " 已确认维护操作，已停止该地址的预览，请核实设备状态后重新连接"
                                  : " 的网络配置已提交，已停止该地址的预览，请重新核对连接"));
     };
+    connect(device, &DevicePage::changingPassword, this,
+            [stopAddress](const QString &ip, int port) { stopAddress(ip, false, port); });
     connect(device, &DevicePage::networkRestartRequested, this,
             [stopAddress](const QString &ip) { stopAddress(ip, false); });
     connect(device, &DevicePage::maintenancePreviewStopped, this,

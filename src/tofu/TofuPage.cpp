@@ -79,9 +79,14 @@ class Canvas : public QGraphicsView {
     QImage previewImage;
     QList<Target> targets;
     QList<QPolygonF> zones;
-    QPolygonF drawing;
-    bool drawMode = false;
-    std::function<void(bool)> drawingChanged;
+    // State 1 is the local detection fence. Only state 2 uses the writable mask buffer.
+    enum Region { Off, Fence, Mask };
+    Region drawMode = Off;
+    QPolygonF drawing, localFence;
+    QPointF candidate{-1, -1};
+    std::function<void()> drawingChanged;
+    bool hasFence() const { return drawMode == Fence || !localFence.isEmpty(); }
+    bool choosingVertex() const { return candidate.x() >= 0; }
     std::function<void(const QPoint &, bool)> choosePoint;
     QPoint pressed{-1, -1}, marked;
     enum class Pick { Preview, Position, Calibration };
@@ -111,9 +116,7 @@ class Canvas : public QGraphicsView {
         pressImage->updateFrame({}, {});
         clearPoint();
         targets.clear();
-        drawing.clear();
-        if (drawMode)
-            startDrawing(false);
+        clearDrafts();
         if (item)
             item->hide();
         viewport()->update();
@@ -168,19 +171,48 @@ class Canvas : public QGraphicsView {
         if (factor == 1)
             fit();
     }
-    void startDrawing(bool enable) {
-        drawMode = enable;
-        if (enable)
+    void clearDrafts() {
+        drawing.clear();
+        localFence.clear();
+        startDrawing(Off);
+    }
+    void startDrawing(Region mode) {
+        drawMode = mode;
+        pressed = {-1, -1};
+        candidate = {-1, -1};
+        if (mode != Off) {
             pressImage->dismiss();
-        if (drawingChanged)
-            drawingChanged(enable);
-        if (enable)
+            clearPoint();
             drawing.clear();
-        setDragMode(enable ? NoDrag : ScrollHandDrag);
-        viewport()->setCursor(enable ? Qt::CrossCursor : Qt::OpenHandCursor);
+            localFence.clear();
+        }
+        setDragMode(mode == Off ? ScrollHandDrag : NoDrag);
+        viewport()->setMouseTracking(mode == Fence);
+        viewport()->setCursor(mode == Off ? Qt::OpenHandCursor : Qt::CrossCursor);
+        if (drawingChanged)
+            drawingChanged();
+        viewport()->update();
+    }
+    void fenceDoubleClick(const QPoint &pos) {
+        const auto p = mapToScene(pos);
+        if (p.x() < 0 || p.y() < 0 || p.x() >= sourceSize.width() || p.y() >= sourceSize.height())
+            return;
+        // The first double-click arms a movable vertex. The second commits its final image position.
+        if (!choosingVertex()) {
+            candidate = p;
+        } else {
+            if (localFence.size() == 6)
+                localFence.removeFirst();
+            localFence << QPointF(std::floor(p.x()), std::floor(p.y()));
+            candidate = {-1, -1};
+        }
+        if (drawingChanged)
+            drawingChanged();
         viewport()->update();
     }
     void mousePressEvent(QMouseEvent *e) override {
+        if (drawMode == Fence)
+            return;
         if (!drawMode) {
             if (e->button() == Qt::LeftButton) {
                 pressed = e->pos();
@@ -199,6 +231,14 @@ class Canvas : public QGraphicsView {
         viewport()->update();
     }
     void mouseMoveEvent(QMouseEvent *e) override {
+        if (drawMode == Fence && choosingVertex()) {
+            const auto point = mapToScene(e->pos());
+            if (sceneData.sceneRect().contains(point)) {
+                candidate = point;
+                viewport()->update();
+            }
+            return;
+        }
         if (!drawMode && (e->buttons() & Qt::LeftButton) && pressed.x() >= 0 && pressed != e->pos()) {
             pressed = QPoint(-1, -1);
             pressImage->dismiss();
@@ -206,7 +246,7 @@ class Canvas : public QGraphicsView {
         QGraphicsView::mouseMoveEvent(e);
     }
     void selectPixel(const QPoint &pos, Pick action) {
-        if (!choosePoint || drawMode || previewImage.isNull() || !drawing.isEmpty())
+        if (!choosePoint || drawMode || previewImage.isNull() || !drawing.isEmpty() || !localFence.isEmpty())
             return;
         const auto scenePoint = mapToScene(pos);
         if (!sceneData.sceneRect().contains(scenePoint))
@@ -235,11 +275,16 @@ class Canvas : public QGraphicsView {
         selectPixel(e->pos(), Pick::Calibration);
         e->accept();
     }
-    void mouseDoubleClickEvent(QMouseEvent *) override {
+    void mouseDoubleClickEvent(QMouseEvent *event) override {
         pressed = QPoint(-1, -1);
         pressImage->dismiss();
-        if (drawMode)
-            startDrawing(false);
+        if (drawMode == Fence) {
+            if (event->button() == Qt::LeftButton)
+                fenceDoubleClick(event->pos());
+            return;
+        }
+        if (drawMode == Mask)
+            startDrawing(Off);
         else
             zoom(factor == 1 ? 2.0 : 1.0 / factor);
     }
@@ -325,6 +370,21 @@ class Canvas : public QGraphicsView {
                 p->fillRect(badge, QColor(10, 28, 40, 225));
                 p->drawText(badge, Qt::AlignCenter, text);
             }
+        if (hasFence()) {
+            auto points = tx.map(localFence);
+            if (choosingVertex())
+                points << tx.map(candidate);
+            const QColor red(240, 0, 0);
+            p->setPen(QPen(red, 2));
+            p->setBrush(Qt::NoBrush);
+            if (points.size() == 2)
+                p->drawLine(points[0], points[1]);
+            else if (points.size() >= 3)
+                p->drawConvexPolygon(points);
+            p->setBrush(red);
+            for (const auto &point : std::as_const(points))
+                p->drawEllipse(point, 3, 3);
+        }
         p->restore();
     }
 };
@@ -640,14 +700,8 @@ class TofuPage::Impl : public QObject {
         menu->addAction("全部 CSV…", this, [this] { exportCsv(); })->setObjectName("tofuFileCsv");
         menu->addAction("引导记录 CSV…", this, [this] { exportGuidance(); })
             ->setObjectName("tofuFileGuidance");
-        menu->addAction("设备历史统计…", this, [this] {
-            if (!deviceHistory)
-                deviceHistory = new TargetHistory(q, [this] { return pairedHost(); },
-                                                  [this](const QJsonObject &obj) { return send(0x10, obj); });
-            deviceHistory->bind(pairedHost());
-            deviceHistory->show();
-            deviceHistory->raise();
-        })->setObjectName("tofuFileHistory");
+        menu->addAction("设备历史统计…", this, [this] { historyWindow()->openStandalone(); })
+            ->setObjectName("tofuFileHistory");
         menu->addSeparator();
         menu->addAction("合成演示", this, [this] {
             emit q->manualDataSession();
@@ -726,8 +780,7 @@ class TofuPage::Impl : public QObject {
         follow->setChecked(true);
         connect(follow, &QCheckBox::clicked, this, [this](bool enabled) {
             if (enabled) {
-                canvas->drawing.clear();
-                canvas->startDrawing(false);
+                canvas->clearDrafts();
                 rebuild(true);
             }
         });
@@ -797,6 +850,14 @@ class TofuPage::Impl : public QObject {
         root->addWidget(split, 1);
     }
 
+    TargetHistory *historyWindow() {
+        if (!deviceHistory)
+            deviceHistory = new TargetHistory(
+                q, [this] { return pairedHost(); },
+                [this](const QJsonObject &obj) { return send(0x10, obj); });
+        deviceHistory->bind(pairedHost());
+        return deviceHistory;
+    }
     QString pairedHost() const {
         if (requested && onlineView && !bandHost.isEmpty() && hostName == bandHost &&
             socket.state() == QAbstractSocket::ConnectedState &&
@@ -1141,34 +1202,43 @@ class TofuPage::Impl : public QObject {
         auto *grid = new QGridLayout(shield);
         grid->setContentsMargins(6, 7, 6, 3);
         grid->setSpacing(4);
-        auto *draw = button("开始绘制区域", [this] {
-            if (canvas->drawMode) {
-                canvas->startDrawing(false);
-                note("已结束绘制。写入区域前请核对草稿");
-                return;
-            }
+        auto startRegion = [this](Canvas::Region mode) {
             if (canvas->previewImage.isNull()) {
                 note("请先接收设备图像或打开本地图片");
-                return;
+                return false;
             }
             if (onlineView) {
                 follow->setChecked(false);
                 if (current() < 0 || displayed.sequence != frames.at(current()).sequence) {
                     note("图像正在更新，请待显示完成后再绘制");
-                    return;
+                    return false;
                 }
             }
-            canvas->startDrawing(true);
-            note("左键选取 3–8 点，右键撤销，双击结束");
-        });
-        canvas->drawingChanged = [draw](bool active) {
-            draw->setText(active ? "结束绘制区域" : "开始绘制区域");
+            canvas->startDrawing(mode);
+            return true;
         };
-        grid->addWidget(draw, 0, 0);
-        grid->addWidget(button("清空区域", [this] {
+        auto *draw = button("开始绘制区域", [this, startRegion] {
+            if (canvas->drawMode == Canvas::Mask) {
+                canvas->startDrawing(Canvas::Off);
+                note("已结束绘制。写入区域前请核对草稿");
+            } else if (startRegion(Canvas::Mask)) {
+                note("左键选取 3–8 点，右键撤销，双击结束");
+            }
+        });
+        auto *toolsRow = new QHBoxLayout;
+        toolsRow->setSpacing(3);
+        toolsRow->addWidget(draw);
+        auto *toggleFence = new QPushButton("检测区");
+        toggleFence->setObjectName("tofuFenceToggle");
+        toggleFence->setCheckable(true);
+        toggleFence->setToolTip("展开或收起检测区草稿。仅在本机预览。");
+        toolsRow->addWidget(toggleFence);
+        grid->addLayout(toolsRow, 0, 0);
+        auto *clearMask = button("清空区域", [this] {
             confirm(15, {{"ControlType", "SetIgnoreArea"}, {"IgnoreArea", QJsonObject{{"AreaItem", 0}}}},
                     "清空设备的屏蔽区域");
-        }), 0, 1);
+        });
+        grid->addWidget(clearMask, 0, 1);
         auto *hide = new QPushButton("隐藏区域");
         hide->setCheckable(true);
         connect(hide, &QPushButton::toggled, this, [this, hide](bool hidden) {
@@ -1179,12 +1249,10 @@ class TofuPage::Impl : public QObject {
         });
         hide->setChecked(!QSettings().value("tofu/showShieldArea", true).toBool());
         grid->addWidget(hide, 0, 2);
-        grid->addWidget(button("取消绘制", [this] {
-            canvas->drawing.clear();
-            canvas->startDrawing(false);
-        }), 1, 0);
-        grid->addWidget(button("写入区域", [this] {
-            if (canvas->drawing.size() < 3 || !onlineView) {
+        auto *cancelMask = button("取消绘制", [this] { canvas->clearDrafts(); });
+        grid->addWidget(cancelMask, 1, 0);
+        auto *writeMask = button("写入区域", [this] {
+            if (canvas->hasFence() || canvas->drawing.size() < 3 || !onlineView) {
                 note("请在当前连接的图像上绘制 3–8 个点");
                 return;
             }
@@ -1194,9 +1262,75 @@ class TofuPage::Impl : public QObject {
             QJsonObject zone{{"AreaItem", 1}, {"AreaPoint", vertices}};
             confirm(15, {{"ControlType", "SetIgnoreArea"}, {"AreaCount", 1},
                          {"IgnoreArea", QJsonArray{zone}}}, "替换设备上的屏蔽区");
-        }), 1, 1);
+        });
+        grid->addWidget(writeMask, 1, 1);
         grid->addWidget(button("读取区域", [this] { send(14); }), 1, 2);
         body->addWidget(shield);
+
+        auto *fence = new QGroupBox("检测区草稿（仅本机）");
+        fence->setObjectName("tofuFence");
+        auto *local = new QGridLayout(fence);
+        auto *hint = label({});
+        hint->setWordWrap(true);
+        hint->setObjectName("tofuFenceHint");
+        auto *drawFence = button("开始绘制围栏", [this, startRegion, hint] {
+            if (canvas->drawMode == Canvas::Fence) {
+                if (canvas->localFence.size() < 3) {
+                    hint->setText("检测区至少需要 3 个点。继续绘制或清除本机草稿。");
+                    return;
+                }
+                canvas->startDrawing(Canvas::Off);
+                note("检测区仅在当前画面预览，未写入设备。");
+            } else if (startRegion(Canvas::Fence)) {
+                note("检测区仅供本机预览，超过 6 点时移除最早的点。");
+            }
+        });
+        drawFence->setObjectName("tofuFenceDraw");
+        auto *clearFence = button("清除本机草稿", [this] {
+            if (canvas->hasFence()) {
+                canvas->clearDrafts();
+                note("已清除本机检测区草稿。");
+            }
+        });
+        clearFence->setObjectName("tofuFenceClear");
+        auto *count = label({});
+        count->setObjectName("tofuFenceCount");
+        local->addWidget(drawFence, 0, 0);
+        local->addWidget(clearFence, 0, 1);
+        local->addWidget(count, 0, 2);
+        local->addWidget(hint, 1, 0, 1, 3);
+        body->addWidget(fence);
+        fence->hide();
+        connect(toggleFence, &QPushButton::toggled, this, [this, fence](bool open) {
+            if (!open && canvas->hasFence())
+                canvas->clearDrafts();
+            fence->setVisible(open);
+            if (open)
+                QTimer::singleShot(0, fence, [this, fence] { controlScroll->ensureWidgetVisible(fence); });
+        });
+        canvas->drawingChanged = [this, draw, drawFence, clearFence, clearMask, cancelMask, writeMask, count,
+                                  hint] {
+            const bool localOnly = canvas->hasFence();
+            const bool active = canvas->drawMode == Canvas::Fence;
+            draw->setText(canvas->drawMode == Canvas::Mask ? "结束绘制区域" : "开始绘制区域");
+            drawFence->setText(active ? "结束绘制围栏" : "开始绘制围栏");
+            clearFence->setEnabled(localOnly);
+            clearMask->setEnabled(!localOnly);
+            cancelMask->setEnabled(!localOnly);
+            writeMask->setEnabled(!localOnly);
+            count->setText(QString::number(canvas->localFence.size()) + " / 6");
+            if (!active)
+                hint->setText("切换绘制模式、切换画面或收起检测区会清除草稿。");
+            else if (canvas->choosingVertex())
+                hint->setText("移动鼠标预览位置，再次双击落点。");
+            else if (canvas->localFence.size() == 6)
+                hint->setText("已选满 6 点，再加点会移除最早的点。");
+            else if (canvas->localFence.size() >= 3)
+                hint->setText("可结束绘制，或双击继续选点。");
+            else
+                hint->setText("双击开始选点，共绘制 3–6 个点。");
+        };
+        canvas->drawingChanged();
 
         auto *files = new QHBoxLayout;
         auto *menu = new QMenu(upload);
@@ -1479,9 +1613,9 @@ class TofuPage::Impl : public QObject {
             maintenance->busy() || schedule.active() || schedule.pending() ||
             socket.state() != QAbstractSocket::ConnectedState ||
             socket.peerAddress() != QHostAddress(hostName) || !arm->isChecked() || canvas->drawMode ||
-            !canvas->drawing.isEmpty() || !follow->isChecked() || canvas->previewImage.isNull() ||
-            canvas->sourceSize != Alignment::sensor || !poseAt.isValid() || poseAt.elapsed() > 5000 ||
-            !frameAt.isValid() || frameAt.elapsed() > 5000)
+            !canvas->drawing.isEmpty() || !canvas->localFence.isEmpty() || !follow->isChecked() ||
+            canvas->previewImage.isNull() || canvas->sourceSize != Alignment::sensor || !poseAt.isValid() ||
+            poseAt.elapsed() > 5000 || !frameAt.isValid() || frameAt.elapsed() > 5000)
             return false;
         if (calibrate && (!peerPoseAt.isValid() || peerPoseAt.elapsed() > 5000))
             return false;
@@ -2033,8 +2167,6 @@ class TofuPage::Impl : public QObject {
         follow->setVisible(false);
         displayed = {};
         canvas->zones.clear();
-        canvas->drawing.clear();
-        canvas->startDrawing(false);
         canvas->setImage({}, {});
         folder->setText(title);
         folder->setToolTip(title);
@@ -2320,6 +2452,9 @@ void TofuPage::setPort(int port) {
     if (!d->requested)
         d->port->setValue(port);
 }
+tofu::TargetHistory *TofuPage::targetHistory() {
+    return d->historyWindow();
+}
 QString TofuPage::currentHost() const {
     return d->requested ? d->hostName : d->host->text().trimmed();
 }
@@ -2436,7 +2571,7 @@ int TofuPage::selfTest(const QString &directory) {
         return bad("preview-to-native scale");
     canvas->zoom(2.);
     canvas->centerOn(3000, 2000);
-    canvas->startDrawing(true);
+    canvas->startDrawing(Canvas::Mask);
     QPointF click = canvas->viewport()->rect().center();
     QMouseEvent press(QEvent::MouseButtonPress, click, click, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     QApplication::sendEvent(canvas->viewport(), &press);

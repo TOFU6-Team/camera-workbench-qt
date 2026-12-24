@@ -2,6 +2,9 @@
 #include "DeskPolicy.h"
 #include "LogReport.h"
 #include "Language.h"
+#include "Operators.h"
+#include "tofu/TargetHistory.h"
+#include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
 #include <QPrintPreviewDialog>
 #include <QPrinter>
@@ -289,7 +292,19 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         output("打印", "Print", 0);
         output("导出 PDF", "Pdf", 1);
         output("导出 Excel", "Xlsx", 2);
-        v->addWidget(statisticsTools);
+        statisticsBar = new QWidget;
+        auto *bar = new QHBoxLayout(statisticsBar);
+        bar->setContentsMargins(0, 0, 0, 0);
+        bar->addWidget(statisticsTools, 1);
+        readDevice = new QPushButton("读取设备记录…");
+        readDevice->setObjectName("statisticsReadDevice");
+        readDevice->setEnabled(false);
+        bar->addWidget(readDevice);
+        auto *saved = new QPushButton("已存设备记录…");
+        saved->setObjectName("statisticsDeviceCache");
+        connect(saved, &QPushButton::clicked, this, &Journal::viewDeviceHistory);
+        bar->addWidget(saved);
+        v->addWidget(statisticsBar);
         chart = new Histogram;
         v->addWidget(chart);
     }
@@ -464,6 +479,141 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
     });
     refresh();
 }
+// The device does not attach a channel or a request ID. Resolve the live session
+// before sending and again before committing a complete response.
+void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, int)> resolve) {
+    if (!readDevice || !device || !resolve || readDevice->isEnabled())
+        return;
+    readDevice->setEnabled(true);
+    connect(readDevice, &QPushButton::clicked, this, [this, device = QPointer<TofuPage>(device), resolve] {
+        if (!device || !validRange()) {
+            refresh();
+            return;
+        }
+        const auto ip = device->currentHost(), user = store.operatorName;
+        const int port = device->connectedPort(), ch = resolve(ip, port);
+        auto valid = [self = QPointer<Journal>(this), device, resolve, ip, port, ch, user] {
+            if (!self || !device || !self->isVisible() || !Operators::allowed(self->store.permissions, 5) ||
+                self->store.operatorName != user || self->category->currentData() != "统计" || ch < 1 ||
+                ch > VideoPage::ChannelCount || !port || ip.isEmpty())
+                return false;
+            const auto address = self->source->text().trimmed();
+            return (self->selectedChannel() < 0 || self->selectedChannel() == ch) &&
+                   (address.isEmpty() || address == ip) && device->currentHost() == ip &&
+                   device->connectedPort() == port && resolve(ip, port) == ch;
+        };
+        auto persist = [this, valid, ip, port, ch](const tofu::TargetHistory::Days &days) {
+            if (!valid() || !store.db.transaction())
+                return false;
+            QSqlQuery q(store.db);
+            bool ok =
+                q.exec(
+                    "CREATE TABLE IF NOT EXISTS device_hourly("
+                    "source TEXT NOT NULL,port INTEGER NOT NULL,channel INTEGER NOT NULL,"
+                    "day TEXT NOT NULL,hour INTEGER NOT NULL,c1 INTEGER NOT NULL,c2 INTEGER NOT NULL,"
+                    "c3 INTEGER NOT NULL,c4 INTEGER NOT NULL,PRIMARY KEY(source,port,channel,day,hour))") &&
+                q.prepare("INSERT INTO device_hourly(source,port,channel,day,hour,c1,c2,c3,c4)"
+                          " VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source,port,channel,day,hour)"
+                          " DO UPDATE SET c1=excluded.c1,c2=excluded.c2,c3=excluded.c3,c4=excluded.c4");
+            for (auto day = days.cbegin(); ok && day != days.cend(); ++day) {
+                for (int hour = 0; ok && hour < 24; ++hour) {
+                    q.bindValue(0, ip);
+                    q.bindValue(1, port);
+                    q.bindValue(2, ch);
+                    q.bindValue(3, day.key().toString(Qt::ISODate));
+                    q.bindValue(4, hour);
+                    for (int index = 0; index < 4; ++index)
+                        q.bindValue(5 + index, day.value().at(hour)[index]);
+                    ok = q.exec();
+                }
+            }
+            if (ok && valid() && store.db.commit())
+                return true;
+            store.db.rollback();
+            return false;
+        };
+        if (!valid()) {
+            summary->setText("请连接已绑定的设备，并选择对应通道和完整 IP，或清除筛选。");
+            return;
+        }
+        if (!device->targetHistory()->openChannel(ip, port, ch, from->date(), until->date(), valid, persist))
+            summary->setText("请确认同一设备已登录并接通数据通道。查询进行中请稍候，中断后请重连。");
+    });
+}
+
+void Journal::viewDeviceHistory() {
+    if (!validRange() || !Operators::allowed(store.permissions, 5))
+        return;
+    const QString ip = source->text().trimmed();
+    const int ch = selectedChannel();
+    const QString empty = "所选日期、来源和通道没有已存设备记录。";
+    if (!store.db.tables().contains("device_hourly")) {
+        summary->setText(empty);
+        return;
+    }
+    QString sql = "SELECT day,hour,c1,c2,c3,c4,source,port,channel FROM device_hourly WHERE 1=1";
+    sql += dateClause("day", comparing());
+    if (!ip.isEmpty())
+        sql += " AND source=?";
+    if (ch >= 0)
+        sql += " AND channel=?";
+    QSqlQuery q(store.db);
+    q.prepare(sql + " ORDER BY day,channel,source,port,hour LIMIT 8785");
+    bindDates(q, from->date(), until->date(), comparing());
+    if (!ip.isEmpty())
+        q.addBindValue(ip);
+    if (ch >= 0)
+        q.addBindValue(ch);
+    if (!q.exec())
+        return summary->setText(q.lastError().text());
+    QList<QStringList> results;
+    QByteArray bytes("Date,Hour,Class1,Class2,Class3,Class4,DeviceIP,DataPort,Channel\r\n");
+    while (q.next()) {
+        QStringList cells, escaped;
+        for (int col = 0; col < 9; ++col) {
+            cells << q.value(col).toString();
+            escaped << csv(cells.last());
+        }
+        results.append(cells);
+        bytes += (escaped.join(',') + "\r\n").toUtf8();
+    }
+    if (q.lastError().isValid())
+        return summary->setText(q.lastError().text());
+    if (results.isEmpty())
+        return summary->setText(empty);
+    if (results.size() > 8784)
+        return summary->setText("超过 8784 行，请缩短日期范围或指定来源和通道。");
+    auto *dialog = new QDialog(this);
+    dialog->setObjectName("statisticsHistoryDialog");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle("已存设备小时记录");
+    dialog->resize(920, 520);
+    auto *body = new QVBoxLayout(dialog);
+    auto *table = new QTableWidget(int(results.size()), 9);
+    table->setObjectName("statisticsHistoryRows");
+    table->setHorizontalHeaderLabels(
+        {"日期", "小时", "Class1", "Class2", "Class3", "Class4", "来源", "数据端口", "通道"});
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setAlternatingRowColors(true);
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
+    for (int row = 0; row < results.size(); ++row)
+        for (int col = 0; col < 9; ++col)
+            table->setItem(row, col, new QTableWidgetItem(results.at(row).at(col)));
+    body->addWidget(table);
+    auto *save = new QPushButton("导出 CSV…");
+    save->setObjectName("statisticsHistoryExport");
+    body->addWidget(save, 0, Qt::AlignRight);
+    connect(save, &QPushButton::clicked, dialog, [this, dialog, bytes, user = store.operatorName] {
+        const auto path =
+            QFileDialog::getSaveFileName(dialog, "导出设备小时统计", "device-hourly.csv", "CSV (*.csv)");
+        if (!path.isEmpty() && user == store.operatorName && Operators::allowed(store.permissions, 5) &&
+            !tofu::writeFile(path, bytes, false))
+            QMessageBox::warning(dialog, "导出失败", "设备记录导出失败。");
+    });
+    dialog->show();
+}
+
 void Journal::showStatistics() {
     if (logs)
         return;
@@ -746,7 +896,7 @@ void Journal::refresh() {
             b->setVisible(stats && store.permissions == 127);
             b->setEnabled(stats && store.permissions == 127 && validRange());
         }
-        statisticsTools->setVisible(stats);
+        statisticsBar->setVisible(stats);
         statisticsTools->setEnabled(false);
         csvButton->setText(stats ? "原始报文 CSV" : "导出 CSV");
         csvButton->setEnabled(!stats);

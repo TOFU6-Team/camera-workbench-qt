@@ -24,6 +24,8 @@ class CameraTools final : public QObject {
     std::function<bool(const QByteArray &)> emergencyStop;
     std::function<QImage()> image;
     void refresh(QString ip, int head, int camera, bool ready, QByteArray pose, bool fresh);
+    // -1 = no profile direction, 0 = normal, 1 = reverse. Channel changes invalidate old views.
+    void setScanDirection(const QString &ip, int channel, int direction);
     bool receive(int code, const QByteArray &data, const QString &error);
     bool busy() const { return active != Idle; }
     void interrupt(bool endSession = false);
@@ -60,6 +62,8 @@ class CameraTools final : public QObject {
     QTimer delay;
     Operation active = Idle;
     QString address, label;
+    QString scanAddress;
+    int scanChannel = -1, scanDirection = -1;
     int ptzId = -1, lensId = -1, pending = 0, step = 0, confirmedSpeed = 1;
     int presetRow = -1, presetNumber = 0, presetColumn = 0;
     quint64 revision = 0;

@@ -34,7 +34,7 @@ class MainMaintenance final : public QWidget {
     QLabel *info, *status;
     QComboBox *item;
     QProgressBar *progress;
-    QPushButton *restart, *restore, *upgrade, *trial, *cancel;
+    QPushButton *password, *restart, *restore, *upgrade, *trial, *cancel;
     tofu::FirmwareTransfer transfer;
     bool matches(const Session &before) const;
     void startAction(bool reboot);

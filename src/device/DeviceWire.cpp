@@ -35,6 +35,8 @@ QString commandName(int code) {
         return "注销";
     case 0x0A03:
         return "心跳";
+    case 0x0A04:
+        return "修改设备密码";
     case 0x0B33:
         return "屏蔽区";
     case 0x0B36:
@@ -330,6 +332,8 @@ static QString error(int code, const QByteArray &p) {
     }
     if ((code == 0x0E02 || code == 0x0E03 || code == 0x0D0F || code == 0x0D10) && p.size() != 1)
         return "升级应答长度不符";
+    if (code == 0x0A04 && p.size() != 1)
+        return "改密应答长度不符";
     if (code == 0x0B33 && p.size() != 1)
         return "屏蔽区应答长度不符";
     if (code == 0x0B14 || code == 0x0E04) {
@@ -511,6 +515,8 @@ bool Session::ready() const {
 }
 
 bool Session::request(int code, const QByteArray &payload) {
+    if (current == 0x0A04 || (code == 0x0A04 && (!authenticated || !idle() || payload.isEmpty())))
+        return false;
     if (!ready() || queue.size() >= 32 || payload.size() > 65535)
         return false;
     queue.enqueue({code, payload});
@@ -519,7 +525,7 @@ bool Session::request(int code, const QByteArray &payload) {
 }
 
 bool Session::control(const QByteArray &data) {
-    if (!ready() || data.size() != 8)
+    if (!ready() || current == 0x0A04 || data.size() != 8)
         return false;
     auto packet = encode(0x0D0C, data);
     if (socket.write(packet) != packet.size())
@@ -572,7 +578,7 @@ void Session::fail(const QString &issue, bool transient) {
         return;
     const auto code = current;
     // Never replay credentials when the peer closed during authentication.
-    transientFailure = transient && !protocolFault && code != 0x0A01 && code != 0x0A02;
+    transientFailure = transient && !protocolFault && code != 0x0A01 && code != 0x0A02 && code != 0x0A04;
     if (code != 0x0A02)
         emit response(code, {}, issue, {});
     cancel();
@@ -593,7 +599,11 @@ void Session::resolve(const QByteArray &data, const QString &issue, const QByteA
     }
     if ((code == 0x0E05 || code == 0x0B1E) && issue.isEmpty())
         identified = true;
-    emit response(code, data, issue, frame);
+    // Never forward echoed account fields or a malformed password reply to observers.
+    if (code == 0x0A04)
+        emit response(code, data.size() == 1 && invalid(frame).isEmpty() ? data : QByteArray{}, issue, {});
+    else
+        emit response(code, data, issue, frame);
     if (code == 0x0A01 && !issue.isEmpty())
         cancel();
     else

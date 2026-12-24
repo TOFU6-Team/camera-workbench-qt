@@ -217,6 +217,60 @@ QWidget *clockPanel() {
     return widget;
 }
 
+namespace {
+// Four visual roles sampled on the original settings page in each of its 18 styles.
+// Keep stable preference IDs separate from translated menu names.
+struct Theme {
+    const char *name;
+    QRgb surface, field, selected, border;
+};
+constexpr Theme themes[] = {
+    {"黑蓝色", 0x1b3149, 0x243d5b, 0x265687, 0x0f1f2f}, {"软件黑", 0x444444, 0x525252, 0x525252, 0x242424},
+    {"视频黑", 0x44494f, 0x343841, 0x478cb6, 0x32363f}, {"深黑色", 0x1f2026, 0x141518, 0x0074bf, 0x111214},
+    {"深蓝色", 0x0e1a32, 0x133050, 0x033967, 0x132743}, {"深灰色", 0xebecf0, 0xdde0e7, 0xdde0e7, 0xa9acb5},
+    {"扁平黑", 0x2e2f30, 0x404244, 0x262829, 0x67696b}, {"扁平蓝", 0xeaf7ff, 0xdef0fe, 0xc0def5, 0xc0dcf2},
+    {"扁平灰", 0xffffff, 0xf6f6f6, 0xf6f6f6, 0xb6b6b6}, {"浅黑色", 0x616f76, 0x708090, 0x708090, 0x738393},
+    {"浅蓝色", 0xeaf7ff, 0xdaefff, 0xdaefff, 0xc0dcf2}, {"浅灰色", 0xf0f0f0, 0xf7f7f7, 0xf7f7f7, 0xd4d0c8},
+    {"普通黑", 0x464646, 0x575757, 0x575757, 0x353535}, {"普通蓝", 0xcfddee, 0xcaddf3, 0xcaddf3, 0x7f9ab8},
+    {"普通灰", 0xf0f0f0, 0xc1c1c1, 0xc1c1c1, 0xa9a9a9}, {"大蓝色", 0x041f56, 0x042e6a, 0x123c78, 0x021a4a},
+    {"大紫色", 0x23253e, 0x2d2e4d, 0x413e6a, 0x1a1e30}, {"大银色", 0xf5f5f5, 0xe7e9eb, 0xe7e9eb, 0xb2b6b9},
+};
+QColor blend(QColor a, QColor b, int percent) {
+    auto merge = [percent](int x, int y) { return (x * (100 - percent) + y * percent + 50) / 100; };
+    return QColor(merge(a.red(), b.red()), merge(a.green(), b.green()), merge(a.blue(), b.blue()));
+}
+} // namespace
+QStringList themeNames() {
+    QStringList result;
+    for (auto &entry : themes)
+        result.append(QString::fromUtf8(entry.name));
+    return result;
+}
+int themeIndex() {
+    const QSettings settings;
+    const int selected = settings.value("desktop/themeIndex", -1).toInt();
+    if (selected >= 0 && selected < int(std::size(themes)))
+        return selected;
+    switch (settings.value("desktop/style", 0).toInt()) {
+    case 1:
+        return 4;
+    case 2:
+        return 6;
+    default:
+        return 2;
+    }
+}
+void information(QWidget *parent, const QString &title, const QString &body) {
+    const int seconds = QSettings().value("desktop/tipSeconds", 3).toInt();
+    if (seconds == 10000)
+        return;
+    QMessageBox box(QMessageBox::Information, title, body, QMessageBox::Ok, parent);
+    box.setTextFormat(Qt::PlainText);
+    if (seconds > 0)
+        QTimer::singleShot(qMin(120, seconds) * 1000, &box, &QDialog::accept);
+    box.exec();
+}
+
 void theme() {
     QPalette p;
     p.setColor(QPalette::Window, QColor("#41464e"));
@@ -278,27 +332,91 @@ void theme() {
         QMenu::item:selected {background:#4387b0;color:#fff}
         QMenu::item:disabled {color:#858c99}
     )");
-    const int style = QSettings().value("desktop/style", 0).toInt();
-    if (style == 1 || style == 2) {
-        auto tone = [style](QColor color) {
-            const int value = color.value();
-            if (value > 198 || color.saturation() > 100)
-                return color;
-            if (style == 1)
-                return QColor::fromHsv(212, qMin(145, 38 + color.saturation() * 2), qMax(24, value - 8));
-            const int grey = qMax(19, value - 16);
-            return QColor(grey, grey + 1, grey + 3);
-        };
-        for (auto role : {QPalette::Window, QPalette::Base, QPalette::AlternateBase, QPalette::Button,
-                          QPalette::Dark, QPalette::Light, QPalette::Mid, QPalette::ToolTipBase})
-            p.setColor(role, tone(p.color(role)));
-        const QRegularExpression hues(QStringLiteral("#[0-9a-fA-F]{6}"));
-        auto matches = hues.globalMatch(sheet);
-        while (matches.hasNext()) {
-            const auto match = matches.next();
-            sheet.replace(match.capturedStart(), 7, tone(QColor(match.captured())).name());
-        }
+    const auto &t = themes[themeIndex()];
+    const QColor bg = QColor::fromRgb(t.surface), field = QColor::fromRgb(t.field),
+                 selected = QColor::fromRgb(t.selected), edge = QColor::fromRgb(t.border);
+    const bool light = bg.lightness() > 160;
+    const QColor ink(light ? "#17212a" : "#f2f4f8");
+    const QColor subdued = blend(bg, ink, 60);
+    const QColor outline = blend(edge, ink, light ? 22 : 10);
+    const QColor checked = light ? blend(selected, QColor("#38688d"), 20) : selected;
+    const QColor activeText = light ? QColor("#101c26") : QColor(Qt::white);
+    const QColor other = blend(bg, ink, 5);
+    const QColor hover = blend(field, ink, 12);
+    const QColor marker = light ? QColor("#336991") : QColor("#78bee8");
+    for (auto r : {QPalette::WindowText, QPalette::ButtonText, QPalette::Text, QPalette::ToolTipText}) {
+        p.setColor(r, ink);
+        p.setColor(QPalette::Disabled, r, subdued);
     }
+    p.setColor(QPalette::Window, bg);
+    p.setColor(QPalette::Base, bg);
+    p.setColor(QPalette::Button, field);
+    p.setColor(QPalette::AlternateBase, other);
+    p.setColor(QPalette::Mid, outline);
+    p.setColor(QPalette::Light, blend(bg, Qt::white, 17));
+    p.setColor(QPalette::Dark, edge);
+    p.setColor(QPalette::Highlight, checked);
+    p.setColor(QPalette::HighlightedText, activeText);
+    p.setColor(QPalette::PlaceholderText, subdued);
+    p.setColor(QPalette::ToolTipBase, field);
+    auto tone = [&](QColor old) -> QColor {
+        switch (old.rgb() & 0xffffff) {
+        case 0x438db8:
+        case 0x448bb5:
+        case 0x478eb8:
+        case 0x3c89b9:
+        case 0x4387b0:
+        case 0x39759b:
+        case 0x326d94:
+            return checked;
+        case 0x55a0ca:
+        case 0x505e70:
+        case 0x525964:
+            return hover;
+        case 0x59a8d6:
+        case 0x679bc0:
+            return marker;
+        case 0x42474f:
+            return bg;
+        case 0x3d424a:
+            return other;
+        case 0x444a54:
+            return blend(field, Qt::white, 6);
+        case 0x969fac:
+        case 0x929ba9:
+        case 0x858c99:
+            return subdued;
+        case 0x626c77:
+            return blend(field, ink, 33);
+        case 0xffffff:
+            return activeText;
+        default:
+            if (old.value() > 190)
+                return ink;
+            return old.value() < 66 || old.saturation() > 100 ? outline : field;
+        }
+    };
+    const QRegularExpression hues(QStringLiteral("#(?:[0-9a-fA-F]{6}|fff)\\b"));
+    const auto base = sheet;
+    auto matches = hues.globalMatch(base);
+    sheet.clear();
+    qsizetype pos = 0;
+    while (matches.hasNext()) {
+        auto hit = matches.next();
+        sheet += base.mid(pos, hit.capturedStart() - pos) + tone(QColor(hit.captured())).name();
+        pos = hit.capturedEnd();
+    }
+    sheet += base.mid(pos);
+    // The icons and the fixed video/telemetry overlays are light foregrounds.
+    if (light)
+        sheet += QStringLiteral(R"(
+        QWidget#mast,QStatusBar {background:#384554;color:white}
+        QStatusBar QCheckBox,QWidget#mast QLabel {color:white}
+        QToolButton[menuTop="true"],QToolButton[menuSide="true"] {background:#455567;color:white}
+        QToolButton[menuTop="true"]:checked,QToolButton[menuSide="true"]:checked {background:#2876a0;color:white}
+        QToolButton[menuTop="true"]:hover,QToolButton[menuSide="true"]:hover {background:#537590;color:white}
+        QPushButton:checked,QToolButton:checked,QPushButton[primary="true"] {border-color:#326d94}
+    )");
     qApp->setPalette(p);
     qApp->setStyleSheet(sheet);
 }

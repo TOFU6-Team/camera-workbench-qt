@@ -6,10 +6,21 @@
 #include <functional>
 
 namespace tofu {
-// Device daily totals live only in this window. They are unrelated to per-frame AIInfo.
+// One pending TargetCount at a time on the live socket, independent of per-frame AIInfo.
 class TargetHistory final : public QDialog {
+  public:
     using Row = std::array<int, 4>;
     using Days = QMap<QDate, QList<Row>>;
+
+  private:
+    QString routeIp;
+    int routePort = 0, routeChannel = 0;
+    std::function<bool()> valid;
+    std::function<bool(const Days &)> store;
+    QDate begin, end, presetFrom, presetUntil;
+    QCheckBox *range = new QCheckBox("连续日期");
+    QLabel *toLabel = new QLabel("至");
+    QLabel *context = new QLabel;
     QDateEdit *first = new QDateEdit(QDate::currentDate()), *last = new QDateEdit(QDate::currentDate());
     QPushButton *fetch = new QPushButton("读取设备记录"), *save = new QPushButton("导出 CSV…");
     QTableWidget *table = new QTableWidget(0, 6);
@@ -19,6 +30,7 @@ class TargetHistory final : public QDialog {
     QByteArray csv;
     bool expired = false;
 
+    bool bound() const { return !routeChannel || (host == routeIp && valid && valid()); }
     void clearResult(const QString &text) {
         table->setRowCount(0);
         csv.clear();
@@ -27,9 +39,29 @@ class TargetHistory final : public QDialog {
     }
     void finish(const QString &text) {
         timeout.stop();
+        // Invalidate the target, but keep the channel mode until the user explicitly
+        // reopens the query. A fresh TCP connection alone cannot verify the route.
+        if (routeChannel && (expired || !bound())) {
+            valid = {};
+            store = {};
+            routeIp.clear();
+            routePort = 0;
+            context->clear();
+            context->hide();
+            range->setEnabled(false);
+            first->setEnabled(false);
+            last->setEnabled(false);
+            fetch->setEnabled(false);
+            clearResult(
+                expired || host.isEmpty()
+                    ? "读取条件已失效。请确认控制登录，重新勾选「登录后联接 8089」，再从统计页打开读取窗口。"
+                    : "数据通道已连接。请从统计页重新打开读取窗口，核对设备和通道。");
+            return;
+        }
+        range->setEnabled(true);
         first->setEnabled(true);
         last->setEnabled(true);
-        fetch->setEnabled(!host.isEmpty() && !expired);
+        fetch->setEnabled(!host.isEmpty() && !expired && bound());
         note->setText(text);
     }
     bool parse(const QJsonArray &content, Days &days) const {
@@ -39,8 +71,8 @@ class TargetHistory final : public QDialog {
             const auto raw = object.value("date").toString();
             const auto date = QDate::fromString(raw, "yyyyMMdd");
             const auto counts = object.value("count").toArray();
-            if (!date.isValid() || date.toString("yyyyMMdd") != raw || date < first->date() ||
-                date > last->date() || days.contains(date) || counts.size() != 24)
+            if (!date.isValid() || date.toString("yyyyMMdd") != raw || date < begin || date > end ||
+                days.contains(date) || counts.size() != 24)
                 return false;
             auto &hours = days[date];
             for (const auto &hour : counts) {
@@ -70,23 +102,47 @@ class TargetHistory final : public QDialog {
         resize(700, 475);
         auto *body = new QVBoxLayout(this);
         body->addWidget(new QLabel("按设备日期查看小时计数。原版默认关闭此功能，类别含义由设备定义。"));
+        body->addWidget(context);
+        context->hide();
         auto *line = new QHBoxLayout;
         first->setObjectName("tofuHistoryStart");
         last->setObjectName("tofuHistoryEnd");
         fetch->setObjectName("tofuHistoryRead");
         save->setObjectName("tofuHistoryExport");
         note->setObjectName("tofuHistoryStatus");
+        note->setWordWrap(true);
+        context->setObjectName("tofuHistoryContext");
         table->setObjectName("tofuHistoryRows");
         for (auto *edit : {first, last}) {
             edit->setDisplayFormat("yyyy-MM-dd");
             edit->setCalendarPopup(true);
             connect(edit, &QDateEdit::dateChanged, this, [this] {
-                if (!host.isEmpty() && !expired)
-                    clearResult(host + " · 选择起止日期后读取");
+                if (!host.isEmpty() && !expired && bound())
+                    clearResult(host + (routeChannel ? " · 选择日期后读取" : " · 选择起止日期后读取"));
             });
         }
+        range->setObjectName("tofuHistoryRange");
+        line->addWidget(range);
+        range->hide();
+        connect(range, &QCheckBox::toggled, this, [this](bool on) {
+            if (!routeChannel || !bound())
+                return;
+            toLabel->setVisible(on);
+            last->setVisible(on);
+            if (on) {
+                first->setDate(presetFrom);
+                last->setDate(presetUntil);
+            } else {
+                last->setDate(first->date());
+            }
+            clearResult(host + " · 选择日期后读取");
+        });
+        connect(first, &QDateEdit::dateChanged, this, [this](QDate day) {
+            if (routeChannel && !range->isChecked())
+                last->setDate(day);
+        });
         line->addWidget(first);
-        line->addWidget(new QLabel("至"));
+        line->addWidget(toLabel);
         line->addWidget(last);
         line->addStretch();
         line->addWidget(fetch);
@@ -107,12 +163,16 @@ class TargetHistory final : public QDialog {
             finish("读取超时。请重连数据通道后重试。");
         });
         connect(fetch, &QPushButton::clicked, this, [this, paired, send] {
-            if (host.isEmpty() || host != paired())
+            if (host.isEmpty() || host != paired() || !bound() ||
+                (routeChannel && !range->isChecked() && first->date() != last->date()))
                 return detach();
             clearResult(host + " · 正在读取…");
-            const auto span = first->date().daysTo(last->date());
+            begin = first->date();
+            end = last->date();
+            const auto span = begin.daysTo(end);
             if (span < 0 || span >= 366)
                 return finish("请按日期顺序选择，单次最多显示 366 天。");
+            range->setEnabled(false);
             first->setEnabled(false);
             last->setEnabled(false);
             fetch->setEnabled(false);
@@ -123,15 +183,75 @@ class TargetHistory final : public QDialog {
                 finish("发送失败，请检查数据通道。");
         });
         connect(save, &QPushButton::clicked, this, [this] {
+            if (!bound())
+                return detach();
             const auto bytes = csv;
             const auto path =
                 QFileDialog::getSaveFileName(this, "导出设备小时统计", "device-hourly.csv", "CSV (*.csv)");
-            if (!path.isEmpty() && !bytes.isEmpty() && csv == bytes)
+            if (!path.isEmpty() && !bytes.isEmpty() && csv == bytes && bound())
                 note->setText(writeFile(path, bytes, false) ? "已导出 " + path : "导出失败");
         });
         detach();
     }
+    void openStandalone() {
+        if (routeChannel && !timeout.isActive()) {
+            routeChannel = routePort = 0;
+            valid = {};
+            store = {};
+            context->hide();
+            range->hide();
+            toLabel->show();
+            last->show();
+            table->setColumnCount(6);
+            table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+            clearResult({});
+            finish(expired          ? "读取超时。请重连数据通道后重试。"
+                   : host.isEmpty() ? "请先通过同一 IP 登录控制通道并联接图像数据。"
+                                    : host + " · 选择起止日期后读取");
+        }
+        show();
+        raise();
+    }
+    bool openChannel(const QString &ip, int port, int channel, QDate from, QDate until,
+                     std::function<bool()> guard, std::function<bool(const Days &)> saveDays) {
+        if (timeout.isActive() || expired || ip.isEmpty() || ip != host || channel < 1 || !guard())
+            return false;
+        routeIp = ip;
+        routePort = port;
+        routeChannel = channel;
+        valid = std::move(guard);
+        store = std::move(saveDays);
+        // The QDate/QDate/channel overload of showDateSelect uses one day for both bounds.
+        presetFrom = from;
+        presetUntil = until;
+        range->setChecked(false);
+        range->show();
+        toLabel->hide();
+        last->hide();
+        first->setDate(QDate::currentDate());
+        last->setDate(first->date());
+        clearResult({});
+        table->setColumnCount(9);
+        table->setHorizontalHeaderLabels(
+            {"日期", "小时", "Class1", "Class2", "Class3", "Class4", "来源", "数据端口", "通道"});
+        table->horizontalHeader()->setSectionResizeMode(6, QHeaderView::ResizeToContents);
+        context->setText(
+            QString("%1:%2 · 通道 %3 · 默认读取单日，设备记录单独保存。").arg(host).arg(port).arg(channel));
+        context->show();
+        finish(host + " · 选择日期后读取");
+        resize(920, 520);
+        show();
+        raise();
+        return true;
+    }
+    void hideEvent(QHideEvent *event) override {
+        if (routeChannel && timeout.isActive())
+            detach();
+        QDialog::hideEvent(event);
+    }
     void detach(bool newSocket = false) {
+        valid = {};
+        store = {};
         expired = !newSocket && (expired || timeout.isActive());
         host.clear();
         clearResult({});
@@ -148,6 +268,8 @@ class TargetHistory final : public QDialog {
     void receive(const QString &address, const QJsonObject &obj) {
         if (!timeout.isActive() || host.isEmpty() || address != host)
             return;
+        if (!bound() || begin != first->date() || end != last->date())
+            return detach();
         const auto content = obj.value("Content");
         if (!content.isArray() || obj.contains("Error") || obj.contains("Result"))
             return finish("设备拒绝或应答格式不受支持。");
@@ -156,7 +278,10 @@ class TargetHistory final : public QDialog {
         Days days;
         if (!parse(content.toArray(), days))
             return finish("记录格式错误。请核对日期和每小时四列计数。");
-        csv = "DeviceIP,Date,Hour,Class1,Class2,Class3,Class4\r\n";
+        if (routeChannel && (!store || !store(days)))
+            return finish("设备历史保存失败，原记录未更改。");
+        csv = routeChannel ? "Date,Hour,Class1,Class2,Class3,Class4,DeviceIP,DataPort,Channel\r\n"
+                           : "DeviceIP,Date,Hour,Class1,Class2,Class3,Class4\r\n";
         table->setRowCount(int(days.size()) * 24);
         int index = 0;
         for (auto it = days.cbegin(); it != days.cend(); ++it) {
@@ -164,13 +289,17 @@ class TargetHistory final : public QDialog {
                 QStringList cells{it.key().toString(Qt::ISODate), QString::number(hour)};
                 for (int n : it.value().at(hour))
                     cells << QString::number(n);
+                if (routeChannel)
+                    cells << host << QString::number(routePort) << QString::number(routeChannel);
                 for (int col = 0; col < cells.size(); ++col)
                     table->setItem(index, col, new QTableWidgetItem(cells.at(col)));
-                csv += (host + "," + cells.join(',') + "\r\n").toUtf8();
+                csv += ((routeChannel ? QString() : host + ",") + cells.join(',') + "\r\n").toUtf8();
                 ++index;
             }
         }
         save->setEnabled(true);
+        if (routeChannel)
+            return finish(QString("已单独保存 %1 行设备记录，未累加本机统计。").arg(index));
         finish(
             QString("%1 · 本次返回 %2 天，共 %3 行，未写入本机统计。").arg(host).arg(days.size()).arg(index));
     }
