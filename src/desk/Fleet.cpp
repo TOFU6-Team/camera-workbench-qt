@@ -862,7 +862,7 @@ class TileCanvas final : public QWidget {
         e->accept();
     }
 };
-Atlas::Atlas(Store &s) {
+Atlas::Atlas(Store &s, bool deferLocal) : pendingLocal(deferLocal) {
     auto *row = new QHBoxLayout(this);
     row->setContentsMargins(4, 4, 4, 4);
     row->setSpacing(5);
@@ -1096,8 +1096,18 @@ Atlas::Atlas(Store &s) {
         showLayer(true);
         s.log("地图", "选择本地瓦片目录");
     });
-    canvas->load(localMap());
+    // A saved network share or a protected Documents folder may pause directory
+    // enumeration. Do not access that folder while the monitor is starting.
+    canvas->load(pendingLocal ? QString{} : localMap());
     showLayer(true);
+}
+
+void Atlas::loadLocalOnce() {
+    if (!pendingLocal)
+        return;
+    pendingLocal = false;
+    canvas->load(localMap());
+    canvas->update();
 }
 
 void Atlas::setHome(double longitude, double latitude, int level) {
@@ -1111,6 +1121,7 @@ void Atlas::setHome(double longitude, double latitude, int level) {
 }
 
 void Atlas::resetHome() {
+    loadLocalOnce();
     QSettings settings;
     settings.remove("map/homeLongitude");
     settings.remove("map/homeLatitude");
@@ -1119,10 +1130,12 @@ void Atlas::resetHome() {
 }
 
 void Atlas::showLocation(double longitude, double latitude, int zoom) {
+    loadLocalOnce();
     canvas->view(project(latitude, longitude), zoom);
 }
 
 void Atlas::locate(const Profile &p) {
+    loadLocalOnce();
     auto *list = findChild<QComboBox *>();
     if (list)
         list->setCurrentIndex(list->findData(p.id));

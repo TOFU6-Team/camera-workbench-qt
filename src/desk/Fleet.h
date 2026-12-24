@@ -42,7 +42,8 @@ class Fleet final : public QWidget {
 class Atlas final : public QWidget {
     Q_OBJECT
   public:
-    explicit Atlas(Store &s);
+    explicit Atlas(Store &s, bool deferLocal = false);
+    void loadLocalOnce();
     void setHome(double longitude, double latitude, int level);
     void resetHome();
     void locate(const Profile &p);
@@ -53,5 +54,6 @@ class Atlas final : public QWidget {
     void selected(const Profile &profile, int action);
 
   private:
+    bool pendingLocal = false;
     class TileCanvas *canvas;
 };

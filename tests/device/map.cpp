@@ -161,8 +161,9 @@ bool exerciseOnline(Store &store, QDir out) {
                 paths << path;
                 peer->readAll();
                 const auto body = path.startsWith("/invalid/") ? QByteArray("invalid") : png.data();
-                peer->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/png\r\nContent-Length: " +
-                            QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                peer->write(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/png\r\nContent-Length: " +
+                    QByteArray::number(body.size()) + "\r\n\r\n" + body);
                 peer->disconnectFromHost();
             });
         }
@@ -211,8 +212,7 @@ bool exerciseOnline(Store &store, QDir out) {
     };
     if (!configure("missing/{x}/{y}.png", true) || !v.offline->isChecked() || !paths.isEmpty())
         return false;
-    if (!configure("tiles/{z}/{x}/{y}.png") ||
-        !waitFor([&] { return credit->text() == "模拟 XYZ"; }) ||
+    if (!configure("tiles/{z}/{x}/{y}.png") || !waitFor([&] { return credit->text() == "模拟 XYZ"; }) ||
         !paths.contains("/tiles/3/4/3.png"))
         return false;
     auto image = v.capture("online-z3", 3, reported);
@@ -296,6 +296,19 @@ int main(int argc, char **argv) {
     if (!writeTile(root, 3, 5, 3, image))
         return 7;
     settings.setValue("map/path", root);
+    {
+        Atlas deferred(store, true);
+        auto *canvas = deferred.findChild<QWidget *>("offlineMap");
+        if (!canvas || !canvas->property("tileRoot").toString().isEmpty())
+            return 81;
+        deferred.loadLocalOnce();
+        if (canvas->property("tileRoot").toString() != QDir(root).canonicalPath())
+            return 82;
+        deferred.showLocation(21, 12, 3);
+        deferred.loadLocalOnce();
+        if (deferred.findChild<QDoubleSpinBox *>("mapLongitude")->value() != 21)
+            return 83;
+    }
     {
         View view(store, out);
         if (!geographical(view.capture("sparse-z3", 3, reported)))

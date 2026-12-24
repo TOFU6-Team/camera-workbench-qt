@@ -160,7 +160,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     localAI = new LocalAIPage(video, tofu);
     onvif = new OnvifPage;
     fleet = new Fleet(s);
-    atlas = new Atlas(s);
+    atlas = new Atlas(s, true);
     events = new Journal(s, false);
     logs = new Journal(s, true);
     monitor = new QWidget;
@@ -893,6 +893,8 @@ void Workbench::setPage(int i) {
     if (immersive && i != page)
         setImmersive(false);
     page = i;
+    if (i == 6)
+        atlas->loadLocalOnce();
     if (i == 11 || i == 12 || i == 3)
         fleet->setKindFilter(i == 11 ? "NVR" : i == 12 ? "GSS" : "IPC");
     if (i == 3 || i >= 10)

@@ -383,8 +383,11 @@ QWidget *Workbench::buildPreferences() {
     map->addRow(bar({here, save, reset}));
     auto *feedback = new QLabel;
     feedback->setWordWrap(true);
+    if (!cfg.contains("map/homeZoom"))
+        feedback->setText("未指定中心，按图源默认值打开。可读取当前地图后保存。");
     map->addRow(feedback);
     connect(here, &QPushButton::clicked, w, [=] {
+        atlas->loadLocalOnce();
         read();
         feedback->setText("已读取。点保存中心后生效。");
     });
