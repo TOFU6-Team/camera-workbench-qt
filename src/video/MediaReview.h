@@ -32,6 +32,7 @@ class Review final : public QWidget {
 
   signals:
     void showStatistics();
+    void userAction(const QString &detail, int channel);
 
   private:
     void open(const QString &path);
@@ -47,6 +48,8 @@ class Review final : public QWidget {
     bool photosOnly() const;
     void syncMediaActions();
     QStringList checkedFiles(bool all = false) const;
+    QString mediaType() const;
+    bool stillSelected(quint64 revision, const QStringList &paths, bool all = false);
     void report(bool print);
     void moveToBin(bool all);
     void restore();
@@ -59,8 +62,10 @@ class Review final : public QWidget {
         QString canonical;
         qint64 size, modified;
         bool alarm, bulk;
+        bool unchanged(const QString &path) const;
     };
     QHash<QString, ListedFile> listedFiles;
+    quint64 queryRevision = 0;
     QList<QPair<QString, QString>> moved;
     QString folder, preferred, location;
     QImage current;

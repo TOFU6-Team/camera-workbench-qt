@@ -46,6 +46,32 @@
 using namespace CameraWire;
 
 namespace {
+// Translate only generated captions. Device-supplied names, versions and bytes remain verbatim.
+QString inspectorText(const QByteArray &frame) {
+    const auto report = inspect(frame);
+    if (!ui::english())
+        return pretty(report);
+    if (report.contains("issue"))
+        return ui::text(report.value("issue").toString());
+    QStringList lines;
+    if (report.value("example").toBool())
+        lines << ui::text("合成示例");
+    const auto code = number(frame, 5);
+    lines << hex(code, 4) + "  ·  " + ui::text(commandName(code)) + ui::text("  ·  XOR 通过");
+    for (const auto &entry : report.value("fields").toArray()) {
+        const auto field = entry.toObject();
+        auto value = field.value("value").toString();
+        if (code == 0x0B1E) {
+            const int suffix = value.indexOf("  ·  ");
+            if (suffix > 0)
+                value = ui::text(value.left(suffix)) + value.mid(suffix);
+        }
+        lines << ui::text(field.value("name").toString()) + "    " + value;
+    }
+    lines << ui::text(report.value("limit").toString());
+    return lines.join('\n');
+}
+
 QLabel *caption(const QString &s) {
     auto *l = new QLabel(s);
     l->setTextFormat(Qt::PlainText);
@@ -891,13 +917,16 @@ class DevicePanel : public QWidget {
     void buildParameters() {
         auto *page = new QWidget;
         auto *h = new QHBoxLayout(page);
+        catalogList->setObjectName("deviceCatalog");
+        settingTitle->setObjectName("deviceParameterTitle");
         for (const auto &item : catalog()) {
-            auto *entry =
-                new QListWidgetItem(hex(item.code, 4) + "    " + QString::fromUtf8(item.name), catalogList);
+            const auto title = ui::text(QString::fromUtf8(item.name));
+            auto *entry = new QListWidgetItem(hex(item.code, 4) + "    " + title, catalogList);
+            entry->setToolTip(title);
             entry->setData(Qt::UserRole, item.code);
         }
-        catalogList->setMinimumWidth(178);
-        catalogList->setMaximumWidth(230);
+        catalogList->setMinimumWidth(ui::english() ? 240 : 178);
+        catalogList->setMaximumWidth(ui::english() ? 280 : 230);
         catalogList->setCurrentRow(0);
         h->addWidget(catalogList);
         auto *v = new QVBoxLayout;
@@ -1001,8 +1030,9 @@ class DevicePanel : public QWidget {
         for (auto it = parameterGroups.cbegin(); it != parameterGroups.cend(); ++it) {
             const bool active = selected() == it.key() && !folded;
             it.value()->setArrowType(active ? Qt::DownArrow : Qt::RightArrow);
-            it.value()->setToolTip(active && it.key() != 0x0E0E ? "收起当前参数"
-                                                                : "打开" + commandName(it.key()));
+            it.value()->setToolTip(active && it.key() != 0x0E0E
+                                       ? ui::text("收起当前参数")
+                                       : ui::text("打开%1").arg(ui::text(commandName(it.key()))));
         }
         parameterScroll->setVisible(!folded);
         apply->setEnabled(!folded && editableSetting());
@@ -1096,13 +1126,14 @@ class DevicePanel : public QWidget {
         while (fields->rowCount())
             fields->removeRow(0);
         const int code = selected();
-        settingTitle->setText(commandName(code));
+        settingTitle->setText(ui::text(commandName(code)));
         apply->setEnabled(false);
         raw->clear();
         current = {};
         updateGroup();
         if (!cache.contains(code)) {
-            note->setText(session.ready() ? "点击「读取此项」获取当前值。" : "建立会话后可以读取参数。");
+            note->setText(
+                ui::text(session.ready() ? "点击「读取此项」获取当前值。" : "建立会话后可以读取参数。"));
             return;
         }
         const auto p = cache.value(code);
@@ -1621,8 +1652,9 @@ class DevicePanel : public QWidget {
         options->addRow(scale);
         connect(readSerial, &QPushButton::clicked, this, [this] { fetch(0x0D08); });
         options->addRow(readSerial);
-        options->addRow(caption("请按设备型号选择格式。按住运动，松开停止，单次最长 2 秒。"
-                                "扩展格式仅用于手动控制，使用全景扫描前请切回普通格式。"));
+        options->addRow(caption(ui::text("请按设备型号选择格式。按住运动，松开停止，单次最长 2 秒。") +
+                                (ui::english() ? " " : "") +
+                                ui::text("扩展格式仅用于手动控制，使用全景扫描前请切回普通格式。")));
         h->addLayout(options, 1);
         body->addWidget(pad);
         body->addStretch();
@@ -1734,17 +1766,21 @@ class DevicePanel : public QWidget {
         auto *row = new QHBoxLayout;
         row->addWidget(caption("仅本地解析一帧 8888 回包"), 1);
         for (int code : {0x0B1E, 0x0E05}) {
-            auto *sample = button(hex(code, 4) + " 示例");
+            auto *sample = button(hex(code, 4) + ui::text(" 示例"));
+            sample->setObjectName("deviceSample" + hex(code, 4));
             row->addWidget(sample);
             connect(sample, &QPushButton::clicked, this, [this, code] {
                 source->setPlainText(QString::fromLatin1(example(code).toHex(' ').toUpper()));
-                result->setPlainText(pretty(inspect(example(code))));
+                result->setPlainText(inspectorText(example(code)));
             });
         }
         auto *go = button("解析");
+        go->setObjectName("deviceParse");
+        source->setObjectName("deviceSampleInput");
+        result->setObjectName("deviceSampleOutput");
         row->addWidget(go);
         connect(go, &QPushButton::clicked, this,
-                [this] { result->setPlainText(pretty(inspect(fromHex(source->toPlainText())))); });
+                [this] { result->setPlainText(inspectorText(fromHex(source->toPlainText()))); });
         source->setPlaceholderText("粘贴十六进制文本，允许空格和换行。支持 0B 1E 与 0E 05。");
         connect(source, &QPlainTextEdit::textChanged, result, &QPlainTextEdit::clear);
         v->addLayout(row);
@@ -1788,7 +1824,7 @@ class DevicePanel : public QWidget {
             l->setText("—");
         for (int i = 0; i < catalogList->count(); ++i) {
             const auto code = catalogList->item(i)->data(Qt::UserRole).toInt();
-            catalogList->item(i)->setText(hex(code, 4) + "    " + commandName(code));
+            catalogList->item(i)->setText(hex(code, 4) + "    " + ui::text(commandName(code)));
         }
         showSetting();
         status->setText("等待查询");
@@ -1848,7 +1884,7 @@ class DevicePanel : public QWidget {
         for (int i = 0; i < catalogList->count(); ++i) {
             auto *item = catalogList->item(i);
             if (item->data(Qt::UserRole).toInt() == code)
-                item->setText(hex(code, 4) + "    " + commandName(code) + "   !");
+                item->setText(hex(code, 4) + "    " + ui::text(commandName(code)) + "   !");
         }
         if (code == 0x0B1E) {
             values[0]->setText("—");
@@ -2112,7 +2148,8 @@ class DevicePanel : public QWidget {
         for (int i = 0; i < catalogList->count(); ++i) {
             auto *item = catalogList->item(i);
             if (item->data(Qt::UserRole).toInt() == code)
-                item->setText(hex(code, 4) + "    " + name + (err.isEmpty() && verified ? "   ✓" : "   !"));
+                item->setText(hex(code, 4) + "    " + ui::text(name) +
+                              (err.isEmpty() && verified ? "   ✓" : "   !"));
         }
     }
 };

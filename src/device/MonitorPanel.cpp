@@ -417,7 +417,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     readingsTable->setObjectName("monitorReadings");
     readingsTable->setHorizontalHeaderLabels({"设备信息", "当前读数"});
     readingsTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    readingsTable->setColumnWidth(0, 91);
+    readingsTable->setColumnWidth(0, ui::english() ? 145 : 91);
     readingsTable->verticalHeader()->hide();
     readingsTable->verticalHeader()->setMinimumSectionSize(20);
     readingsTable->verticalHeader()->setDefaultSectionSize(23);
@@ -426,7 +426,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     readingsTable->setAlternatingRowColors(true);
     readingsTable->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     for (int i = 0; i < titles.size(); ++i) {
-        readingsTable->setItem(i, 0, new QTableWidgetItem(titles[i]));
+        readingsTable->setItem(i, 0, new QTableWidgetItem(ui::text(titles[i])));
         readingsTable->setItem(i, 1, new QTableWidgetItem("—"));
     }
     controlLayout->addWidget(readingsTable, 1);

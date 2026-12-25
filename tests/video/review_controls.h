@@ -1,5 +1,6 @@
 #pragma once
 #include <QPrintPreviewDialog>
+#include "video/MediaReview.h"
 #include "video/VideoChannel.h"
 
 static bool context(QWidget *target, const QString &id) {
@@ -119,7 +120,17 @@ static int checkReviewControls() {
     REQUIRE(statistics);
     tool("playbackMovies")->click();
     auto *table = page.findChild<QTableWidget *>();
-    REQUIRE(!table->rowCount());
+    auto *review = page.findChild<media::Review *>();
+    REQUIRE(review && !table->rowCount());
+    QStringList actions;
+    QObject::connect(review, &media::Review::userAction, &page,
+                     [&](const QString &text, int ch) { actions << QString::number(ch) + "/" + text; });
+    auto fileActions = [&](bool enabled) {
+        for (auto key : {"playbackExport", "playbackDelete", "playbackPdf", "playbackPrint"})
+            if (button(key)->isEnabled() != enabled)
+                return false;
+        return true;
+    };
     tool("playbackPhotos")->click();
     button("playbackSearch")->click();
     spin(60);
@@ -154,15 +165,16 @@ static int checkReviewControls() {
     };
     clickRow(QEvent::MouseButtonPress);
     REQUIRE(waitFor([&] { return table->item(0, 0)->checkState() == Qt::Checked; }, 1000));
-    REQUIRE(page.previewFrame(0).isNull() && table->currentRow() < 0);
+    REQUIRE(page.previewFrame(0).isNull() && table->currentRow() < 0 && fileActions(true));
     clickRow(QEvent::MouseButtonPress);
     clickRow(QEvent::MouseButtonDblClick);
     spin(360);
-    REQUIRE(table->item(0, 0)->checkState() == Qt::Checked && table->currentRow() == 0);
+    REQUIRE(table->item(0, 0)->checkState() == Qt::Checked && table->currentRow() == 0 && fileActions(true));
     clickRow(QEvent::MouseButtonPress);
+    REQUIRE(fileActions(false));
     REQUIRE(waitFor([&] { return table->item(0, 0)->checkState() == Qt::Unchecked; }, 1000));
     auto original = page.previewFrame(0);
-    REQUIRE(!original.isNull());
+    REQUIRE(!original.isNull() && fileActions(false));
     button("playbackNext")->click();
     REQUIRE(table->currentRow() == 1 && original != page.previewFrame(0));
     button("playbackPrevious")->click();
@@ -248,7 +260,14 @@ static int checkReviewControls() {
     button("playbackExport")->click();
     REQUIRE(waitFor([&] { return button("playbackExport")->isEnabled(); }));
     REQUIRE(QDir(root.filePath("download")).entryList(QDir::Files).size() == 3);
+    REQUIRE(actions == QStringList{"0/下载图片，已复制 3 / 3 个"});
     REQUIRE(context(table->viewport(), "取消勾选"));
+    REQUIRE(fileActions(false) && table->currentRow() == 2 && !page.previewFrame(0).isNull());
+    const auto previewPath = table->item(2, 0)->data(Qt::UserRole).toString();
+    const auto selected = table->item(0, 0)->data(Qt::UserRole).toString();
+    // A preview alone must never authorize even a single deletion.
+    button("playbackDelete")->click();
+    REQUIRE(QFileInfo::exists(previewPath) && table->rowCount() == 3);
     const auto respond = [&](QMessageBox::StandardButton answer) {
         QTimer::singleShot(70, &page, [answer] {
             if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
@@ -257,15 +276,30 @@ static int checkReviewControls() {
     };
     respond(QMessageBox::Cancel);
     button("playbackClear")->click();
-    REQUIRE(table->rowCount() == 3);
+    REQUIRE(table->rowCount() == 3 && actions.size() == 1);
+    clickRow(QEvent::MouseButtonPress);
+    REQUIRE(waitFor([&] { return fileActions(true); }, 1000));
+    REQUIRE(table->currentRow() == 2 && table->item(0, 0)->checkState() == Qt::Checked);
+    QTimer::singleShot(40, &page, [&] {
+        auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        if (!box)
+            qFatal("Missing deletion confirmation");
+        table->item(0, 0)->setCheckState(Qt::Unchecked);
+        box->button(QMessageBox::Yes)->click();
+    });
+    button("playbackDelete")->click();
+    REQUIRE(QFileInfo::exists(selected) && fileActions(false) && actions.size() == 1);
+    clickRow(QEvent::MouseButtonPress);
+    REQUIRE(waitFor([&] { return fileActions(true); }, 1000));
     respond(QMessageBox::Yes);
     button("playbackDelete")->click();
-    REQUIRE(table->rowCount() == 2);
+    REQUIRE(table->rowCount() == 2 && QFileInfo::exists(previewPath) && !QFileInfo::exists(selected));
+    REQUIRE(actions.size() == 2 && actions.last() == "0/删除图片，移入回收站 1 / 1 个" && fileActions(false));
     REQUIRE(context(table->viewport(), "撤销上次移入回收站"));
     REQUIRE(table->rowCount() == 3);
     respond(QMessageBox::Yes);
     button("playbackClear")->click();
-    REQUIRE(!table->rowCount());
+    REQUIRE(!table->rowCount() && actions.size() == 3 && actions.last() == "0/清空图片，移入回收站 3 / 3 个");
     REQUIRE(context(table->viewport(), "撤销上次移入回收站"));
     REQUIRE(table->rowCount() == 3);
     selectPath(root.filePath("download"));
@@ -285,6 +319,9 @@ static int checkReviewControls() {
     selectPath(localImage);
     button("playbackBrowse")->click();
     REQUIRE(!page.previewFrame(0).isNull() && page.previewFrame(0) == QImage(localImage));
+    REQUIRE(fileActions(false) && actions.size() == 3);
+    qInfo()
+        << "PASS explicit media checks, no implicit preview actions, stale confirmation and operation log";
     filesOpened.last = QUrl();
     button("playbackReveal")->click();
     REQUIRE(QFileInfo(filesOpened.last.toLocalFile()) == QFileInfo(root.filePath("download")));

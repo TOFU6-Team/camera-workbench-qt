@@ -21,7 +21,7 @@ class Fleet final : public QWidget {
     void resetEditor();
 
     QTreeWidget *tree;
-    QComboBox *kind, *filter, *ipcType, *direction;
+    QComboBox *kind, *filter, *ipcType, *direction, *recorder;
     QPushButton *save, *remove;
     QLabel *hint;
     QJsonObject baseline, record;
@@ -38,6 +38,7 @@ class Fleet final : public QWidget {
     QCheckBox *located;
     int id = 0;
     void fill(const Profile &p);
+    void selectRecorder(const QString &name);
     void refresh();
     void route(int action);
     Profile editor() const;

@@ -199,6 +199,47 @@ bool verify(Store &store, QDir out) {
         CHECK(table->rowCount() == 1 && table->item(0, 0)->text() == "ALARM-CH01-demo.mp4");
         CHECK(click(w, "playbackReset") && kind->currentData() == 1 && table->rowCount() == 1 &&
               table->item(0, 0)->text() == "CH01-demo.mp4");
+        auto *ch = review->findChild<QComboBox *>("playbackChannel");
+        CHECK(ch && !button("playbackDelete")->isEnabled() && !button("playbackExport")->isEnabled());
+        ch->setCurrentIndex(1);
+        CHECK(table->rowCount() == 1);
+        table->item(0, 0)->setCheckState(Qt::Checked);
+        CHECK(w.grab().save(out.filePath("playback-checked.png")));
+        auto audit = [&](const QString &prefix) {
+            QSqlQuery query(store.db);
+            query.prepare("SELECT note FROM diary WHERE module='用户操作' AND channel=1 AND note LIKE ?");
+            query.addBindValue(prefix + "%");
+            return query.exec() && query.next() && query.value(0).toString().endsWith("1 / 1 个") &&
+                   !query.next();
+        };
+        CHECK(root.mkdir("review-copy"));
+        const auto copy = root.filePath("review-copy/CH01-demo.mp4");
+        QTimer::singleShot(80, review, [&] {
+            auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                qFatal("Missing playback export folder dialog");
+            dialog->setDirectory(root.filePath("review-copy"));
+            QMetaObject::invokeMethod(dialog, "accept");
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        CHECK(click(w, "playbackExport"));
+        for (int i = 0; i < 60 && !button("playbackExport")->isEnabled(); ++i)
+            settle();
+        CHECK(QFileInfo::exists(copy) && audit("下载录像"));
+        auto remove = [&](QMessageBox::StandardButton answer) {
+            QTimer::singleShot(45, review, [answer] {
+                auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                if (!box)
+                    qFatal("Missing playback deletion confirmation");
+                box->button(answer)->click();
+            });
+            return click(w, "playbackDelete");
+        };
+        CHECK(remove(QMessageBox::Cancel) && !audit("删除录像") && normal.exists());
+        CHECK(remove(QMessageBox::Yes) && audit("删除录像") && !normal.exists() && blank.exists());
+        CHECK(table->rowCount() == 0 && QFileInfo::exists(copy));
+        qInfo() << "PASS checked recording download and delete logged for channel 1, cancellation excluded";
         CHECK(click(w, "goto系统设置"));
         for (int n : {1, 4, 6, 8, 9, 13}) {
             choice->setCurrentIndex(choice->findData(n));

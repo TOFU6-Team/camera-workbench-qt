@@ -1,3 +1,4 @@
+#include "MonitorKeys.h"
 #include "desk/Language.h"
 #include "ConsoleStyle.h"
 #include "Workbench.h"
@@ -16,6 +17,22 @@
 #include <windows.h>
 #endif
 namespace {
+class MonitorKeyEdit final : public QKeySequenceEdit {
+  public:
+    using QKeySequenceEdit::QKeySequenceEdit;
+
+  protected:
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->modifiers() == Qt::NoModifier &&
+            (event->key() == Qt::Key_Backspace || event->key() == Qt::Key_Delete)) {
+            clear();
+            event->accept();
+            return;
+        }
+        QKeySequenceEdit::keyPressEvent(event);
+    }
+};
+
 class ListCapacity final : public QObject {
     std::function<void()> update;
 
@@ -79,9 +96,16 @@ void Workbench::editShortcuts() {
     QDialog dialog(this);
     dialog.setWindowTitle("快捷键设置");
     dialog.setObjectName("shortcutEditor");
+    dialog.setMinimumWidth(570);
     auto *v = new QVBoxLayout(&dialog);
-    auto *form = new QFormLayout;
-    v->addLayout(form);
+    auto *pages = new QTabWidget;
+    pages->setObjectName("shortcutPages");
+    auto *monitorPage = new QWidget;
+    auto *navigationPage = new QWidget;
+    pages->addTab(monitorPage, ui::text("监控快捷键"));
+    pages->addTab(navigationPage, ui::text("页面导航"));
+    v->addWidget(pages);
+    auto *form = new QFormLayout(navigationPage);
     QList<QKeySequenceEdit *> edits;
     QStringList names{"视频监控",   "设备参数", "48M 管理", "摄像机管理", "ONVIF",
                       "目标与告警", "电子地图", "日志查询", "本地识别",   "视频回放"};
@@ -91,42 +115,82 @@ void Workbench::editShortcuts() {
         form->addRow(names[i], e);
         edits << e;
     }
-    auto *note = new QLabel("使用带修饰键的组合，或 F1 至 F12。留空取消该快捷键。");
+    form->addRow(new QLabel("使用带修饰键的组合，或 F1 至 F12。留空取消该快捷键。"));
+    auto *grid = new QGridLayout(monitorPage);
+    const auto &bindings = MonitorKeys::bindings();
+    const int count = navigation.size();
+    const int rows = (bindings.size() + 1) / 2;
+    for (int i = 0; i < bindings.size(); ++i) {
+        const auto &binding = bindings.at(i);
+        auto *edit = new MonitorKeyEdit(monitorKeys->key(i));
+        edit->setObjectName("monitorKey_" + binding.id);
+        edit->setMaximumWidth(110);
+        const int column = i < rows ? 0 : 2;
+        grid->addWidget(new QLabel(ui::text(binding.label)), i % rows, column);
+        grid->addWidget(edit, i % rows, column + 1);
+        edits << edit;
+    }
+    auto *arm = new QCheckBox(ui::text("本次运行允许按住方向、变倍和聚焦键控制设备"));
+    arm->setObjectName("monitorKeysArmed");
+    arm->setChecked(monitorKeys->armed);
+    grid->addWidget(arm, rows, 0, 1, 4);
+    auto *help = new QLabel(
+        ui::text("监控页使用单个字母或 F1 至 "
+                 "F12，按退格键清空。仅可操作当前可见且可用的控件。松开按键或切换窗口即停止运动。"));
+    help->setWordWrap(true);
+    help->setMinimumHeight(help->fontMetrics().lineSpacing() * 3 + 4);
+    grid->addWidget(help, rows + 1, 0, 1, 4);
+    auto *note = new QLabel;
+    note->setObjectName("shortcutWarning");
+    note->setWordWrap(true);
     v->addWidget(note);
     auto *save = cmd("保存", "keysSave"), *reset = cmd("恢复默认", "keysDefault"),
          *cancel = cmd("取消", "keysCancel");
     v->addLayout(bar({save, reset, cancel}));
     connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
     connect(reset, &QPushButton::clicked, &dialog, [&] {
-        for (int i = 0; i < edits.size(); ++i)
+        for (int i = 0; i < count; ++i)
             edits[i]->setKeySequence(QKeySequence(QString("Ctrl+%1").arg((i + 1) % 10)));
+        for (int i = 0; i < bindings.size(); ++i)
+            edits[count + i]->setKeySequence(QKeySequence(bindings.at(i).key));
+        arm->setChecked(false);
+        note->clear();
     });
     connect(save, &QPushButton::clicked, &dialog, [&] {
         QSet<QString> used;
-        for (auto *edit : edits) {
+        for (int i = 0; i < edits.size(); ++i) {
+            const bool monitorKey = i >= count;
+            auto *edit = edits.at(i);
             const auto seq = edit->keySequence();
             if (seq.isEmpty())
                 continue;
             auto text = seq.toString(QKeySequence::PortableText);
             auto combo = seq[0];
             if (seq.count() != 1 || used.contains(text) || combo.key() == Qt::Key_Escape ||
-                (combo.keyboardModifiers() == Qt::NoModifier &&
+                (monitorKey && !MonitorKeys::valid(seq)) ||
+                (!monitorKey && combo.keyboardModifiers() == Qt::NoModifier &&
                  (combo.key() < Qt::Key_F1 || combo.key() > Qt::Key_F12)) ||
                 seq.matches(QKeySequence::Quit) == QKeySequence::ExactMatch || seq == QKeySequence::Copy ||
                 seq == QKeySequence::Paste || seq == QKeySequence::Cut) {
+                pages->setCurrentWidget(monitorKey ? monitorPage : navigationPage);
                 edit->setFocus();
-                note->setText("快捷键重复、被系统占用或格式无效。");
+                note->setText(ui::text("快捷键重复、被系统占用或格式无效。"));
                 return;
             }
             used.insert(text);
         }
-        for (int i = 0; i < edits.size(); ++i) {
+        for (int i = 0; i < count; ++i) {
             auto seq = edits[i]->keySequence();
             navigation[i]->setKey(seq);
             QSettings().setValue("desktop/key" + QString::number(i),
                                  seq.toString(QKeySequence::PortableText));
         }
-        store.log("系统", "更新页面快捷键");
+        for (int i = 0; i < bindings.size(); ++i)
+            QSettings().setValue("desktop/monitorKey/" + bindings.at(i).id,
+                                 edits.at(count + i)->keySequence().toString(QKeySequence::PortableText));
+        monitorKeys->armed = arm->isChecked();
+        monitorKeys->reload(navigation);
+        store.log("系统", "更新监控和页面快捷键");
         dialog.accept();
     });
     dialog.exec();

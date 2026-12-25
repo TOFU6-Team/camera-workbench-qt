@@ -1,4 +1,5 @@
 #include "Operators.h"
+#include "Language.h"
 #include "TableOutput.h"
 #include <QPasswordDigestor>
 namespace {
@@ -18,12 +19,12 @@ QByteArray verifier(const QString &password, const QByteArray &salt) {
     return QPasswordDigestor::deriveKeyPbkdf2(QCryptographicHash::Sha256, password.toUtf8(), salt, rounds,
                                               32);
 }
-QString listRights(int mask) {
+QString listRights(int mask, bool display = false) {
     QStringList out;
     for (int i = 0; i < labels.size(); ++i)
         if (mask & (1 << i))
-            out << labels[i];
-    return out.join("、");
+            out << (display ? ui::text(labels[i]) : labels[i]);
+    return out.join(display && ui::english() ? ", " : "、");
 }
 bool validName(QString v) {
     return QRegularExpression(R"(^[\p{L}\p{N}_.-]{1,40}$)").match(v).hasMatch();
@@ -86,6 +87,10 @@ Operators::Operators(Store &store) : s(store) {
     table->setSelectionMode(QAbstractItemView::SingleSelection);
     table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
     table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+    if (ui::english()) {
+        table->setColumnWidth(1, 132);
+        table->setColumnWidth(2, 156);
+    }
     table->setAlternatingRowColors(true);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     v->addWidget(table, 1);
@@ -146,12 +151,16 @@ void Operators::reload() {
     while (q.next()) {
         int r = table->rowCount(), bits = q.value(2).toInt();
         table->insertRow(r);
-        QStringList values{q.value(1).toString(), bits == owner ? "管理员" : "操作员",
-                           q.value(4).toBool() ? "启用" : "待设密码", listRights(bits),
-                           q.value(3).toString()};
+        const QString role = bits == owner ? "管理员" : "操作员";
+        const QString state = q.value(4).toBool() ? "启用" : "待设密码";
+        const QStringList values{q.value(1).toString(), ui::text(role), ui::text(state),
+                                 listRights(bits, true), q.value(3).toString()};
         for (int c = 0; c < 5; ++c)
             table->setItem(r, c, new QTableWidgetItem(values[c]));
         table->item(r, 0)->setData(Qt::UserRole, q.value(0));
+        // Preserve the original report values independently of the visible language.
+        table->item(r, 1)->setData(Qt::UserRole, role);
+        table->item(r, 2)->setData(Qt::UserRole, state);
         table->item(r, 3)->setData(Qt::UserRole, bits);
         table->item(r, 3)->setToolTip(values[3]);
     }
@@ -243,13 +252,13 @@ void Operators::save() {
         s.operatorName = user;
     s.log("系统", "保存本机用户 " + user);
     reload();
-    status->setText("已保存 " + user);
+    status->setText(ui::text("已保存 ") + user);
 }
 void Operators::erase(bool all) {
     if (!all && !id)
         return;
-    if (QMessageBox::question(this, "本机用户",
-                              all ? "删除全部普通操作员？管理员保留。" : "确认删除选中的本机用户？",
+    if (QMessageBox::question(this, ui::text("本机用户"),
+                              ui::text(all ? "删除全部普通操作员？管理员保留。" : "确认删除选中的本机用户？"),
                               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
         return;
     QSqlQuery q(s.accounts());
@@ -283,7 +292,9 @@ void Operators::output(int mode) {
         auto val = [this, i](int col) { return table->item(i, col)->text(); };
         // The legacy password column is deliberately empty. Never read an editor
         // or a login record to populate it.
-        QStringList cells{val(0), QString(), val(1)};
+        const auto role = table->item(i, 1)->data(Qt::UserRole).toString();
+        const auto state = table->item(i, 2)->data(Qt::UserRole).toString();
+        QStringList cells{val(0), QString(), role};
         const auto mask = table->item(i, 3)->data(Qt::UserRole).toInt();
         // The live monitor owns its layout selector. Record permission 6
         // covers log deletion only, never administrative data deletion.
@@ -291,13 +302,13 @@ void Operators::output(int mode) {
             cells << (mask & (1 << bit) ? "是" : "否");
         cells << val(4);
         original.rows.append(cells);
-        extended.rows.append({QString::number(i + 1), val(0), val(1), val(2), val(3) + "  " + val(4)});
+        extended.rows.append({QString::number(i + 1), val(0), role, state, listRights(mask) + "  " + val(4)});
         entries << QJsonObject{
             {"name", val(0)}, {"rights", table->item(i, 3)->data(Qt::UserRole).toInt()}, {"note", val(4)}};
     }
     if (mode == 3) {
-        auto path =
-            QFileDialog::getSaveFileName(this, "导出用户清单，不含凭据", "users.json", "JSON (*.json)");
+        auto path = QFileDialog::getSaveFileName(this, ui::text("导出用户清单，不含凭据"), "users.json",
+                                                 "JSON (*.json)");
         if (path.isEmpty())
             return;
         auto bytes = QJsonDocument(entries).toJson();
@@ -314,7 +325,7 @@ void Operators::importList() {
         status->setText("请先保存本机管理员。");
         return;
     }
-    QFile input(QFileDialog::getOpenFileName(this, "导入普通用户清单", {}, "JSON (*.json)"));
+    QFile input(QFileDialog::getOpenFileName(this, ui::text("导入普通用户清单"), {}, "JSON (*.json)"));
     if (input.fileName().isEmpty())
         return;
     if (!input.open(QIODevice::ReadOnly) || input.size() > 1024 * 1024) {
@@ -351,5 +362,6 @@ void Operators::importList() {
         return;
     }
     reload();
-    status->setText(QString("导入 %1 个待设密码账号，已跳过管理员。").arg(added));
+    status->setText(added == 1 ? ui::text("导入 1 个待设密码账号，已跳过管理员。")
+                               : ui::text("导入 %1 个待设密码账号，已跳过管理员。").arg(added));
 }

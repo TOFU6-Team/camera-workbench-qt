@@ -45,6 +45,7 @@ class MediaList final : public QTableWidget {
             entry->setCheckState(entry->checkState() == Qt::Checked ? Qt::Unchecked : Qt::Checked);
         }
     }
+    bool waitingForClick() const { return pending.isValid(); }
     std::function<void()> pendingSelection;
 
   protected:
@@ -150,6 +151,19 @@ QIcon transportIcon(int direction) {
     return QIcon(icon);
 }
 } // namespace
+
+QStringList Review::checkedFiles(bool all) const {
+    // Playback position and row focus never authorize a file action.
+    if (!all && static_cast<const MediaList *>(files)->waitingForClick())
+        return {};
+    QStringList paths;
+    for (int row = 0; row < files->rowCount(); ++row) {
+        auto *item = files->item(row, 0);
+        if (item && (all || item->checkState() == Qt::Checked))
+            paths << item->data(Qt::UserRole).toString();
+    }
+    return paths;
+}
 
 Review::Review(QWidget *parent) : QWidget(parent) {
     auto *layout = new QHBoxLayout(this);
@@ -330,7 +344,6 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     auto *reload = new QPushButton("查询");
     auto *reveal = new QPushButton("显示目录");
     save = new QPushButton("下载…");
-    save->setToolTip("将勾选项或当前文件复制到本地目录");
     choose->setObjectName("playbackFolder");
     browse->setObjectName("playbackBrowse");
     reload->setObjectName("playbackSearch");
@@ -350,6 +363,8 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     pdf->setObjectName("playbackPdf");
     print = new QPushButton("打印…");
     print->setObjectName("playbackPrint");
+    for (auto *button : {save, remove, pdf, print})
+        button->setToolTip(ui::text("仅处理勾选的列表文件。双击或打开文件只预览。"));
     buttons->addWidget(remove, 1, 0);
     buttons->addWidget(clearList, 1, 1);
     buttons->addWidget(pdf, 2, 0);
@@ -366,11 +381,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     side->addWidget(total);
     auto *list = new MediaList;
     files = list;
-    list->pendingSelection = [this] {
-        // Avoid acting on a previously selected file during the double-click interval.
-        for (auto *button : {save, remove, pdf, print})
-            button->setEnabled(false);
-    };
+    list->pendingSelection = [this] { syncMediaActions(); };
     files->setSelectionBehavior(QAbstractItemView::SelectRows);
     files->setSelectionMode(QAbstractItemView::SingleSelection);
     files->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -442,30 +453,47 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         menu.addAction("撤销上次移入回收站", this, &Review::restore)->setEnabled(!moved.isEmpty());
         menu.exec(files->viewport()->mapToGlobal(pos));
     });
-    auto *job = new QFutureWatcher<QPair<int, int>>(this);
-    connect(job, &QFutureWatcherBase::finished, this, [this, job] {
-        exporting = false;
-        syncMediaActions();
-        const auto result = job->result();
-        notice->setText(
-            QString("已复制 %1 / %2 个，跳过同名或不可用文件").arg(result.first).arg(result.second));
-        notice->setToolTip(notice->text());
-    });
-    connect(save, &QPushButton::clicked, this, [this, job] {
+    connect(save, &QPushButton::clicked, this, [this] {
+        const auto paths = checkedFiles();
+        if (paths.isEmpty() || exporting)
+            return;
         slides.stop();
         syncMediaActions();
-        const auto paths = checkedFiles();
+        const auto revision = queryRevision;
+        const auto action = QStringLiteral("下载") + mediaType();
+        const int selectedChannel = channelNumber->currentIndex();
         const QString directory = QFileDialog::getExistingDirectory(this, "选择本地下载目录");
-        if (directory.isEmpty() || paths.isEmpty())
+        if (directory.isEmpty() || !stillSelected(revision, paths))
             return;
         exporting = true;
         syncMediaActions();
-        job->setFuture(QtConcurrent::run([paths, directory] {
+        auto *job = new QFutureWatcher<int>(this);
+        connect(job, &QFutureWatcherBase::finished, this,
+                [this, job, total = paths.size(), action, selectedChannel] {
+                    const auto copied = job->result();
+                    job->deleteLater();
+                    exporting = false;
+                    syncMediaActions();
+                    notice->setText(
+                        QString("已复制 %1 / %2 个，跳过同名或不可用文件").arg(copied).arg(total));
+                    notice->setToolTip(notice->text());
+                    if (copied)
+                        emit userAction(action + QString("，已复制 %1 / %2 个").arg(copied).arg(total),
+                                        selectedChannel);
+                });
+        QHash<QString, ListedFile> sources;
+        for (const auto &file : paths)
+            if (listedFiles.contains(file) && !(recording && recording(file)))
+                sources.insert(file, listedFiles.value(file));
+        job->setFuture(QtConcurrent::run([paths, directory, sources] {
             int copied = 0;
-            for (const auto &file : paths)
-                if (QFile::copy(file, QDir(directory).filePath(QFileInfo(file).fileName())))
+            for (const auto &file : paths) {
+                const auto entry = sources.constFind(file);
+                if (entry != sources.cend() && entry->unchanged(file) &&
+                    QFile::copy(file, QDir(directory).filePath(QFileInfo(file).fileName())))
                     ++copied;
-            return qMakePair(copied, int(paths.size()));
+            }
+            return copied;
         }));
     });
     connect(choose, &QPushButton::clicked, this, [this] {
@@ -625,6 +653,7 @@ void Review::setFolder(const QString &directory, bool configured) {
 }
 
 void Review::refresh() {
+    ++queryRevision;
     slides.stop();
     QSignalBlocker block(files);
     listedFiles.clear();
@@ -831,7 +860,6 @@ void Review::open(const QString &file) {
         slides.start();
     position = duration = 0;
     location = file;
-    save->setEnabled(!exporting);
     if (files->currentRow() >= 0 &&
         files->item(files->currentRow(), 0)->data(Qt::UserRole).toString() != file)
         files->setCurrentCell(-1, -1);

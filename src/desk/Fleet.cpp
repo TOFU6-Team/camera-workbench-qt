@@ -434,6 +434,12 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
     kind->addItems({"IPC", "NVR", "GSS"});
     form->addRow("名称", name);
     form->addRow("类型", kind);
+    recorder = new QComboBox;
+    recorder->setObjectName("fleetRecorder");
+    recorder->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    recorder->setMinimumContentsLength(10);
+    recorder->setToolTip(ui::text("按名称关联本机录像机档案，不启动录像或网络连接。"));
+    form->addRow(ui::text("录像机"), recorder);
     ipcType = new QComboBox;
     ipcType->setObjectName("fleetIpcType");
     ipcType->addItem("未指定", QString());
@@ -449,6 +455,9 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
     direction->setToolTip("接入匹配通道后用于预置全景。修改方向不会发送运动指令。");
     form->addRow("云台安装方向", direction);
     connect(kind, &QComboBox::currentTextChanged, this, [this](const QString &text) {
+        recorder->setEnabled(text == "IPC");
+        if (text != "IPC")
+            recorder->setCurrentIndex(0);
         ipcType->setEnabled(text == "IPC");
         direction->setEnabled(text != "NVR");
         if (text == "NVR")
@@ -873,8 +882,7 @@ void Fleet::report(int mode) {
         if (recorder)
             original.rows.append({number, p.name, p.model, p.ip, state, p.note});
         else if (camera)
-            // No explicit recorder relationship is stored. Do not infer it from a group name.
-            original.rows.append({number, p.name, QString(), p.vendor, state, p.model});
+            original.rows.append({number, p.name, p.recorderName, p.vendor, state, p.model});
         else if (type == "GSS")
             original.rows.append({number, p.name, p.model, p.ip, state});
         else
@@ -943,11 +951,28 @@ void Fleet::updateActions() {
     else
         hint->setText(ui::text("只保存本机档案，不保存设备口令。带凭据的流地址请在视频页临时使用。"));
 }
+void Fleet::selectRecorder(const QString &name) {
+    // Preserve orphaned names on CSV import and after a recorder rename/removal.
+    // Never pick a different recorder simply because it now occupies the same row.
+    const QSignalBlocker guard(recorder);
+    const int missing = recorder->findData(true, Qt::UserRole + 1);
+    if (missing >= 0)
+        recorder->removeItem(missing);
+    int index = recorder->findData(name);
+    if (!name.isEmpty() && index < 0) {
+        index = recorder->count();
+        recorder->addItem(ui::text("%1（未匹配）").arg(name), name);
+        recorder->setItemData(index, true, Qt::UserRole + 1);
+    }
+    recorder->setCurrentIndex(qMax(0, index));
+}
+
 void Fleet::fill(const Profile &p) {
     id = p.id;
     name->setText(p.name);
     const auto type = p.id ? p.kind : filter->currentData().toString();
     kind->setCurrentText(type.isEmpty() ? "IPC" : type);
+    selectRecorder(p.recorderName);
     vendor->setText(p.vendor);
     model->setText(p.model);
     ipcType->setCurrentIndex(qMax(0, ipcType->findData(p.ipcType)));
@@ -982,8 +1007,10 @@ Profile Fleet::editor() const {
     p.note = note->text().trimmed();
     p.enabled = enabled->isChecked();
     p.kind = kind->currentText();
-    if (p.kind == "IPC")
+    if (p.kind == "IPC") {
         p.ipcType = ipcType->currentData().toString();
+        p.recorderName = recorder->currentData().toString();
+    }
     if (p.kind != "NVR")
         p.scanDirection = direction->currentData().toInt();
     p.control = port->value();
@@ -1013,6 +1040,16 @@ void Fleet::refresh() {
     QSignalBlocker guard(tree);
     const auto previous = tablePolicy == 2 ? selectedIds() : QSet<int>{};
     const bool keep = dirty();
+    {
+        const QSignalBlocker guard(recorder);
+        const QString current = recorder->currentData().toString();
+        recorder->clear();
+        recorder->addItem(ui::text("未指定"), QString());
+        for (const auto &candidate : store.profiles())
+            if (candidate.kind == "NVR")
+                recorder->addItem(candidate.name, candidate.name);
+        selectRecorder(current);
+    }
     tree->clear();
     QMap<QString, QTreeWidgetItem *> groups;
     for (const auto &p : visibleRecords()) {

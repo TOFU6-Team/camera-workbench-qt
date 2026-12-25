@@ -6,9 +6,11 @@
 #include <algorithm>
 #include "desk/Operators.h"
 #include "desk/Fleet.h"
+#include "desk/FleetCsv.h"
 #include "desk/TableOutput.h"
 #include "desk/ConsoleStyle.h"
 #include "journal_actions.h"
+#include "monitor_keys.h"
 #include "journal_sync.h"
 #include "journal_exports.h"
 #include "fleet_csv_actions.h"
@@ -52,6 +54,7 @@ int main(int argc, char **argv) {
     OpenFolderProbe reports;
     QDesktopServices::setUrlHandler("file", &reports, "capture");
     const auto resetFiles = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
+    CHECK(monitorKeyChecks(out));
     CHECK(checkStatisticsActions(temp.path()));
     CHECK(checkJournalChannels(temp.path(), out));
     CHECK(checkDeviceDays(temp.path(), out));
@@ -194,22 +197,57 @@ int main(int argc, char **argv) {
     CHECK(w.findChild<QSpinBox *>("videoAlarmSeconds")->value() == 24);
     combo("basicSplit")->setCurrentIndex(combo("basicSplit")->findData(6));
     CHECK(combo("videoSplit")->currentData() == 6);
-    CHECK(modal("shortcutSettings", [](QDialog *box) {
+    CHECK(modal("shortcutSettings", [&](QDialog *box) {
+        auto *tabs = box->findChild<QTabWidget *>("shortcutPages");
+        auto *up = box->findChild<QKeySequenceEdit *>("monitorKey_top");
+        auto *arm = box->findChild<QCheckBox *>("monitorKeysArmed");
+        auto *save = box->findChild<QPushButton *>("keysSave");
+        if (!up || !arm || arm->isChecked() || !up->isVisible() || !tabs || !save ||
+            !box->grab().save(out.filePath("monitor-shortcuts.png")))
+            return false;
+        QKeyEvent erase(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+        QApplication::sendEvent(up, &erase);
+        if (!up->keySequence().isEmpty())
+            return false;
+        up->setKeySequence(QKeySequence("S"));
+        save->click();
+        if (!box->isVisible() || box->findChild<QLabel *>("shortcutWarning")->text().isEmpty())
+            return false;
+        up->setKeySequence(QKeySequence("Ctrl+H"));
+        save->click();
+        if (!box->isVisible())
+            return false;
+        arm->click();
         auto *edit = box->findChild<QKeySequenceEdit *>("pageShortcut0");
         if (!edit)
             return false;
         box->findChild<QPushButton *>("keysDefault")->click();
+        if (arm->isChecked() || up->keySequence() != QKeySequence("W"))
+            return false;
+        up->setKeySequence(QKeySequence("H"));
+        tabs->setCurrentIndex(1);
+        edit->setKeySequence(QKeySequence("F1"));
+        save->click();
+        if (!box->isVisible() || tabs->currentIndex() != 0)
+            return false;
+        tabs->setCurrentIndex(1);
         edit->setKeySequence(QKeySequence("F8"));
         box->findChild<QPushButton *>("keysSave")->click();
         return !box->isVisible();
     }));
     CHECK(QSettings().value("desktop/key0").toString() == "F8");
     CHECK(modal("shortcutSettings", [](QDialog *box) {
+        auto *up = box->findChild<QKeySequenceEdit *>("monitorKey_top");
+        if (up->keySequence() != QKeySequence("H"))
+            return false;
+        up->setKeySequence(QKeySequence("W"));
+        box->findChild<QTabWidget *>("shortcutPages")->setCurrentIndex(1);
         box->findChild<QKeySequenceEdit *>("pageShortcut0")->setKeySequence(QKeySequence("F9"));
         box->findChild<QPushButton *>("keysCancel")->click();
         return !box->isVisible();
     }));
     CHECK(QSettings().value("desktop/key0").toString() == "F8");
+    CHECK(QSettings().value("desktop/monitorKey/top").toString() == "H");
     OpenFolderProbe probe;
     QDesktopServices::setUrlHandler("file", &probe, "capture");
     const bool opened = click("openDatabaseFolder");
@@ -301,9 +339,52 @@ int main(int argc, char **argv) {
         CHECK(click("fleetLocated") && !button("fleetLocated")->isChecked());
         const QString type = QStringList{"NVR", "IPC", "GSS"}[seq++];
         CHECK(combo("fleetKind")->currentText() == type);
+        auto *recorder = combo("fleetRecorder");
+        CHECK(recorder && recorder->isEnabled() == (type == "IPC") &&
+              recorder->currentData().toString().isEmpty());
+        if (type == "IPC") {
+            CHECK(recorder->count() == 2 && recorder->findData("本机NVR") == 1);
+            recorder->setCurrentIndex(1);
+        }
         line("fleetName")->setText("本机" + type);
         line("fleetIp")->setText("127.0.0." + QString::number(seq));
         CHECK(click("fleetSave") && store.profiles().size() == seq);
+        if (type == "IPC") {
+            recorder->setCurrentIndex(0);
+            CHECK(click("fleetUndo") && recorder->currentData() == "本机NVR");
+            Profile saved;
+            for (const auto &device : store.profiles())
+                if (device.name == "本机IPC")
+                    saved = device;
+            CHECK(saved.id && saved.recorderName == "本机NVR");
+            QByteArray csv;
+            QJsonArray restored;
+            CHECK(FleetCsv::encode({saved}, "IPC", csv).isEmpty() &&
+                  csv.contains(QString("本机IPC,本机NVR,").toUtf8()));
+            CHECK(FleetCsv::decode(csv, "IPC", restored).isEmpty() && restored.size() == 1 &&
+                  Profile::fromJson(restored.first().toObject()).recorderName == saved.recorderName);
+            Profile nvr;
+            for (const auto &device : store.profiles())
+                if (device.kind == "NVR")
+                    nvr = device;
+            CHECK(nvr.id);
+            nvr.name = "改名后的NVR";
+            CHECK(store.save(nvr));
+            CHECK(recorder->currentData() == "本机NVR" && recorder->currentText().contains("未匹配") &&
+                  recorder->findData(nvr.name) > 0 && shot("recorder-missing"));
+            recorder->setCurrentIndex(recorder->findData(nvr.name));
+            nvr.name = "本机NVR";
+            CHECK(store.save(nvr));
+            CHECK(recorder->currentData() == "改名后的NVR" && recorder->currentText().contains("未匹配"));
+            CHECK(click("fleetUndo") && recorder->currentData() == "本机NVR" &&
+                  recorder->currentText() == "本机NVR");
+            CHECK(shot("recorder-chosen"));
+            qInfo() << "PASS NVR rename and dirty edit do not reassign IPC recorder, undo resolves the "
+                       "original name";
+            saved.kind = "NVR";
+            CHECK(!saved.validate().isEmpty());
+            qInfo() << "PASS IPC explicit recorder name, undo, typed profile, JSON and original CSV column 3";
+        }
         line("fleetName")->setText("不得保存");
         CHECK(click("fleetUndo"));
         CHECK(line("fleetName")->text() == "本机" + type && shot(type));
@@ -326,7 +407,7 @@ int main(int argc, char **argv) {
             nvr ? QStringList{"录像机信息", "编号", "设备名称", "设备类型", "设备地址", "启用", "备注"}
                 : QStringList{"摄像机信息", "编号", "名称", "录像机", "厂家", "启用", "产品代号"};
         CHECK(cells.size() == 13 && cells.mid(0, 7) == titles && cells.at(8) == "本机" + type &&
-              cells.at(11) == "启用" && (nvr ? cells.at(10) == "127.0.0.1" : cells.at(9).isEmpty()));
+              cells.at(11) == "启用" && (nvr ? cells.at(10) == "127.0.0.1" : cells.at(9) == "本机NVR"));
         CHECK(outputs("导出" + titles.first()) == 1);
     }
     CHECK(click("fleetEnabled") && click("fleetSave"));

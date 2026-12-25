@@ -154,6 +154,7 @@ QString project(const Layout &spec, const QString &kind, const QStringList &cell
             return ui::text("云台方向仅支持原版的正向、反向或留空。");
     }
     if (kind == "IPC") {
+        p.recorderName = cells.at(2);
         p.vendor = cells.at(3);
         p.main = cells.at(11);
         p.sub = cells.at(12);
@@ -182,9 +183,10 @@ QString describe(const QString &kind) {
         return wrongKind();
     QString note;
     if (kind == "IPC")
-        note = ui::text("摄像机 27 "
-                        "列。保留名称、厂家、产品代号、启用、两个端口、设备地址、同机主子码流和云台方向。未设"
-                        "置 ONVIF 时仅填 IPv4。");
+        note = ui::text(
+            "摄像机 27 "
+            "列。保留名称、录像机名称、厂家、产品代号、启用、两个端口、设备地址、同机主子码流和云台方向。未设"
+            "置 ONVIF 时仅填 IPv4。");
     else if (kind == "NVR")
         note = ui::text("录像机 8 列。只保留名称、设备类型、IPv4、启用和备注。");
     else
@@ -303,6 +305,7 @@ QString encode(const QList<Profile> &rows, const QString &kind, QByteArray &out)
                 cells[spec->direction] = ui::english() ? "Flip" : "反向";
         }
         if (kind == "IPC") {
+            cells[2] = p.recorderName;
             cells[3] = p.vendor;
             if (!p.onvifEndpoint.isEmpty())
                 cells[spec->address] = p.onvifEndpoint;

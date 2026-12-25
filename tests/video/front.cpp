@@ -138,6 +138,8 @@ static int checkMediaSeparation() {
     ch->setCurrentIndex(7);
     REQUIRE(list(4) == (alerts - QSet<QString>{"incident/private.jpg"}));
     ch->setCurrentIndex(0);
+    // A new search invalidates the scope even if its paths happen to be identical.
+    REQUIRE(list(2) == photos && remove(3, 0, 2, [&] { query->click(); }) && present(everything));
     REQUIRE(list(2) == photos && remove(3, 0, 2));
     REQUIRE(present(everything - QSet<QString>({regularImage, flat, snapshot})));
     REQUIRE(list(2) == QSet<QString>({"holiday.jpg", unknown}));
@@ -461,7 +463,11 @@ int main(int argc, char **argv) {
     auto *save = page.findChild<QPushButton *>("playbackExport");
     auto *toggle = page.findChild<QPushButton *>("playbackToggle");
     auto *rate = page.findChild<QComboBox *>("playbackRate");
-    REQUIRE(!page.previewFrame(0).isNull() && save->isEnabled() && toggle->isEnabled());
+    REQUIRE(!page.previewFrame(0).isNull() && !save->isEnabled() && toggle->isEnabled());
+    table->item(0, 0)->setCheckState(Qt::Checked);
+    REQUIRE(save->isEnabled());
+    table->item(0, 0)->setCheckState(Qt::Unchecked);
+    REQUIRE(!save->isEnabled());
     toggle->click();
     REQUIRE(toggle->text() == "暂停");
     REQUIRE(waitFor([&] { return toggle->text() == "播放"; }, 1600));
@@ -482,6 +488,12 @@ int main(int argc, char **argv) {
     REQUIRE(table->rowCount() == 1);
     table->setCurrentCell(0, 0);
     REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull() && toggle->isEnabled(); }));
+    auto *erase = page.findChild<QPushButton *>("playbackDelete");
+    REQUIRE(!save->isEnabled() && !erase->isEnabled());
+    table->item(0, 0)->setCheckState(Qt::Checked);
+    REQUIRE(save->isEnabled() && erase->isEnabled());
+    table->item(0, 0)->setCheckState(Qt::Unchecked);
+    REQUIRE(!save->isEnabled() && !erase->isEnabled());
     page.stopAll();
     REQUIRE(!save->isEnabled() && !toggle->isEnabled() && page.previewFrame(0).isNull());
     page.setPlayback(false);

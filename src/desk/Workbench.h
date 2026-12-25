@@ -59,6 +59,7 @@ class Workbench final : public QMainWindow {
     QWidget *buildPreferences();
     QWidget *buildSerial();
     QList<QShortcut *> navigation;
+    class MonitorKeys *monitorKeys = nullptr;
     int messageLimit = 100, alarmLimit = 100;
     int tipMs = 5000, alarmGap = -1;
     QElapsedTimer lastAlarm, lastUpload;

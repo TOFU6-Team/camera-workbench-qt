@@ -53,24 +53,31 @@ bool Review::photosOnly() const {
     return kind->currentData().toInt() == 2 || kind->currentData().toInt() == 4;
 }
 
-QStringList Review::checkedFiles(bool all) const {
-    QStringList paths;
-    for (int row = 0; row < files->rowCount(); ++row) {
-        auto *item = files->item(row, 0);
-        if (item && (all || item->checkState() == Qt::Checked))
-            paths << item->data(Qt::UserRole).toString();
-    }
-    if (!all && paths.isEmpty() && !location.isEmpty())
-        paths << location;
-    return paths;
+bool Review::ListedFile::unchanged(const QString &path) const {
+    const QFileInfo info(path);
+    return info.isFile() && !info.isSymLink() && !info.isJunction() &&
+           info.canonicalFilePath() == canonical && info.size() == size &&
+           info.lastModified().toMSecsSinceEpoch() == modified;
+}
+
+QString Review::mediaType() const {
+    if (kind->currentData().toInt() == 0)
+        return "回放文件";
+    return photosOnly() ? "图片" : "录像";
+}
+
+bool Review::stillSelected(quint64 revision, const QStringList &paths, bool all) {
+    if (revision == queryRevision && paths == checkedFiles(all))
+        return true;
+    notice->setText(ui::text("查询结果或勾选范围已变化，请重新选择。"));
+    return false;
 }
 
 void Review::syncMediaActions() {
     const bool images = photosOnly() && !video;
     const bool selected = !checkedFiles().isEmpty();
-    const bool listed = files->currentRow() >= 0;
     save->setEnabled(selected && !exporting);
-    remove->setEnabled(selected && !exporting && (listed || location.isEmpty()));
+    remove->setEnabled(selected && !exporting);
     clearList->setEnabled(!exporting && std::any_of(listedFiles.cbegin(), listedFiles.cend(),
                                                     [](const ListedFile &entry) { return entry.bulk; }));
     pdf->setVisible(images);
@@ -98,6 +105,21 @@ void Review::report(bool toPrinter) {
     const auto paths = checkedFiles();
     if (paths.isEmpty() || !photosOnly())
         return;
+    const auto revision = queryRevision;
+    const auto currentFiles = [this, revision, paths] {
+        if (!stillSelected(revision, paths))
+            return false;
+        for (const auto &path : paths) {
+            auto it = listedFiles.constFind(path);
+            if (it == listedFiles.cend() || !it->unchanged(path)) {
+                notice->setText(ui::text("图片已变化，请重新查询并勾选。"));
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!currentFiles())
+        return;
     slides.stop();
     syncMediaActions();
     if (toPrinter) {
@@ -105,16 +127,17 @@ void Review::report(bool toPrinter) {
         printer.setDocName("TOFU6 图片报告");
         QPrintPreviewDialog preview(&printer, this);
         preview.setWindowTitle("图片报告打印预览");
-        connect(&preview, &QPrintPreviewDialog::paintRequested, this, [this, paths](QPrinter *p) {
-            if (!drawReport(*p, paths))
-                notice->setText("打印预览失败，请检查图片");
-        });
+        connect(&preview, &QPrintPreviewDialog::paintRequested, this,
+                [this, paths, currentFiles](QPrinter *p) {
+                    if (currentFiles() && !drawReport(*p, paths))
+                        notice->setText("打印预览失败，请检查图片");
+                });
         preview.exec();
         return;
     }
     auto destination =
         QFileDialog::getSaveFileName(this, "保存图片报告", "TOFU6-图片报告.pdf", "PDF (*.pdf)");
-    if (destination.isEmpty())
+    if (destination.isEmpty() || !currentFiles())
         return;
     if (!destination.endsWith(".pdf", Qt::CaseInsensitive))
         destination += ".pdf";
@@ -134,6 +157,9 @@ void Review::moveToBin(bool all) {
     if (exporting)
         return;
     const auto candidates = checkedFiles(all);
+    const auto revision = queryRevision;
+    const auto action = (all ? QStringLiteral("清空") : QStringLiteral("删除")) + mediaType();
+    const int selectedChannel = channelNumber->currentIndex();
     QHash<QString, ListedFile> items;
     int alarms = 0;
     for (const auto &path : candidates) {
@@ -161,31 +187,31 @@ void Review::moveToBin(bool all) {
     prompt.button(QMessageBox::Yes)->setText("移入回收站");
     prompt.button(QMessageBox::Cancel)->setText("取消");
     prompt.setDefaultButton(QMessageBox::Cancel);
-    if (prompt.exec() != QMessageBox::Yes)
+    if (prompt.exec() != QMessageBox::Yes || !stillSelected(revision, candidates, all))
         return;
     QList<QPair<QString, QString>> currentBatch;
     for (auto it = items.cbegin(); it != items.cend(); ++it) {
         const auto &item = it.key();
         const auto &entry = it.value();
-        const QFileInfo file(item);
-        if (!file.isFile() || file.isSymLink() || file.isJunction() ||
-            file.canonicalFilePath() != entry.canonical || file.size() != entry.size ||
-            file.lastModified().toMSecsSinceEpoch() != entry.modified || (recording && recording(item)))
+        if (!entry.unchanged(item) || (recording && recording(item)))
             continue;
         const auto bin = QFileInfo(entry.canonical).dir().filePath(".tofu6-trash");
         if (QFileInfo(bin).isSymLink() || QFileInfo(bin).isJunction() || !QDir().mkpath(bin))
             continue;
         if (item == location)
             clearMedia();
-        const auto destination =
-            QDir(bin).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces) + "-" + file.fileName());
+        const auto destination = QDir(bin).filePath(QUuid::createUuid().toString(QUuid::WithoutBraces) + "-" +
+                                                    QFileInfo(item).fileName());
         if (QFile::rename(entry.canonical, destination))
             currentBatch.append(qMakePair(destination, entry.canonical));
     }
     refresh();
     notice->setText(ui::text("移入回收站 %1 / %2 个").arg(currentBatch.size()).arg(items.size()));
-    if (!currentBatch.isEmpty())
+    if (!currentBatch.isEmpty()) {
         moved = std::move(currentBatch);
+        emit userAction(action + QString("，移入回收站 %1 / %2 个").arg(moved.size()).arg(candidates.size()),
+                        selectedChannel);
+    }
 }
 
 void Review::restore() {

@@ -3,6 +3,7 @@
 #include "desk/FleetCsv.h"
 #include "desk/Language.h"
 #include "desk/Workbench.h"
+#include "device/DeviceWire.h"
 #include "restart.h"
 
 #define EXPECT(x)                                                                                            \
@@ -14,6 +15,7 @@
     } while (false)
 
 int main(int argc, char **argv) {
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     QTemporaryDir temp;
     QStandardPaths::setTestModeEnabled(true);
@@ -78,6 +80,11 @@ int main(int argc, char **argv) {
                 check(label, label->text());
             if (auto *edit = qobject_cast<QLineEdit *>(widget))
                 check(edit, edit->placeholderText());
+            if (auto *edit = qobject_cast<QPlainTextEdit *>(widget))
+                check(edit, edit->placeholderText());
+            if (auto *bar = qobject_cast<QTabBar *>(widget))
+                for (int i = 0; i < bar->count(); ++i)
+                    check(bar, bar->tabText(i));
             if (auto *group = qobject_cast<QGroupBox *>(widget))
                 check(group, group->title());
             if (auto *table = qobject_cast<QTableWidget *>(widget))
@@ -138,6 +145,34 @@ int main(int argc, char **argv) {
     wait();
     checkCaptions("log filters");
     EXPECT(snap("log-filters"));
+    auto cancelQuestion = [&](const QString &id, const QString &part) {
+        auto *action = button(id);
+        if (!action || !action->isVisible() || !action->isEnabled())
+            return false;
+        bool ok = false;
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &w, [&] {
+            auto *dialog = qobject_cast<QDialog *>(app.activeModalWidget());
+            if (!dialog)
+                return;
+            auto *box = qobject_cast<QMessageBox *>(dialog);
+            if (!box || !box->button(QMessageBox::No))
+                return dialog->reject();
+            ok = box->defaultButton() == box->button(QMessageBox::No) &&
+                 !box->windowTitle().contains(chinese) && !box->text().contains(chinese) &&
+                 box->text().contains(part) &&
+                 box->grab().save(app.arguments()[1] + "/" + id + "-cancel.png");
+            box->button(QMessageBox::No)->click();
+        });
+        timer.start(35);
+        action->click();
+        return ok;
+    };
+    diary->selectRow(0);
+    EXPECT(cancelQuestion("journalDelete", "1 local log entry"));
+    EXPECT(cancelQuestion("journalClear", "1 local log entry"));
+    button("journalQuery")->click();
+    EXPECT(diary->rowCount() == 1 && diary->item(0, 3)->text() == "原始操作记录");
     more->click();
     EXPECT(go("系统设置"));
     EXPECT(go("基本设置") && snap("settings"));
@@ -278,7 +313,115 @@ int main(int argc, char **argv) {
         qInfo() << "PASS English fleet CSV, captions and raw values" << kind;
     }
     EXPECT(go("用户管理"));
-    EXPECT(go("其他设置") && go("设备参数") && snap("device") && go("ONVIF") && go("本地识别"));
+    // Import a temporary, inactive record. Names and notes may themselves match translation keys.
+    {
+        auto *table = w.findChild<QTableWidget *>("operators");
+        auto *status = w.findChild<QLabel *>("operatorStatus");
+        EXPECT(table && status && table->rowCount() == 0);
+        button("operatorAdd")->click();
+        const auto secret = QUuid::createUuid().toString();
+        w.findChild<QLineEdit *>("operatorName")->setText("LocalFixture");
+        w.findChild<QLineEdit *>("operatorPassword")->setText(secret);
+        w.findChild<QLineEdit *>("operatorRepeat")->setText(secret);
+        button("operatorSave")->click();
+        EXPECT(table->rowCount() == 1 && status->text() == "Saved LocalFixture" &&
+               table->item(0, 1)->text() == "Administrator" && table->item(0, 2)->text() == "Enabled");
+
+        const auto fileName = temp.filePath("operator.json");
+        QFile sample(fileName);
+        const QJsonObject record{{"name", "视频监控"}, {"note", "用户管理"}, {"rights", 13}};
+        const auto bytes = QJsonDocument(QJsonArray{record}).toJson();
+        EXPECT(sample.open(QIODevice::WriteOnly) && sample.write(bytes) == bytes.size());
+        sample.close();
+        bool picked = false;
+        QTimer pick;
+        QObject::connect(&pick, &QTimer::timeout, &w, [&] {
+            auto *dialog = qobject_cast<QDialog *>(app.activeModalWidget());
+            if (!dialog)
+                return;
+            auto *picker = qobject_cast<QFileDialog *>(dialog);
+            if (!picker || picked || picker->windowTitle().contains(chinese))
+                return dialog->reject();
+            picker->setDirectory(temp.path());
+            picker->selectFile(fileName);
+            if (auto *field = picker->findChild<QLineEdit *>("fileNameEdit"))
+                field->setText(QFileInfo(fileName).fileName());
+            picked = true;
+            QMetaObject::invokeMethod(picker, "accept", Qt::DirectConnection);
+        });
+        pick.start(45);
+        button("operatorImport")->click();
+        pick.stop();
+        EXPECT(picked && table->rowCount() == 2 && status->text().startsWith("Imported 1 account awaiting"));
+        EXPECT(table->item(1, 0)->text() == "视频监控" && table->item(1, 4)->text() == "用户管理");
+        EXPECT(table->item(1, 1)->text() == "Operator" && table->item(1, 2)->text() == "Needs password");
+        EXPECT(table->item(1, 3)->text() == "Video, Maps, Message" &&
+               table->item(1, 3)->data(Qt::UserRole).toInt() == 13 && snap("operator-english"));
+        table->selectRow(1);
+        EXPECT(button("right0")->isChecked() && !button("right1")->isChecked() &&
+               button("right2")->isChecked() && button("right3")->isChecked());
+        EXPECT(cancelQuestion("operatorDelete", "selected local user?"));
+        EXPECT(cancelQuestion("operatorClear", "Delete all regular operators?"));
+        QSqlQuery saved("SELECT name,rights,note,active FROM local_operator WHERE active=0",
+                        store.accounts());
+        EXPECT(saved.next() && saved.value(0) == "视频监控" && saved.value(1).toInt() == 13 &&
+               saved.value(2) == "用户管理" && !saved.value(3).toBool() && !saved.next());
+    }
+    EXPECT(go("其他设置") && go("设备参数") && snap("device"));
+    auto *list = w.findChild<QListWidget *>("deviceCatalog");
+    auto *title = w.findChild<QLabel *>("deviceParameterTitle");
+    EXPECT(list && title && list->count() == CameraWire::catalog().size());
+    QWidget *parent = list->parentWidget();
+    while (parent && !qobject_cast<QTabWidget *>(parent))
+        parent = parent->parentWidget();
+    auto *tabs = qobject_cast<QTabWidget *>(parent);
+    EXPECT(tabs && tabs->count() >= 7);
+    for (int i = 0; i < tabs->count(); ++i) {
+        tabs->setCurrentIndex(i);
+        wait(40);
+        checkCaptions(tabs->tabText(i));
+    }
+    tabs->setCurrentIndex(1);
+    for (int i = 0; i < list->count(); ++i) {
+        list->setCurrentRow(i);
+        const auto cmd = CameraWire::catalog().at(i);
+        const auto display = ui::text(QString::fromUtf8(cmd.name));
+        EXPECT(!display.contains(chinese) && title->text() == display);
+        EXPECT(list->item(i)->text() == CameraWire::hex(cmd.code, 4) + "    " + display &&
+               list->item(i)->data(Qt::UserRole).toInt() == cmd.code);
+    }
+    for (const auto &id : {"deviceCustomParameters", "deviceImageMix", "deviceImageConfig"}) {
+        auto *group = button(id);
+        EXPECT(group && group->isVisible() && !group->toolTip().contains(chinese));
+        group->click();
+        EXPECT(!group->toolTip().contains(chinese));
+    }
+    checkCaptions("Device settings after selection");
+    EXPECT(list->currentItem()->data(Qt::UserRole).toInt() == 0x0E0E && snap("device-catalog"));
+    tabs->setCurrentIndex(3);
+    auto *input = w.findChild<QPlainTextEdit *>("deviceSampleInput");
+    auto *output = w.findChild<QPlainTextEdit *>("deviceSampleOutput");
+    for (const int code : {0x0B1E, 0x0E05}) {
+        auto *sample = button("deviceSample" + CameraWire::hex(code, 4));
+        EXPECT(sample && input && output && sample->isVisible() && sample->text().endsWith(" sample"));
+        sample->click();
+        const auto raw = CameraWire::example(code);
+        EXPECT(CameraWire::fromHex(input->toPlainText()) == raw);
+        output->clear();
+        button("deviceParse")->click();
+        const auto displayed = output->toPlainText();
+        EXPECT(!displayed.contains(chinese) && displayed.contains("XOR verified"));
+        EXPECT(displayed.contains(code == 0x0B1E ? "Drone detection" : "DEV0004"));
+        EXPECT(CameraWire::fromHex(input->toPlainText()) == raw);
+    }
+    EXPECT(snap("device-samples"));
+    auto payload = CameraWire::example(0x0E05).mid(9, 51);
+    payload.replace(22, 7, QByteArray("用户") + char(0));
+    const auto custom = CameraWire::encode(0x0E05, payload);
+    input->setPlainText(QString::fromLatin1(custom.toHex(' ')));
+    button("deviceParse")->click();
+    EXPECT(output->toPlainText().contains("用户") && CameraWire::fromHex(input->toPlainText()) == custom);
+    EXPECT(go("ONVIF") && go("本地识别"));
     EXPECT(store.alarm("127.0.0.1") > 0 && go("目标与告警"));
     auto *events = w.findChild<Journal *>("journalEvents");
     auto *category = events->findChild<QComboBox *>("journalCategory");
@@ -300,6 +443,10 @@ int main(int argc, char **argv) {
            !rows->item(0, 4)->data(Qt::UserRole).toBool() && snap("alarm-ack"));
     events->showStatistics();
     EXPECT(category->currentData() == "统计" && button("statisticsDelete")->isVisible());
+    EXPECT(button("eventCsv")->text() == "Raw messages CSV");
+    category->setCurrentIndex(2);
+    events->refresh();
+    EXPECT(category->currentData() == "告警" && button("eventCsv")->text() == "Export CSV");
     EXPECT(go("48M 管理") && snap("tofu"));
     EXPECT(go("视频监控") && store.profiles().first().name == profile.name);
     // VideoPage refreshes recording, patrol and volume labels every 300 ms.
@@ -307,7 +454,23 @@ int main(int argc, char **argv) {
     checkCaptions("monitor after refresh");
     EXPECT(button("videoRecord") && button("videoRecord")->toolTip() == "Record");
     EXPECT(button("videoPatrol") && button("videoPatrol")->toolTip() == ui::text("至少接入两路视频后可轮巡"));
+    auto *readings = panel->findChild<QTableWidget *>("monitorReadings");
+    EXPECT(readings && readings->isVisible() && readings->rowCount() == 6);
+    for (int row = 0; row < readings->rowCount(); ++row)
+        EXPECT(!readings->item(row, 0)->text().contains(chinese));
+    button("monitorPanorama")->click();
+    wait();
+    checkCaptions("Preset controls");
+    for (int col = 0; col < 3; ++col)
+        for (int row = 0; row < 20; ++row) {
+            auto *preset = button(QString("cameraPreset%1Row%2").arg(col).arg(row));
+            EXPECT(preset && !preset->isEnabled() && !preset->accessibleName().contains(chinese) &&
+                   !preset->toolTip().contains(chinese));
+        }
+    button("monitorMotion")->click();
     EXPECT(untranslated == 0);
+    qInfo() << "PASS English parameter catalog, two local samples, six readings, 60 preset controls,"
+               " user roles and permissions, four cancelled questions and unchanged records";
     lang->setCurrentIndex(0);
     EXPECT(!QSettings().value("desktop/language").toInt());
     w.close();

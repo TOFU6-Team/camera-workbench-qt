@@ -48,6 +48,8 @@ class Labels final : public QObject {
             widget->setToolTip(text(widget->toolTip()));
         if (auto *edit = qobject_cast<QLineEdit *>(widget))
             edit->setPlaceholderText(text(edit->placeholderText()));
+        if (auto *edit = qobject_cast<QPlainTextEdit *>(widget))
+            edit->setPlaceholderText(text(edit->placeholderText()));
         if (auto *spin = qobject_cast<QSpinBox *>(widget)) {
             QSignalBlocker block(spin);
             spin->setSuffix(text(spin->suffix()));

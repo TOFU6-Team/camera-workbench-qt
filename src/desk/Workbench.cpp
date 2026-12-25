@@ -1,3 +1,4 @@
+#include "MonitorKeys.h"
 #include "SqlWorkspace.h"
 #include "Operators.h"
 #include "Language.h"
@@ -257,6 +258,18 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         shortCut->setEnabled(Operators::allowed(store.permissions, i));
         connect(shortCut, &QShortcut::activated, this, [this, i] { setPage(i); });
     }
+    monitorKeys = new MonitorKeys(
+        monitor, controls,
+        [this] { return page == 0 && !immersive && Operators::allowed(store.permissions, 0); },
+        [this] {
+            return Operators::allowed(store.permissions, 1) && monitorSession && active.control &&
+                   !authenticatedHost.isEmpty() && authenticatedHost == active.device.ip &&
+                   authenticatedHost == current.ip && current.control == active.device.control &&
+                   video->selectedChannel() == pairedChannel &&
+                   (video->selectedHost() == authenticatedHost ||
+                    (!active.video && video->channelIdle(pairedChannel)));
+        });
+    monitorKeys->reload(navigation);
     auto *navStyle = findChild<QComboBox *>("desktop/navStyle");
     auto place = [=](int index) {
         const bool primaryLeft = index < 2, secondaryTop = (index & 1) != 0;
@@ -552,6 +565,8 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     auto *tablePolicy = findChild<QComboBox *>("desktop/tablePolicy");
     connect(tablePolicy, &QComboBox::currentIndexChanged, fleet, &Fleet::setTablePolicy);
     fleet->setTablePolicy(tablePolicy->currentIndex());
+    connect(video->findChild<media::Review *>(), &media::Review::userAction, this,
+            [this](const QString &detail, int channel) { store.log("用户操作", detail, {}, channel); });
     connect(video, &VideoPage::activity, this, [this](const QString &msg, int channel) {
         store.log("视频", msg, {}, channel);
         report(msg);

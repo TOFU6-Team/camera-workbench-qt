@@ -1,5 +1,6 @@
 #include "NetworkSettings.h"
 #include "DeviceWire.h"
+#include "desk/Language.h"
 #include "RangingDialog.h"
 #include <QGridLayout>
 #include <QGroupBox>
@@ -311,7 +312,7 @@ void NetworkSettings::refresh() {
         field->setReadOnly(!complete);
     server->setReadOnly(!writeServer->isEnabled());
     stream->setEnabled(editable);
-    extra->setText("保留第四段  " + addresses.value(3, "—"));
+    extra->setText(ui::text("保留第四段  ") + addresses.value(3, "—"));
     if (target.isEmpty())
         access->setText("请先登录设备并建立持续会话。");
     else if (!signedIn)

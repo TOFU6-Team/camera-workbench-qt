@@ -12,6 +12,7 @@ struct Profile {
     QString ipcType;
     QString onvifEndpoint;
     int scanDirection = -1; // Unspecified, standard (0), or reversed (1).
+    QString recorderName;   // Original IPC recorder field is a name, never a connection target.
     static bool validOnvif(const QString &ip, const QString &endpoint);
     QString validate() const;
     QJsonObject toJson() const;

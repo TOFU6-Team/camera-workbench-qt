@@ -151,10 +151,10 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
             const auto title = actions[col - 2];
             auto *b = key(QStringList{"▶", "+", "×"}[col - 2],
                           QString("cameraPreset%1Row%2").arg(col - 2).arg(row));
-            b->setToolTip(title + "设备预置位");
+            b->setToolTip(ui::text(title + "设备预置位"));
             if (col == 2 && row < 4)
-                b->setToolTip(QString("表格内按 F%1 调用此行，发送前需确认。").arg(row + 1));
-            b->setAccessibleName(title + "第 " + QString::number(row + 1) + " 行预置位");
+                b->setToolTip(ui::text("表格内按 F%1 调用此行，发送前需确认。").arg(row + 1));
+            b->setAccessibleName(ui::text("%1第 %2 行预置位").arg(ui::text(title)).arg(row + 1));
             presets->setCellWidget(row, col, b);
             connect(b, &QPushButton::clicked, this, [this, row, col, title] {
                 presets->selectRow(row);
@@ -165,7 +165,8 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
                                        : col == 3 ? "将覆盖该编号原有位置。"
                                                   : "将清除设备保存的位置。";
                 const QString name = presets->item(row, 1)->text();
-                const auto prompt = QString("%1 · %2\n%3").arg(description, name, impact);
+                const auto action = ui::text("%1预置位 %2").arg(ui::text(title)).arg(number);
+                const auto prompt = QString("%1 · %2\n%3").arg(action, name, ui::text(impact));
                 if (command.isEmpty() || !confirm(prompt) || presets->item(row, 1)->text() != name ||
                     !presets->isVisible() || presets->item(row, 0)->text().toInt() != number)
                     return;
@@ -326,8 +327,9 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
 }
 
 bool CameraTools::eventFilter(QObject *target, QEvent *event) {
-    if (target != presets || event->type() != QEvent::KeyPress || !presets->hasFocus() ||
-        !presets->isEnabled() || !presets->isVisible() || QApplication::activeModalWidget())
+    if (target != presets || presets->property("customPresetKeys").toBool() ||
+        event->type() != QEvent::KeyPress || !presets->hasFocus() || !presets->isEnabled() ||
+        !presets->isVisible() || QApplication::activeModalWidget())
         return false;
     auto *keyEvent = static_cast<QKeyEvent *>(event);
     if (keyEvent->modifiers() != Qt::NoModifier || keyEvent->key() < Qt::Key_F1 ||
@@ -359,7 +361,7 @@ void CameraTools::showPresetMark(int row) {
     for (int col : {0, 1}) {
         auto *item = presets->item(row, col);
         item->setForeground(set ? QBrush(Qt::red) : QBrush());
-        item->setToolTip(set ? QString("%1\n本机收到过设置应答，未读回设备位置。").arg(item->text())
+        item->setToolTip(set ? ui::text("%1\n本机收到过设置应答，未读回设备位置。").arg(item->text())
                              : item->text());
     }
 }

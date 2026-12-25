@@ -67,6 +67,10 @@ QString Profile::validate() const {
         return "ONVIF 服务须为本设备的 HTTP 或 HTTPS 地址，不能包含账号、密码、查询参数或片段。";
     if (scanDirection < -1 || scanDirection > 1 || (kind == "NVR" && scanDirection != -1))
         return "请核对档案的云台安装方向。";
+    if (!recorderName.isEmpty() &&
+        (kind != "IPC" || recorderName.size() > 80 || recorderName != recorderName.trimmed() ||
+         recorderName.contains(QRegularExpression(R"([\x00-\x1f\x7f])"))))
+        return "请核对摄像机的录像机名称。";
     if (!ipcType.isEmpty() && ipcType != "AI-Camera" && ipcType != "Littro-IPC")
         return "请选择有效的摄像机类型。";
     if (name.trimmed().isEmpty() || name.size() > 80 || group.size() > 80 || vendor.size() > 100 ||
@@ -97,6 +101,8 @@ QJsonObject Profile::toJson() const {
                         {"main", main},       {"sub", sub},     {"control", control}, {"data", data},
                         {"vendor", vendor},   {"model", model}, {"note", note},       {"enabled", enabled},
                         {"located", located}, {"lat", lat},     {"lon", lon}};
+    if (!recorderName.isEmpty())
+        profile.insert("recorderName", recorderName);
     if (!ipcType.isEmpty())
         profile.insert("ipcType", ipcType);
     if (scanDirection >= 0)
@@ -111,6 +117,7 @@ Profile Profile::fromJson(const QJsonObject &o) {
     p.ip = o["ip"].toString().trimmed();
     p.kind = o["type"].toString("IPC");
     p.ipcType = o["ipcType"].toString();
+    p.recorderName = o["recorderName"].toString();
     if (o["scanReversed"].isBool())
         p.scanDirection = o["scanReversed"].toBool() ? 1 : 0;
     p.onvifEndpoint = o["onvifEndpoint"].toString().trimmed();
@@ -239,7 +246,7 @@ static QString readProfile(const QJsonValue &v, int row, Profile &profile) {
     if (!v.isObject())
         return reject("JSON 对象");
     for (auto key : {"name", "ip", "group", "type", "main", "sub", "vendor", "model", "note", "ipcType",
-                     "onvifEndpoint"})
+                     "onvifEndpoint", "recorderName"})
         if (o.contains(key) && !o.value(key).isString())
             return reject(key);
     for (auto key : {"control", "data"})

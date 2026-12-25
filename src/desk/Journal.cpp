@@ -1183,7 +1183,7 @@ void Journal::refresh() {
         statisticsBar->setVisible(stats && !dashboard);
         chart->enableOutput(false);
         statisticsTools->setEnabled(false);
-        csvButton->setText(stats ? "原始报文 CSV" : "导出 CSV");
+        csvButton->setText(ui::text(stats ? "原始报文 CSV" : "导出 CSV"));
         csvButton->setEnabled(!stats);
         rows->setColumnHidden(2, alarm);
         rows->setColumnHidden(4, !alarm);
@@ -1472,9 +1472,11 @@ void Journal::deleteLogs(bool filtered) {
         summary->setText("没有符合筛选条件的日志");
         return;
     }
-    const auto title = filtered ? "清空筛选结果" : "删除所选日志";
+    const auto title = ui::text(filtered ? "清空筛选结果" : "删除所选日志");
     const auto note =
-        QString("将永久删除本机 %1 条日志。设备档案、告警和录像会保留。是否继续？").arg(ids.size());
+        ids.size() == 1
+            ? ui::text("将永久删除本机 1 条日志。设备档案、告警和录像会保留。是否继续？")
+            : ui::text("将永久删除本机 %1 条日志。设备档案、告警和录像会保留。是否继续？").arg(ids.size());
     if (QMessageBox::question(this, title, note, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
             QMessageBox::Yes ||
         !(store.permissions & 64) || requestedScope != scope())

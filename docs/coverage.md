@@ -1,4 +1,6 @@
-# TOFU6指挥系统 v0.17.3 功能对照与验证范围
+# TOFU6指挥系统 v0.17.4 功能对照与验证范围
+
+0.17.4 新增[监控按键](monitor-shortcuts.md)，补充摄像机与录像机的名称关联和导入导出，修正回放操作的勾选范围与日志。
 
 0.17 系列补充[整组恢复](restore-defaults.md)、[透传模拟和全景校正](review-device.md)、[按通道读取归档](review-video.md)、[ONVIF 事件拉取](onvif.md)及[原版 CSV](table-export.md)。
 
