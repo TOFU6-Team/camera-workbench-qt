@@ -12,11 +12,13 @@ class OnvifPage final : public QWidget {
     void setHost(const QString &ip);
     void setProfileEndpoint(const QString &ip, const QString &endpoint);
     void stopAll();
+    void checkSubscription(const QString &removedName = {});
     void setEndpoint(const QUrl &url);
     static int selfTest();
     std::function<QString(const QUrl &)> eventDevice;
 
   signals:
+    void eventAlarm(bool active);
     void eventReceived(const QString &name, const QString &ip, const QString &state, bool active);
     void streamSelected(const QString &url);
 

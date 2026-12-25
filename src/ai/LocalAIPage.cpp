@@ -20,7 +20,8 @@ class Preview final : public QWidget {
         p.setRenderHint(QPainter::Antialiasing);
         if (frame.image.isNull()) {
             p.setPen(QColor("#b1c9d6"));
-            p.drawText(rect(), Qt::AlignCenter, "本地推理预览\n加载模型后，在这里查看送检画面与检测框");
+            p.drawText(rect(), Qt::AlignCenter,
+                       ui::text("本地推理预览\n加载模型后，在这里查看送检画面与检测框"));
             return;
         }
         QRectF target(QPointF(), frame.image.size().scaled(size(), Qt::KeepAspectRatio));
@@ -94,6 +95,26 @@ QString absolute(const QLineEdit *edit) {
     const QString path = edit->text().trimmed();
     return path.isEmpty() ? QString() : QFileInfo(path).absoluteFilePath();
 }
+
+QByteArray labelFile(const QString &path) {
+    QFile f(path);
+    constexpr qint64 limit = 256 * 1024;
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    auto bytes = f.read(limit + 1);
+    if (f.error() != QFileDevice::NoError || bytes.size() > limit)
+        return {};
+    return bytes.isNull() ? QByteArray("") : bytes;
+}
+
+QString labelDigest(const QByteArray &bytes) {
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+}
+
+QString stamp(const QFileInfo &file) {
+    return file.canonicalFilePath() + "|" + QString::number(file.size()) + "|" +
+           QString::number(file.lastModified().toMSecsSinceEpoch());
+}
 } // namespace
 
 struct LocalAIPage::Impl {
@@ -113,7 +134,10 @@ struct LocalAIPage::Impl {
     QLabel *status = new QLabel, *summary = new QLabel;
     QPushButton *start = new QPushButton("加载并运行"), *halt = new QPushButton("停止并卸载"),
                 *pause = new QPushButton("暂停取帧"), *save = new QPushButton("导出结果 JSON…");
-    QJsonObject config, result;
+    QPushButton *details = new QPushButton(ui::text("类别与版本…"));
+    QJsonObject config, result, info;
+    QString modelStamp, labelsStamp;
+    bool threePreset = false;
     QImage still;
     qint64 previous = 0;
     QString pendingSource, timestamp;
@@ -188,6 +212,9 @@ struct LocalAIPage::Impl {
         foot->addWidget(new QLabel("只显示本机预测，不触发设备告警"));
         foot->addStretch();
         save->setObjectName("aiSave");
+        details->setObjectName("aiDetails");
+        QObject::connect(details, &QPushButton::clicked, q, [this] { showDetails(); });
+        foot->addWidget(details);
         foot->addWidget(save);
         left->addLayout(foot);
         settings->setMinimumWidth(330);
@@ -271,6 +298,7 @@ struct LocalAIPage::Impl {
         plugin->setText(saved.value("plugin").toString());
         labels->setText(saved.value("labels").toString());
         version->setText(saved.value("version").toString());
+        modelStamp = saved.value("stamp").toString();
         backend->setCurrentIndex(qMax(0, backend->findData(saved.value("backend", "ultralytics"))));
         task->setCurrentIndex(qMax(0, task->findData(saved.value("task", "detect"))));
         device->setCurrentIndex(qMax(0, device->findData(saved.value("device", "cpu"))));
@@ -305,7 +333,7 @@ struct LocalAIPage::Impl {
             labels->clear();
             task->setCurrentIndex(0);
             device->setCurrentIndex(0);
-            version->setText("红色区域样例");
+            version->setText(ui::text("红色区域样例"));
             confidence->setValue(0.25);
             iou->setValue(0.45);
             size->setValue(640);
@@ -314,40 +342,7 @@ struct LocalAIPage::Impl {
         three = new QPushButton("三类模型");
         three->setObjectName("aiThree");
         three->setToolTip("填入本地人、无人机、鸟检测配置。默认组合的无人机最低置信度为 0.50。");
-        QObject::connect(three, &QPushButton::clicked, q, [this] {
-            const QString file = "three-1280.onnx";
-            const QDir bin(QCoreApplication::applicationDirPath());
-            QDir dir(QDir::current().filePath("local/flight-eval"));
-            if (!QFileInfo(dir.filePath(file)).isFile())
-                dir = QDir(bin.filePath("../../local/flight-eval"));
-#ifdef Q_OS_MACOS
-            const QDir embedded(bin.filePath("../Resources/flight-eval"));
-            if (QFileInfo(embedded.filePath(file)).isFile()) {
-                dir = embedded;
-                const auto runtime = QDir::cleanPath(bin.filePath("../Resources/runtime/bin/python3"));
-                if (QFileInfo(runtime).isExecutable())
-                    python->setText(runtime);
-            }
-#endif
-            if (!QFileInfo(dir.filePath(file)).isFile())
-                return status->setText("请先按 docs/three-classes.md 安装依赖，在项目目录运行 "
-                                       "python scripts/compose_three.py --fetch");
-            reset();
-            source->setCurrentIndex(0);
-            if (picture->text().trimmed().isEmpty() && dir.exists("sample.jpg"))
-                picture->setText(dir.absoluteFilePath("sample.jpg"));
-            backend->setCurrentIndex(backend->findData("onnx"));
-            model->setText(QDir::cleanPath(dir.absoluteFilePath(file)));
-            plugin->clear();
-            labels->clear();
-            task->setCurrentIndex(0);
-            device->setCurrentIndex(0);
-            version->setText("YOLO11s + YOLO26n · 本地试验");
-            confidence->setValue(0.25);
-            iou->setValue(0.45);
-            size->setValue(1280);
-            status->setText("已填入三类模型。默认无人机阈值下限为 0.50。请确认图片或切换来源后加载。");
-        });
+        QObject::connect(three, &QPushButton::clicked, q, [this] { loadThree(); });
         auto *presets = new QHBoxLayout;
         presets->addWidget(demo);
 #ifdef Q_OS_MACOS
@@ -396,13 +391,27 @@ struct LocalAIPage::Impl {
         QObject::connect(&sampling, &QTimer::timeout, q, [this] { sample(); });
         QObject::connect(&worker, &ai::Inference::failed, q, [this](const QString &message) {
             enable(false);
-            status->setText("推理已停止  ·  " + message);
-            if (source->currentIndex() >= 3)
+            reset();
+            const int split = message.indexOf(" · ");
+            const auto issue =
+                split > 0 ? message.left(split + 3) + ui::text(message.mid(split + 3)) : ui::text(message);
+            status->setText(ui::text("推理已停止  ·  ") + issue);
+            if (source->currentIndex() >= 3) {
+                video->setDetections(source->currentIndex() - 2, {});
                 emit q->streamAnalysis(0, status->text());
+            }
         });
         QObject::connect(&worker, &ai::Inference::started, q, [this] {
+            if (modelStamp != stamp(QFileInfo(absolute(model)))) {
+                q->stop();
+                discardModelNotes();
+                return;
+            }
+            info = worker.modelInfo();
+            details->setEnabled(true);
             QSettings out;
             out.beginGroup("localAI");
+            out.setValue("stamp", modelStamp);
             for (const auto &k : config.keys())
                 if (k != "labels")
                     out.setValue(k, config[k].toVariant());
@@ -421,6 +430,12 @@ struct LocalAIPage::Impl {
             if (sampling.isActive())
                 sampling.setInterval(qCeil(1000.0 / fps->value()));
         });
+        QObject::connect(model, &QLineEdit::textChanged, q, [this] {
+            threePreset = false;
+            modelStamp.clear();
+            labels->clear();
+            version->clear();
+        });
         for (auto *edit : {model, plugin, labels, picture, python, version})
             QObject::connect(edit, &QLineEdit::textChanged, q, [this] { reset(); });
         for (auto *combo : {task, backend, device})
@@ -433,9 +448,51 @@ struct LocalAIPage::Impl {
 #ifdef Q_OS_MACOS
         if (QFileInfo(QCoreApplication::applicationDirPath() + "/../Resources/flight-eval/three-1280.onnx")
                 .isFile() &&
-            (!QFileInfo(absolute(model)).isFile() || !QFileInfo(python->text()).isExecutable()))
+            model->text().trimmed().isEmpty())
             three->click();
 #endif
+    }
+
+    bool loadThree() {
+        const QString file = "three-1280.onnx";
+        const QDir bin(QCoreApplication::applicationDirPath());
+        QDir dir(QDir::current().filePath("local/flight-eval"));
+        if (!QFileInfo(dir.filePath(file)).isFile())
+            dir = QDir(bin.filePath("../../local/flight-eval"));
+#ifdef Q_OS_MACOS
+        const QDir embedded(bin.filePath("../Resources/flight-eval"));
+        if (QFileInfo(embedded.filePath(file)).isFile()) {
+            dir = embedded;
+            const auto runtime = QDir::cleanPath(bin.filePath("../Resources/runtime/bin/python3"));
+            if (QFileInfo(runtime).isExecutable())
+                python->setText(runtime);
+        }
+#endif
+        const QFileInfo candidate(dir.filePath(file));
+        if (!candidate.isFile() || !candidate.isReadable() || candidate.size() <= 0) {
+            reset();
+            status->setText(ui::text(
+                "三类预设未安装或不可读，未启动识别。请查看 docs/three-classes.md 或手动选择本地模型。"));
+            return false;
+        }
+        reset();
+        source->setCurrentIndex(0);
+        if (picture->text().trimmed().isEmpty() && dir.exists("sample.jpg"))
+            picture->setText(dir.absoluteFilePath("sample.jpg"));
+        backend->setCurrentIndex(backend->findData("onnx"));
+        model->setText(QDir::cleanPath(dir.absoluteFilePath(file)));
+        plugin->clear();
+        labels->clear();
+        task->setCurrentIndex(0);
+        device->setCurrentIndex(0);
+        version->clear();
+        threePreset = true;
+        modelStamp = stamp(candidate);
+        confidence->setValue(0.25);
+        iou->setValue(0.45);
+        size->setValue(1280);
+        status->setText(ui::text("已填入三类模型。默认无人机阈值下限为 0.50。请确认图片或切换来源后加载。"));
+        return true;
     }
 
     void enable(bool running) {
@@ -465,6 +522,8 @@ struct LocalAIPage::Impl {
         result = {};
         save->setEnabled(false);
         if (!worker.running()) {
+            info = {};
+            details->setEnabled(false);
             const int index = source->currentIndex();
             if (index == 0)
                 status->setText("确认本地图片和模型后，点击「加载并运行」。");
@@ -473,7 +532,7 @@ struct LocalAIPage::Impl {
             else if (index == 2)
                 status->setText("使用「视频回放」中打开的图片或录像画面。");
             else
-                status->setText(QString("使用「视频监控」通道 %1 的当前画面。").arg(index - 2));
+                status->setText(ui::text("使用「视频监控」通道 %1 的当前画面。").arg(index - 2));
         }
     }
 
@@ -496,6 +555,7 @@ struct LocalAIPage::Impl {
         settings.setValue("mtime", chosen.lastModified().toMSecsSinceEpoch());
         settings.setValue("python", python->text().trimmed());
         settings.setValue("labels", absolute(labels));
+        settings.setValue("labelsStamp", labelsStamp);
     }
     bool prepareChannel(int channel) {
         if ((channel != 1 && channel != 2) || worker.running())
@@ -521,6 +581,8 @@ struct LocalAIPage::Impl {
             return known ? saved.value(k, fallback) : fallback;
         };
         const bool packaged = file.fileName() == "three-1280.onnx";
+        threePreset = false;
+        modelStamp = known ? stamp(file) : QString();
         labels->setText(value("labels", QString()).toString());
         version->setText(value("version", QString()).toString());
         task->setCurrentIndex(qMax(0, task->findData(value("task", "detect"))));
@@ -537,15 +599,33 @@ struct LocalAIPage::Impl {
             status->setText("通道模型不可读，请重新选择模型文件。");
             return false;
         }
+        if (known && !absolute(labels).isEmpty()) {
+            const auto bytes = labelFile(absolute(labels));
+            if (bytes.isEmpty() || labelDigest(bytes) != saved.value("labelsStamp").toString()) {
+                status->setText(ui::text("通道类别表已更改或不可读，请核对类别顺序后重新加载。"));
+                return false;
+            }
+        }
         status->setText(type == "tensorrt"
                             ? "仅支持兼容的 YOLO TensorRT 引擎。请核对 NVIDIA 环境、任务和输入尺寸。"
                             : "请核对该通道的模型、输入尺寸和类别，再点击加载并运行。");
         return known;
     }
+    void discardModelNotes() {
+        modelStamp.clear();
+        labels->clear();
+        version->clear();
+        reset();
+        status->setText(ui::text("模型文件已更改，已清除旧类别表和版本备注。请核对后重新加载。"));
+    }
     void begin() {
         reset();
         if (!QFileInfo(absolute(model)).isFile())
             return status->setText("请选择本机模型文件");
+        const auto selected = stamp(QFileInfo(absolute(model)));
+        if (!modelStamp.isEmpty() && modelStamp != selected)
+            return discardModelNotes();
+        modelStamp = selected;
         if (backend->currentData() == "tensorrt") {
 #ifdef Q_OS_MACOS
             return status->setText("TensorRT 需要 NVIDIA CUDA，当前 Mac 无法运行。请改用 ONNX 模型。");
@@ -559,11 +639,13 @@ struct LocalAIPage::Impl {
         if (size->value() % 32)
             return status->setText("输入边长需要是 32 的倍数");
         QJsonArray names;
+        labelsStamp.clear();
         if (!absolute(labels).isEmpty()) {
-            QFile f(absolute(labels));
-            if (!f.open(QIODevice::ReadOnly) || f.size() > 256 * 1024)
+            const auto bytes = labelFile(absolute(labels));
+            if (bytes.isNull())
                 return status->setText("无法打开类别表，文件应小于 256 KiB");
-            auto lines = QString::fromUtf8(f.readAll()).split('\n');
+            labelsStamp = labelDigest(bytes);
+            auto lines = QString::fromUtf8(bytes).split('\n');
             if (!lines.isEmpty() && lines.last().trimmed().isEmpty())
                 lines.removeLast();
             if (lines.isEmpty())
@@ -599,8 +681,11 @@ struct LocalAIPage::Impl {
                   {"version", version->text().trimmed()}};
         enable(true);
         status->setText("正在启动本地进程并加载模型…");
+        auto request = config;
+        if (threePreset)
+            request.insert("three_preset", true);
         worker.start(python->text().trimmed(), QCoreApplication::applicationDirPath() + "/adapters/worker.py",
-                     config);
+                     request);
     }
 
     void sample() {
@@ -675,10 +760,12 @@ struct LocalAIPage::Impl {
                   {"model", QFileInfo(config["model"].toString()).fileName()}};
         for (auto key : {"task", "version", "backend", "device", "conf", "iou", "size"})
             result[key] = config[key];
+        result["model_info"] = info;
+        result["class_names"] = classNames();
         if (source->currentIndex() >= 3)
             video->setDetections(source->currentIndex() - 2, result);
         save->setEnabled(true);
-        summary->setText(QString("%1    %2 × %3    %4 个目标    推理 %5 ms    总耗时 %6 ms")
+        summary->setText(ui::text("%1    %2 × %3    %4 个目标    推理 %5 ms    总耗时 %6 ms")
                              .arg(pendingSource)
                              .arg(r.image.width())
                              .arg(r.image.height())
@@ -686,7 +773,7 @@ struct LocalAIPage::Impl {
                              .arg(r.ms, 0, 'f', 1)
                              .arg(result["elapsed_ms"].toInt()));
         if (!paused)
-            status->setText(QString("本地结果  ·  %1  ·  已处理 %2 帧  ·  %3")
+            status->setText(ui::text("本地结果  ·  %1  ·  已处理 %2 帧  ·  %3")
                                 .arg(result["model"].toString())
                                 .arg(accepted)
                                 .arg(QDateTime::currentDateTime().toString("hh:mm:ss")));
@@ -695,6 +782,59 @@ struct LocalAIPage::Impl {
             enable(false);
             status->setText("单图检测完成，模型已卸载。可选择下一张图片。");
         }
+    }
+
+    QJsonArray classNames() const {
+        const auto aliases = config.value("labels").toArray();
+        return aliases.isEmpty() ? info.value("names").toArray() : aliases;
+    }
+
+    void showDetails() {
+        // Snapshot the loaded model, independent of detections arriving while the dialog is open.
+        QDialog dialog(q);
+        dialog.setObjectName("aiModelDetails");
+        dialog.setWindowTitle(ui::text("类别与版本…"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *summary = new QPlainTextEdit;
+        summary->setReadOnly(true);
+        summary->setMinimumHeight(summary->fontMetrics().lineSpacing() * 5 + 14);
+        summary->setObjectName("aiModelSummary");
+        const auto missing = ui::text("未提供");
+        const auto note = config.value("version").toString();
+        summary->setPlainText(ui::text("模型文件") + "   " +
+                              QFileInfo(config["model"].toString()).fileName() + "\nmodel_version   " +
+                              info.value("model_version").toString(missing) + "\n" +
+                              ui::text("元数据 version（可能是工具版本）") + "   " +
+                              info.value("metadata_version").toString(missing) + "\n" + ui::text("版本备注") +
+                              "   " + (note.isEmpty() ? missing : note));
+        layout->addWidget(summary, 1);
+        auto *classes = new QTableWidget(&dialog);
+        classes->setObjectName("aiClassNames");
+        classes->setColumnCount(3);
+        classes->setHorizontalHeaderLabels({ui::text("类别 ID"), ui::text("模型原名"), ui::text("本地类别")});
+        classes->verticalHeader()->hide();
+        classes->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        classes->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        classes->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        const auto embedded = info.value("names").toArray();
+        const auto names = classNames();
+        classes->setRowCount(names.size());
+        for (int i = 0; i < names.size(); ++i) {
+            classes->setItem(i, 0, new QTableWidgetItem(QString::number(i)));
+            classes->setItem(i, 1, new QTableWidgetItem(embedded.at(i).toString(missing)));
+            classes->setItem(i, 2, new QTableWidgetItem(names.at(i).toString()));
+        }
+        if (names.isEmpty()) {
+            classes->hide();
+            layout->addWidget(new QLabel(ui::text("适配器未提供完整类别表。")));
+        } else
+            layout->addWidget(classes, 3);
+        auto *close = new QDialogButtonBox(QDialogButtonBox::Close);
+        close->button(QDialogButtonBox::Close)->setText(ui::text("关闭"));
+        QObject::connect(close, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(close);
+        dialog.resize(520, 380);
+        dialog.exec();
     }
 
     void writeResult() {
@@ -731,9 +871,7 @@ bool LocalAIPage::analyzeChannel(int channel) {
         d->begin();
         return d->worker.running();
     }
-    d->three->click();
-    if (d->backend->currentData() != "onnx" || !QFileInfo(absolute(d->model)).isFile() ||
-        QFileInfo(absolute(d->model)).fileName() != "three-1280.onnx")
+    if (!d->loadThree())
         return false;
     d->source->setCurrentIndex(channel + 2);
     d->begin();

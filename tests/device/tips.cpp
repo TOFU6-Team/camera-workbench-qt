@@ -3,6 +3,7 @@
 #include "desk/ConsoleStyle.h"
 #include "desk/Fleet.h"
 #include "desk/Workbench.h"
+#include "device/DevicePage.h"
 #include "device/LensTablePage.h"
 #include "device/Panorama.h"
 #include "video/VideoChannel.h"
@@ -46,7 +47,16 @@ int eventChecks(Workbench &window, Store &store, Fleet &fleet, const QDir &out) 
     CHECK(button && button->isVisible() && status && notice);
     int requests = 0;
     bool wrongHost = false, invalid = false;
-    QByteArray simple;
+    QByteArray simple, grant, remaining, currentPoint;
+    int created = 0, pulls = 0;
+    bool hold = false;
+    std::function<void()> oldPull, renewal;
+    QPointer<QTcpSocket> heldPoll, heldCreation;
+    auto *timer = window.findChild<QTimer *>("alarmRepeatTimer");
+    auto *repeat = window.findChild<QComboBox *>("desktop/alarmRepeats");
+    auto *controller = window.findChild<DevicePage *>();
+    auto *clear = window.findChild<QAbstractButton *>("onvifClear");
+    CHECK(timer && repeat && controller && clear && repeat->currentData().toInt() == 0);
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
         auto *socket = server.nextPendingConnection();
         QObject::connect(socket, &QTcpSocket::readyRead, &server, [&, socket] {
@@ -65,21 +75,27 @@ int eventChecks(Workbench &window, Store &store, Fleet &fleet, const QDir &out) 
                 payload = "<d:GetCapabilitiesResponse><d:Capabilities><t:Events><t:XAddr>" + origin.toUtf8() +
                           "/events</t:XAddr></t:Events></d:Capabilities></d:GetCapabilitiesResponse>";
             else if (req.startsWith("POST /events ") && req.contains("CreatePullPointSubscriptionRequest") &&
-                     req.contains("PT600S"))
+                     req.contains("PT600S") && req.contains(origin.toUtf8() + "/events</a:To>")) {
+                ++created;
+                currentPoint = "/pull?id=" + QByteArray::number(created);
                 payload = "<e:CreatePullPointSubscriptionResponse><e:SubscriptionReference><a:Address>" +
-                          (wrongHost ? QByteArray("http://127.0.0.2:1") : origin.toUtf8()) +
-                          "/pull?id=17</a:Address></e:SubscriptionReference></"
-                          "e:CreatePullPointSubscriptionResponse>";
-            else if (req.startsWith("POST /pull?id=17 ") && req.contains("PullMessagesRequest") &&
-                     req.contains("PT1M"))
+                          (wrongHost ? QByteArray("http://127.0.0.2:1") : origin.toUtf8()) + currentPoint +
+                          "</a:Address></e:SubscriptionReference>" + grant +
+                          "</e:CreatePullPointSubscriptionResponse>";
+            } else if (req.startsWith("POST " + currentPoint + " ") && req.contains("PullMessagesRequest") &&
+                       req.contains(origin.toUtf8() + currentPoint + "</a:To>") &&
+                       (req.contains(grant.isEmpty() ? "PT1M" : "PT1S") ||
+                        (!remaining.isEmpty() && req.contains("PT1S")))) {
+                ++pulls;
                 payload =
-                    "<e:PullMessagesResponse><n:NotificationMessage><n:Message><t:Message>"
+                    "<e:PullMessagesResponse>" + remaining +
+                    "<n:NotificationMessage><n:Message><t:Message>"
                     "<t:Source><t:SimpleItem Name=\"IsMotion\" Value=\"true\"/></t:Source>"
                     "<t:Data><t:SimpleItem Name=\"Unknown\" Value=\"true\"/>"
                     "<t:SimpleItem Name=\"IsMotion\" Value=\"invalid\"/>" +
                     simple +
                     "</t:Data></t:Message></n:Message></n:NotificationMessage></e:PullMessagesResponse>";
-            else
+            } else
                 invalid = true;
             const auto body = "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
                               "xmlns:e=\"http://www.onvif.org/ver10/events/wsdl\" "
@@ -88,9 +104,19 @@ int eventChecks(Workbench &window, Store &store, Fleet &fleet, const QDir &out) 
                               "xmlns:a=\"http://www.w3.org/2005/08/addressing\" "
                               "xmlns:d=\"http://www.onvif.org/ver10/device/wsdl\"><s:Body>" +
                               payload + "</s:Body></s:Envelope>";
-            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
-                          QByteArray::number(body.size()) + "\r\n\r\n" + body);
-            socket->disconnectFromHost();
+            auto reply = [socket, body] {
+                socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
+                              QByteArray::number(body.size()) + "\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            };
+            if (hold && req.startsWith("POST /pull?")) {
+                heldPoll = socket;
+                oldPull = reply;
+            } else if (hold && req.startsWith("POST /events ")) {
+                heldCreation = socket;
+                renewal = reply;
+            } else
+                reply();
         });
     });
     button->click();
@@ -117,7 +143,7 @@ int eventChecks(Workbench &window, Store &store, Fleet &fleet, const QDir &out) 
                  (active ? "true" : "false") + "\"/>";
         button->click();
         CHECK(waitFor([&] { return status->text().contains(event); }));
-        CHECK(count() == baseline + ++received && !invalid);
+        CHECK(count() == baseline + ++received && !invalid && !timer->isActive());
         CHECK(notice->isVisible() == (seconds != 10000));
         if (seconds != 10000) {
             CHECK(notice->findChild<QLabel *>("tipCountdown")->isVisible() == (seconds == 3));
@@ -133,12 +159,127 @@ int eventChecks(Workbench &window, Store &store, Fleet &fleet, const QDir &out) 
         } else {
             button->click();
         }
-        CHECK(button->text() == "订阅事件 10 分钟");
+        CHECK(button->text() == "订阅事件（自动续订）");
     }
     const auto total = requests;
     spin(650);
     CHECK(total == requests && total == 14 && count() == baseline + 4);
     qInfo() << "PASS ONVIF loopback four transitions, filter, matching profile, stop and 10000 logs";
+
+    // Workbench checking mode runs the alarm timer but never opens audio or beeps.
+    const QByteArray motionOn = "<t:SimpleItem Name=\"IsMotion\" Value=\"1\"/>";
+    const QByteArray motionOff = "<t:SimpleItem Name=\"IsMotion\" Value=\"0\"/>";
+    const QByteArray inputOn = "<t:SimpleItem Name=\"LogicalState\" Value=\"true\"/>";
+    const QByteArray inputOff = "<t:SimpleItem Name=\"LogicalState\" Value=\"false\"/>";
+    const QByteArray shortLease = "<n:CurrentTime>2011-01-01T00:00:00Z</n:CurrentTime>"
+                                  "<n:TerminationTime>2011-01-01T00:00:02Z</n:TerminationTime>";
+    repeat->setCurrentIndex(repeat->findData(100));
+    emit fleet.selected(profile, 5);
+    CHECK(button->isVisible() && requests == total);
+    grant = shortLease;
+    simple = motionOn;
+    const int before = created;
+    button->click();
+    CHECK(waitFor([&] { return status->text().contains("移动侦测"); }) && timer->isActive());
+    CHECK(!notice->isVisible() && created == before + 1);
+    // Deliver a final notification in the original long poll during renewal.
+    hold = true;
+    simple = motionOff;
+    CHECK(window.grab().save(out.filePath("onvif-active.png")));
+    CHECK(waitFor([&] { return oldPull && renewal; }, 4000));
+    CHECK(created == before + 2 && !invalid && timer->isActive());
+    oldPull();
+    CHECK(waitFor([&] { return status->text().contains("移动结束"); }) && !timer->isActive());
+    hold = false;
+    simple = motionOn + inputOn;
+    renewal();
+    CHECK(waitFor([&] { return status->text().contains("触发报警"); }) && timer->isActive());
+    CHECK(count() == baseline + 8 && !invalid);
+    simple = motionOff;
+    CHECK(waitFor([&] { return status->text().contains("移动结束"); }) && timer->isActive());
+    // An ordinary alarm takes over a playing sound. Neither recovery nor Stop may silence it.
+    controller->alarm("127.0.0.1");
+    simple = inputOff;
+    CHECK(waitFor([&] { return status->text().contains("报警恢复"); }) && timer->isActive());
+    button->click();
+    CHECK(timer->isActive());
+    // The other order also keeps an ordinary alarm running when the operator clears ONVIF.
+    simple = inputOn;
+    button->click();
+    CHECK(waitFor([&] { return status->text().contains("触发报警"); }) && timer->isActive());
+    clear->click();
+    CHECK(timer->isActive() && status->text().contains("已清除"));
+    repeat->setCurrentIndex(repeat->findData(0));
+    CHECK(!timer->isActive());
+    repeat->setCurrentIndex(repeat->findData(100));
+    button->click();
+    CHECK(waitFor([&] { return timer->isActive(); }));
+    window.findChild<QAbstractButton *>("goto视频监控")->click();
+    CHECK(!button->isVisible() && !timer->isActive());
+    const int afterLeave = requests;
+    spin(2100);
+    CHECK(requests == afterLeave && !invalid);
+    qInfo() << "PASS ONVIF short lease, last old poll, new same-origin address, two sources, recovery,"
+               " ordinary alarms in both orders, clear and leave";
+
+    // Shortening announced by a PullMessages reply must also advance the refresh.
+    emit fleet.selected(profile, 5);
+    grant.clear();
+    remaining = "<e:CurrentTime>2011-01-01T00:00:00Z</e:CurrentTime>"
+                "<e:TerminationTime>2011-01-01T00:00:01Z</e:TerminationTime>";
+    simple = motionOn;
+    const int prior = pulls;
+    button->click();
+    CHECK(waitFor([&] { return timer->isActive(); }));
+    wrongHost = true;
+    CHECK(waitFor([&] { return status->text().contains("同一设备"); }, 3000));
+    const int beforeBadLease = pulls;
+    CHECK(!timer->isActive() && pulls > prior && pulls <= prior + 2 && !invalid);
+    wrongHost = false;
+    remaining.clear();
+    // An invalid lease cannot start a rapid re-subscription loop.
+    grant = "<n:CurrentTime>2011-01-01T00:00:00Z</n:CurrentTime>"
+            "<n:TerminationTime>2011-01-01T00:00:00Z</n:TerminationTime>";
+    button->click();
+    CHECK(waitFor([&] { return status->text().contains("订阅时间无效"); }));
+    CHECK(pulls == beforeBadLease && !timer->isActive());
+
+    // Stop both outstanding requests. No late reply may resume the session.
+    for (int operation = 0; operation < 4; ++operation) {
+        grant = shortLease;
+        hold = false;
+        oldPull = renewal = {};
+        button->click();
+        CHECK(waitFor([&] { return timer->isActive(); }));
+        hold = true;
+        CHECK(waitFor([&] { return oldPull && renewal; }, 4000));
+        const int expected = requests, logged = count();
+        if (operation == 0)
+            button->click();
+        else if (operation == 1)
+            clear->click();
+        else if (operation == 2) {
+            window.findChild<QAbstractButton *>("goto视频监控")->click();
+            CHECK(!button->isVisible());
+            emit fleet.selected(profile, 5);
+            CHECK(button->isVisible());
+        } else {
+            profile.enabled = false;
+            CHECK(store.save(profile));
+            CHECK(status->text().contains("档案已变化"));
+        }
+        CHECK(!timer->isActive() && button->text() == "订阅事件（自动续订）");
+        CHECK(waitFor(
+            [&] {
+                return (!heldPoll || heldPoll->state() == QAbstractSocket::UnconnectedState) &&
+                       (!heldCreation || heldCreation->state() == QAbstractSocket::UnconnectedState);
+            },
+            2000));
+        spin(700);
+        CHECK(!invalid && requests == expected && count() == logged);
+    }
+    qInfo() << "PASS ONVIF shortened pull, changed origin, invalid time, manual stop, clear and"
+               " disabled profile during renewal";
     return 0;
 }
 

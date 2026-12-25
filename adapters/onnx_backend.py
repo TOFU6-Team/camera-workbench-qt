@@ -44,7 +44,7 @@ def _names(metadata, labels, task):
         raise ValueError("填写的类别数与 ONNX names 不一致")
     if not (labels or names):
         raise ValueError("模型没有 names，请按从 0 开始的顺序填写全部类别名")
-    return labels or names
+    return names
 
 
 def _check_output(shape, features, size, obb):
@@ -148,7 +148,10 @@ def create(config):
     if len(source.shape) != 4 or any(isinstance(n, int) and n != required
                                      for n, required in zip(source.shape, (1, 3, size, size))):
         raise ValueError(f"模型要求 {source.shape}，请使用 NCHW 并核对输入边长 {size}")
-    names = _names(session.get_modelmeta().custom_metadata_map, config.get("labels", []), task)
+    model_meta = session.get_modelmeta()
+    meta = model_meta.custom_metadata_map
+    embedded = _names(meta, config.get("labels", []), task)
+    names = config.get("labels") or embedded
     obb = task == "obb"
     _check_output(target.shape, 4 + len(names) + int(obb), size, obb)
 
@@ -157,4 +160,10 @@ def create(config):
         output = session.run([target.name], {source.name: tensor})[0]
         return _decode(output, names, obb, size, conf, iou, transform)
 
+    # "version" is often the exporting tool's version. Do not call it the model revision.
+    # ONNX Runtime reports INT64_MAX on some builds if the model_version field is absent.
+    revision = model_meta.version
+    if not (0 < revision < 2**63 - 1):
+        revision = meta.get("model_version")
+    predict.model_info = {"names": embedded, "model_version": revision, "metadata_version": meta.get("version")}
     return predict

@@ -1,0 +1,66 @@
+"""Cross-check a local review directory against recorded Qt signals. No application is started."""
+import argparse
+import csv
+from collections import Counter
+from pathlib import Path
+
+
+def read(base, name, width):
+    with (base / (name + ".tsv")).open(encoding="utf-8-sig", newline="") as stream:
+        head, *rows = csv.reader(stream, delimiter="\t")
+    if len(head) != width or not rows or any(len(row) != width for row in rows):
+        raise ValueError(f"{name} 列数不符或为空")
+    return rows
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def check(base):
+    source = read(base, "原版条目核对", 9)
+    signals = read(base, "按钮记录", 4)
+    linked = read(base, "逐钮关联", 9)
+    groups = read(base, "分组核对", 5)
+    expected = Counter(AI_Smart_camera=312, Tofu7_48M_Management=25)
+    require(Counter(row[0] for row in source) == expected, "原版基线条目数量变化，请重新核对两个安装包")
+    controls = {tuple(row[:3]): row for row in source}
+    require(len(controls) == len(source), "原版表中存在重复标识")
+    actions = {row[0]: row for row in signals}
+    require(len(actions) == len(signals), "新版事件表存在重复标识")
+    require(not any(row[1] == "未见直接操作" for row in signals), "存在未触发的业务入口")
+    relevant = {k for k, row in controls.items() if row[4] == "相关动作"}
+    require(len(relevant) == len(linked) and relevant == {tuple(r[:3]) for r in linked},
+            "关联表与原版相关动作不一致")
+    grouped = Counter(k[1:] for k, row in controls.items() if row[4] == "分组测试")
+    require(grouped == Counter(tuple(r[:2]) for r in groups), "分组表存在遗漏或重复")
+    require(all(r[2].strip() and r[3].strip() and r[4].strip() for r in groups), "分组表缺少证据或限制")
+    trace = (base / "trace").resolve()
+    require(trace.parent == base.resolve(), "记录目录位置异常")
+    lines = {}
+    for app, form, key, _, name, event, relative, number, location in linked:
+        label = f"{app} {form}.{key}"
+        require(location == controls[(app, form, key)][7], f"{label} 原版定位不一致")
+        path = (base / relative).resolve()
+        require(path.parent == trace and path.suffix == ".tsv", f"{label} 无效记录路径")
+        if path not in lines:
+            lines[path] = path.read_text(encoding="utf-8").splitlines()
+        line = int(number)
+        require(1 <= line <= len(lines[path]) and lines[path][line-1] == event + "\t" + name,
+                f"{label} 找不到所指的原始事件")
+        require(name in actions and event in actions[name][2].split(", ") and
+                path.stem.rsplit("-", 1)[0] in actions[name][3].split(", "),
+                f"{label} 事件与触发程序不匹配")
+    print(f"原版 {len(source)} 项，新版记录 {len(signals)} 个标识")
+    print(f"相关动作 {len(linked)} 条，对应 {len(set(r[4] for r in linked))} 个不同控件，分组 {len(groups)} 条")
+    print("已核对事件出处和分组范围，功能结果及硬件行为需另行验证。")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="只读核对本机原版对照表、分组和逐钮信号")
+    parser.add_argument("directory", type=Path, help="本机验收目录，含四张 TSV 和 trace 子目录")
+    try:
+        check(parser.parse_args().directory)
+    except (ValueError, OSError, csv.Error) as err:
+        parser.error(str(err))

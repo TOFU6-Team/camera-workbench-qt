@@ -54,6 +54,7 @@ class Workbench final : public QMainWindow {
     void reconnectAfterRestart(const QString &ip, int dataPort);
     void detachChannel(int channel);
     QMap<int, Access> linkedChannels;
+    void requestTofuPair(const QString &ip, int controlPort, int dataPort);
     void bindServices(const Access &a);
     QWidget *buildDevices();
     QWidget *buildPreferences();
@@ -71,7 +72,8 @@ class Workbench final : public QMainWindow {
     QTimer *alarmRepeat;
     int alarmSoundsLeft = 0;
     desk::AlarmClip alarmClip;
-    void signalAlarm();
+    bool eventAlarmPlaying = false;
+    void signalAlarm(bool fromOnvif = false);
     AlarmQueue *alarmQueue = nullptr;
     void openAlarmRow(int row);
     void bindAlarmSources();

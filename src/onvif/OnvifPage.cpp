@@ -5,6 +5,7 @@
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QGridLayout>
 #include <QHeaderView>
@@ -16,6 +17,7 @@
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QPushButton>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableWidget>
@@ -110,13 +112,15 @@ struct OnvifPage::Impl {
         useCredentials = new QCheckBox("将本次账号用于同一设备的 RTSP 预览");
         auto *events = new QHBoxLayout;
         events->addWidget(useCredentials, 1);
-        subscribe = new QPushButton("订阅事件 10 分钟");
+        subscribe = new QPushButton("订阅事件（自动续订）");
         subscribe->setObjectName("onvifSubscribe");
-        subscribe->setToolTip(ui::text("仅订阅档案地址一致的启用摄像机。离开页面会停止接收。"));
+        subscribe->setToolTip(
+            ui::text("仅限启用且地址匹配的摄像机。每次申请 10 分钟，离开此页即停止接收和续订。"));
         events->addWidget(subscribe);
         layout->addLayout(events);
         poll.setSingleShot(true);
-        deadline.setSingleShot(true);
+        refresh.setSingleShot(true);
+        refresh.setTimerType(Qt::PreciseTimer);
         QObject::connect(subscribe, &QPushButton::clicked, page, [this] {
             if (eventName.isEmpty())
                 begin(false, true);
@@ -127,8 +131,16 @@ struct OnvifPage::Impl {
             if (!eventName.isEmpty() && !pending)
                 send(Method::Pull);
         });
-        QObject::connect(&deadline, &QTimer::timeout, page,
-                         [this] { stopEvents("已停止接收 ONVIF 事件。"); });
+        QObject::connect(&refresh, &QTimer::timeout, page, [this] {
+            if (eventName.isEmpty())
+                return;
+            poll.stop();
+            // Keep one outstanding long poll alive until the replacement is ready.
+            // It may carry an alarm during the handover, but cannot start another poll.
+            lastPull = pending;
+            pending = nullptr;
+            send(Method::Subscribe);
+        });
         message = new QLabel(
             "用户名与密码均留空时不附加认证。支持 WS-Security UsernameToken，请保持设备时钟同步。");
         message->setObjectName("onvifStatus");
@@ -189,7 +201,7 @@ struct OnvifPage::Impl {
         const bool listening = !eventName.isEmpty();
         const bool idle = !pending && !listening;
         subscribe->setEnabled(idle || listening);
-        subscribe->setText(ui::text(listening ? "停止订阅" : "订阅事件 10 分钟"));
+        subscribe->setText(ui::text(listening ? "停止订阅" : "订阅事件（自动续订）"));
         query->setEnabled(idle);
         automatic->setEnabled(idle);
         useCredentials->setEnabled(idle);
@@ -199,21 +211,74 @@ struct OnvifPage::Impl {
         transfer->setEnabled(idle && !address->text().isEmpty());
     }
 
-    void cancel() {
-        if (!pending)
+    void abortRequest(QNetworkReply *&request) {
+        if (!request)
             return;
-        auto *reply = pending;
-        pending = nullptr;
+        auto *reply = request;
+        request = nullptr;
         reply->disconnect(owner);
         reply->abort();
         reply->deleteLater();
     }
 
+    void cancel() {
+        abortRequest(lastPull);
+        abortRequest(pending);
+    }
+
     void resetEvents() {
         poll.stop();
-        deadline.stop();
+        refresh.stop();
+        abortRequest(lastPull);
         eventName.clear();
+        eventService.clear();
         eventUrl.clear();
+        if (!activeEvents.isEmpty()) {
+            activeEvents.clear();
+            emit owner->eventAlarm(false);
+        }
+    }
+
+    // Re-create on the selected Events service, never on a PullPoint URL. The
+    // original requests 600 s. A camera can grant less or shorten a running lease.
+    bool scheduleRefresh(qint64 leaseMs, bool created) {
+        if (created && leaseMs >= 0 && leaseMs < 1000) {
+            stopEvents("设备返回的订阅时间无效，已停止订阅。");
+            return false;
+        }
+        if (!created && (leaseMs < 0 || !refresh.isActive()))
+            return true;
+        qint64 delay = 600000;
+        if (leaseMs >= 0) {
+            delay = qMin(delay, leaseMs - qMin<qint64>(1000, leaseMs / 10));
+            if (created)
+                delay -= creation.elapsed();
+            // Never let a bad clock or a stale response cause a tight retry loop.
+            delay = qMax<qint64>(delay, qMax<qint64>(1, 900 - creation.elapsed()));
+        }
+        if (created || delay < refresh.remainingTime())
+            refresh.start(int(delay));
+        return true;
+    }
+
+    void deliver(const onvif::Response &result, bool previous) {
+        if (!authorized())
+            return stopEvents("摄像机档案已变化，已停止订阅。");
+        for (const auto &item : result.events) {
+            const auto state = item.first == "IsMotion" ? ui::text(item.second ? "移动侦测" : "移动结束")
+                                                        : ui::text(item.second ? "触发报警" : "报警恢复");
+            message->setText(eventName + " " + state);
+            if (item.second) {
+                activeEvents.insert(item.first);
+                emit owner->eventAlarm(true);
+            } else if (activeEvents.remove(item.first) && activeEvents.isEmpty())
+                emit owner->eventAlarm(false);
+            emit owner->eventReceived(eventName, deviceUrl.host(), state, item.second);
+            if (eventName.isEmpty())
+                return;
+        }
+        if (!previous && scheduleRefresh(result.leaseMs, false))
+            poll.start(500);
     }
 
     void stopEvents(const QString &reason) {
@@ -267,7 +332,7 @@ struct OnvifPage::Impl {
         deviceUrl.setPort(port->value());
         deviceUrl.setPath(path->text());
         if (events) {
-            if (owner->eventDevice)
+            if (owner->isVisible() && owner->eventDevice)
                 eventName = owner->eventDevice(deviceUrl);
             if (eventName.isEmpty())
                 return stopEvents("请先启用摄像机档案，并核对已保存的 ONVIF 服务地址。");
@@ -280,10 +345,15 @@ struct OnvifPage::Impl {
     void send(Method method, const QString &profile = {}) {
         const bool media = method == Method::Profiles || method == Method::Stream;
         const bool eventCall = method == Method::Subscribe || method == Method::Pull;
-        const QUrl url = eventCall ? eventUrl : media ? mediaUrl : deviceUrl;
+        const QUrl url = method == Method::Subscribe ? eventService
+                         : method == Method::Pull    ? eventUrl
+                         : media                     ? mediaUrl
+                                                     : deviceUrl;
         if (eventCall && !authorized())
             return stopEvents("摄像机档案已变化，已停止订阅。");
-        if (!onvif::permitted(deviceUrl, url, false, otherPort->isChecked())) {
+        if (!onvif::permitted(deviceUrl, url, false, media && otherPort->isChecked())) {
+            if (eventCall)
+                return stopEvents("未取得同一设备、协议和端口的 ONVIF 事件地址。");
             message->setText("设备报告的媒体服务地址与所选设备、协议或允许的端口不符");
             return;
         }
@@ -293,11 +363,16 @@ struct OnvifPage::Impl {
         request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
         request.setRawHeader("Content-Type", "application/soap+xml; charset=utf-8; action=\"" +
                                                  onvif::action(method).toUtf8() + "\"");
+        if (method == Method::Subscribe)
+            creation.start();
+        const int wait = method == Method::Pull ? qBound(1, (refresh.remainingTime() - 200) / 1000, 60) : 60;
         const QByteArray body = onvif::envelope(method, username->text(), password->text(),
-                                                eventCall ? url.toString(QUrl::FullyEncoded) : profile);
+                                                eventCall ? url.toString(QUrl::FullyEncoded) : profile, wait);
         auto *reply = manager.post(request, body);
         pending = reply;
-        if (method != Method::Pull)
+        if (method == Method::EventCapabilities)
+            message->setText(ui::text("正在申请 ONVIF 事件订阅…"));
+        else if (!eventCall)
             message->setText("正在读取 " + onvif::action(method).section('/', -1) + "…");
         update();
         reply->setReadBufferSize(2 * 1024 * 1024 + 1);
@@ -318,6 +393,17 @@ struct OnvifPage::Impl {
             }
         });
         QObject::connect(reply, &QNetworkReply::finished, owner, [this, reply, method, profile, url] {
+            if (reply == lastPull) {
+                lastPull = nullptr;
+                reply->deleteLater();
+                if (reply->error() == QNetworkReply::NoError &&
+                    reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200) {
+                    const auto data = onvif::parse(Method::Pull, reply->readAll());
+                    if (data.error.isEmpty())
+                        deliver(data, true);
+                }
+                return;
+            }
             if (pending != reply)
                 return;
             pending = nullptr;
@@ -348,27 +434,23 @@ struct OnvifPage::Impl {
                     (reference.isRelative() && !result.endpoint.startsWith('/')) ||
                     next.authority().contains('@') || !onvif::permitted(deviceUrl, next, false, false))
                     return stopEvents("未取得同一设备、协议和端口的 ONVIF 事件地址。");
-                eventUrl = next;
-                if (method == Method::EventCapabilities)
+                if (method == Method::EventCapabilities) {
+                    eventService = next;
                     return send(Method::Subscribe);
-                message->setText(ui::text("正在接收 ONVIF 事件…"));
-                deadline.start(600000);
+                }
+                abortRequest(lastPull);
+                if (!authorized())
+                    return stopEvents("摄像机档案已变化，已停止订阅。");
+                if (!scheduleRefresh(result.leaseMs, true))
+                    return;
+                if (eventUrl.isEmpty())
+                    message->setText(ui::text("正在接收 ONVIF 事件…"));
+                eventUrl = next;
                 poll.start(100);
                 break;
             }
             case Method::Pull:
-                if (!authorized())
-                    return stopEvents("摄像机档案已变化，已停止订阅。");
-                for (const auto &item : result.events) {
-                    const auto state = item.first == "IsMotion"
-                                           ? ui::text(item.second ? "移动侦测" : "移动结束")
-                                           : ui::text(item.second ? "触发报警" : "报警恢复");
-                    message->setText(eventName + " " + state);
-                    emit owner->eventReceived(eventName, deviceUrl.host(), state, item.second);
-                    if (eventName.isEmpty())
-                        return;
-                }
-                poll.start(500);
+                deliver(result, false);
                 break;
             case Method::Device:
                 info->setText(
@@ -446,13 +528,17 @@ struct OnvifPage::Impl {
     }
 
     bool authorized() const {
-        return !eventName.isEmpty() && owner->eventDevice && owner->eventDevice(deviceUrl) == eventName;
+        return !eventName.isEmpty() && owner->isVisible() && owner->eventDevice &&
+               owner->eventDevice(deviceUrl) == eventName;
     }
 
     OnvifPage *owner;
     QPushButton *subscribe;
-    QTimer poll, deadline;
-    QUrl eventUrl;
+    QTimer poll, refresh;
+    QElapsedTimer creation;
+    QNetworkReply *lastPull = nullptr;
+    QUrl eventService, eventUrl;
+    QSet<QString> activeEvents;
     QString eventName;
     QNetworkAccessManager manager;
     QNetworkReply *pending = nullptr;
@@ -482,6 +568,10 @@ void OnvifPage::hideEvent(QHideEvent *event) {
 }
 void OnvifPage::stopAll() {
     d->invalidate(true);
+}
+void OnvifPage::checkSubscription(const QString &removedName) {
+    if (!d->eventName.isEmpty() && (d->eventName == removedName || !d->authorized()))
+        d->stopEvents("摄像机档案已变化，已停止订阅。");
 }
 void OnvifPage::setEndpoint(const QUrl &url) {
     d->invalidate(true);

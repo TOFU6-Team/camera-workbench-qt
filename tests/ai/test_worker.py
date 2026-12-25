@@ -116,7 +116,9 @@ def load(config):
              for i in range(320)]
     return lambda image: [invisible] + boxes
 """, encoding="utf-8")
-        _, result = self.exchange(self.config, frame())
+        _, error = self.exchange(self.config, frame(), failed=True)
+        self.assertIn("超出类别表", error["message"])
+        _, result = self.exchange(dict(self.config, labels=[]), frame())
         self.assertEqual([d["class_id"] for d in result["detections"]], list(range(300)))
 
     @unittest.skipUnless(NUMPY and find_spec("torch"), "requires NumPy and torch")

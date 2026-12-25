@@ -15,6 +15,9 @@ class TofuPage final : public QWidget {
     ~TofuPage() override;
     void setHost(const QString &ip);
     void setPort(int port);
+    void setControlPort(int port);
+    bool matchesPairRequest(const QString &ip, int controlPort, int dataPort) const;
+    void pairedConnectionResult(const QString &ip, int controlPort, int dataPort, const QString &message);
     void setAutoReconnect(bool enabled);
     void setAlarmUpload(bool enabled);
     void showShieldControls();
@@ -42,6 +45,7 @@ class TofuPage final : public QWidget {
     void thresholdDetailsRequested(const QString &ip);
     void previewReset();
     void manualDataSession();
+    void pairedConnectionRequested(const QString &ip, int controlPort, int dataPort);
     void dataStatus(const QString &ip, int port, const QString &status);
     void positionSession(const QString &ip, int port);
     void positionResult(const QString &ip, int port, const QString &text, bool pending);

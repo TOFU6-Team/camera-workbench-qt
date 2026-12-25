@@ -60,7 +60,10 @@ def create(config):
         raise ValueError(f"需要完整的 Ultralytics .pt 文件。单独的 state_dict 请选自定义后端。{exc}") from exc
     if model.task != task:
         raise ValueError(f"权重对应任务为 {model.task}，当前设置为 {task}")
-    if config["labels"] and len(config["labels"]) != len(model.names):
+    names = model.names
+    if set(names) != set(range(len(names))):
+        raise ValueError("模型类别编号须从 0 连续排列")
+    if config["labels"] and len(config["labels"]) != len(names):
         raise ValueError("自定义类别数与模型类别数不一致，请清空类别表或按训练顺序填写完整")
 
     @torch.inference_mode()
@@ -85,5 +88,9 @@ def create(config):
             detections.append(dict(class_id=cls, score=score, label=result.names[cls], points=points))
         return detections
 
+    checkpoint = model.ckpt if not engine and isinstance(model.ckpt, dict) else {}
+    predict.model_info = {"names": [names[i] for i in range(len(names))],
+                          "model_version": checkpoint.get("model_version"),
+                          "metadata_version": checkpoint.get("version")}
     predict.settings_dir = scratch
     return predict

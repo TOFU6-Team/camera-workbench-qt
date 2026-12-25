@@ -120,6 +120,17 @@ int main(int argc, char **argv) {
         !page.findChild<QLineEdit *>("aiPicture")->text().endsWith("sample.jpg") ||
         !start->isEnabled() || !page.currentResult().isEmpty())
         return error(16);
+    auto *details = page.findChild<QPushButton *>("aiDetails");
+    auto *file = page.findChild<QLineEdit *>("aiModel");
+    auto *labels = page.findChild<QLineEdit *>("aiLabels");
+    auto *version = page.findChild<QLineEdit *>("aiVersion");
+    if (!details || details->isEnabled() || !version->text().isEmpty())
+        return error(46);
+    start->click();
+    if (!until([&] { return start->isEnabled(); }) ||
+        page.currentResult()["class_names"].toArray() != QJsonArray({"人", "无人机", "鸟"}) ||
+        !page.currentResult()["version"].toString().isEmpty() || !details->isEnabled())
+        return error(47);
     page.findChild<QPushButton *>("aiDemo")->click();
     start->click();
     if (!until([&] { return start->isEnabled(); }))
@@ -144,13 +155,18 @@ int main(int argc, char **argv) {
     backend->setCurrentIndex(backend->findData("ultralytics"));
     task->setCurrentIndex(task->findData("obb"));
     conf->setValue(0.0);
-    page.findChild<QLineEdit *>("aiModel")->setText(input.filePath("旋转框.pt"));
+    file->setText(input.filePath("旋转框.pt"));
+    if (!version->text().isEmpty() || details->isEnabled())
+        return error(48);
     start->click();
     if (!until([&] { return start->isEnabled(); }) ||
         page.currentResult()["backend"].toString() != "ultralytics" ||
         page.currentResult()["task"].toString() != "obb" ||
         page.currentResult()["detections"].toArray().isEmpty())
         return error(13);
+    if (page.currentResult()["model_info"].toObject()["names"].toArray().isEmpty() ||
+        !page.currentResult()["version"].toString().isEmpty() || !details->isEnabled())
+        return error(49);
     if (!page.grab().save(output.filePath("yolo-obb.png")))
         return error(14);
     qInfo() << "PASS Qt YOLO OBB integration";
@@ -168,17 +184,54 @@ int main(int argc, char **argv) {
     page.findChild<QSpinBox *>("aiSize")->setValue(32);
     for (const auto &which : QStringList{"onnx", "custom"}) {
         backend->setCurrentIndex(backend->findData(which));
-        if (which == "custom")
-            page.findChild<QLineEdit *>("aiModel")->setText(input.filePath("卷积.pth"));
+        if (which == "custom") {
+            if (!QFile::copy(input.filePath("卷积.pth"), tmp.filePath("卷积.pth")))
+                return error(59);
+            file->setText(tmp.filePath("卷积.pth"));
+            if (!version->text().isEmpty() || !labels->text().isEmpty() || details->isEnabled())
+                return error(50);
+            labels->setText(input.filePath("labels.txt"));
+            version->setText("check-01");
+        }
         start->click();
         if (!until([&] { return start->isEnabled(); }) || page.currentResult().isEmpty())
             return error(2);
+        if (which == "onnx") {
+            bool checked = false;
+            QObject scope;
+            QTimer::singleShot(60, &scope, [&] {
+                auto *dialog = qobject_cast<QDialog *>(app.activeModalWidget());
+                if (!dialog)
+                    return;
+                auto *table = dialog->findChild<QTableWidget *>("aiClassNames");
+                auto *summary = dialog->findChild<QPlainTextEdit *>("aiModelSummary");
+                checked = table && summary && summary->toPlainText().contains("batch-17") &&
+                          summary->toPlainText().contains("tool-9") &&
+                          summary->toPlainText().contains("check-01") && table->rowCount() == 1 &&
+                          table->item(0, 0)->text() == "0" && table->item(0, 1)->text() == "region" &&
+                          table->item(0, 2)->text() == "样例区域" &&
+                          dialog->grab().save(output.filePath("model-info.png"));
+                dialog->reject();
+            });
+            details->click();
+            if (!checked)
+                return error(51);
+        }
         QFile file(output.filePath(which + ".json"));
         if (!file.open(QIODevice::WriteOnly) || file.write(QJsonDocument(page.currentResult()).toJson()) < 0)
             return 3;
         if (!page.grab().save(output.filePath(which + ".png")))
             return 4;
     }
+    // Replace only a temporary test weight in place; the previous note and aliases no longer apply.
+    QFile changed(tmp.filePath("卷积.pth"));
+    if (!changed.open(QIODevice::Append) || changed.write("!") != 1)
+        return error(52);
+    changed.close();
+    start->click();
+    if (!start->isEnabled() || !status->text().contains("模型文件已更改") || !labels->text().isEmpty() ||
+        !version->text().isEmpty() || !page.currentResult().isEmpty())
+        return error(53);
     auto *sample = tofu.findChild<QAction *>("tofuDemo");
     if (!sample)
         return error(19);
@@ -209,14 +262,15 @@ int main(int argc, char **argv) {
             return error(34);
         cfg.setValue("localModel/channel1", modelA);
         cfg.setValue("localModel/channel2", modelB);
-        auto *file = page.findChild<QLineEdit *>("aiModel");
-        auto *version = page.findChild<QLineEdit *>("aiVersion");
         auto *size = page.findChild<QSpinBox *>("aiSize");
         if (page.analyzeChannel(1) || file->text() != modelA || source->currentIndex() != 3 ||
             !version->text().isEmpty())
             return error(35);
         size->setValue(32);
         version->setText("Channel A");
+        if (!QFile::copy(input.filePath("labels.txt"), tmp.filePath("channel.txt")))
+            return error(60);
+        labels->setText(tmp.filePath("channel.txt"));
         start->click();
         if (!until([&] { return page.currentResult().value("id").toInt() >= 3 || start->isEnabled(); }) ||
             page.currentResult().value("width").toInt() != 640)
@@ -260,7 +314,15 @@ int main(int argc, char **argv) {
         if (!page.grab().save(output.filePath("channel-profile.png")))
             return error(39);
         halt->click();
-        if (!page.prepareChannel(2) || version->text() != "Channel B" || file->text() != modelB)
+        QFile updated(tmp.filePath("channel.txt"));
+        if (!updated.open(QIODevice::WriteOnly) || updated.write("new\n") != 4)
+            return error(54);
+        updated.close();
+        if (page.analyzeChannel(1) || !status->text().contains("通道类别表") || !start->isEnabled() ||
+            !page.currentResult().isEmpty() || !page.grab().save(output.filePath("changed-classes.png")))
+            return error(55);
+        if (!page.prepareChannel(2) || version->text() != "Channel B" || file->text() != modelB ||
+            !labels->text().isEmpty())
             return error(40);
         if (!QFile::remove(modelB) || page.analyzeChannel(2) || file->text() != modelB ||
             !status->text().contains("不可读"))
@@ -291,5 +353,23 @@ int main(int argc, char **argv) {
             return 9;
         qInfo() << "PASS Qt live FFmpeg sampling";
     }
+    // An unusable preset must never fall back to an arbitrary file sharing its basename.
+    const auto originalDir = QDir::currentPath();
+    QFile empty(tmp.filePath("local/flight-eval/three-1280.onnx"));
+    if (!QDir().mkpath(QFileInfo(empty).absolutePath()) ||
+        !empty.open(QIODevice::WriteOnly | QIODevice::NewOnly) || !QDir::setCurrent(tmp.path()))
+        return error(56);
+    empty.close();
+    const auto other = tmp.filePath("three-1280.onnx");
+    if (!QFile::copy(input.filePath("矩形.onnx"), other))
+        return error(57);
+    backend->setCurrentIndex(backend->findData("onnx"));
+    file->setText(other);
+    const bool started = page.analyzeChannel(3);
+    if (!QDir::setCurrent(originalDir) || started || page.runningChannel() || !start->isEnabled() ||
+        !status->text().contains("未安装或不可读") || !page.currentResult().isEmpty() ||
+        !page.grab().save(output.filePath("missing-preset.png")))
+        return error(58);
+    qInfo() << "PASS offline preset isolation, model revisions, label order, aliases and model replacement";
     return 0;
 }

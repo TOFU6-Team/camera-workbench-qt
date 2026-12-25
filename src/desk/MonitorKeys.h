@@ -25,6 +25,7 @@ class MonitorKeys final : public QObject {
     bool eventFilter(QObject *, QEvent *) override;
     void invoke(const Binding &binding, int key);
     void release(bool notify = true);
+    void updateHints();
     QPointer<QWidget> monitor, panel;
     std::function<bool()> canView, canControl;
     QHash<int, int> byKey;

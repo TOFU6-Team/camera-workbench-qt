@@ -61,11 +61,8 @@ QString inspectorText(const QByteArray &frame) {
     for (const auto &entry : report.value("fields").toArray()) {
         const auto field = entry.toObject();
         auto value = field.value("value").toString();
-        if (code == 0x0B1E) {
-            const int suffix = value.indexOf("  ·  ");
-            if (suffix > 0)
-                value = ui::text(value.left(suffix)) + value.mid(suffix);
-        }
+        if (code == 0x0B1E)
+            value = ui::codedCaption(value);
         lines << ui::text(field.value("name").toString()) + "    " + value;
     }
     lines << ui::text(report.value("limit").toString());
@@ -874,6 +871,8 @@ class DevicePanel : public QWidget {
             auto *box = new QGroupBox(names.at(i));
             auto *inside = new QVBoxLayout(box);
             auto *value = caption("—");
+            // These are values, even when a reported name matches a translated button.
+            value->setObjectName("deviceReading" + QString::number(i));
             auto font = value->font();
             font.setBold(true);
             font.setPointSizeF(qMax(12., font.pointSizeF() + 1.));
@@ -1173,7 +1172,7 @@ class DevicePanel : public QWidget {
             else {
                 auto *combo = new QComboBox;
                 for (auto it = f.choices.constBegin(); it != f.choices.constEnd(); ++it)
-                    combo->addItem(it.value(), it.key());
+                    combo->addItem(code == 0x0B1E ? ui::codedCaption(it.value()) : it.value(), it.key());
                 if (combo->findData(f.value) < 0)
                     combo->addItem("未知值 " + QString::number(f.value), f.value);
                 combo->setCurrentIndex(combo->findData(f.value));
@@ -1944,8 +1943,8 @@ class DevicePanel : public QWidget {
                             clearReading(0x0B05);
                         algorithm = p.at(1) & 15;
                         queryFrames[code] = frame;
-                        values[0]->setText(model(algorithm));
-                        values[2]->setText(band(quint8(p.at(1)) >> 4));
+                        values[0]->setText(ui::codedCaption(model(algorithm)));
+                        values[2]->setText(ui::codedCaption(band(quint8(p.at(1)) >> 4)));
                     }
                 }
             } else if ((code == 0x0B20 || code == 0x0B27) && err.isEmpty())
@@ -2072,8 +2071,8 @@ class DevicePanel : public QWidget {
                 // The mask is indexed by this model's menu. Never reuse it for a different model.
                 if (algorithm != previousAlgorithm && cache.contains(0x0B05))
                     clearReading(0x0B05);
-                values[0]->setText(model(algorithm));
-                values[2]->setText(band(quint8(p.at(1)) >> 4));
+                values[0]->setText(ui::codedCaption(model(algorithm)));
+                values[2]->setText(ui::codedCaption(band(quint8(p.at(1)) >> 4)));
                 if (selected() == 0x0B05)
                     showSetting();
             }
@@ -2130,7 +2129,8 @@ class DevicePanel : public QWidget {
             else
                 warn(code, "未能读取围栏，未启动绘制。");
         }
-        if (err.isEmpty() && (code == 0x0E05 || code == 0x0B1E || code == 0x0B13 || code == 0x0B34))
+        if (err.isEmpty() &&
+            (code == 0x0E05 || code == 0x0B1E || code == 0x0B13 || code == 0x0B34 || code == 0x0B09))
             emit owner->controlReading(connectedHost, code, p);
         if (networkWrite && NetworkSettings::readbackCode(networkWrite) == code &&
             code == pendingMaintenance) {

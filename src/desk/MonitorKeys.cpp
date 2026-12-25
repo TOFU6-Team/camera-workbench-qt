@@ -1,4 +1,5 @@
 #include "MonitorKeys.h"
+#include "Language.h"
 
 const QList<MonitorKeys::Binding> &MonitorKeys::bindings() {
     // frmModule dispatches a logical key, not the user's remapped key.
@@ -40,12 +41,8 @@ MonitorKeys::MonitorKeys(QWidget *view, QWidget *controls, std::function<bool()>
     : QObject(view), monitor(view), panel(controls), canView(std::move(visible)),
       canControl(std::move(authorized)) {
     // Disable the table's standalone F1–F4 fallback, including after an explicit unbind.
-    if (auto *table = panel->findChild<QTableWidget *>("monitorPresets")) {
+    if (auto *table = panel->findChild<QTableWidget *>("monitorPresets"))
         table->setProperty("customPresetKeys", true);
-        table->setToolTip({});
-        for (int row = 0; row < 4; ++row)
-            table->cellWidget(row, 2)->setToolTip(table->cellWidget(row, 2)->accessibleName());
-    }
     qApp->installEventFilter(this);
 }
 
@@ -77,6 +74,52 @@ void MonitorKeys::reload(const QList<QShortcut *> &navigation) {
         }
         byKey.insert(k, i);
         occupied.insert(k);
+    }
+    updateHints();
+}
+
+void MonitorKeys::updateHints() {
+    if (!panel)
+        return;
+    // Reflect the effective bindings after conflicts and unassigned keys have been resolved.
+    QStringList presets, speed, modes;
+    for (int i = 0; i < bindings().size(); ++i) {
+        const auto &b = bindings().at(i);
+        const auto sequence = key(i);
+        const auto shortcut =
+            sequence.isEmpty() ? ui::text("未绑定") : ui::text("快捷键 %1").arg(sequence.toString());
+        const auto hint = ui::text(b.label) + "  ·  " + shortcut;
+        if (b.action == Preset) {
+            presets << hint;
+            if (auto *go = panel->findChild<QAbstractButton *>("cameraPreset0Row" + QString::number(b.value)))
+                go->setToolTip(go->accessibleName() + "  ·  " + shortcut + "\n" + ui::text("调用前需确认。"));
+        } else if (b.action == Hold) {
+            if (auto *button = panel->findChild<QAbstractButton *>(b.button)) {
+                if (!button->property("holdHint").isValid())
+                    button->setProperty("holdHint", ui::text(button->toolTip()));
+                auto status = shortcut;
+                if (!armed && !sequence.isEmpty())
+                    status += "  ·  " + ui::text("按住控制键尚未启用");
+                button->setToolTip(button->property("holdHint").toString() + "\n" + status);
+            }
+        } else if (b.action == Speed)
+            speed << hint;
+        else if (b.action == Mode)
+            modes << hint;
+        else if (b.action == ChangePanel) {
+            for (const auto *id : {"monitorMotion", "monitorPanorama"})
+                if (auto *tab = panel->findChild<QAbstractButton *>(id))
+                    tab->setToolTip(hint);
+        }
+    }
+    if (auto *table = panel->findChild<QTableWidget *>("monitorPresets"))
+        table->setToolTip(presets.join('\n'));
+    if (auto *slider = panel->findChild<QSlider *>("monitorHandSpeed"))
+        slider->setToolTip(speed.join('\n'));
+    if (auto *box = panel->findChild<QComboBox *>("monitorAI")) {
+        if (!box->property("modeHint").isValid())
+            box->setProperty("modeHint", ui::text(box->toolTip()));
+        box->setToolTip(box->property("modeHint").toString() + "\n" + modes.join('\n'));
     }
 }
 

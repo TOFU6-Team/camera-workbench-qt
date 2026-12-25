@@ -1,4 +1,5 @@
 #pragma once
+#include "return_key.h"
 // Use a real DevicePage session and its Qt controls. The peer is exclusively loopback.
 static bool setupChecks(DevicePage &page, QTcpSocket *peer, const QByteArray &reference) {
     const QString ip = "127.0.0.1";
@@ -8,8 +9,8 @@ static bool setupChecks(DevicePage &page, QTcpSocket *peer, const QByteArray &re
     if (!dest.isEmpty() && !QDir().mkpath(dest))
         return false;
     const QList<int> codes{0x0B16, 0x0B33, 0x0D0C, 0x0B28, 0x0B0A, 0x0B17, 0x0B27, 0x0B09};
-    enum Case { Cancel, Denied, Stopped, Changed, BadReply, Mismatch, Complete };
-    for (Case test : {Cancel, Denied, Stopped, Changed, BadReply, Mismatch, Complete}) {
+    enum Case { ReturnKey, EnterKey, Cancel, Denied, Stopped, Changed, BadReply, Mismatch, Complete };
+    for (Case test : {ReturnKey, EnterKey, Cancel, Denied, Stopped, Changed, BadReply, Mismatch, Complete}) {
         int received = 0;
         bool clicked = false, failed = false, valid = true;
         QByteArray record;
@@ -32,6 +33,11 @@ static bool setupChecks(DevicePage &page, QTcpSocket *peer, const QByteArray &re
             }
             if (!clicked) {
                 clicked = true;
+                if (test == ReturnKey || test == EnterKey) {
+                    failed = !returnCancels(d, go, go, cancel,
+                                            test == ReturnKey ? Qt::Key_Return : Qt::Key_Enter);
+                    return;
+                }
                 if (test == Cancel && !dest.isEmpty())
                     failed = !d->grab().save(dest + "/capture-setup.png");
                 (test == Cancel ? cancel : go)->click();
@@ -76,7 +82,7 @@ static bool setupChecks(DevicePage &page, QTcpSocket *peer, const QByteArray &re
         timer.start(7);
         const bool accepted = page.captureSetup(1, [&] { return valid; })();
         timer.stop();
-        const int expected = QList<int>{0, 1, 2, 3, 4, 7, 8}.at(test);
+        const int expected = QList<int>{0, 0, 0, 1, 2, 3, 4, 7, 8}.at(test);
         const auto packets = reference + encode(0x0B17) + encode(0x0B27) + encode(0x0B09);
         if (!clicked || failed || accepted != (test == Complete) || received != expected ||
             !packets.startsWith(record) || (test == Complete && record != packets)) {

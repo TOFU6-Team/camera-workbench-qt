@@ -49,8 +49,10 @@ QByteArray confirmDevicePassword(QWidget *parent, const QString &ip, int port, c
     auto *cancel = buttons->button(QDialogButtonBox::Cancel);
     cancel->setObjectName("devicePasswordCancel");
     cancel->setText("取消");
-    cancel->setDefault(true);
     form->addRow(buttons);
+    // Register the default only once the button box belongs to the dialog.
+    ok->setAutoDefault(false);
+    cancel->setDefault(true);
     QByteArray result;
     QObject::connect(buttons, &QDialogButtonBox::rejected, &box, &QDialog::reject);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &box, [&] {

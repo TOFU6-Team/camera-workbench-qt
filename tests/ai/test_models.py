@@ -14,7 +14,8 @@ WORKER = Path(__file__).resolve().parents[2] / "adapters" / "worker.py"
 def check(task, model, folder, device):
     width, height = 160, 128
     config = dict(v=1, type="init", backend="ultralytics", model=str(model), task=task,
-                  device=device, size=160, conf=0.0, iou=0.5, labels=[], version="random-test")
+                  device=device, size=160, conf=0.0, iou=0.5, labels=[], version="random-test",
+                  include_model_info=True)
     rgb = base64.b64encode(bytes([80, 120, 200]) * (width * height)).decode("ascii")
     frame = dict(v=1, type="frame", id=17, width=width, height=height, rgb=rgb)
     wire = "".join(json.dumps(m) + "\n" for m in [config, frame, dict(v=1, type="stop")])
@@ -23,12 +24,17 @@ def check(task, model, folder, device):
     if run.returncode:
         raise RuntimeError((run.stdout + run.stderr).decode("utf-8", errors="replace")[:2000])
     ready, reply = [json.loads(line) for line in run.stdout.splitlines()]
+    info = ready.pop("model_info")
+    if not info["names"] or info.get("model_version") == "random-test":
+        raise AssertionError(info)
     if ready != dict(v=1, type="ready", backend="ultralytics", task=task):
         raise AssertionError(ready)
     boxes = reply["detections"]
     if reply["id"] != 17 or reply["type"] != "result" or not 1 <= len(boxes) <= 300:
         raise AssertionError("Expected predictions at zero threshold from initialized network")
     for box in boxes:
+        if info["names"][box["class_id"]] != box["label"]:
+            raise AssertionError("Label does not match the class ID in the checkpoint")
         if len(box["points"]) != 4 or not 0 <= box["score"] <= 1:
             raise AssertionError(box)
         if task == "detect":

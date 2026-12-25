@@ -14,6 +14,8 @@
 
 顶部可切换视频监控、视频回放、电子地图、日志查询和系统设置。首次启动不会扫描或自动连接局域网，不需要厂商二进制、Swift、虚拟机、Docker 或在线账号。三者同名入口均为独立开发的兼容实现。[功能覆盖与差异](docs/coverage.md)列出了支持范围和未完成部分。
 
+0.18.0 在 [48M 管理](docs/tofu.md)增加双口接入，在[本地识别](docs/local-ai.md)核对类别顺序和版本来源，增加 [ONVIF 前台续订](docs/onvif.md)。[对照范围与待验证项](docs/v1-status.md)包含设备、授权与系统差异。
+
 0.17.4 恢复[监控快捷键](docs/monitor-shortcuts.md)和[摄像机档案的录像机选择](docs/table-export.md)。在[本地回放](docs/review-video.md)中请勾选文件后再下载、删除或生成图片报告，双击只预览。「清空」仍会按当前查询范围另行确认。
 
 0.17.3 增加[主程序 12 项整组恢复与离线演练](docs/restore-defaults.md)、[按通道读取归档](docs/review-video.md)、[临时事件订阅](docs/onvif.md)和[全景校正、相机与云台透传模拟](docs/review-device.md)。整组恢复有 7 项读回、5 项仅应答。未在实体设备执行。

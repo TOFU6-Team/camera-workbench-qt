@@ -39,6 +39,8 @@ QByteArray read(const QString &path) {
     return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
 }
 
+#include "pairing.h"
+
 int checkAlarmImages(const QByteArray &jpg) {
     QTcpServer server;
     VERIFY(server.listen(QHostAddress::LocalHost, 0));
@@ -202,6 +204,7 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     QStandardPaths::setTestModeEnabled(true);
     console::theme();
+    VERIFY(checkPairedEntry() == 0);
     TofuPage page;
     page.resize(1320, 800);
     page.show();

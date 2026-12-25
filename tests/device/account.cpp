@@ -1,5 +1,6 @@
 // Exercise the actual maintenance dialog against a process-local mock device.
 // Neither test values nor the outgoing packet are included in diagnostic output.
+#include "return_key.h"
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
 #include "desk/ConsoleStyle.h"
@@ -99,7 +100,7 @@ bool run(const QString &folder) {
     };
     const auto replacement = QByteArray(1, char(account.size())) + account.toLatin1() + digest(before) +
                              digest(after) + char(after.size()) + after.toLatin1();
-    enum Step { Invalid, Decline, Revoked, Success, Rejected, Malformed, Lost, Timeout };
+    enum Step { ReturnKey, EnterKey, Invalid, Decline, Revoked, Success, Rejected, Malformed, Lost, Timeout };
     auto exercise = [&](Step step) {
         bool inside = false, confirmed = false, checked = false;
         QTimer tick, escape;
@@ -145,6 +146,11 @@ bool run(const QString &folder) {
             old->setText(before);
             fresh->setText(after);
             repeat->setText(after);
+            if (step == ReturnKey || step == EnterKey) {
+                checked = returnCancels(dialog, repeat, apply, cancel,
+                                        step == ReturnKey ? Qt::Key_Return : Qt::Key_Enter);
+                return;
+            }
             QTimer::singleShot(35, dialog, [&] {
                 auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
                 if (!box || box->objectName() != "devicePasswordConsent")
@@ -163,9 +169,9 @@ bool run(const QString &folder) {
         escape.start();
         tick.start(20);
         action->click();
-        return inside && (step == Invalid ? checked : confirmed);
+        return inside && (step <= Invalid ? checked : confirmed);
     };
-    for (Step step : {Invalid, Decline, Revoked}) {
+    for (Step step : {ReturnKey, EnterKey, Invalid, Decline, Revoked}) {
         REQUIRE(exercise(step));
         REQUIRE(!sent && !peer->bytesAvailable());
         page.setMaintenanceAdmin(true);

@@ -557,6 +557,9 @@ class TofuPage::Impl : public QObject {
     Canvas *canvas = new Canvas;
     QLineEdit *host = new QLineEdit;
     QSpinBox *port = new QSpinBox;
+    QPushButton *pair = new QPushButton("双口接入…");
+    int controlPort = 8888;
+    bool supplyingPort = false;
     QPushButton *link = new QPushButton("连接");
     QLabel *status = new QLabel("未连接");
     QLabel *detail = new QLabel;
@@ -568,6 +571,7 @@ class TofuPage::Impl : public QObject {
     QComboBox *filter = new QComboBox;
     QCheckBox *reconnect = new QCheckBox("自动重连");
     QCheckBox *autosave = new QCheckBox("自动保存");
+    QCheckBox *readAreaOnFrame = new QCheckBox("随实时帧读取区域（仅前台）");
     QCheckBox *follow = new QCheckBox("跟随最新帧");
     QSpinBox *speed = new QSpinBox;
     QPlainTextEdit *report = new QPlainTextEdit;
@@ -589,7 +593,7 @@ class TofuPage::Impl : public QObject {
     QScrollArea *controlScroll = new QScrollArea;
     QCheckBox *arm = new QCheckBox("启用云台");
     QToolButton *upload = new QToolButton;
-    int lastMode = -1;
+    int lastMode = -1, controlMode = -1;
     QString targetFolder, hostName;
     QTcpSocket socket;
     QTabWidget *tabs = new QTabWidget;
@@ -617,7 +621,7 @@ class TofuPage::Impl : public QObject {
     bool sawMessage = false, sawPicture = false;
     QList<Frame> frames;
     QMap<QString, QJsonObject> infos;
-    QMap<QString, QString> autoPaths;
+    QMap<QString, QString> autoPaths, earlyTargets;
     QStringList infoOrder;
     QFutureWatcher<QImage> decode;
     Frame job, displayed;
@@ -647,7 +651,7 @@ class TofuPage::Impl : public QObject {
             if (!canvas->previewImage.isNull())
                 refreshDetails();
         }
-        const bool narrow = width < 660;
+        const bool narrow = width < 755;
         if (separateStatus != narrow) {
             separateStatus = narrow;
             if (separateStatus) {
@@ -711,8 +715,20 @@ class TofuPage::Impl : public QObject {
         host->setPlaceholderText("设备 IPv4");
         host->setMaxLength(32);
         host->setMaximumWidth(210);
+        const auto savedPort = [](const QString &name, int fallback) {
+            const int value = QSettings().value(name).toInt();
+            return value > 0 && value <= 65535 ? value : fallback;
+        };
+        controlPort = savedPort("tofu/serverAIPort", 8888);
         port->setRange(1, 65535);
-        port->setValue(8089);
+        port->setKeyboardTracking(false);
+        port->setValue(savedPort("tofu/serverJsonPort", 8089));
+        port->setToolTip(ui::text("JSON 数据端口，默认 8089"));
+        connect(port, &QSpinBox::valueChanged, this, [this](int value) {
+            if (!supplyingPort)
+                QSettings().setValue("tofu/serverJsonPort", value);
+            refreshPosition();
+        });
         host->setObjectName("tofuHost");
         host->setText(CameraWire::canonical(QSettings().value("tofu/serverIp").toString()));
         connect(host, &QLineEdit::editingFinished, this, [this] {
@@ -729,11 +745,18 @@ class TofuPage::Impl : public QObject {
         });
         port->setObjectName("tofuPort");
         link->setObjectName("tofuConnect");
+        link->setToolTip(ui::text("仅连接或断开 JSON 数据通道"));
+        pair->setObjectName("tofuPair");
+        pair->setToolTip(
+            ui::text("核对 AI 控制端口和 JSON 数据端口，使用同一台设备。切换前请先断开数据通道。"));
+        connect(pair, &QPushButton::clicked, this, [this] { editConnection(); });
+        status->setObjectName("tofuConnectionNote");
         reconnect->setObjectName("tofuRetry");
         header->addWidget(label("48M"));
         header->addWidget(host, 2);
         header->addWidget(port);
         header->addWidget(link);
+        header->addWidget(pair);
         header->addWidget(reconnect);
         header->addSpacing(8);
         header->addWidget(status, 1);
@@ -766,7 +789,11 @@ class TofuPage::Impl : public QObject {
             shutdown();
             replace(examples(), "合成演示");
         })->setObjectName("tofuDemo");
+        autosave->setObjectName("tofuAutoSave");
         connect(autosave, &QCheckBox::clicked, this, [this](bool on) {
+            // A later result must not write to a folder after the user closed it.
+            autoPaths.clear();
+            earlyTargets.clear();
             if (!on)
                 return;
             autosave->setChecked(false);
@@ -905,6 +932,9 @@ class TofuPage::Impl : public QObject {
         rightLayout->addWidget(position);
         position->setStyleSheet("color:#e3ecf3;padding:2px 3px;");
         position->setTextFormat(Qt::PlainText);
+        position->setObjectName("tofuConnectionState");
+        position->setWordWrap(true);
+        refreshPosition();
         position->setAlignment(Qt::AlignRight);
         position->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         right->setMinimumWidth(346);
@@ -912,6 +942,94 @@ class TofuPage::Impl : public QObject {
         split->setStretchFactor(0, 1);
         split->setSizes({950, 371});
         root->addWidget(split, 1);
+    }
+
+    void supplyPort(int value) {
+        QScopedValueRollback<bool> guard(supplyingPort, true);
+        port->setValue(value);
+    }
+
+    void editConnection() {
+        if (requested || maintenance->busy())
+            return;
+        if (!q->isSignalConnected(QMetaMethod::fromSignal(&TofuPage::pairedConnectionRequested))) {
+            note(ui::text("此窗口未接入控制服务。请使用主界面登录设备。"));
+            return;
+        }
+        const int epoch = generation;
+        const QString previousIp = host->text();
+        const int previousData = port->value(), previousControl = controlPort;
+        QDialog dialog(q);
+        dialog.setObjectName("tofuPairDialog");
+        dialog.setWindowTitle(ui::text("48M 双口接入"));
+        auto *form = new QFormLayout(&dialog);
+        auto *address = new QLineEdit(previousIp);
+        address->setObjectName("tofuPairHost");
+        address->setMaxLength(32);
+        form->addRow(ui::text("设备 IPv4"), address);
+        auto number = [&](const QString &name, const QString &title, int current) {
+            auto *field = new QSpinBox;
+            field->setObjectName(name);
+            field->setRange(1, 65535);
+            field->setValue(current);
+            form->addRow(title, field);
+            return field;
+        };
+        auto *control = number("tofuPairControl", ui::text("AI 控制端口"), previousControl);
+        auto *data = number("tofuPairData", ui::text("JSON 数据端口"), previousData);
+        auto *help =
+            label(ui::text("继续后记住地址和端口，再由主界面确认登录。不会记住本次密码或在启动时自动连接。"));
+        help->setWordWrap(true);
+        help->setMinimumWidth(330);
+        form->addRow(help);
+        auto *issue = label({});
+        issue->setObjectName("tofuPairError");
+        issue->setWordWrap(true);
+        form->addRow(issue);
+        auto *buttons = new QDialogButtonBox;
+        auto *cancel = buttons->addButton(ui::text("取消"), QDialogButtonBox::RejectRole);
+        auto *apply = buttons->addButton(ui::text("继续"), QDialogButtonBox::AcceptRole);
+        apply->setObjectName("tofuPairApply");
+        cancel->setObjectName("tofuPairCancel");
+        form->addRow(buttons);
+        // Reparenting the button box into the dialog can clear a default set too early.
+        apply->setAutoDefault(false);
+        apply->setDefault(false);
+        cancel->setDefault(true);
+        connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+        QString ip;
+        connect(apply, &QPushButton::clicked, &dialog, [&] {
+            ip = CameraWire::canonical(address->text());
+            if (ip.isEmpty()) {
+                issue->setText(ui::text("请填写单台设备的 IPv4 地址和端口"));
+                address->setFocus();
+                return;
+            }
+            if (control->value() == data->value()) {
+                issue->setText(ui::text("控制端口与数据端口不能相同。"));
+                data->setFocus();
+                return;
+            }
+            dialog.accept();
+        });
+        if (dialog.exec() != QDialog::Accepted)
+            return;
+        if (generation != epoch || requested || maintenance->busy() || !q->isVisible() ||
+            host->text() != previousIp || port->value() != previousData || controlPort != previousControl) {
+            note(ui::text("接入目标已变化，请重新核对。"));
+            return;
+        }
+        maintenance->cancelRestartReconnect();
+        host->setText(ip);
+        controlPort = control->value();
+        supplyPort(data->value());
+        QSettings saved;
+        saved.setValue("tofu/serverIp", ip);
+        saved.setValue("tofu/serverAIPort", controlPort);
+        saved.setValue("tofu/serverJsonPort", port->value());
+        refreshPosition();
+        note(ui::text("等待主界面确认接入"));
+        emit q->pairedConnectionRequested(ip, controlPort, port->value());
     }
 
     TargetHistory *historyWindow() {
@@ -1016,7 +1134,10 @@ class TofuPage::Impl : public QObject {
         ackTimer.stop();
         schedule.reset();
         bandHost.clear();
+        controlMode = -1;
+        refreshMode();
         refreshBand();
+        refreshPosition();
     }
     void bindBand(const QString &ip, bool ready) {
         resetBand();
@@ -1031,6 +1152,7 @@ class TofuPage::Impl : public QObject {
         if (!pairedHost().isEmpty())
             emit q->positionSession(pairedHost(), activePort);
         refreshBand();
+        refreshPosition();
     }
     bool foreground() const {
         return q->isVisible() && q->window()->isActiveWindow() &&
@@ -1329,6 +1451,11 @@ class TofuPage::Impl : public QObject {
         });
         grid->addWidget(writeMask, 1, 1);
         grid->addWidget(button("读取区域", [this] { send(14); }), 1, 2);
+        readAreaOnFrame->setObjectName("tofuAreaOnFrame");
+        readAreaOnFrame->setEnabled(false);
+        readAreaOnFrame->setToolTip(
+            ui::text("仅在控制页处于前台时，每收到一张实时图片就读取一次屏蔽区域。断开后自动取消。"));
+        grid->addWidget(readAreaOnFrame, 2, 0, 1, 3);
         body->addWidget(shield);
 
         auto *fence = new QGroupBox("检测区草稿（仅本机）");
@@ -1498,15 +1625,23 @@ class TofuPage::Impl : public QObject {
             const auto v = settings.value(field);
             return v.isDouble() ? QString::number(v.toDouble(), 'f', 1) : QStringLiteral("—");
         };
-        position->setText(QString("PAN %1    TILT %2    JSON %3    AI %4")
-                              .arg(angle("PTZInfoH"), angle("PTZInfoV"),
-                                   ui::text(!onlineView  ? "未连接"
-                                            : sawMessage ? "已接收"
-                                                         : "等待"),
-                                   lastMode < 0    ? QString("—")
-                                   : lastMode      ? ui::text("识别")
-                                   : ui::english() ? QString("Off")
-                                                   : QString("关闭")));
+        const auto aiMode = lastMode < 0    ? QString("—")
+                            : lastMode      ? ui::text("识别")
+                            : ui::english() ? QString("Off")
+                                            : QString("关闭");
+        const bool connected = requested && onlineView && socket.state() == QAbstractSocket::ConnectedState;
+        const auto channelState = !requested                 ? ui::text("未连接")
+                                  : !onlineView              ? ui::text("等待重连")
+                                  : !connected               ? ui::text("连接中…")
+                                  : sawMessage || sawPicture ? ui::text("已接收")
+                                                             : ui::text("已连接");
+        const auto aiState = pairedHost().isEmpty() ? ui::text("未绑定") : ui::text("已认证");
+        position->setText(QString("PAN %1    TILT %2    %3 %4\nJSON %5 · %6    AI %7 · %8")
+                              .arg(angle("PTZInfoH"), angle("PTZInfoV"), ui::text("模式"), aiMode)
+                              .arg(port->value())
+                              .arg(channelState)
+                              .arg(controlPort)
+                              .arg(aiState));
         position->setToolTip(position->text());
     }
 
@@ -1521,11 +1656,21 @@ class TofuPage::Impl : public QObject {
         return true;
     }
 
-    void refreshSettings() {
-        lastMode = settings.value("WorkMode").toInt(-1);
+    void refreshMode() {
+        // 0B09 uses 00/02, whereas WorkMode uses 00/01. Prefer an actual JSON
+        // readback. A control-port mode cannot confirm a JSON write.
+        const bool fromData = settings.contains("WorkMode");
+        lastMode = fromData ? settings.value("WorkMode").toInt(-1) : controlMode;
         if (lastMode != 0 && lastMode != 1)
             lastMode = -1;
         mode->setCurrentIndex(lastMode);
+        mode->setToolTip(lastMode < 0 ? ui::text("未回读")
+                         : fromData   ? ui::text("来自 JSON 数据通道的模式回读")
+                                      : ui::text("来自 AI 控制通道的模式回读，等待 JSON 数据。"));
+    }
+
+    void refreshSettings() {
+        refreshMode();
         for (int i = 0; i < paramTable->rowCount(); ++i) {
             auto *cell = paramTable->item(i, 1);
             if (cell == minPixels || cell == recognition)
@@ -1913,6 +2058,8 @@ class TofuPage::Impl : public QObject {
             }
             lastRx.start();
             lastPulse.start();
+            readAreaOnFrame->setEnabled(true);
+            refreshPosition();
             channel("TCP 已连接 · 等待协议数据");
             const auto ticket = generation;
             for (int i = 0; i < 3; ++i)
@@ -1968,9 +2115,13 @@ class TofuPage::Impl : public QObject {
     void refreshControls() {
         host->setEnabled(!requested);
         port->setEnabled(!requested);
+        pair->setEnabled(!requested);
+        refreshPosition();
         link->setText(requested ? "断开" : "连接");
     }
     void shutdown(QString reason = "未连接") {
+        readAreaOnFrame->setChecked(false);
+        readAreaOnFrame->setEnabled(false);
         alarmSubscription.stop();
         const bool hadSession = requested;
         requested = false;
@@ -2013,7 +2164,7 @@ class TofuPage::Impl : public QObject {
         hostName = target.toString();
         activePort = p;
         host->setText(hostName);
-        port->setValue(p);
+        supplyPort(p);
         requested = true;
         dial();
     }
@@ -2029,7 +2180,13 @@ class TofuPage::Impl : public QObject {
         report->clear();
         value->clear();
         parser = Decoder();
-        parser.picture = [this](const QString &id, const QByteArray &jpeg) { receivePicture(id, jpeg); };
+        parser.picture = [this, ticket = generation](const QString &id, const QByteArray &jpeg) {
+            receivePicture(id, jpeg);
+            if (ticket == generation && requested && onlineView && readAreaOnFrame->isChecked() &&
+                foreground() && tabs->currentIndex() == 0 && !maintenance->busy() && !moving &&
+                socket.state() == QAbstractSocket::ConnectedState)
+                send(14);
+        };
         parser.snapshot = [this](const QByteArray &jpeg) {
             const int session = generation;
             receivePicture("snapshot_" + QString::number(shots + 1), jpeg);
@@ -2090,21 +2247,38 @@ class TofuPage::Impl : public QObject {
                     continue;
                 recordGuidance(id, obj, frame.sequence);
                 attach(frame, obj);
-                if (frame.hasInfo && autoPaths.contains(id)) {
+                if (frame.hasInfo && autosave->isChecked() && autoPaths.contains(id)) {
                     const auto path = autoPaths.take(id);
                     if (!writeFile(path, annotations(frame)))
-                        note("迟到标注保存失败");
+                        stopAutoSave();
                 }
                 rebuild(onlineView && follow->isChecked());
                 return;
             }
             recordGuidance(id, obj, 0);
-            // Keep only annotations whose JPEG has not arrived yet.
+            // A valid AIInfo can be the only record received when JPEG upload is off.
+            // Archive it immediately. Coalesce identical reports within the pending-ID window.
+            if (autosave->isChecked() && !targetFolder.isEmpty() &&
+                (!earlyTargets.contains(id) || infos.value(id) != obj)) {
+                Frame detection;
+                detection.id = id + "_48mtarget";
+                if (parseInfo(obj, detection.targets)) {
+                    const auto base = basePath(detection, targetFolder);
+                    if (writeFile(base + ".txt", annotations(detection))) {
+                        earlyTargets.insert(id, base);
+                        note(ui::text("已保存识别记录，暂未收到同帧图片。"));
+                    } else
+                        stopAutoSave();
+                }
+            }
             if (!infos.contains(id))
                 infoOrder << id;
             infos[id] = obj;
-            while (infoOrder.size() > 32)
-                infos.remove(infoOrder.takeFirst());
+            while (infoOrder.size() > 32) {
+                const auto expired = infoOrder.takeFirst();
+                earlyTargets.remove(expired);
+                infos.remove(expired);
+            }
         } else if (kind == "GetIgnoreArea") {
             canvas->zones.clear();
             for (const auto &v : obj.value("IgnoreArea").toArray()) {
@@ -2166,6 +2340,23 @@ class TofuPage::Impl : public QObject {
             frame.note = "标注无效";
         }
     }
+    void stopAutoSave() {
+        autosave->setChecked(false);
+        autoPaths.clear();
+        earlyTargets.clear();
+        autosave->setToolTip(ui::text("自动保存失败，请检查保存路径与磁盘空间"));
+        note(autosave->toolTip());
+    }
+    bool matchingEarlyFile(const QString &base, const Frame &frame) const {
+        if (base.isEmpty() || !frame.hasInfo || QFileInfo::exists(base + ".jpg"))
+            return false;
+        QFile file(base + ".txt");
+        const QFileInfo info(file);
+        const auto bytes = annotations(frame);
+        return info.isFile() && !info.isSymLink() && info.size() == bytes.size() &&
+               file.open(QIODevice::ReadOnly) && file.read(bytes.size() + 1) == bytes &&
+               file.error() == QFile::NoError;
+    }
     void receivePicture(const QString &id, const QByteArray &jpeg) {
         Frame f;
         f.receivedAt.start();
@@ -2184,12 +2375,14 @@ class TofuPage::Impl : public QObject {
             infoOrder.removeOne(id);
         }
         bool saveFailed = false;
+        const auto early = earlyTargets.take(id);
         if (autosave->isChecked() && !targetFolder.isEmpty()) {
-            QString base = basePath(f, targetFolder);
-            if (!writeFile(base + ".jpg", jpeg) || (f.hasInfo && !writeFile(base + ".txt", annotations(f)))) {
-                autosave->setChecked(false);
+            const bool paired = matchingEarlyFile(early, f);
+            const auto base = paired ? early : basePath(f, targetFolder);
+            if (!writeFile(base + ".jpg", jpeg) ||
+                (f.hasInfo && !paired && !writeFile(base + ".txt", annotations(f)))) {
+                stopAutoSave();
                 saveFailed = true;
-                autosave->setToolTip("自动保存失败，请检查保存路径与磁盘空间");
             } else if (!f.hasInfo)
                 autoPaths[id] = base + ".txt";
         }
@@ -2216,6 +2409,7 @@ class TofuPage::Impl : public QObject {
         rebuild(follow->isChecked(), prior);
         if (!sawPicture) {
             sawPicture = true;
+            refreshPosition();
             channel("已收到图像");
         }
         if (saveFailed)
@@ -2241,6 +2435,7 @@ class TofuPage::Impl : public QObject {
         shots = 0;
         infos.clear();
         autoPaths.clear();
+        earlyTargets.clear();
         infoOrder.clear();
         frames = collection;
         onlineView = false;
@@ -2517,6 +2712,16 @@ void TofuPage::showShieldControls() {
     d->note("在当前画面选择“开始绘制区域”，双击结束。写入需要单独确认。");
 }
 void TofuPage::controlReading(const QString &ip, int code, const QByteArray &payload) {
+    if (code == 0x0B09) {
+        if (!ip.isEmpty() && ip == d->bandHost && ip == currentHost() && payload.size() == 2 &&
+            payload.at(0) == 0) {
+            const int value = quint8(payload.at(1));
+            d->controlMode = value == 2 ? 1 : value == 0 ? 0 : -1;
+            d->refreshMode();
+            d->refreshPosition();
+        }
+        return;
+    }
     if (code == 0x0B34) {
         // The 48M client uses fields 2 and 8 of the same block edited by DevicePage.
         if (!ip.isEmpty() && ip == d->bandHost && ip == currentHost() &&
@@ -2540,7 +2745,25 @@ void TofuPage::setPort(int port) {
     if (d->requested && d->activePort != port)
         d->shutdown();
     if (!d->requested)
-        d->port->setValue(port);
+        d->supplyPort(port);
+}
+void TofuPage::setControlPort(int port) {
+    if (port < 1 || port > 65535 || port == d->controlPort)
+        return;
+    if (!d->bandHost.isEmpty())
+        d->resetBand();
+    d->controlPort = port;
+    d->refreshPosition();
+}
+bool TofuPage::matchesPairRequest(const QString &ip, int controlPort, int dataPort) const {
+    return !ip.isEmpty() && currentHost() == ip && controlPort == d->controlPort &&
+           dataPort == d->port->value() && controlPort != dataPort && !d->requested &&
+           !d->maintenance->busy();
+}
+void TofuPage::pairedConnectionResult(const QString &ip, int controlPort, int dataPort,
+                                      const QString &message) {
+    if (matchesPairRequest(ip, controlPort, dataPort) && !message.isEmpty())
+        d->note(message);
 }
 tofu::TargetHistory *TofuPage::targetHistory() {
     return d->historyWindow();

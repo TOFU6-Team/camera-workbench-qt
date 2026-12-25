@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(CameraWorkbench VERSION 0.17.4 LANGUAGES CXX)
+project(CameraWorkbench VERSION 0.18.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -14,6 +14,8 @@ if(MSVC)
 endif()
 file(GLOB_RECURSE WORKBENCH_SOURCES CONFIGURE_DEPENDS
   src/*.cpp src/*.h src/*.hpp)
+# Archive tools on macOS may generate binary AppleDouble sidecar files.
+list(FILTER WORKBENCH_SOURCES EXCLUDE REGEX "/[.]_[^/]*$")
 list(REMOVE_ITEM WORKBENCH_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
 add_library(workbench STATIC ${WORKBENCH_SOURCES})
 target_include_directories(workbench PUBLIC src)

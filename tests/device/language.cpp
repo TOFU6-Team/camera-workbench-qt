@@ -4,6 +4,8 @@
 #include "desk/Language.h"
 #include "desk/Workbench.h"
 #include "device/DeviceWire.h"
+#include "device/MonitorPanel.h"
+#include "desk/MonitorKeys.h"
 #include "restart.h"
 
 #define EXPECT(x)                                                                                            \
@@ -74,6 +76,8 @@ int main(int argc, char **argv) {
             if (!widget->isVisible())
                 continue;
             check(widget, widget->toolTip());
+            if (qobject_cast<QAbstractButton *>(widget) || qobject_cast<QSlider *>(widget))
+                check(widget, widget->accessibleName());
             if (auto *b = qobject_cast<QAbstractButton *>(widget))
                 check(b, b->text());
             if (auto *label = qobject_cast<QLabel *>(widget))
@@ -114,6 +118,34 @@ int main(int argc, char **argv) {
     EXPECT(button("goto视频监控")->text() == "Video" && button("goto系统设置")->text() == "Setup");
     auto *panel = w.findChild<QScrollArea *>("monitorPanel");
     EXPECT(panel && snap("home"));
+    // Inspect both actual menus, closing without opening a session or invoking any action.
+    for (bool context : {false, true}) {
+        QObject scope;
+        bool observed = false;
+        QTimer::singleShot(45, &scope, [&] {
+            auto *popup = qobject_cast<QMenu *>(app.activePopupWidget());
+            if (!popup)
+                return;
+            QStringList labels;
+            for (auto *action : popup->actions())
+                if (!action->isSeparator() && action->isVisible())
+                    labels << action->text();
+            observed =
+                labels.size() == (context ? 6 : 7) && labels.filter(chinese).isEmpty() &&
+                labels.contains(context ? "Main stream" : "Recorders") &&
+                popup->grab().save(app.arguments()[1] + (context ? "/tree-menu.png" : "/device-menu.png"));
+            popup->close();
+        });
+        if (context) {
+            const auto pos = tree->visualItemRect(camera).center();
+            QContextMenuEvent event(QContextMenuEvent::Mouse, pos, tree->viewport()->mapToGlobal(pos));
+            app.sendEvent(tree->viewport(), &event);
+        } else
+            button("deviceMenu")->click();
+        if (!observed && app.activePopupWidget())
+            wait(90);
+        EXPECT(observed);
+    }
     for (int width : {1024, 1280, 1440}) {
         w.resize(width, 760);
         wait();
@@ -176,6 +208,73 @@ int main(int argc, char **argv) {
     more->click();
     EXPECT(go("系统设置"));
     EXPECT(go("基本设置") && snap("settings"));
+    auto *presets = panel->findChild<QTableWidget *>("monitorPresets");
+    auto *up = button("motion8");
+    auto *mode = panel->findChild<QComboBox *>("monitorAI");
+    auto *speed = panel->findChild<QSlider *>("monitorHandSpeed");
+    EXPECT(presets && up && mode && speed && up->accessibleName() == "Up");
+    for (int i = 0; i < 4; ++i) {
+        const auto name = QString("Shortcut F%1").arg(i + 1);
+        EXPECT(presets->toolTip().contains(name) && presets->cellWidget(i, 2)->toolTip().contains(name));
+    }
+    EXPECT(speed->toolTip().contains("Shortcut V") && mode->toolTip().count("Shortcut ") == 6);
+    EXPECT(button("monitorPanorama")->toolTip().contains("Shortcut B") &&
+           up->toolTip().contains("Shortcut W") && up->toolTip().contains("off for this session"));
+    // Save, reopen, then discard a reset. No command is issued.
+    for (bool reopen : {false, true}) {
+        QObject scope;
+        bool finished = false;
+        QTimer::singleShot(40, &scope, [&] {
+            auto *box = qobject_cast<QDialog *>(app.activeModalWidget());
+            if (!box)
+                return;
+            auto *pages = box->findChild<QTabWidget *>("shortcutPages");
+            auto *first = box->findChild<QKeySequenceEdit *>("monitorKey_presetpos1");
+            auto *second = box->findChild<QKeySequenceEdit *>("monitorKey_presetpos2");
+            auto *top = box->findChild<QKeySequenceEdit *>("monitorKey_top");
+            auto *save = box->findChild<QPushButton *>("keysSave");
+            auto *notice = box->findChild<QLabel *>("shortcutWarning");
+            auto *reset = box->findChild<QPushButton *>("keysDefault");
+            auto *cancel = box->findChild<QPushButton *>("keysCancel");
+            if (!pages || !first || !second || !top || !save || !notice || !reset || !cancel ||
+                box->windowTitle() != "Keyboard Shortcuts" || pages->tabText(0) != "Monitor Keys" ||
+                pages->tabText(1) != "Page Navigation" || save->text() != "Save")
+                return box->reject();
+            checkCaptions("shortcut editor");
+            if (reopen) {
+                if (first->keySequence() != QKeySequence("F9") || !second->keySequence().isEmpty() ||
+                    top->keySequence() != QKeySequence("H") ||
+                    !box->grab().save(app.arguments()[1] + "/monitor-keys.png"))
+                    return box->reject();
+                pages->setCurrentIndex(1);
+                wait(60);
+                checkCaptions("page shortcuts");
+                if (!box->grab().save(app.arguments()[1] + "/navigation-keys.png"))
+                    return box->reject();
+                reset->click();
+                cancel->click();
+            } else {
+                first->setKeySequence(QKeySequence("F2"));
+                save->click();
+                if (!box->isVisible() || !notice->text().startsWith("Duplicate"))
+                    return box->reject();
+                first->setKeySequence(QKeySequence("F9"));
+                top->setKeySequence(QKeySequence("H"));
+                QKeyEvent clear(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+                app.sendEvent(second, &clear);
+                save->click();
+            }
+            finished = !box->isVisible();
+            if (!finished)
+                box->reject();
+        });
+        button("shortcutSettings")->click();
+        EXPECT(finished && presets->cellWidget(0, 2)->toolTip().contains("Shortcut F9") &&
+               presets->cellWidget(1, 2)->toolTip().contains("Unassigned"));
+        EXPECT(!presets->toolTip().contains("F1") && !presets->toolTip().contains("F2") &&
+               presets->toolTip().contains("F3") && up->toolTip().contains("Shortcut H") &&
+               !up->toolTip().contains("Shortcut W") && up->toolTip().count("Shortcut ") == 1);
+    }
     auto *policy = w.findChild<QComboBox *>("desktop/tablePolicy");
     auto *lang = w.findChild<QComboBox *>("desktop/language");
     EXPECT(lang && lang->currentIndex() == 1 && lang->itemText(0) == "简体中文");
@@ -301,6 +400,15 @@ int main(int argc, char **argv) {
         wait();
         EXPECT(row() && row()->parent()->text(0) == p.group && row()->text(2) == "Disabled" &&
                row()->text(3) == p.vendor && row()->text(4) == p.model);
+        if (kind == "NVR") {
+            auto *recorder = w.findChild<QComboBox *>("fleetRecorder");
+            EXPECT(recorder && recorder->isVisible() && recorder->itemText(0) == "Unspecified");
+            // Showing the selector again must not reinterpret a name as a translatable state.
+            recorder->hide();
+            recorder->show();
+            const int index = recorder->findData(p.name);
+            EXPECT(index > 0 && recorder->itemText(index) == p.name && recorder->itemData(index) == p.name);
+        }
         if (kind == "IPC") {
             auto initial = fleet->findItems(profile.name, Qt::MatchExactly | Qt::MatchRecursive).value(0);
             EXPECT(initial && initial->parent() != row()->parent() &&
@@ -421,6 +529,44 @@ int main(int argc, char **argv) {
     input->setPlainText(QString::fromLatin1(custom.toHex(' ')));
     button("deviceParse")->click();
     EXPECT(output->toPlainText().contains("用户") && CameraWire::fromHex(input->toPlainText()) == custom);
+    // A generated model or band is localizable, while a name read from the device is opaque.
+    tabs->setCurrentIndex(0);
+    auto *rawName = w.findChild<QLabel *>("deviceReading5");
+    EXPECT(rawName && rawName->isVisible());
+    rawName->setText("用户");
+    tabs->setCurrentIndex(1);
+    tabs->setCurrentIndex(0);
+    wait(20);
+    EXPECT(rawName->text() == "用户");
+    rawName->setText("—");
+    {
+        MonitorPanel preview(nullptr);
+        MonitorKeys keys(&preview, &preview, [] { return true; }, [] { return false; });
+        QShortcut conflict(QKeySequence("F9"), &preview);
+        keys.reload({&conflict});
+        auto *table = preview.findChild<QTableWidget *>("monitorPresets");
+        EXPECT(table && table->cellWidget(0, 2)->toolTip().contains("Unassigned") &&
+               !table->toolTip().contains("F9"));
+        keys.reload({});
+        EXPECT(table->cellWidget(0, 2)->toolTip().contains("Shortcut F9") &&
+               table->toolTip().count("F9") == 1);
+        preview.resize(410, 980);
+        preview.show();
+        const QMap<int, QByteArray> data{{0x0E05, payload}, {0x0B1E, QByteArray::fromHex("0025")}};
+        preview.present("127.0.0.1", true, false, false, 5, data, 0);
+        auto *values = preview.findChild<QTableWidget *>("monitorReadings");
+        EXPECT(values && values->item(0, 1)->text() == "Drone detection  ·  05" &&
+               values->item(3, 1)->text() == "Visible or fused  ·  2" &&
+               values->item(5, 1)->text() == "用户");
+        EXPECT(preview.findChild<QCheckBox *>("monitorClass0")->text() == "UAV");
+        wait(60);
+        EXPECT(preview.grab().save(app.arguments()[1] + "/monitor-sample.png"));
+        preview.present({}, false, false, false, 0, {}, 0);
+        EXPECT(values->item(0, 1)->text() == "—" &&
+               preview.findChild<QLabel *>("monitorStatus")->toolTip() == "Offline");
+    }
+    qInfo() << "PASS 13 menu entries, shortcut editor save/cancel/reopen, effective hints, name collisions,"
+               " model and band display independent of raw values";
     EXPECT(go("ONVIF") && go("本地识别"));
     EXPECT(store.alarm("127.0.0.1") > 0 && go("目标与告警"));
     auto *events = w.findChild<Journal *>("journalEvents");

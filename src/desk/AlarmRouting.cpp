@@ -1,11 +1,27 @@
 #include "Workbench.h"
 #include "AlarmQueue.h"
 #include "device/DevicePage.h"
+#include "onvif/OnvifPage.h"
 #include "tofu/Stream.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
 
 void Workbench::bindAlarmSources() {
+    connect(onvif, &OnvifPage::eventAlarm, this, [this](bool active) {
+        if (active)
+            signalAlarm(true);
+        else if (eventAlarmPlaying) {
+            alarmRepeat->stop();
+            alarmClip.stop();
+            alarmSoundsLeft = 0;
+            eventAlarmPlaying = false;
+        }
+    });
+    connect(&store, &Store::devicesChanged, onvif, [this] { onvif->checkSubscription(); });
+    connect(&store, &Store::deviceRemoved, onvif, [this](const Profile &removed) {
+        if (removed.kind == "IPC")
+            onvif->checkSubscription(removed.name);
+    });
     auto *style = findChild<QComboBox *>("desktop/imageAlarmStyle");
     auto *images = video->findChild<QCheckBox *>("videoAlarmPhoto");
     auto *movies = video->findChild<QCheckBox *>("videoAlarmMovie");

@@ -666,7 +666,7 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
         positions->setRowCount(0);
         mosaic->setProperty("archiveChannel", {});
         mosaic->setToolTip({});
-        mosaic->setText("尚未加载拼接图");
+        mosaic->setText(ui::text("尚未加载拼接图"));
     }
     record->setEnabled(matched && readings.contains(0x0C08));
     previousAddress = address;
@@ -675,8 +675,8 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
         return decode(code, matched ? readings.value(code) : QByteArray(), algorithm);
     };
     if (reset) {
-        showStatus(matched ? address : address.isEmpty() ? "未连接设备" : "请选择对应通道");
-        telemetry->setText("等待设备上报姿态");
+        showStatus(matched ? address : ui::text(address.isEmpty() ? "未连接设备" : "请选择对应通道"));
+        telemetry->setText(ui::text("等待设备上报姿态"));
         telemetry->setToolTip({});
     }
     summary->setEnabled(matched && (readings.contains(0x0B1E) || readings.contains(0x0E05)));
@@ -707,7 +707,8 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
         auto *entry = categories[i];
         entry->setVisible(names.isEmpty() || i < names.size());
         if (reset || changed == 0x0B05 || changed == 0x0B1E || types.fields.isEmpty()) {
-            entry->setText(names.isEmpty() ? QStringList{"人", "车", "船", "无人机"}[i] : names.value(i));
+            entry->setText(
+                ui::text(names.isEmpty() ? QStringList{"人", "车", "船", "无人机"}[i] : names.value(i)));
             entry->setChecked(!names.isEmpty() && types.fields.size() > i && types.fields[i].value);
         }
         entry->setEnabled(choices && i < names.size());
@@ -721,7 +722,7 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
     WiperMode::setAvailable(wiper, rain.writable() && loggedIn && !busy);
     writeWiper->setEnabled(wiper->isEnabled());
     const bool ptz = matched && !busy && readings.contains(0x0D08);
-    disc->setToolTip(ptz ? "普通 Pelco-D · 单次最长两秒" : "需先读取同一设备的云台 ID");
+    disc->setToolTip(ui::text(ptz ? "普通 Pelco-D · 单次最长两秒" : "需先读取同一设备的云台 ID"));
     addressId->setEnabled(ptz);
     wiperOn->setEnabled(ptz && loggedIn);
     wiperOff->setEnabled(ptz && loggedIn);
@@ -741,10 +742,10 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
             item->setText(text.isEmpty() ? "—" : text);
             item->setToolTip(text);
         };
-        set(0, combo.isEmpty() ? QString() : model(algorithm));
+        set(0, combo.isEmpty() ? QString() : ui::codedCaption(model(algorithm)));
         set(1, version.at(2).toString());
         set(2, version.at(1).toString());
-        set(3, combo.size() < 2 ? QString() : band(quint8(combo.at(1)) >> 4));
+        set(3, combo.size() < 2 ? QString() : ui::codedCaption(band(quint8(combo.at(1)) >> 4)));
         set(4, version.at(0).toString());
         set(5, version.at(3).toString());
     }

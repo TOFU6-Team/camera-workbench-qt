@@ -1,0 +1,276 @@
+#pragma once
+
+// Called from buttons.cpp with temporary QSettings. Only the synthetic JSON
+// stream uses TCP. The parent login is observed as a signal, never emulated as a credential.
+int checkPairedEntry() {
+    const QString host = "127.0.0.1";
+    auto capture = [](QWidget *widget, const QString &name) {
+        const auto folder = qEnvironmentVariable("TOFU6_FENCE_CAPTURE");
+        return folder.isEmpty() ||
+               (QDir().mkpath(folder) && widget->grab().save(QDir(folder).filePath(name + ".png")));
+    };
+    QSettings prefs;
+    prefs.setValue("tofu/serverJsonPort", 0);
+    prefs.setValue("tofu/serverAIPort", 66000);
+    TofuPage page;
+    page.resize(1200, 720);
+    page.show();
+    wait(30);
+    auto *entry = page.findChild<QPushButton *>("tofuPair");
+    auto *state = page.findChild<QLabel *>("tofuConnectionState");
+    auto *note = page.findChild<QLabel *>("tofuConnectionNote");
+    auto *data = page.findChild<QSpinBox *>("tofuPort");
+    VERIFY(entry && entry->isVisible() && entry->isEnabled() && note && state && state->isVisible());
+    VERIFY(data && data->value() == 8089 && state->text().contains("AI 8888 · 未绑定"));
+    entry->click();
+    VERIFY(note->text().contains("未接入控制服务") && !page.connectedPort());
+    page.setHost(host);
+    page.setControlPort(18088);
+    page.setPort(18089);
+    VERIFY(prefs.value("tofu/serverJsonPort").toInt() == 0 &&
+           prefs.value("tofu/serverAIPort").toInt() == 66000);
+    int requests = 0;
+    QString ip;
+    int requestedControl = 0, requestedData = 0;
+    QObject::connect(&page, &TofuPage::pairedConnectionRequested, &page,
+                     [&](const QString &address, int control, int port) {
+                         ++requests;
+                         ip = address;
+                         requestedControl = control;
+                         requestedData = port;
+                     });
+    enum Action { Cancel, ReturnKey, Stale, Accept };
+    auto edit = [&](Action action) {
+        bool success = false;
+        QObject scope;
+        QTimer::singleShot(60, &scope, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *address = dialog->findChild<QLineEdit *>("tofuPairHost");
+            auto *control = dialog->findChild<QSpinBox *>("tofuPairControl");
+            auto *json = dialog->findChild<QSpinBox *>("tofuPairData");
+            auto *submit = dialog->findChild<QPushButton *>("tofuPairApply");
+            auto *cancel = dialog->findChild<QPushButton *>("tofuPairCancel");
+            auto *error = dialog->findChild<QLabel *>("tofuPairError");
+            if (!address || address->text() != host || !control || control->value() != 18088 || !json ||
+                json->value() != 18089 || !submit || !cancel || !error || !submit->isVisible() ||
+                !cancel->isVisible())
+                return dialog->reject();
+            qInfo() << "48M default buttons, apply" << submit->isDefault() << "cancel" << cancel->isDefault();
+            if (submit->isDefault() || submit->autoDefault() || !cancel->isDefault())
+                return dialog->reject();
+            if (action == ReturnKey) {
+                control->setValue(11111);
+                address->setFocus();
+                QKeyEvent key(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                QApplication::sendEvent(address, &key);
+                success = !dialog->isVisible() && dialog->result() == QDialog::Rejected;
+                if (dialog->isVisible())
+                    dialog->reject();
+                return;
+            }
+            if (action == Cancel) {
+                control->setValue(11111);
+                cancel->click();
+                success = !dialog->isVisible() && dialog->result() == QDialog::Rejected;
+                return;
+            }
+            if (!capture(dialog, "paired-setup"))
+                return dialog->reject();
+            address->setText("127.0.0.999");
+            submit->click();
+            if (!dialog->isVisible() || error->text().isEmpty() || requests)
+                return dialog->reject();
+            address->setText("127.000.000.001");
+            control->setValue(19088);
+            json->setValue(19088);
+            submit->click();
+            if (!dialog->isVisible() || !error->text().contains("相同") || requests)
+                return dialog->reject();
+            json->setValue(19089);
+            if (action == Stale)
+                page.setControlPort(20088);
+            submit->click();
+            success = !dialog->isVisible() && dialog->result() == QDialog::Accepted;
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        entry->click();
+        return success;
+    };
+    VERIFY(edit(Cancel) && !requests && state->text().contains("AI 18088"));
+    VERIFY(edit(ReturnKey) && !requests && state->text().contains("AI 18088") &&
+           prefs.value("tofu/serverAIPort").toInt() == 66000 &&
+           prefs.value("tofu/serverJsonPort").toInt() == 0);
+    VERIFY(edit(Stale) && !requests && note->text().contains("目标已变化"));
+    page.setControlPort(18088);
+    VERIFY(edit(Accept) && requests == 1 && ip == host && requestedControl == 19088 &&
+           requestedData == 19089);
+    VERIFY(!page.connectedPort() && state->text().contains("AI 19088 · 未绑定") && data->value() == 19089);
+    VERIFY(page.matchesPairRequest(host, 19088, 19089) &&
+           !page.matchesPairRequest("127.0.0.2", 19088, 19089) &&
+           !page.matchesPairRequest(host, 19087, 19089) && !page.matchesPairRequest(host, 19088, 19090));
+    page.pairedConnectionResult(host, 19088, 19089, "取消模拟");
+    page.pairedConnectionResult("127.0.0.2", 19088, 19089, "错误地址");
+    page.pairedConnectionResult(host, 19080, 19089, "错误控制口");
+    page.pairedConnectionResult(host, 19088, 19081, "错误数据口");
+    VERIFY(note->text() == "取消模拟");
+    page.pairedConnectionResult(host, 19088, 19089, "登录模拟未通过");
+    VERIFY(note->text() == "登录模拟未通过");
+    {
+        TofuPage again;
+        VERIFY(again.currentHost() == host && !again.connectedPort());
+        VERIFY(again.findChild<QSpinBox *>("tofuPort")->value() == 19089 &&
+               again.findChild<QLabel *>("tofuConnectionState")->text().contains("AI 19088"));
+    }
+    data->stepUp();
+    VERIFY(prefs.value("tofu/serverJsonPort").toInt() == 19090);
+    QTcpServer server;
+    VERIFY(server.listen(QHostAddress::LocalHost, 0));
+    page.connectDevice(host, server.serverPort());
+    VERIFY(until([&] { return server.hasPendingConnections() && state->text().contains("已连接"); }));
+    auto *peer = server.nextPendingConnection();
+    VERIFY(!entry->isEnabled() && state->text().contains("未绑定"));
+    VERIFY(!page.matchesPairRequest(host, 19088, server.serverPort()));
+    VERIFY(prefs.value("tofu/serverJsonPort").toInt() == 19090);
+    QImage sample(240, 160, QImage::Format_RGB32);
+    sample.fill(Qt::darkCyan);
+    QByteArray jpeg;
+    QBuffer buffer(&jpeg);
+    VERIFY(buffer.open(QIODevice::WriteOnly) && sample.save(&buffer, "JPEG"));
+    peer->write(picture(jpeg, 408));
+    VERIFY(until([&] { return page.hasPreview() && state->text().contains("已接收"); }));
+    VERIFY(state->text().contains("未绑定") && state->text().contains("模式 —"));
+    page.setBandSession("127.0.0.2", true);
+    VERIFY(state->text().contains("未绑定"));
+    page.setBandSession(host, true);
+    VERIFY(state->text().contains("AI 19088 · 已认证"));
+    auto *mode = page.findChild<QComboBox *>("tofuMode");
+    VERIFY(mode && mode->currentIndex() == -1);
+    page.controlReading("127.0.0.2", 0x0B09, QByteArray::fromHex("0002"));
+    page.controlReading(host, 0x0B09, QByteArray::fromHex("0102"));
+    page.controlReading(host, 0x0B09, QByteArray::fromHex("00"));
+    VERIFY(mode->currentIndex() == -1);
+    page.controlReading(host, 0x0B09, QByteArray::fromHex("0002"));
+    VERIFY(mode->currentIndex() == 1 && mode->toolTip().contains("AI 控制"));
+    page.setBandSession(host, false);
+    VERIFY(mode->currentIndex() == -1);
+    page.setBandSession(host, true);
+    page.controlReading(host, 0x0B09, QByteArray::fromHex("0000"));
+    VERIFY(mode->currentIndex() == 0);
+    page.controlReading(host, 0x0B09, QByteArray::fromHex("0003"));
+    VERIFY(mode->currentIndex() == -1);
+    const auto handshake = tofu::request(5) + tofu::request(12) + tofu::request(14);
+    VERIFY(until([&] { return peer->bytesAvailable() >= handshake.size(); }) && peer->readAll() == handshake);
+    peer->write(tofu::request(5, {{"ControlType", "ImageSetting"}, {"WorkMode", 1}}));
+    VERIFY(until([&] { return mode->currentIndex() == 1; }));
+    page.controlReading(host, 0x0B09, QByteArray::fromHex("0000"));
+    VERIFY(mode->currentIndex() == 1 && mode->toolTip().contains("JSON 数据"));
+    auto *area = page.findChild<QCheckBox *>("tofuAreaOnFrame");
+    auto *tabs = page.findChild<QTabWidget *>("tofuPages");
+    VERIFY(area && tabs && area->isVisible() && area->isEnabled() && !area->isChecked());
+    page.activateWindow();
+    wait(20);
+    area->click();
+    VERIFY(area->isChecked());
+    const auto readArea = QByteArray::fromHex("ec910e00000000");
+    peer->write(picture(jpeg, 409) + picture(jpeg, 410));
+    VERIFY(until([&] { return peer->bytesAvailable() >= 14; }) && peer->readAll() == readArea + readArea);
+    tabs->setCurrentIndex(2);
+    peer->write(picture(jpeg, 411));
+    wait(75);
+    VERIFY(!peer->bytesAvailable());
+    tabs->setCurrentIndex(0);
+    area->click();
+    peer->write(picture(jpeg, 412));
+    wait(75);
+    VERIFY(!peer->bytesAvailable());
+    qInfo() << "PASS control-mode readback, data-mode precedence, per-image area reads and background "
+               "suppression";
+    VERIFY(capture(&page, "paired-bound"));
+    QTemporaryDir log;
+    VERIFY(log.isValid());
+    const QDir archive(log.path());
+    auto *save = page.findChild<QCheckBox *>("tofuAutoSave");
+    VERIFY(save && save->isVisible() && !save->isChecked());
+    QTimer::singleShot(60, &page, [&] {
+        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+            dialog->setDirectory(log.path());
+            QMetaObject::invokeMethod(dialog, "accept");
+            if (dialog->isVisible())
+                dialog->reject();
+        }
+    });
+    save->click();
+    VERIFY(save->isChecked());
+    auto result = [](int id) {
+        QJsonObject obj =
+            QJsonDocument::fromJson(
+                R"({"ControlType":"AIInfo","ObjectCount":1,"Object":{"01":{"Class":7,"Track":1,"Points":{"Left":10,"Top":11,"Right":30,"Bottom":32}}}})")
+                .object();
+        obj["Index"] = id;
+        return tofu::request(5, obj);
+    };
+    auto list = [&](const QString &pattern) { return archive.entryList({pattern}, QDir::Files); };
+    peer->write(result(500));
+    VERIFY(until([&] { return list("500_*.txt").size() == 1; }));
+    const auto first = archive.filePath(list("500_*.txt").first());
+    const auto label = read(first);
+    VERIFY(label.contains("_left=10_top=11_right=30_bottom=32") && label.contains("class=7") &&
+           list("*.jpg").isEmpty() && note->text().contains("已保存识别记录"));
+    VERIFY(capture(&page, "paired-target-only"));
+    peer->write(result(500) + picture(jpeg, 500));
+    VERIFY(until([&] { return list("500_*.jpg").size() == 1; }));
+    VERIFY(list("500_*.txt").size() == 1 && read(first.chopped(4) + ".jpg") == jpeg && read(first) == label);
+    const auto reloaded = tofu::openFolder(log.path());
+    VERIFY(reloaded.size() == 1 && reloaded.constFirst().targets.size() == 1 &&
+           reloaded.constFirst().id == "500");
+    peer->write(result(501));
+    VERIFY(until([&] { return list("501_*.txt").size() == 1; }));
+    const QString conflict = archive.filePath(list("501_*.txt").first());
+    QFile changed(conflict);
+    VERIFY(changed.open(QIODevice::WriteOnly) && changed.write("known") == 5);
+    changed.close();
+    peer->write(picture(jpeg, 501));
+    VERIFY(until([&] { return list("501_*.jpg").size() == 1; }));
+    VERIFY(list("501_*.txt").size() == 2 && read(conflict) == "known" &&
+           read(archive.filePath(list("501_*.jpg").first()).chopped(4) + ".txt") == label);
+    peer->write(result(502) + picture(jpeg, 503));
+    VERIFY(until([&] { return list("502_*.txt").size() == 1 && list("503_*.jpg").size() == 1; }));
+    // A later recording may reuse an ID. A name mismatch must not attach an unrelated detection.
+    VERIFY(tofu::writeFile(archive.filePath("502_other.jpg"), jpeg));
+    const auto isolated = tofu::openFolder(log.path());
+    bool unannotated = false;
+    for (const auto &frame : isolated)
+        if (frame.id == "502")
+            unannotated = !frame.hasInfo && frame.targets.isEmpty();
+    VERIFY(unannotated);
+    save->click();
+    VERIFY(!save->isChecked());
+    auto *guide = page.findChild<QTableWidget *>("tofuGuidance");
+    const auto prior = guide->rowCount();
+    peer->write(result(503) + result(504));
+    VERIFY(until([&] { return guide->rowCount() == prior + 2; }));
+    VERIFY(list("503_*.txt").isEmpty() && list("504_*.txt").isEmpty());
+    qInfo() << "PASS AI-only TXT, same-stem late JPEG, collision preservation, no stale ID fallback or "
+               "post-stop writes";
+    page.setControlPort(19087);
+    VERIFY(state->text().contains("AI 19087 · 未绑定"));
+    page.setBandSession(host, true);
+    page.setBandSession(host, false);
+    VERIFY(state->text().contains("未绑定") && state->text().contains("已接收"));
+    page.setBandSession(host, true);
+    area->click();
+    VERIFY(area->isChecked());
+    peer->abort();
+    VERIFY(until([&] { return entry->isEnabled() && !page.connectedPort(); }));
+    VERIFY(state->text().contains("未连接") && state->text().contains("未绑定") && !page.hasPreview());
+    VERIFY(!area->isChecked() && !area->isEnabled());
+    prefs.remove("tofu/serverIp");
+    prefs.remove("tofu/serverJsonPort");
+    prefs.remove("tofu/serverAIPort");
+    qInfo()
+        << "PASS 48M paired entry, invalid/cancel/stale paths, endpoint memory, independent JSON/AI states";
+    return 0;
+}

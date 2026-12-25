@@ -715,7 +715,7 @@ int main(int argc, char **argv) {
     if (!preview || preview->isVisible())
         return fail("unexpected data thumbnail");
     int joins = 0;
-    const auto joinMonitor = [&] {
+    const auto joinMonitor = [&](bool fromTofu = false) {
         ++joins;
         peer = acceptOne(control);
         if (!expect(peer, login) || data.hasPendingConnections() || apply->isEnabled())
@@ -739,12 +739,15 @@ int main(int argc, char **argv) {
         aux = acceptOne(data);
         if (!expect(aux, reads) || !state(mainState, "已登录") || !state(auxState, "TCP 已连接") ||
             !until([&] {
+                if (fromTofu)
+                    return !apply->isEnabled() && tofuPage->isVisible();
                 return apply->isEnabled() && pip->currentData().toInt() == 16 && wiper->value() == 1;
             }))
             return false;
         aux->write(frame);
         return until([&] {
-                   return state(auxState, "已收到图像") && tofuPage->hasPreview() && preview->isVisible();
+                   return state(auxState, "已收到图像") && tofuPage->hasPreview() &&
+                          (fromTofu ? tofuPage->isVisible() : preview->isVisible());
                }) &&
                !peer->bytesAvailable() && !aux->bytesAvailable() && !data.hasPendingConnections();
     };
@@ -950,6 +953,92 @@ int main(int argc, char **argv) {
         control.hasPendingConnections() || data.hasPendingConnections())
         return fail("device type edit kept old connection");
     qInfo() << "PASS profile edits disconnect stale sessions, metadata alone preserves pairing";
+    // Start from the 48M tab with both ports set to this temporary fixture.
+    // Neither dialog may connect until the credential step has been accepted.
+    fleet->selected(store.profiles().first(), 1);
+    QApplication::processEvents();
+    auto *pairAction = tofuPage->findChild<QAbstractButton *>("tofuPair");
+    auto *pairInfo = tofuPage->findChild<QLabel *>("tofuConnectionNote");
+    if (!pairAction || !pairInfo || !pairAction->isVisible() || !pairAction->isEnabled())
+        return fail("48M pair action unavailable");
+    auto connectPair = [&](int action) {
+        const int permissions = store.permissions;
+        int stage = 0;
+        bool good = true;
+        QTimer answer;
+        QObject::connect(&answer, &QTimer::timeout, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            good &= !control.hasPendingConnections() && !data.hasPendingConnections();
+            if (stage == 0 && dialog->objectName() == "tofuPairDialog") {
+                auto *h = dialog->findChild<QLineEdit *>("tofuPairHost");
+                auto *cp = dialog->findChild<QSpinBox *>("tofuPairControl");
+                auto *dp = dialog->findChild<QSpinBox *>("tofuPairData");
+                good &= h && h->text() == profile.ip && cp && cp->value() == profile.control && dp &&
+                        dp->value() == profile.data;
+                ++stage;
+                if (good && clickVisible(dialog->findChild<QAbstractButton *>("tofuPairApply")))
+                    return;
+            } else if (stage == 1 && dialog->objectName() == "tofuLoginDialog") {
+                auto *u = dialog->findChild<QLineEdit *>("tofuLoginUser");
+                auto *p = dialog->findChild<QLineEdit *>("tofuLoginPassword");
+                auto *connect = dialog->findChild<QPushButton *>("tofuLoginConnect");
+                auto *cancel = dialog->findChild<QPushButton *>("tofuLoginCancel");
+                good &= u && u->text().isEmpty() && p && p->text().isEmpty() &&
+                        p->echoMode() == QLineEdit::Password && connect && cancel && cancel->isDefault();
+                ++stage;
+                if (good) {
+                    const auto output = qEnvironmentVariable("CAMERA_UI_OUTPUT");
+                    if (!action && !output.isEmpty())
+                        good &= dialog->grab().save(QDir(output).filePath("tofu-login.png"));
+                    u->setText(account);
+                    good &= clickVisible(connect) && dialog->isVisible() && !control.hasPendingConnections();
+                    p->setText(key);
+                    if (action == 1)
+                        store.permissions = 1;
+                    if (clickVisible(action ? connect : cancel))
+                        return;
+                }
+            }
+            good = false;
+            dialog->reject();
+        });
+        answer.start(15);
+        const bool clicked = clickVisible(pairAction);
+        answer.stop();
+        store.permissions = permissions;
+        QApplication::processEvents();
+        return clicked && good && stage == 2;
+    };
+    if (!connectPair(0) || !pairInfo->text().contains("取消") || control.hasPendingConnections() ||
+        data.hasPendingConnections())
+        return fail("48M cancel left traffic");
+    if (!connectPair(1) || !pairInfo->text().contains("权限") || control.hasPendingConnections() ||
+        data.hasPendingConnections())
+        return fail("48M permission changed while confirming");
+    if (!connectPair(2) || !expect(peer = acceptOne(control), login) || data.hasPendingConnections())
+        return fail("48M denial setup");
+    peer->write(encode(0x0A01, QByteArray(1, 3)));
+    if (!finished(peer) || !state(mainState, "会话失败") || !pairInfo->text().contains("失败") ||
+        data.hasPendingConnections())
+        return fail("48M denial did not reach page or sent traffic");
+    qInfo() << "PASS 48M refused control session shown on page without data traffic";
+    if (!connectPair(2) || !tofuPage->isVisible() || !joinMonitor(true) || store.profiles().size() != 1 ||
+        !QSettings().value("access/start").toString().isEmpty())
+        return fail("48M login and joined data");
+    auto *pairedMode = tofuPage->findChild<QComboBox *>("tofuMode");
+    if (!pairedMode || pairedMode->currentIndex() != 0 || !pairedMode->toolTip().contains("控制通道"))
+        return fail("48M control-only AI mode missing before WorkMode");
+    if (const auto output = qEnvironmentVariable("CAMERA_UI_OUTPUT");
+        !output.isEmpty() && !tofuPage->grab().save(QDir(output).filePath("tofu-pair-live.png")))
+        return fail("48M pair capture");
+    halt->click();
+    if (!expect(peer, encode(0x0A02)) || !finished(peer) || !finished(aux))
+        return fail("48M pair shutdown");
+    qInfo() << "PASS 48M dual port front end, cancel and revoked permission without traffic, control login "
+               "first, JSON subscription and disconnect";
+
     window.close();
     qInfo()
         << "PASS paired Workbench query, denial, authenticated join, AIInfo/SQLite, JPEG, unbind, loss, stop";

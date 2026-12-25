@@ -473,7 +473,13 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         report(QString("%1 %2:%3  %4").arg(channel, ip, QString::number(port), state));
     };
     connect(device, &DevicePage::controlStatus, this,
-            [control, display](auto ip, int port, auto state) { display(control, "控制", ip, port, state); });
+            [this, control, display](auto ip, int port, auto state) {
+                display(control, "控制", ip, port, state);
+                if (page == 2 && !joined && active.control && active.data && active.device.ip == ip &&
+                    active.device.control == port && current.ip == ip && current.control == port &&
+                    current.data == active.device.data)
+                    tofu->pairedConnectionResult(ip, port, current.data, state);
+            });
     connect(tofu, &TofuPage::dataStatus, this,
             [data, display](auto ip, int port, auto state) { display(data, "数据", ip, port, state); });
     bindDeviceActions();
@@ -491,6 +497,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             tofu->stopAll();
             joined = false;
             tofu->setHost(ip);
+            tofu->setControlPort(current.control);
             tofu->setPort(current.data);
         }
         onvif->setHost(ip);
@@ -502,6 +509,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         if (link->isChecked())
             openData(ip, true);
     });
+    connect(tofu, &TofuPage::pairedConnectionRequested, this, &Workbench::requestTofuPair);
     connect(tofu, &TofuPage::manualDataSession, this, [this] {
         abortRestart();
         joined = false;
@@ -1049,6 +1057,7 @@ void Workbench::bindServices(const Access &a) {
     device->setHost(current.ip);
     device->setPort(current.control);
     tofu->setHost(current.ip);
+    tofu->setControlPort(current.control);
     tofu->setPort(current.data);
     tofu->setAutoReconnect(a.retry);
     onvif->setProfileEndpoint(current.ip, current.onvifEndpoint);
@@ -1168,6 +1177,7 @@ void Workbench::route(const Profile &p, int action) {
     device->setHost(p.ip);
     device->setPort(p.control);
     tofu->setHost(p.ip);
+    tofu->setControlPort(p.control);
     tofu->setPort(p.data);
     onvif->setProfileEndpoint(p.ip, p.onvifEndpoint);
     session->setText(p.ip);

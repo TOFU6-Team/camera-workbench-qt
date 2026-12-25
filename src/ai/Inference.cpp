@@ -109,6 +109,7 @@ void Inference::start(const QString &python, const QString &worker, const QJsonO
     auto init = config;
     init.insert("v", 1);
     init.insert("type", "init");
+    init.insert("include_model_info", true);
     const auto line = QJsonDocument(init).toJson(QJsonDocument::Compact) + '\n';
     if (line.size() > maxConfig)
         return fail("本地模型配置过大");
@@ -138,6 +139,7 @@ void Inference::start(const QString &python, const QString &worker, const QJsonO
 void Inference::stop() {
     deadline.stop();
     pending = {};
+    metadata = {};
     input.clear();
     auto *p = std::exchange(process, nullptr);
     if (!p)
@@ -207,6 +209,7 @@ void Inference::receive() {
     }
     if (phase == Loading && type == "ready" && message.value("backend").toString() == backend &&
         message.value("task").toString() == task) {
+        metadata = message.value("model_info").toObject();
         deadline.stop();
         phase = Idle;
         emit started();

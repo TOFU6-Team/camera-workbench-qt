@@ -1,3 +1,4 @@
+#include "return_key.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/Access.h"
 #include "desk/Fleet.h"
@@ -474,7 +475,7 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
         results->setItem(1, 0, cell);
         results->setItem(1, 1, new QTableWidgetItem("127.0.0.2"));
         results->setItem(1, 2, new QTableWidgetItem("http://127.0.0.2/onvif/device_service"));
-        auto accept = [&](QString id, bool yes) {
+        auto accept = [&](QString id, bool yes, int key = 0) {
             bool asked = false;
             QTimer timer;
             timer.setSingleShot(true);
@@ -496,13 +497,18 @@ bool embeddedSearch(Simulator &s, const QString &dbPath, const QString &out) {
                     choice->setCurrentIndex(1);
                 else if (yes)
                     asked &= message->grab().save(out + "/template-confirm.png");
-                (yes ? go : cancel)->click();
+                if (key)
+                    asked &= returnCancels(message, go, go, cancel, key);
+                else
+                    (yes ? go : cancel)->click();
             });
             timer.start(50);
             btn(id)->click();
             return asked;
         };
-        ASSERT_OK(accept("AddCurrent", false) && store.profiles().isEmpty() && results->currentRow() == 0);
+        for (int key : {int(Qt::Key_Return), int(Qt::Key_Enter), 0})
+            ASSERT_OK(accept("AddCurrent", false, key) && store.profiles().isEmpty() &&
+                      results->currentRow() == 0);
         ASSERT_OK(accept("AddCurrent", true) && store.profiles().size() == 1 && results->currentRow() == 1);
         btn("Mark")->click();
         ASSERT_OK(btn("AddChecked")->isEnabled() && cell->checkState() == Qt::Checked);

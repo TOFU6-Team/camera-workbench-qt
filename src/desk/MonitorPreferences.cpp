@@ -64,12 +64,17 @@ class FullscreenPointer final : public QObject {
 };
 } // namespace
 
-void Workbench::signalAlarm() {
+void Workbench::signalAlarm(bool fromOnvif) {
+    // A normal alarm that overlaps a subscription keeps the current sequence
+    // playing, even if the camera reports recovery or the operator leaves.
+    if (!fromOnvif)
+        eventAlarmPlaying = false;
     if (alarmRepeat->isActive())
         return;
     alarmSoundsLeft = qBound(0, QSettings().value("desktop/alarmRepeats", 0).toInt(), 100);
     if (!alarmSoundsLeft)
         return;
+    eventAlarmPlaying = fromOnvif;
     alarmClip.load(desk::AlarmClip::path());
     alarmRepeat->start(1);
 }
@@ -130,6 +135,7 @@ void Workbench::monitorPreferences(QFormLayout *form) {
     alarmRepeat->setTimerType(Qt::PreciseTimer);
     connect(alarmRepeat, &QTimer::timeout, this, [this] {
         if (alarmSoundsLeft <= 0) {
+            eventAlarmPlaying = false;
             alarmClip.stop();
             return;
         }
@@ -143,6 +149,7 @@ void Workbench::monitorPreferences(QFormLayout *form) {
         alarmRepeat->stop();
         alarmClip.stop();
         alarmSoundsLeft = 0;
+        eventAlarmPlaying = false;
     });
     auto *logo = findChild<QLabel *>("headerLogo");
     auto *pick = new QPushButton("选择标志…");

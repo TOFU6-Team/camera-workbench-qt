@@ -1,3 +1,4 @@
+#include "return_key.h"
 #include "desk/AlarmQueue.h"
 #include "desk/ScanPreference.h"
 #include "device/CameraTools.h"
@@ -352,7 +353,7 @@ int checkStitching(const QString &database, const QDir &output) {
     const QString key = "desktop/panoramaStitching";
     const QString password = QUuid::createUuid().toString();
     REQUIRE(store.error.isEmpty() && !QSettings().contains(key));
-    enum Attempt { Cancel, Wrong, Revoke, Apply };
+    enum Attempt { Cancel, ReturnKey, EnterKey, Wrong, Revoke, Apply };
     auto attempt = [&](QCheckBox *box, Attempt action) {
         bool checked = false;
         const auto prior = box->isChecked();
@@ -373,6 +374,11 @@ int checkStitching(const QString &database, const QDir &output) {
                 return cancel->click();
             }
             edit->setText(action == Wrong ? "not-the-local-password" : password);
+            if (action == ReturnKey || action == EnterKey) {
+                checked = returnCancels(d, edit, accept, cancel,
+                                        action == ReturnKey ? Qt::Key_Return : Qt::Key_Enter);
+                return;
+            }
             if (action == Revoke)
                 store.permissions = 16;
             accept->click();
@@ -417,6 +423,7 @@ int checkStitching(const QString &database, const QDir &output) {
             }
             REQUIRE(click("operatorSave") && store.operatorName == "localAdmin" && click("goto基本设置"));
             REQUIRE(box->isEnabled() && attempt(box, Cancel) && attempt(box, Wrong));
+            REQUIRE(attempt(box, ReturnKey) && attempt(box, EnterKey) && !QSettings().contains(key));
             REQUIRE(!QSettings().contains(key) && scan->isEnabled() && store.permissions == 127);
             REQUIRE(attempt(box, Revoke) && !box->isEnabled() && scan->isEnabled() &&
                     !QSettings().contains(key) && store.permissions == 16);

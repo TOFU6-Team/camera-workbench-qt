@@ -30,6 +30,7 @@ class Inference final : public QObject {
     ~Inference() override;
     void start(const QString &python, const QString &worker, const QJsonObject &config);
     void stop();
+    QJsonObject modelInfo() const { return metadata; }
     bool running() const { return process != nullptr; }
     bool ready() const { return running() && phase == Idle; }
     // One request at a time. A busy worker never queues or replaces a frame.
@@ -48,6 +49,7 @@ class Inference final : public QObject {
     QTimer deadline;
     QByteArray input;
     QString backend, task;
+    QJsonObject metadata;
     Phase phase = Loading;
     int frameId = 0;
     QImage pending;

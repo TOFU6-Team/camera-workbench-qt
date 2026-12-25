@@ -90,6 +90,31 @@ class OnnxTests(unittest.TestCase):
         self.assertEqual([obj["label"] for obj in red["detections"]], ["盒子", "杯子"])
         self.assertEqual(black["detections"], [])
 
+    def test_label_order_and_revision(self):
+        write_fixture(self.path, self.rows, dict(self.meta, model_version="batch-12", version="8.3",
+                                               training_path="/private/training"))
+        worker = Path(__file__).resolve().parents[2] / "adapters" / "worker.py"
+
+        def start(**options):
+            cfg = dict(self.cfg, v=1, type="init", backend="onnx", include_model_info=True)
+            cfg.update(options)
+            run = subprocess.run([sys.executable, "-B", "-u", str(worker)],
+                                 input=(json.dumps(cfg) + "\n").encode(), capture_output=True, timeout=30)
+            return json.loads(run.stdout)
+
+        native = start()
+        self.assertEqual(native["model_info"], dict(names=["盒子", "杯子"], model_version="batch-12",
+                                                     metadata_version="8.3"))
+        self.assertEqual(start(labels=["box", "cup"])["model_info"], native["model_info"])
+        self.assertIn("顺序", start(labels=["杯子", "盒子"])["message"])
+        self.assertIn("三类预设", start(three_preset=True)["message"])
+        write_fixture(self.path, self.rows, dict(self.meta, model_version="/private/version"))
+        self.assertEqual(start()["model_info"], dict(names=["盒子", "杯子"]))
+        graph = onnx.load(self.path)
+        graph.model_version = 42
+        onnx.save(graph, self.path)
+        self.assertEqual(start()["model_info"]["model_version"], "42")
+
     def test_transposed_dynamic_and_supplied_labels(self):
         write_fixture(self.path, self.rows, {}, transposed=True, dynamic=True)
         with self.assertRaisesRegex(ValueError, "names"):
@@ -166,7 +191,10 @@ def export_check():
                     path = net.export(format="onnx", imgsz=128, batch=1, dynamic=False,
                                       simplify=False, opset=17, device="cpu")
                     options = dict(model=str(path), task=task, labels=[], size=128, device="cpu", iou=.45)
-                    raw = create(dict(options, conf=0.0))(image)
+                    detector = create(dict(options, conf=0.0))
+                    if detector.model_info["names"] != [net.names[i] for i in range(len(net.names))]:
+                        raise AssertionError(f"{yaml.stem} class order changed during ONNX export")
+                    raw = detector(image)
                     filtered = create(dict(options, conf=.25))(image)
                     if not 1 <= len(raw) <= 300 or len(filtered) > len(raw):
                         raise AssertionError(f"{yaml.stem} unexpected candidate count")

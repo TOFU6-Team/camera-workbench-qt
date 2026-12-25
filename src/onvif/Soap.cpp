@@ -77,7 +77,8 @@ QString action(Method method) {
     return service(method) + "/" + methodName(method);
 }
 
-QByteArray envelope(Method method, const QString &username, const QString &password, const QString &profile) {
+QByteArray envelope(Method method, const QString &username, const QString &password, const QString &profile,
+                    int pullSeconds) {
     QString fields, header = token(username, password);
     if (method == Method::EventCapabilities)
         fields = "<m:Category>Events</m:Category>";
@@ -95,9 +96,13 @@ QByteArray envelope(Method method, const QString &username, const QString &passw
             header = "<s:Header>" + routing + "</s:Header>";
         else
             header.insert(header.lastIndexOf("</s:Header>"), routing);
-        fields = method == Method::Subscribe
-                     ? "<m:InitialTerminationTime>PT600S</m:InitialTerminationTime>"
-                     : "<m:Timeout>PT1M</m:Timeout><m:MessageLimit>16</m:MessageLimit>";
+        if (method == Method::Subscribe)
+            fields = "<m:InitialTerminationTime>PT600S</m:InitialTerminationTime>";
+        else {
+            const QString wait =
+                pullSeconds >= 60 ? QString("PT1M") : QString("PT%1S").arg(qMax(1, pullSeconds));
+            fields = "<m:Timeout>" + wait + "</m:Timeout><m:MessageLimit>16</m:MessageLimit>";
+        }
     }
     if (method == Method::Capabilities)
         fields = "<m:Category>Media</m:Category>";
@@ -124,6 +129,7 @@ Response parse(Method method, const QByteArray &data) {
     QXmlStreamReader xml(data);
     QStringList stack;
     QString text;
+    QDateTime current, termination;
     bool found = false;
     while (!xml.atEnd()) {
         xml.readNext();
@@ -175,6 +181,17 @@ Response parse(Method method, const QByteArray &data) {
             const QString key = stack.last();
             const QString value = text.trimmed();
             if (found && stack.size() >= 4 && stack[1] == "Body") {
+                if ((method == Method::Subscribe || method == Method::Pull) && stack.size() == 4 &&
+                    (key == "CurrentTime" || key == "TerminationTime") &&
+                    (xml.namespaceUri() == events ||
+                     xml.namespaceUri() == u"http://docs.oasis-open.org/wsn/b-2")) {
+                    auto &stamp = key == "CurrentTime" ? current : termination;
+                    if (stamp.isValid())
+                        return reject("设备返回的订阅时间无效，已停止订阅。");
+                    stamp = QDateTime::fromString(value, Qt::ISODateWithMs);
+                    if (!stamp.isValid() || stamp.timeSpec() == Qt::LocalTime)
+                        return reject("设备返回的订阅时间无效，已停止订阅。");
+                }
                 if (method == Method::Device && stack.size() == 4)
                     result.info.insert(key, value.left(256));
                 if (method == Method::Capabilities && stack.size() == 6 && stack[3] == "Capabilities" &&
@@ -219,6 +236,11 @@ Response parse(Method method, const QByteArray &data) {
     }
     if (xml.hasError() || !found)
         return reject("回复缺失或 XML 解析失败");
+    if (termination.isValid()) {
+        if (!current.isValid() || current > termination)
+            return reject("设备返回的订阅时间无效，已停止订阅。");
+        result.leaseMs = current.msecsTo(termination);
+    }
     return result;
 }
 

@@ -68,11 +68,12 @@ class ScanPreference final : public QCheckBox {
         auto *cancel = actions.button(QDialogButtonBox::Cancel);
         cancel->setObjectName("pushButton_2");
         cancel->setText("取消");
-        cancel->setDefault(true);
         auto *commit = actions.addButton(requested ? "确认开启" : "确认关闭", QDialogButtonBox::AcceptRole);
         commit->setObjectName("pushButton");
         commit->setEnabled(false);
         form.addRow(&actions);
+        commit->setAutoDefault(false);
+        cancel->setDefault(true);
         connect(&secret, &QLineEdit::textChanged, &dialog,
                 [commit](const QString &s) { commit->setEnabled(!s.isEmpty()); });
         connect(&actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);

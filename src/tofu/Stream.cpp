@@ -384,7 +384,9 @@ QList<Frame> openFolder(const QString &path) {
         const auto stem = file.completeBaseName(), id = frameId(stem);
         if (ext == "txt") {
             exact[stem] << file.absoluteFilePath();
-            if (!id.isEmpty())
+            // Standalone records may belong to a prior session which reused this ID.
+            // Only match these sidecars by identical filenames, never by ID alone.
+            if (!id.isEmpty() && !stem.startsWith(id + "_48mtarget_"))
                 byId[id] << file.absoluteFilePath();
         } else if (ext == "jpg" || ext == "jpeg") {
             ++imageCounts[id];

@@ -30,7 +30,8 @@ class Labels final : public QObject {
                     button->setFixedWidth(qMin(button->sizeHint().width(), 175));
             }
         } else if (auto *label = qobject_cast<QLabel *>(widget)) {
-            if (!label->text().isEmpty() && label->objectName() != "scanStatus") {
+            if (!label->text().isEmpty() && label->objectName() != "scanStatus" &&
+                !label->objectName().startsWith("deviceReading")) {
                 const auto translated = text(label->text());
                 if (translated != label->text())
                     label->setText(translated);
@@ -42,6 +43,10 @@ class Labels final : public QObject {
         }
         if (!firstShow)
             return;
+        // Buttons and sliders carry the fixed captions of icon-only controls.
+        if ((qobject_cast<QAbstractButton *>(widget) || qobject_cast<QSlider *>(widget)) &&
+            !widget->accessibleName().isEmpty())
+            widget->setAccessibleName(text(widget->accessibleName()));
         if (widget->isWindow())
             widget->setWindowTitle(text(widget->windowTitle()));
         if (!widget->toolTip().isEmpty())
@@ -60,9 +65,9 @@ class Labels final : public QObject {
             combo->setPlaceholderText(text(combo->placeholderText()));
             const auto key = combo->objectName();
             if (combo->isEditable() || key == "mapDevice" || key == "imageMapDevice" ||
-                key == "operatorList" || key == "nvrHost" || key == "lensTableLocal" ||
-                key == "searchFilter" || key == "fleetKind" || key.startsWith("serialPort") ||
-                key.startsWith("serialRate") || key == "desktop/language")
+                key == "operatorList" || key == "nvrHost" || key == "fleetRecorder" ||
+                key == "lensTableLocal" || key == "searchFilter" || key == "fleetKind" ||
+                key.startsWith("serialPort") || key.startsWith("serialRate") || key == "desktop/language")
                 return;
             QSignalBlocker block(combo);
             for (int row = 0; row < combo->count(); ++row) {
@@ -139,6 +144,11 @@ QString text(const QString &source) {
     if (source.endsWith(" 秒") && source.chopped(2).toDouble() > 0)
         return source.chopped(2) + " s";
     return source;
+}
+
+QString codedCaption(const QString &value) {
+    const auto suffix = value.indexOf("  ·  ");
+    return suffix > 0 ? text(value.left(suffix)) + value.mid(suffix) : value;
 }
 
 bool english() {

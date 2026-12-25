@@ -88,6 +88,30 @@ def detector(config):
     return infer
 
 
+def model_info(config, infer):
+    # Expose only ordered labels and explicit version fields. No training paths or other metadata.
+    raw = {} if config["backend"] == "custom" else infer.model_info
+    names = [label(item) for item in raw.get("names", [])]
+    labels = config["labels"]
+    if config.get("three_preset") and names != ["人", "无人机", "鸟"]:
+        raise ValueError("三类预设的内置类别或顺序不符，请核对模型文件")
+    if labels and names:
+        original = [v.strip().casefold() for v in names]
+        override = [v.strip().casefold() for v in labels]
+        if original != override and sorted(original) == sorted(override):
+            raise ValueError("类别表与模型内置类别顺序不符，请按类别编号排列")
+    info = {"names": names}
+    for key in ("model_version", "metadata_version"):
+        value = raw.get(key)
+        if type(value) in (int, str):
+            value = str(value).strip()
+            if value and len(value) <= 100 and value.isprintable() and not any(c in value for c in "/\\"):
+                info[key] = value
+    if len(json.dumps(info, ensure_ascii=False).encode("utf-8")) > 512 * 1024:
+        raise ValueError("模型类别表过大")
+    return info
+
+
 def decode(data, np):
     width = integer(data.get("width"), 1, 4096, "width")
     height = integer(data.get("height"), 1, 4096, "height")
@@ -113,7 +137,9 @@ def normalize(items, config):
         score = number(obj.get("score"), "score", True)
         if score < config["conf"]:
             continue
-        name = labels[cls] if cls < len(labels) else label(obj.get("label", str(cls)))
+        if labels and cls >= len(labels):
+            raise ValueError("检测结果类别编号超出类别表范围")
+        name = labels[cls] if labels else label(obj.get("label", str(cls)))
         points = obj.get("points")
         if not isinstance(points, (list, tuple)) or len(points) != 4:
             raise ValueError("检测框需要四个顶点")
@@ -143,7 +169,9 @@ def run(stream):
             return 0
         infer = detector(config)
         import numpy as np
-        send("ready", backend=config["backend"], task=config["task"])
+        info = model_info(config, infer)
+        fields = {"model_info": info} if config.get("include_model_info") else {}
+        send("ready", backend=config["backend"], task=config["task"], **fields)
         while True:
             data = read_message(4 * MAX_PIXELS + 1024)
             if data is None or data.get("type") == "stop":

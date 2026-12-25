@@ -277,7 +277,7 @@ bool monitorChecks() {
         peer->write(encode(read.first, read.second));
     }
     if (!waitFor([&] { return up->isEnabled() && apply->isEnabled(); }) || ready != QList<bool>{true} ||
-        forwarded != QList<int>{0x0E05, 0x0B1E, 0x0B13, 0x0B34} || mode->currentData().toInt() != 0 ||
+        forwarded != QList<int>{0x0E05, 0x0B1E, 0x0B09, 0x0B13, 0x0B34} || mode->currentData().toInt() != 0 ||
         !type->isChecked() || type->text() != "无人机" || pip->currentData().toInt() != 16 ||
         rain->value() != 1 || table->item(0, 1)->text() != model(5) ||
         table->item(1, 1)->text() != "ALG0003" || table->item(2, 1)->text() != "SW_B002" ||
