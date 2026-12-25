@@ -21,7 +21,7 @@ using namespace tofu;
 namespace {
 constexpr int All = -2;
 QString categoryName(int label) {
-    return label < 0 ? QStringLiteral("未提供类别") : QString("类别 %1").arg(label);
+    return label < 0 ? ui::text("未提供类别") : ui::text("类别 %1").arg(label);
 }
 
 // Scrolling through the settings panel must never select a device command.
@@ -415,9 +415,8 @@ class Canvas : public QGraphicsView {
                     points << rect.center();
                     p->drawPolyline(points);
                 }
-                const auto text = categoryName(target.label) + (target.lost      ? " · 丢失"
-                                                                : target.tracked ? " · 跟踪"
-                                                                                 : "");
+                const auto text = categoryName(target.label) +
+                                  ui::text(target.lost ? " · 丢失" : target.tracked ? " · 跟踪" : "");
                 const auto width = p->fontMetrics().horizontalAdvance(text) + 14;
                 if (!rect.intersects(visible))
                     continue;
@@ -470,7 +469,7 @@ QList<Frame> examples() {
         QFont font;
         font.setPixelSize(27);
         p.setFont(font);
-        p.drawText(45, 57, "合成演示   /   帧 " + f.id);
+        p.drawText(45, 57, ui::text("合成演示   /   帧 ") + f.id);
         p.setRenderHint(QPainter::Antialiasing);
         for (int j = 0; j < (i == 2 ? 0 : 2); ++j) {
             Target t;
@@ -854,6 +853,9 @@ class TofuPage::Impl : public QObject {
             zoom->addWidget(tool);
         imageTools.append(saveFrame);
         pictureLayout->addLayout(tools);
+        detail->setObjectName("tofuFrameDetails");
+        counts->setObjectName("tofuFrameTotals");
+        filter->setObjectName("tofuClassFilter");
         detail->setTextFormat(Qt::PlainText);
         detail->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         pictureLayout->addLayout(header);
@@ -1706,13 +1708,14 @@ class TofuPage::Impl : public QObject {
         auto add = [this](const QString &field, const QString &title, bool editable = true) {
             const int row = paramTable->rowCount();
             paramTable->insertRow(row);
-            auto *cell = new QTableWidgetItem(ui::text(title));
-            cell->setToolTip(field + (editable ? "  ·  双击修改" : "  ·  只读"));
+            const QString caption = ui::text(title);
+            auto *cell = new QTableWidgetItem(caption);
+            cell->setToolTip(field + ui::text(editable ? "  ·  双击修改" : "  ·  只读"));
             cell->setData(Qt::UserRole, field);
             paramTable->setItem(row, 0, cell);
             paramTable->setItem(row, 1, new QTableWidgetItem);
             if (editable)
-                key->addItem(title, field);
+                key->addItem(caption, field);
         };
         add("Tofu7PixSize", "tofu7 相机像元尺寸");
         add("Tofu7MinFocalLength", "tofu7 相机最小焦距");
@@ -1723,8 +1726,12 @@ class TofuPage::Impl : public QObject {
             for (QString side : QStringList{"Min", "Max"})
                 for (QString axis : QStringList{"X", "Y"})
                     add(side + "ZoomOffset" + axis + suffix,
-                        QString("%1%2倍焦距 %3 偏移 (度)")
-                            .arg(suffix.isEmpty() ? "可见光" : "红外", side == "Min" ? "低" : "高", axis));
+                        ui::english() ? QString("%1 %2 zoom %3 offset (°)")
+                                            .arg(suffix.isEmpty() ? "Visible" : "IR",
+                                                 side == "Min" ? "low" : "high", axis)
+                                      : QString("%1%2倍焦距 %3 偏移 (度)")
+                                            .arg(suffix.isEmpty() ? "可见光" : "红外",
+                                                 side == "Min" ? "低" : "高", axis));
         add("PTZSerialportServerAddr", "云台串口服务器 IP");
         add("Tofu6IPAddr", "tofu6 可见光 IP");
         add("Tofu6IPAddr_IR", "tofu6 红外 IP");
@@ -1735,7 +1742,7 @@ class TofuPage::Impl : public QObject {
             auto *cell = paramTable->item(row, 1);
             cell->setText("—");
             for (int column : {0, 1})
-                paramTable->item(row, column)->setToolTip("8888 · 0B 34  双击进入设备识别阈值设置");
+                paramTable->item(row, column)->setToolTip(ui::text("8888 · 0B 34  双击进入设备识别阈值设置"));
             return cell;
         };
         minPixels = threshold("识别 Min 像素阈值");
@@ -2170,7 +2177,7 @@ class TofuPage::Impl : public QObject {
     }
     void dial() {
         refreshControls();
-        replace({}, QString("实时接收 · %1:%2").arg(hostName).arg(activePort));
+        replace({}, ui::text("实时接收 · %1:%2").arg(hostName).arg(activePort));
         onlineView = true;
         sawPicture = sawMessage = false;
         follow->setVisible(true);
@@ -2212,7 +2219,7 @@ class TofuPage::Impl : public QObject {
             number->setData(Qt::UserRole, sequence);
             number->setData(Qt::UserRole + 1, id);
             number->setData(Qt::UserRole + 2, it.key());
-            number->setToolTip(QString("图号 %1 · 目标 %2").arg(id, it.key()));
+            number->setToolTip(ui::text("图号 %1 · 目标 %2").arg(id, it.key()));
             guidance->setItem(0, 0, number);
             const auto time = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
             guidance->setItem(0, 1, new QTableWidgetItem(time));
@@ -2415,7 +2422,8 @@ class TofuPage::Impl : public QObject {
         if (saveFailed)
             note(autosave->toolTip());
         else
-            note(QString("已连接 · 收到 %1 帧").arg(shots));
+            note(ui::english() && shots == 1 ? QString("Connected · 1 frame received")
+                                            : ui::text("已连接 · 收到 %1 帧").arg(shots));
     }
 
     int current() const {
@@ -2464,9 +2472,12 @@ class TofuPage::Impl : public QObject {
                 ++numbers[t.label];
             }
         filter->clear();
-        filter->addItem("全部类别", All);
+        filter->addItem(ui::text("全部类别"), All);
         for (auto it = numbers.begin(); it != numbers.end(); ++it)
-            filter->addItem(categoryName(it.key()) + QString("  ·  %1 个框").arg(it.value()), it.key());
+            filter->addItem(categoryName(it.key()) + (ui::english() && it.value() == 1
+                                                          ? QString("  ·  1 box")
+                                                          : ui::text("  ·  %1 个框").arg(it.value())),
+                            it.key());
         filter->setCurrentIndex(qMax(0, filter->findData(category)));
         category = filter->currentData().toInt();
         canvas->category = category;
@@ -2498,7 +2509,7 @@ class TofuPage::Impl : public QObject {
                     tracked += int(target.tracked);
                     lost += int(target.lost);
                 }
-        counts->setText(QString("共 %1 帧 · %2 个框 · 筛选 %3 帧\n当前筛选  跟踪 %4  丢失 %5")
+        counts->setText(ui::text("共 %1 帧 · %2 个框 · 筛选 %3 帧\n当前筛选  跟踪 %4  丢失 %5")
                             .arg(frames.size()).arg(count).arg(table->rowCount()).arg(tracked).arg(lost));
         times->setVisible(onlineView);
         if (table->rowCount())
@@ -2557,12 +2568,14 @@ class TofuPage::Impl : public QObject {
         canvas->targets = f.targets;
         canvas->viewport()->update();
         QString description =
-            QString("帧 %1    %2 × %3    %4    %5")
+            ui::text("帧 %1    %2 × %3    %4    %5")
                 .arg(f.id)
                 .arg(f.size.width())
                 .arg(f.size.height())
-                .arg(f.hasInfo ? QString("目标框 %1").arg(f.targets.size()) : "无同帧标注", f.note);
-        detail->setText(stacked ? QString("帧 %1  %2×%3").arg(f.id).arg(f.size.width()).arg(f.size.height())
+                .arg(f.hasInfo ? (ui::english() ? QString("Boxes: %1") : QString("目标框 %1")).arg(f.targets.size())
+                               : ui::text("无同帧标注"),
+                     ui::text(f.note));
+        detail->setText(stacked ? ui::text("帧 %1  %2×%3").arg(f.id).arg(f.size.width()).arg(f.size.height())
                                 : description);
         detail->setToolTip(description);
     }

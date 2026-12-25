@@ -1,6 +1,7 @@
 """Cross-check a local review directory against recorded Qt signals. No application is started."""
 import argparse
 import csv
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -18,7 +19,26 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check(base):
+def check_differences(source, document):
+    """Require each published exception to identify the correct original control."""
+    expected = {i: (r[2], r[4]) for i, r in enumerate(source, 1)
+                if r[4] in {"未开放", "部分实现", "差异保留", "缺失", "实现差异"}}
+    found = {}
+    section = ""
+    for line in document.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            section = line.split()[1]
+        row = re.match(r"^\| (\d+) `([^`]+)`", line)
+        if row:
+            index = int(row[1])
+            require(index not in found, f"差异表重复编号 {index}")
+            found[index] = (row[2].rsplit(".", 1)[-1], section)
+    mismatches = sorted(i for i in found.keys() | expected.keys() if expected.get(i) != found.get(i))
+    require(not mismatches, f"差异表编号、标识或分类不符 {mismatches}")
+    print(f"逐项核对 {len(expected)} 条已披露差异")
+
+
+def check(base, differences=None):
     source = read(base, "原版条目核对", 9)
     signals = read(base, "按钮记录", 4)
     linked = read(base, "逐钮关联", 9)
@@ -52,6 +72,8 @@ def check(base):
         require(name in actions and event in actions[name][2].split(", ") and
                 path.stem.rsplit("-", 1)[0] in actions[name][3].split(", "),
                 f"{label} 事件与触发程序不匹配")
+    if differences:
+        check_differences(source, differences)
     print(f"原版 {len(source)} 项，新版记录 {len(signals)} 个标识")
     print(f"相关动作 {len(linked)} 条，对应 {len(set(r[4] for r in linked))} 个不同控件，分组 {len(groups)} 条")
     print("已核对事件出处和分组范围，功能结果及硬件行为需另行验证。")
@@ -60,7 +82,9 @@ def check(base):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="只读核对本机原版对照表、分组和逐钮信号")
     parser.add_argument("directory", type=Path, help="本机验收目录，含四张 TSV 和 trace 子目录")
+    parser.add_argument("--differences", type=Path, help="选填与本机资料配套的差异说明 Markdown")
+    args = parser.parse_args()
     try:
-        check(parser.parse_args().directory)
+        check(args.directory, args.differences)
     except (ValueError, OSError, csv.Error) as err:
         parser.error(str(err))

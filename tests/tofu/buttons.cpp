@@ -4,6 +4,7 @@
 #include "device/DeviceWire.h"
 #include "device/DevicePage.h"
 #include "desk/ConsoleStyle.h"
+#include "desk/Language.h"
 #include "desk/Fleet.h"
 #include <QNetworkProxy>
 #include <QtWidgets>
@@ -1537,6 +1538,7 @@ int main(int argc, char **argv) {
     service.stopAll();
     controller.stopAll();
     VERIFY(checkAlarmImages(jpg) == 0);
+    VERIFY(checkEnglishFields() == 0);
     qInfo() << "PASS 48M real widgets, authenticated control and image peers, network change, restart, reset "
                "and firmware trial";
 }

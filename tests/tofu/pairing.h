@@ -274,3 +274,56 @@ int checkPairedEntry() {
         << "PASS 48M paired entry, invalid/cancel/stale paths, endpoint memory, independent JSON/AI states";
     return 0;
 }
+
+// Run last. Language is installed once for the lifetime of this test process.
+int checkEnglishFields() {
+    QSettings().setValue("desktop/language", 1);
+    ui::installLanguage();
+    TofuPage page;
+    page.resize(1320, 800);
+    page.show();
+    wait(30);
+    auto capture = [&](const QString &name) {
+        const auto folder = qEnvironmentVariable("TOFU6_FENCE_CAPTURE");
+        return folder.isEmpty() ||
+               (QDir().mkpath(folder) && page.grab().save(QDir(folder).filePath(name + ".png")));
+    };
+    auto *fields = page.findChild<QTableWidget *>("tofuSettings");
+    auto *picker = page.findChild<QComboBox *>("tofuField");
+    const QRegularExpression han("[\\x{4e00}-\\x{9fff}]");
+    VERIFY(fields && picker && ui::english());
+    int offsets = 0;
+    for (int row = 0; row < fields->rowCount(); ++row) {
+        const auto *cell = fields->item(row, 0);
+        if (cell && (cell->text().contains(han) || cell->toolTip().contains(han)))
+            qWarning() << row << cell->text() << cell->toolTip();
+        VERIFY(cell && !cell->text().contains(han) && !cell->toolTip().contains(han));
+        const auto field = cell->data(Qt::UserRole).toString();
+        if (!field.contains("ZoomOffset"))
+            continue;
+        const auto expected = QString("%1 %2 zoom %3 offset (°)")
+                                  .arg(field.endsWith("_IR") ? "IR" : "Visible",
+                                       field.startsWith("Min") ? "low" : "high", field.mid(13, 1));
+        VERIFY(cell->text() == expected && picker->findData(field) >= 0);
+        VERIFY(picker->itemText(picker->findData(field)) == expected);
+        ++offsets;
+    }
+    VERIFY(offsets == 8 && capture("paired-fields-en"));
+    auto *demo = page.findChild<QAction *>("tofuDemo");
+    auto *detail = page.findChild<QLabel *>("tofuFrameDetails");
+    auto *totals = page.findChild<QLabel *>("tofuFrameTotals");
+    auto *tabs = page.findChild<QTabWidget *>("tofuPages");
+    auto *classes = page.findChild<QComboBox *>("tofuClassFilter");
+    VERIFY(demo && detail && totals && tabs && classes);
+    demo->trigger();
+    VERIFY(until([&] { return page.hasPreview() && detail->toolTip().contains("Synthetic demo"); }));
+    tabs->setCurrentIndex(2);
+    VERIFY(classes->count() == 4 && classes->itemText(0) == "All classes");
+    for (int i = 0; i < classes->count(); ++i)
+        VERIFY(!classes->itemText(i).contains(han));
+    VERIFY(classes->itemText(classes->findData(7)).contains("Class 7") && totals->text().contains("5 frames"));
+    VERIFY(!totals->text().contains(han) && !detail->toolTip().contains(han));
+    VERIFY(capture("paired-classes-en"));
+    qInfo() << "PASS 48M English display, 8 visible and IR offsets, settings keys, class filter and counts";
+    return 0;
+}

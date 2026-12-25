@@ -1,5 +1,7 @@
 # TOFU6指挥系统
 
+**V1.0.0 本机正式版**以隔离模拟为验收范围。参见[版本说明](CHANGELOG.md)、[原版 35 项明确差异](docs/v1-differences.md)和[验证边界](docs/v1-status.md)。未连接真实设备。
+
 面向 Windows、Ubuntu 和 macOS 的相机客户端，使用 C++17、Qt 6 和 CMake。三种入口共用同一套源码、设备档案和通信实现。基础客户端使用 Qt 和系统库，视频功能另调用本机 FFmpeg。可选的本地推理和部分测试使用 Python。
 
 | 启动目标 | 默认页面 | 主要用途 |
