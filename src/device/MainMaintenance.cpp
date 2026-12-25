@@ -1,5 +1,6 @@
 #include "MainMaintenance.h"
 #include <QtWidgets>
+#include "desk/Language.h"
 #include <algorithm>
 
 namespace {
@@ -46,15 +47,18 @@ MainMaintenance::MainMaintenance() {
     restart = buttons(row, "btnDeviceRestart", "重启设备…");
     password = buttons(row, "btnModifyPw", "修改设备密码…");
     row->addStretch();
-    label("恢复出厂仅支持以下两项显示参数，每次恢复一项并读回。其他设置保持不变。");
+    label(ui::text("可恢复单项显示设置或整组参数。整组恢复先读设备，再列出变更供确认。"));
     row = new QHBoxLayout;
     layout->addLayout(row);
     item = new QComboBox;
     item->setObjectName("deviceRestoreItem");
     item->addItem("画中画 → 大图可见光", 0x0B20);
     item->addItem("AI 叠加 → 关闭", 0x0B27);
+    item->addItem(ui::text("整组恢复（12 项）"), -1);
     row->addWidget(item);
-    restore = buttons(row, "btnRestoreFactory", "恢复出厂显示项…");
+    restore = buttons(row, "btnRestoreFactory", ui::text("恢复出厂…"));
+    factoryTrial = buttons(row, "deviceDefaultsTrial", ui::text("整组演练…"));
+    factoryStop = buttons(row, "deviceDefaultsStop", ui::text("停止后续操作"));
     row->addStretch();
     label("固件升级可能导致设备重启。仅使用厂商确认适配的 .dev 文件。本机模拟只验证分块传输。");
     row = new QHBoxLayout;
@@ -71,6 +75,16 @@ MainMaintenance::MainMaintenance() {
     layout->addStretch();
     connect(restart, &QPushButton::clicked, this, [this] { startAction(true); });
     connect(restore, &QPushButton::clicked, this, [this] { startAction(false); });
+    connect(factoryTrial, &QPushButton::clicked, this, [this] { startFactory(true); });
+    connect(factoryStop, &QPushButton::clicked, this, [this] {
+        if (operation != Factory && operation != FactoryTrial)
+            return;
+        run.stop = true;
+        factoryStop->setEnabled(false);
+        status->setText(ui::text("停止后续操作，正在等待本次应答。"));
+        if (!run.waitingFor)
+            endFactory(ui::text("已停止。"));
+    });
     connect(upgrade, &QPushButton::clicked, this, [this] { chooseFile(false); });
     connect(trial, &QPushButton::clicked, this, [this] { chooseFile(true); });
     connect(cancel, &QPushButton::clicked, this, [this] {
@@ -126,6 +140,8 @@ void MainMaintenance::refresh() {
     restore->setEnabled(enabled);
     upgrade->setEnabled(enabled);
     trial->setEnabled(s.admin && operation == None);
+    factoryTrial->setEnabled(s.admin && operation == None);
+    factoryStop->setEnabled((operation == Factory || operation == FactoryTrial) && !run.stop);
     cancel->setEnabled(transfer.active() && !transfer.awaitingInstall());
 }
 
@@ -140,6 +156,8 @@ void MainMaintenance::startAction(bool reboot) {
     if (operation != None || !matches(s))
         return;
     const int code = item->currentData().toInt();
+    if (!reboot && code == -1)
+        return startFactory(false);
     const auto warning = reboot ? QString("重启后预览和录像将中断。请手动重新连接并恢复录像。")
                                 : item->currentText() + "\n仅恢复此显示项，其他参数保持不变。";
     if (!confirm(this, reboot ? restart->text() : restore->text(), s.ip + "\n" + warning))
@@ -170,6 +188,8 @@ void MainMaintenance::send(int code, const QByteArray &data) {
 void MainMaintenance::reply(int code, const QByteArray &data, const QString &issue) {
     if (!online())
         return;
+    if (operation == Factory)
+        return factoryReply(code, data, issue);
     const auto error = !issue.isEmpty()                           ? issue
                        : code == readCode && operation == Restore ? QString()
                        : data == QByteArray(1, 0)                 ? QString()
@@ -210,6 +230,8 @@ void MainMaintenance::finish(const QString &text, bool acknowledged) {
 }
 
 void MainMaintenance::disconnected() {
+    if (operation == Factory)
+        return endFactory(ui::text("会话或权限已变化，已停止。"));
     if (operation == Update)
         transfer.cancel("控制会话中断，升级结果未知，请现场核实。");
     else if (online())

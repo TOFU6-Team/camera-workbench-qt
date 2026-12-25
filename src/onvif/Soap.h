@@ -5,7 +5,7 @@
 #include <QUrl>
 
 namespace onvif {
-enum class Method { Device, Capabilities, Profiles, Stream };
+enum class Method { Device, Capabilities, Profiles, Stream, EventCapabilities, Subscribe, Pull };
 struct Profile {
     QString name, token, codec, width, height, rate, bitrate;
     bool video = false, audio = false;
@@ -14,6 +14,7 @@ struct Response {
     QMap<QString, QString> info;
     QList<Profile> profiles;
     QString endpoint, stream, error;
+    QList<QPair<QString, bool>> events;
 };
 
 QString action(Method method);

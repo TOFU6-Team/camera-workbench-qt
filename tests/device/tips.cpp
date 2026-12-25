@@ -33,6 +33,115 @@ bool waitFor(const std::function<bool()> &ready, int timeout = 6000) {
     return ready();
 }
 
+int eventChecks(Workbench &window, Store &store, Fleet &fleet, const QDir &out) {
+    QTcpServer server;
+    CHECK(server.listen(QHostAddress::LocalHost, 0));
+    auto profile = store.profiles().first();
+    QString origin = QString("http://127.0.0.1:%1").arg(server.serverPort());
+    profile.onvifEndpoint = origin + "/onvif/device_service";
+    emit fleet.selected(profile, 5);
+    auto *button = window.findChild<QPushButton *>("onvifSubscribe");
+    auto *status = window.findChild<QLabel *>("onvifStatus");
+    auto *notice = window.findChild<QDialog *>("videoTip");
+    CHECK(button && button->isVisible() && status && notice);
+    int requests = 0;
+    bool wrongHost = false, invalid = false;
+    QByteArray simple;
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
+        auto *socket = server.nextPendingConnection();
+        QObject::connect(socket, &QTcpSocket::readyRead, &server, [&, socket] {
+            auto req = socket->peek(65536);
+            const int sep = req.indexOf("\r\n\r\n");
+            if (sep < 0)
+                return;
+            const auto length =
+                req.mid(req.toLower().indexOf("content-length:") + 15).split('\r').first().toInt();
+            if (req.size() < sep + 4 + length)
+                return;
+            socket->readAll();
+            ++requests;
+            QByteArray payload;
+            if (req.startsWith("POST /onvif/device_service ") && req.contains(">Events<"))
+                payload = "<d:GetCapabilitiesResponse><d:Capabilities><t:Events><t:XAddr>" + origin.toUtf8() +
+                          "/events</t:XAddr></t:Events></d:Capabilities></d:GetCapabilitiesResponse>";
+            else if (req.startsWith("POST /events ") && req.contains("CreatePullPointSubscriptionRequest") &&
+                     req.contains("PT600S"))
+                payload = "<e:CreatePullPointSubscriptionResponse><e:SubscriptionReference><a:Address>" +
+                          (wrongHost ? QByteArray("http://127.0.0.2:1") : origin.toUtf8()) +
+                          "/pull?id=17</a:Address></e:SubscriptionReference></"
+                          "e:CreatePullPointSubscriptionResponse>";
+            else if (req.startsWith("POST /pull?id=17 ") && req.contains("PullMessagesRequest") &&
+                     req.contains("PT1M"))
+                payload =
+                    "<e:PullMessagesResponse><n:NotificationMessage><n:Message><t:Message>"
+                    "<t:Source><t:SimpleItem Name=\"IsMotion\" Value=\"true\"/></t:Source>"
+                    "<t:Data><t:SimpleItem Name=\"Unknown\" Value=\"true\"/>"
+                    "<t:SimpleItem Name=\"IsMotion\" Value=\"invalid\"/>" +
+                    simple +
+                    "</t:Data></t:Message></n:Message></n:NotificationMessage></e:PullMessagesResponse>";
+            else
+                invalid = true;
+            const auto body = "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+                              "xmlns:e=\"http://www.onvif.org/ver10/events/wsdl\" "
+                              "xmlns:t=\"http://www.onvif.org/ver10/schema\" "
+                              "xmlns:n=\"http://docs.oasis-open.org/wsn/b-2\" "
+                              "xmlns:a=\"http://www.w3.org/2005/08/addressing\" "
+                              "xmlns:d=\"http://www.onvif.org/ver10/device/wsdl\"><s:Body>" +
+                              payload + "</s:Body></s:Envelope>";
+            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
+                          QByteArray::number(body.size()) + "\r\n\r\n" + body);
+            socket->disconnectFromHost();
+        });
+    });
+    button->click();
+    CHECK(status->text().contains("档案") && requests == 0 && store.save(profile));
+    const auto count = [&] {
+        QSqlQuery q(store.db);
+        if (!q.exec("SELECT count(*) FROM diary WHERE module='告警' AND source='127.0.0.1'") || !q.next())
+            return -1;
+        return q.value(0).toInt();
+    };
+    const int baseline = count();
+    CHECK(baseline >= 0);
+    wrongHost = true;
+    button->click();
+    CHECK(waitFor([&] { return status->text().contains("同一设备"); }) && requests == 2);
+    wrongHost = false;
+    int received = 0;
+    for (const auto &event : QStringList{"移动侦测", "移动结束", "触发报警", "报警恢复"}) {
+        const bool motion = received < 2;
+        const bool active = received % 2 == 0;
+        const int seconds = received == 0 ? 3 : received == 1 ? 0 : 10000;
+        QSettings().setValue("desktop/tipSeconds", seconds);
+        simple = "<t:SimpleItem Name=\"" + QByteArray(motion ? "IsMotion" : "LogicalState") + "\" Value=\"" +
+                 (active ? "true" : "false") + "\"/>";
+        button->click();
+        CHECK(waitFor([&] { return status->text().contains(event); }));
+        CHECK(count() == baseline + ++received && !invalid);
+        CHECK(notice->isVisible() == (seconds != 10000));
+        if (seconds != 10000) {
+            CHECK(notice->findChild<QLabel *>("tipCountdown")->isVisible() == (seconds == 3));
+            CHECK(notice->findChild<QPlainTextEdit *>("tipBody")->toPlainText() == profile.name + event);
+            CHECK(notice->grab().save(out.filePath("onvif-" + QString::number(seconds) + ".png")));
+            console::dismissTips(&window);
+        }
+        CHECK(button->isEnabled() && button->text() == "停止订阅");
+        if (received == 4) {
+            CHECK(window.grab().save(out.filePath("onvif-disabled.png")));
+            window.findChild<QAbstractButton *>("goto视频监控")->click();
+            CHECK(!button->isVisible());
+        } else {
+            button->click();
+        }
+        CHECK(button->text() == "订阅事件 10 分钟");
+    }
+    const auto total = requests;
+    spin(650);
+    CHECK(total == requests && total == 14 && count() == baseline + 4);
+    qInfo() << "PASS ONVIF loopback four transitions, filter, matching profile, stop and 10000 logs";
+    return 0;
+}
+
 static int checkCapture(Store &store, const QDir &output) {
     QTemporaryDir files;
     QTcpServer local;
@@ -272,6 +381,54 @@ int main(int argc, char **argv) {
         CHECK(selectFile(load, missing, true) && !missing.exists());
         CHECK(mosaic && mosaic->text().contains("找不到所选") && info->isVisible() == (seconds == 3));
     }
+    CHECK(setTime(3) && click("monitorArchive"));
+    CHECK(info->isVisible() && text->toPlainText().contains("没有此通道") && click("infoOk"));
+    CHECK(setTime(10000) && click("monitorArchive") && info->isHidden());
+    const QDir archive(temp.filePath("原版/masaic"));
+    auto *archiveButton = window.findChild<QToolButton *>("monitorArchive");
+    auto *choose = window.findChild<QAction *>("monitorArchiveDirectory");
+    CHECK(archiveButton && choose && archiveButton->menu()->actions().contains(choose));
+    for (auto *area : window.findChildren<QScrollArea *>())
+        if (area->isAncestorOf(archiveButton))
+            area->ensureWidgetVisible(archiveButton);
+    video->selectChannel(2);
+    CHECK(video->selectedChannel() == 2 && archive.mkpath("Ch2"));
+    QFile metadata(archive.filePath("Ch2/show.ini"));
+    CHECK(metadata.open(QIODevice::WriteOnly));
+    metadata.write("[mosaic1]\nstart=0\nimagePathStart=../untrusted.jpg\n[mosaic5]\nstart=180\n");
+    metadata.close();
+    QImage sample(96, 32, QImage::Format_RGB32);
+    sample.fill(Qt::red);
+    CHECK(sample.save(archive.filePath("Ch2/mosaic1.jpg")));
+    sample.fill(Qt::green);
+    CHECK(sample.save(archive.filePath("Ch2/mosaic5.jpg")));
+    bool chose = false;
+    QTimer::singleShot(45, &window, [&] {
+        auto *pick = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+        if (!pick)
+            return;
+        pick->setDirectory(archive.absolutePath());
+        pick->selectFile(archive.absolutePath());
+        QMetaObject::invokeMethod(pick, "accept");
+        chose = !pick->isVisible();
+        if (!chose)
+            pick->reject();
+    });
+    choose->trigger();
+    CHECK(chose && QSettings().value("video/masaicDirectory").toString() == archive.absolutePath());
+    CHECK(click("monitorArchive") && !mosaic->pixmap().isNull() && mosaic->toolTip().contains("Ch2") &&
+          mosaic->toolTip().contains("mosaic5.jpg"));
+    const auto preview = mosaic->pixmap().toImage();
+    CHECK(preview.pixelColor(preview.width() / 2, preview.height() / 4).red() > 200);
+    CHECK(preview.pixelColor(preview.width() / 2, 3 * preview.height() / 4).green() > 200);
+    CHECK(window.grab().save(output.filePath("archive.png")));
+    CHECK(QFile::remove(archive.filePath("Ch2/mosaic1.jpg")));
+    CHECK(QFile::remove(archive.filePath("Ch2/mosaic5.jpg")));
+    CHECK(click("monitorArchive") && mosaic->pixmap().isNull() && mosaic->text().contains("读取失败"));
+    video->selectChannel(1);
+    CHECK(click("monitorArchive") && mosaic->pixmap().isNull() && mosaic->text().contains("没有此通道"));
+    CHECK(info->isHidden());
+    qInfo() << "PASS channel-specific show.ini, mosaic1/5 JPEG, missing file and disabled tip";
     CHECK(click("monitorMotion"));
     CHECK(setTime(3));
     emit video->tipRequested("第一次提示");
@@ -365,6 +522,7 @@ int main(int argc, char **argv) {
         CHECK(click("infoOk"));
     } else
         qInfo() << "FFmpeg absent, media paths skipped";
+    CHECK(eventChecks(window, store, *fleet, output) == 0);
     window.close();
     CHECK(checkCapture(store, output) == 0);
     CHECK(checkLensTable(output) == 0);

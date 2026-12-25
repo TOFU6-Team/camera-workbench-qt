@@ -68,10 +68,13 @@ QString profilePath(QWidget *parent, const QString &kind, bool importing, bool &
 
 bool confirmProfileCsv(QWidget *parent, const QString &kind, bool importing, int count,
                        bool *replace = nullptr) {
-    const auto summary = importing ? ui::text("文件含 %1 条 %2 档案，当前搜索词不限制导入。")
-                                   : ui::text("将导出当前筛选的 %1 条 %2 档案。");
+    const auto summary = count == 1 ? ui::text(importing ? "文件含 1 条 %1 档案，当前搜索词不限制导入。"
+                                                         : "将导出当前筛选的 1 条 %1 档案。")
+                                    : ui::text(importing ? "文件含 %1 条 %2 档案，当前搜索词不限制导入。"
+                                                         : "将导出当前筛选的 %1 条 %2 档案。")
+                                          .arg(count);
     QMessageBox box(QMessageBox::Question, ui::text(importing ? "导入档案" : "导出档案"),
-                    summary.arg(count).arg(kind) + "\n\n" + FleetCsv::describe(kind),
+                    summary.arg(kind) + "\n\n" + FleetCsv::describe(kind),
                     QMessageBox::Yes | QMessageBox::Cancel, parent);
     box.setTextFormat(Qt::PlainText);
     box.setObjectName(importing ? "fleetCsvImportConfirm" : "fleetCsvExportConfirm");
@@ -103,9 +106,12 @@ bool reviewCameras(QWidget *parent, QJsonArray &batch, const QList<bool> &fromDe
     review.setObjectName("searchImportReview");
     review.setWindowTitle(ui::text("核对摄像机档案"));
     auto *layout = new QVBoxLayout(&review);
-    auto *note = new QLabel(ui::text("将添加 %1 条本机档案，跳过已有地址。设备类型可逐行修改。"
-                                     "原版模板未经验证，子码流始终使用模板。添加后不会自动连接。")
-                                .arg(batch.size()));
+    auto *note =
+        new QLabel(batch.size() == 1 ? ui::text("将添加 1 条本机档案，跳过已有地址。设备类型可逐行修改。"
+                                                "原版模板未经验证，子码流始终使用模板。添加后不会自动连接。")
+                                     : ui::text("将添加 %1 条本机档案，跳过已有地址。设备类型可逐行修改。"
+                                                "原版模板未经验证，子码流始终使用模板。添加后不会自动连接。")
+                                           .arg(batch.size()));
     note->setWordWrap(true);
     layout->addWidget(note);
     auto *table = new QTableWidget(batch.size(), 6);
@@ -214,7 +220,7 @@ class ProfileDelegate final : public QStyledItemDelegate {
         auto *source = field(index);
         if (auto *text = qobject_cast<QLineEdit *>(source))
             option->text = text->text();
-        else if (auto *types = qobject_cast<QComboBox *>(source); types && option->text != "停用")
+        else if (auto *types = qobject_cast<QComboBox *>(source); types && option->text != ui::text("停用"))
             option->text = types->currentText();
     }
   private:
@@ -281,17 +287,18 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             return;
         const auto entries = visibleRecords();
         if (entries.isEmpty()) {
-            hint->setText("当前筛选没有设备。");
+            hint->setText(ui::text("当前筛选没有设备。"));
             return;
         }
         if (!canDiscard() || !inScope())
             return;
-        if (QMessageBox::question(
-                this, "移除本机设备",
-                QString("移除当前筛选下的 %1 条「%2」档案和对应启动配置？历史告警和媒体保留。")
-                    .arg(entries.size())
-                    .arg(filter->currentText()),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes ||
+        const auto prompt =
+            entries.size() == 1
+                ? ui::text("移除当前筛选下的 1 条「%1」档案和对应启动配置？历史告警和媒体保留。")
+                : ui::text("移除当前筛选下的 %1 条「%2」档案和对应启动配置？历史告警和媒体保留。")
+                      .arg(entries.size());
+        if (QMessageBox::question(this, ui::text("移除本机设备"), prompt.arg(filter->currentText()),
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes ||
             !inScope())
             return;
         if (!store.removeBatch(entries))
@@ -335,12 +342,14 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             seen << p.ip;
         }
         if (batch.isEmpty()) {
-            hint->setText("所选地址已有同名或同地址档案。");
+            hint->setText(ui::text("所选地址已有同名或同地址档案。"));
             return false;
         }
-        auto message = QString("将添加 %1 条本机档案，跳过已有地址。请在接入前核对端口和码流。\n%2")
-                           .arg(batch.size())
-                           .arg(hosts.mid(0, 10).join("  "));
+        const auto prompt =
+            batch.size() == 1 ? ui::text("将添加 1 条本机档案，跳过已有地址。请在接入前核对端口和码流。\n%1")
+                              : ui::text("将添加 %1 条本机档案，跳过已有地址。请在接入前核对端口和码流。\n%2")
+                                    .arg(batch.size());
+        const auto message = prompt.arg(hosts.mid(0, 10).join("  "));
         QMessageBox review(QMessageBox::Question, "批量添加", message, QMessageBox::Yes | QMessageBox::No,
                            this);
         review.setTextFormat(Qt::PlainText);
@@ -352,7 +361,8 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             QMessageBox::warning(this, "添加失败", store.error);
             return false;
         }
-        hint->setText(QString("已添加 %1 条档案，未自动连接。").arg(batch.size()));
+        hint->setText(batch.size() == 1 ? ui::text("已添加 1 条档案，未自动连接。")
+                                        : ui::text("已添加 %1 条档案，未自动连接。").arg(batch.size()));
         return true;
     };
     auto *showSearch = new QPushButton("搜索");
@@ -397,14 +407,15 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
     tree = new QTreeWidget;
     tree->setObjectName("fleetTree");
     tree->setColumnCount(5);
-    tree->setHeaderLabels({"名称 / 分组", "设备地址", "类型", "厂家", "产品代号"});
+    tree->setHeaderLabels({ui::text("名称 / 分组"), ui::text("设备地址"), ui::text("类型"), ui::text("厂家"),
+                           ui::text("产品代号")});
     tree->header()->setStretchLastSection(false);
     tree->header()->setMinimumSectionSize(76);
     tree->setColumnWidth(3, 78);
-    tree->setColumnWidth(4, 86);
+    tree->setColumnWidth(4, ui::english() ? 110 : 86);
     tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     tree->setColumnWidth(1, 140);
-    tree->setColumnWidth(2, 60);
+    tree->setColumnWidth(2, ui::english() ? 92 : 60);
     tree->setAlternatingRowColors(true);
     split->addWidget(tree);
     auto *formBox = new QWidget;
@@ -483,6 +494,7 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
     form->addRow("经度", lon);
     form->addRow("纬度", lat);
     hint = new QLabel;
+    hint->setObjectName("fleetHint");
     hint->setWordWrap(true);
     layout->addWidget(hint);
     auto *btns = new QHBoxLayout;
@@ -615,15 +627,19 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             }
         if (entries.size() != ids.size())
             return refresh();
-        auto text = QString("确认移除本机档案「%1」？历史事件将保留。").arg(record.value("name").toString());
+        auto text = ui::text("确认移除本机档案「%1」？历史事件将保留。").arg(record.value("name").toString());
         if (entries.size() > 1)
-            text = QString("确认移除选中的 %1 条本机档案及其启动配置？历史事件将保留。\n%2\n")
-                       .arg(entries.size()).arg(names.mid(0, 10).join("、"));
+            text = ui::text("确认移除选中的 %1 条本机档案及其启动配置？历史事件将保留。\n%2\n")
+                       .arg(entries.size())
+                       .arg(names.mid(0, 10).join(ui::english() ? ", " : "、"));
         if (dirty())
-            text += "未保存的修改也将丢弃。";
-        if (QMessageBox::question(this, "移除本机档案", text, QMessageBox::Yes | QMessageBox::No,
-                                  QMessageBox::No) == QMessageBox::Yes &&
-            target == selectedId() && id == target && record == before && !conflict && ids == selectedIds()) {
+            text += "\n" + ui::text("未保存的修改也将丢弃。");
+        QMessageBox question(QMessageBox::Question, ui::text("移除本机档案"), text,
+                             QMessageBox::Yes | QMessageBox::No, this);
+        question.setTextFormat(Qt::PlainText);
+        question.setDefaultButton(QMessageBox::No);
+        if (question.exec() == QMessageBox::Yes && target == selectedId() && id == target &&
+            record == before && !conflict && ids == selectedIds()) {
             if (!store.removeBatch(entries)) {
                 QMessageBox::warning(this, "移除失败", store.error);
                 return;
@@ -688,12 +704,13 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
             };
             if (!available() || !canDiscard() || !available())
                 return;
-            const auto question =
-                ui::text("将移除全部 %1 档案共 %2 条，包括搜索未显示的 %3 条，再导入 %4 条。")
-                    .arg(type)
-                    .arg(allOfKind.size())
-                    .arg(allOfKind.size() - entries.size())
-                    .arg(batch.size());
+            const auto prompt =
+                allOfKind.size() == 1
+                    ? ui::text("将移除全部 %1 档案共 1 条，包括搜索未显示的 %2 条，再导入 %3 条。").arg(type)
+                    : ui::text("将移除全部 %1 档案共 %2 条，包括搜索未显示的 %3 条，再导入 %4 条。")
+                          .arg(type)
+                          .arg(allOfKind.size());
+            const auto question = prompt.arg(allOfKind.size() - entries.size()).arg(batch.size());
             QMessageBox warning(QMessageBox::Warning, ui::text("确认整类替换"), question,
                                 QMessageBox::Yes | QMessageBox::Cancel, this);
             warning.setObjectName("fleetCsvReplaceConfirm");
@@ -719,8 +736,9 @@ Fleet::Fleet(Store &s, quint16 discoveryFixture) : store(s) {
         if (!store.importProfiles(batch))
             QMessageBox::warning(this, ui::text("未导入任何条目"), store.error);
         else
-            hint->setText(ui::text("已导入 %1 条档案，当前筛选显示 %2 条。")
-                              .arg(batch.size())
+            hint->setText((batch.size() == 1
+                               ? ui::text("已导入 1 条档案，当前筛选显示 %1 条。")
+                               : ui::text("已导入 %1 条档案，当前筛选显示 %2 条。").arg(batch.size()))
                               .arg(visibleRecords().size()));
     });
     connect(exporter, &QPushButton::clicked, this, [this, captureScope] {
@@ -911,18 +929,19 @@ bool Fleet::canDiscard() {
 void Fleet::updateActions() {
     const bool selected = id && selectedId() == id;
     const auto count = tree->selectedItems().size();
-    remove->setText(count > 1 ? QString("移除所选 (%1)").arg(count) : QString("移除"));
+    remove->setText(count > 1 ? ui::text("移除所选 (%1)").arg(count) : ui::text("移除"));
     remove->setEnabled(selected && !conflict);
     save->setEnabled(!id || selected);
     if (id && !selected)
-        hint->setText("已保留编辑内容。请重新选中原档案后再保存。");
+        hint->setText(ui::text("已保留编辑内容。请重新选中原档案后再保存。"));
     else if (conflict)
-        hint->setText("档案已在其他页面更新。已保留本页修改，保存前请核对。");
+        hint->setText(ui::text("档案已在其他页面更新。已保留本页修改，保存前请核对。"));
     else if (tablePolicy)
-        hint->setText(tablePolicy == 1 ? "按下单元格编辑，点“保存档案”后写入本机。"
-                                      : "单击可多选，双击单元格编辑。保存仅针对右侧档案，移除作用于全部选中行。");
+        hint->setText(ui::text(
+            tablePolicy == 1 ? "按下单元格编辑，点“保存档案”后写入本机。"
+                             : "单击可多选，双击单元格编辑。保存仅针对右侧档案，移除作用于全部选中行。"));
     else
-        hint->setText("只保存本机档案，不保存设备口令。带凭据的流地址请在视频页临时使用。");
+        hint->setText(ui::text("只保存本机档案，不保存设备口令。带凭据的流地址请在视频页临时使用。"));
 }
 void Fleet::fill(const Profile &p) {
     id = p.id;
@@ -980,11 +999,11 @@ void Fleet::route(int action) {
     auto p = editor();
     auto issue = p.enabled ? p.validate() : QString("该档案已停用。");
     if (!issue.isEmpty()) {
-        console::information(this, "设备档案", issue);
+        console::information(this, ui::text("设备档案"), ui::text(issue));
         return;
     }
     if (action == 4 && dirty()) {
-        hint->setText("请先保存更新后的坐标，再定位。");
+        hint->setText(ui::text("请先保存更新后的坐标，再定位。"));
         return;
     }
     emit selected(p, action);
@@ -997,15 +1016,17 @@ void Fleet::refresh() {
     tree->clear();
     QMap<QString, QTreeWidgetItem *> groups;
     for (const auto &p : visibleRecords()) {
-        QString key = p.group.isEmpty() ? "未分组" : p.group;
+        const QString key = p.group;
         if (!groups.contains(key)) {
-            auto *top = new QTreeWidgetItem(tree, QStringList{key});
+            // Keep the empty key distinct from user groups named "未分组" or "Ungrouped".
+            const QString label = key.isEmpty() ? ui::text("未分组") : key;
+            auto *top = new QTreeWidgetItem(tree, QStringList{label});
             groups.insert(key, top);
             top->setFlags(top->flags() & ~Qt::ItemIsSelectable);
             top->setExpanded(true);
         }
         auto *row = new QTreeWidgetItem(
-            groups[key], QStringList{p.name, p.ip, p.enabled ? p.kind : QString("停用"), p.vendor, p.model});
+            groups[key], QStringList{p.name, p.ip, p.enabled ? p.kind : ui::text("停用"), p.vendor, p.model});
         row->setData(0, Qt::UserRole, p.id);
         row->setFlags(row->flags().setFlag(Qt::ItemIsEditable, tablePolicy != 0));
         row->setToolTip(0, (p.vendor + " " + p.model + " " + p.note).toHtmlEscaped());

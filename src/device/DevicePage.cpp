@@ -217,6 +217,10 @@ class DevicePanel : public QWidget {
         tabs->addTab(serviceScroll, "设备维护");
         connect(maintenance->findChild<QPushButton *>("btnModifyPw"), &QPushButton::clicked, this,
                 &DevicePanel::changePassword);
+        maintenance->defaultsApplied = [this] {
+            if (!extended && speed->maximum() >= 8)
+                speed->setValue(8);
+        };
         maintenance->session = [this] {
             const bool active =
                 connected && session.ready() && loggedIn && announced && !queryOnly && !userStopped;
@@ -231,14 +235,21 @@ class DevicePanel : public QWidget {
             const bool displayWrite = (code == 0x0B1B || code == 0x0B28) && payload == QByteArray(1, 0);
             const bool service = (code == 0x0E02 || code == 0x0E03 || code == 0x0E04) &&
                                  maintenancePayload(code, payload, connectedHost);
-            if ((!service && !displayRead && !displayWrite) || !maintenanceAdmin || !maintenance->online() ||
-                !session.idle() || !connected || queryOnly || !loggedIn || !announced || userStopped ||
-                firmware || pendingQuery || moving || cameraBusy() || editingFence ||
-                (pendingMaintenance && !mainDispatch) || (code == 0x0E03 && pendingMaintenance != 0x0E02))
+            const bool group = maintenance->factoryActive();
+            if ((group ? !maintenance->expectedFactoryRequest(code, payload)
+                       : !service && !displayRead && !displayWrite) ||
+                !maintenanceAdmin || !maintenance->online() || !session.idle() || !connected || queryOnly ||
+                !loggedIn || !announced || userStopped || firmware || pendingQuery || moving ||
+                cameraBusy() || editingFence || (pendingMaintenance && !mainDispatch) ||
+                (code == 0x0E03 && pendingMaintenance != 0x0E02))
                 return false;
             mainDispatch = true;
             pendingMaintenance = code;
-            if (displayWrite)
+            if (group && code == 0x0D09) {
+                for (int query : factory::queries())
+                    clearReading(query);
+                clearReading(0x0B05);
+            } else if (displayWrite)
                 clearReading(code == 0x0B1B ? 0x0B20 : 0x0B27);
             enableTools(false);
             return session.request(code, payload);
@@ -1887,7 +1898,21 @@ class DevicePanel : public QWidget {
             return;
         }
         if (mainDispatch && code == pendingMaintenance) {
-            if ((code == 0x0B20 || code == 0x0B27) && err.isEmpty())
+            if (maintenance->factoryActive()) {
+                if (err.isEmpty() && factory::validValue(code, p)) {
+                    cache[code] = p;
+                    if (code == 0x0D08)
+                        ptzId->setValue(quint8(p.at(5)) & 15);
+                    if (code == 0x0B1E) {
+                        if (algorithm != (p.at(1) & 15))
+                            clearReading(0x0B05);
+                        algorithm = p.at(1) & 15;
+                        queryFrames[code] = frame;
+                        values[0]->setText(model(algorithm));
+                        values[2]->setText(band(quint8(p.at(1)) >> 4));
+                    }
+                }
+            } else if ((code == 0x0B20 || code == 0x0B27) && err.isEmpty())
                 cache[code] = p;
             maintenance->reply(code, p, err);
             return;

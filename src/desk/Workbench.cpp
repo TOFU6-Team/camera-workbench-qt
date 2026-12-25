@@ -207,6 +207,17 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     layout->setContentsMargins(0, 0, 0, 0);
     devices = buildDevices();
     controls = device->createMonitorPanel(monitor);
+    controls->setProperty("archiveChannel", video->selectedChannel());
+    connect(video, &VideoPage::selectedSourceChanged, controls, [this](int channel, const QString &) {
+        controls->setProperty("archiveChannel", channel);
+        auto *image = controls->findChild<QLabel *>("monitorMosaic");
+        if (image && image->property("archiveChannel").isValid() &&
+            image->property("archiveChannel").toInt() != channel) {
+            image->setProperty("archiveChannel", {});
+            image->setToolTip({});
+            image->setText(ui::text("尚未加载拼接图"));
+        }
+    });
     device->setMonitorFrameProvider([this](const QString &ip) -> QImage {
         return video->selectedHost() == ip ? video->previewFrame(video->selectedChannel()) : QImage();
     });
@@ -558,6 +569,26 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             store.ingest(ip, msg, nullptr, port ? eventChannel(ip, port) : 0);
         }
     });
+    onvif->eventDevice = [this](const QUrl &endpoint) -> QString {
+        if (!Operators::allowed(store.permissions, 4))
+            return {};
+        for (const auto &p : store.profiles()) {
+            if (p.kind != "IPC" || !p.enabled || !Profile::validOnvif(p.ip, p.onvifEndpoint))
+                continue;
+            QUrl saved(p.onvifEndpoint, QUrl::StrictMode);
+            saved.setPort(saved.port(saved.scheme() == "https" ? 443 : 80));
+            if (saved == endpoint)
+                return p.name;
+        }
+        return {};
+    };
+    connect(onvif, &OnvifPage::eventReceived, this,
+            [this](const QString &name, const QString &ip, const QString &state, bool active) {
+                const auto text = name + (ui::english() ? " " : "") + state;
+                report(text, active);
+                store.log("告警", text, ip);
+                console::showTip(this, text);
+            });
     connect(onvif, &OnvifPage::streamSelected, this, [this](const QString &url) {
         setPage(0);
         const auto ip = QUrl(url).host();
@@ -732,7 +763,7 @@ QWidget *Workbench::buildDevices() {
             return;
         preview->setIcon(QPixmap::fromImage(
             frame.scaled(preview->iconSize(), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
-        preview->setText("48M 图像\n" + QTime::currentTime().toString("HH:mm:ss"));
+        preview->setText(ui::text("48M 图像") + "\n" + QTime::currentTime().toString("HH:mm:ss"));
         preview->show();
     });
     connect(tofu, &TofuPage::previewReset, preview, [preview] {
@@ -832,7 +863,7 @@ void Workbench::renderProfiles() {
         }
         auto *entry = new QTreeWidgetItem(parent, {p.name == p.ip ? p.ip : p.name + "   " + p.ip});
         entry->setData(0, Qt::UserRole, p.id);
-        entry->setToolTip(0, p.ip + "   双击接入，拖到画面选择通道，右键选择码流");
+        entry->setToolTip(0, p.ip + ui::text("   双击接入，拖到画面选择通道，右键选择码流"));
         entry->setIcon(0, console::symbol(console::Camera));
         if (p.id == selected)
             tree->setCurrentItem(entry);

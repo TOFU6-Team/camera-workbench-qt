@@ -4,6 +4,7 @@
 #include "device/DeviceWire.h"
 #include "device/Panorama.h"
 #include "desk/ConsoleStyle.h"
+#include "query_simulation.h"
 #include <QApplication>
 #include <QDateTime>
 #include <QScopeGuard>
@@ -180,6 +181,7 @@ bool connectionChecks() {
 }
 
 #include "acquisition.h"
+#include "panorama_strip.h"
 
 // Exercise the monitor widget on its own, before integrating the rest of the shell.
 bool monitorChecks() {
@@ -1074,7 +1076,8 @@ bool cameraActionChecks() {
                 QByteArray answer(1, 0);
                 if (code == 0x0D0C || code == 0x0D0B || code == 0x0B36) {
                     commands.append({code, p});
-                    answer = reject ? QByteArray(1, 9) : QByteArray::fromHex("00ab");
+                    answer =
+                        reject ? QByteArray(1, 9) : QByteArray::fromHex(code == 0x0D0B ? "00abc0" : "00ab");
                     reject = false;
                 } else if (code == 0x0B14 || code == 0x0E04 || code == 0x0E02 || code == 0x0E03) {
                     commands.append({code, p});
@@ -1145,6 +1148,7 @@ bool cameraActionChecks() {
                 qFatal("Failed to save camera verification image");
         }
     };
+    CHECK_CAMERA(checkQuerySimulation(panel, false) && !peer && commands.isEmpty());
     CHECK_CAMERA(login());
     snapshot(panel, "ptz");
     auto *slider = panel->findChild<QSlider *>("monitorZoomSpeed");
@@ -1167,9 +1171,14 @@ bool cameraActionChecks() {
         const auto payload = i == 2 ? QByteArray::fromHex("0181090447ff") : packet(i == 0 ? 0x51 : i == 1 ? 0x53 : 0, 0);
         CHECK_CAMERA(expect(i == 2 ? 0x0D0B : 0x0D0C, payload));
         CHECK_CAMERA(idle());
-        CHECK_CAMERA(feedback->text() == "00 AB");
+        CHECK_CAMERA(feedback->text() == (i == 2 ? "AB C0" : "00 AB"));
+        CHECK_CAMERA(feedback->toolTip() == (i == 2 ? "00 AB C0" : ""));
+        if (i == 0) {
+            CHECK_CAMERA(checkQuerySimulation(panel, true));
+            CHECK_CAMERA(!waitFor([&] { return !commands.isEmpty(); }, 100) && pending.isEmpty() && idle());
+        }
         button("cameraQueryClear")->click();
-        CHECK_CAMERA(feedback->text().isEmpty());
+        CHECK_CAMERA(feedback->text().isEmpty() && feedback->toolTip().isEmpty());
     }
     feedback->window()->close();
     CHECK_CAMERA(confirm(button("monitorWiperOn")) && expect(0x0D0C, packet(9, 1)) && idle());
@@ -1709,6 +1718,8 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
 }
 // This fixture uses a random loopback port and checks the original main client network
 // layouts independently of the 48M maintenance payloads.
+#include "factory_defaults.h"
+
 bool networkEditorChecks() {
 #define CHECK_NET(expr)                                                                                      \
     do {                                                                                                     \
@@ -2115,6 +2126,13 @@ bool networkEditorChecks() {
     QStringList stopped;
     QObject::connect(&page, &DevicePage::maintenancePreviewStopped, &page,
                      [&](const QString &ip) { stopped << ip; });
+    auto *dry = page.findChild<QPushButton *>("deviceDefaultsTrial");
+    auto *stopDry = page.findChild<QPushButton *>("deviceDefaultsStop");
+    CHECK_NET(dry && stopDry && dry->isEnabled());
+    dry->click();
+    CHECK_NET(stopDry->isEnabled() && !restore->isEnabled());
+    stopDry->click();
+    CHECK_NET(waitFor([&] { return dry->isEnabled() && result->text().contains("已停止"); }));
     CHECK_NET(start(true, "unknown") && !upgrade->isEnabled() && !restart->isEnabled() &&
               !restore->isEnabled());
     page.stopAll();
@@ -2152,6 +2170,7 @@ bool networkEditorChecks() {
     CHECK_NET(expect(0x0B27));
     send(0x0B27, zero + char(1));
     CHECK_NET(waitFor([&] { return result->text().contains("不同"); }));
+    CHECK_NET(factoryDefaultsChecks(page, peer, expect, send, dest));
     CHECK_NET(confirm(restart, true) && expect(0x0E04));
     send(0x0E04, zero);
     CHECK_NET(waitFor([&] { return stopped.size() == 1 && !restart->isEnabled(); }) && stopped[0] == host);
@@ -2240,6 +2259,8 @@ int main(int argc, char **argv) {
     console::theme();
     if (app.arguments().contains("--monitor-only"))
         return monitorChecks() ? 0 : 15;
+    if (!panoramaStripChecks())
+        return 20;
     if (!panoramaPreferences())
         return 19;
     if (!networkEditorChecks())

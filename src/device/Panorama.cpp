@@ -84,8 +84,9 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
     params->addWidget(new QLabel("单击拼接图"), 5, 0);
     params->addWidget(clickMode, 5, 1, 1, 3);
     body->addWidget(options);
-    auto *tips = new QLabel("按实测角速度和当前倍率的水平视场角计算采样间隔。请保持画面、倍率和镜头方向一致。"
-                            "单次按指定角度扫描。循环每圈 360°，请确认可以连续转动，并在完成后手动停止。");
+    auto *tips = new QLabel(
+        ui::text("请填写实测角速度和当前倍率的水平视场角。单次扫描在达到设定角度或画面前缘回到起点时停止。循"
+                 "环每圈 360°，逐段更新前一圈画面。请确认能够连续转动，完成后手动停止。"));
     tips->setWordWrap(true);
     body->addWidget(tips);
     preview = new QLabel("等待扫描");
@@ -96,7 +97,8 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
     preview->setStyleSheet("background:#20252c;");
     body->addWidget(preview, 1);
     preview->installEventFilter(this);
-    preview->setToolTip("单次扫描完成后单击图像。角度取自生成拼接图时的起点、方向与视场角。");
+    preview->setToolTip(ui::text("停止后可点选局部画面，优先查看对应的采样帧。仅完成单次扫描后支持定位，角度"
+                                 "按扫描时的起点、方向和视场角换算。"));
     status = new QLabel;
     status->setWordWrap(true);
     status->setObjectName("scanStatus");
@@ -149,7 +151,8 @@ Panorama::Panorama(QWidget *parent, QLabel *thumb) : QDialog(parent), thumbnail(
         if (file.isEmpty())
             return;
         QSaveFile target(file);
-        status->setText(target.open(QIODevice::WriteOnly) && composite.save(&target, "PNG") && target.commit()
+        status->setText(target.open(QIODevice::WriteOnly) && strip.image().save(&target, "PNG") &&
+                                target.commit()
                             ? "已保存拼接图"
                             : "保存失败，请检查目录和磁盘空间。");
     });
@@ -172,7 +175,8 @@ void Panorama::updateControls() {
 }
 
 double Panorama::scope() const {
-    return mode->currentIndex() == 1 ? 360. : arc->value();
+    // In single mode the leading edge of the frame can reach the starting bearing before the head.
+    return mode->currentIndex() == 1 ? 360. : qMin(arc->value(), 360. - .5 * fov->value());
 }
 
 bool Panorama::fresh() const {
@@ -192,9 +196,9 @@ QVariantList Panorama::scanSettings() const {
 
 void Panorama::clearDevice(int direction) {
     stop("设备已变化。");
-    if (thumbnail && !composite.isNull())
+    if (thumbnail && !strip.image().isNull())
         thumbnail->setText(ui::text("尚未加载拼接图"));
-    composite = {};
+    strip = {};
     frameCount = 0;
     completed = false;
     const QSettings preferences;
@@ -313,7 +317,10 @@ void Panorama::tick() {
         lastPan = heading;
         travel = lastCapture = 0;
         ++cycles;
-        frameCount = 0;
+        if (cycles == 1)
+            frameCount = 0;
+        lapOffset = cycles == 1 ? 0. : wrap(heading - origin);
+        seamSeen = false;
         if (!capture(0))
             return stop("无法取得起始画面。");
         timeout.start();
@@ -350,13 +357,17 @@ void Panorama::tick() {
         move(Braking, CameraWire::pelco(head, 0, 0));
     if (!running())
         return;
+    // The image starts a new lap when the right edge reaches the starting heading.
+    // The motion controller still requires the stop reply before realigning the head.
+    const bool seam = !seamSeen && travel + .5 * capturedFov >= 360.;
     if ((interval.elapsed() >= 500 &&
          travel - lastCapture + .001 >= fov->value() * (1 - overlap->value() / 100.)) ||
-        done) {
+        done || seam) {
         if (!capture(travel))
             return stitchingFailure("画面尺寸变化或重叠不足，无法继续拼接。");
         interval.restart();
         lastCapture = travel;
+        seamSeen |= seam;
     }
     status->setText(QString("第 %1 圈　已扫描 %2° / %3°　%4 帧")
                         .arg(cycles)
@@ -372,6 +383,7 @@ bool Panorama::capture(double angle) {
     if (!frameCount) {
         origin = lastPan;
         capturedFov = fov->value();
+        capturedScope = scope();
         capturedPitch = tilt;
         capturedReverse = reverse->isChecked();
         inputSize = frameSize = frame.size();
@@ -379,39 +391,15 @@ bool Panorama::capture(double angle) {
         if (width < 24)
             return false;
         frameSize.scale(width, 720, Qt::KeepAspectRatio);
-        composite = frame.scaled(frameSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                        .convertToFormat(QImage::Format_RGB32);
-        if (composite.isNull())
+    } else if (frame.size() != inputSize)
+        return false;
+    const auto sample = frame.scaled(frameSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                            .convertToFormat(QImage::Format_RGB32);
+    if (!frameCount) {
+        if (!strip.begin(sample, capturedFov, mode->currentIndex() == 1))
             return false;
-    } else {
-        if (frame.size() != inputSize)
-            return false;
-        auto next = frame.scaled(frameSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                        .convertToFormat(QImage::Format_RGB32);
-        const int offset = qRound(angle * frameSize.width() / fov->value());
-        const int overlap = composite.width() - offset;
-        if (next.isNull() || overlap < 0 || overlap > frameSize.width() || offset + frameSize.width() > 16384)
-            return false;
-        QImage joined(offset + frameSize.width(), frameSize.height(), QImage::Format_RGB32);
-        if (joined.isNull())
-            return false;
-        QPainter p(&joined);
-        p.drawImage(0, 0, composite);
-        QLinearGradient gradient(0, 0, overlap, 0);
-        gradient.setColorAt(0, Qt::transparent);
-        gradient.setColorAt(1, Qt::white);
-        if (overlap > 0) {
-            auto blend = next.convertToFormat(QImage::Format_ARGB32_Premultiplied);
-            QPainter mask(&blend);
-            mask.setCompositionMode(QPainter::CompositionMode_DestinationIn);
-            mask.fillRect(0, 0, overlap, blend.height(), QBrush(gradient));
-            mask.end();
-            p.drawImage(offset, 0, blend);
-        } else {
-            p.drawImage(offset, 0, next);
-        }
-        p.end();
-        composite = joined;
+    } else if (!strip.add(sample, angle + lapOffset, angle == 0.)) {
+        return false;
     }
     ++frameCount;
     drawPreview();
@@ -435,7 +423,7 @@ void Panorama::aim(int heading) {
 }
 
 bool Panorama::eventFilter(QObject *target, QEvent *event) {
-    if (target == preview && !composite.isNull()) {
+    if (target == preview && !strip.image().isNull()) {
         if (event->type() == QEvent::Resize)
             drawPreview();
         if (event->type() == QEvent::MouseButtonPress && !running()) {
@@ -450,13 +438,16 @@ bool Panorama::eventFilter(QObject *target, QEvent *event) {
 }
 
 void Panorama::selectPoint(const QPointF &position) {
+    const auto &composite = strip.image();
     const auto area = preview->contentsRect();
     const auto drawn = QStyle::alignedRect(Qt::LeftToRight, Qt::AlignCenter,
                                            composite.size().scaled(area.size(), Qt::KeepAspectRatio), area);
     if (drawn.isEmpty() || !QRectF(drawn).contains(position) || !frameSize.width())
         return;
-    const double x = (position.x() - drawn.left()) * composite.width() / drawn.width();
-    const auto offset = (x / frameSize.width() - .5) * capturedFov;
+    const double fraction = (position.x() - drawn.left()) / drawn.width();
+    if (fraction < 0. || fraction >= 1.)
+        return;
+    const auto offset = strip.offsetDegrees(fraction);
     const int target = (qRound(wrap(origin + offset) * 100) + 36000) % 36000;
     const auto description = QString("水平角 %1°").arg(target / 100., 0, 'f', 2);
     if (!clickMode->currentIndex()) {
@@ -464,16 +455,19 @@ void Panorama::selectPoint(const QPointF &position) {
         detail.setObjectName("panoramaDetail");
         detail.setWindowTitle("拼接图局部 · " + description);
         auto *layout = new QVBoxLayout(&detail);
-        const int left = qBound(0, qRound(x) - frameSize.width() / 2, composite.width() - frameSize.width());
         auto *photo = new QLabel;
-        photo->setPixmap(
-            QPixmap::fromImage(composite.copy(left, 0, frameSize.width(), frameSize.height())
-                                   .scaled(800, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+        photo->setObjectName("panoramaDetailImage");
+        photo->setPixmap(QPixmap::fromImage(
+            strip.detail(fraction).scaled(800, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
         layout->addWidget(photo);
         detail.exec();
         return;
     }
-    if (!canAim() || offset < 0 || offset > lastCapture) {
+    if (!strip.poseColumn(fraction)) {
+        status->setText(ui::text("此处接缝已校正或匹配不确定，仅支持查看局部图像。"));
+        return;
+    }
+    if (!canAim() || offset < 0 || offset > qMin(lastCapture, capturedScope)) {
         status->setText("请点选已完成的扫描区间，核对方向、倍率、俯仰角和最新姿态。");
         return;
     }
@@ -484,9 +478,12 @@ void Panorama::selectPoint(const QPointF &position) {
 }
 
 void Panorama::drawPreview() {
-    for (auto *view : {preview, thumbnail})
-        view->setPixmap(QPixmap::fromImage(
-            composite.scaled(view->contentsRect().size(), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+    for (auto *view : {preview, thumbnail}) {
+        if (!view || view->contentsRect().isEmpty())
+            continue;
+        view->setPixmap(QPixmap::fromImage(strip.image().scaled(
+            view->contentsRect().size(), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+    }
 }
 
 void Panorama::stop(const QString &message, bool acknowledged) {

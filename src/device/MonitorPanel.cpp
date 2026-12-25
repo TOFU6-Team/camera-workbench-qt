@@ -484,12 +484,107 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     mosaic->setAlignment(Qt::AlignCenter);
     view->addWidget(mosaic, 1);
     auto *load = action("加载拼接图", "monitorLoad");
-    view->addWidget(load);
+    auto *archive = new QToolButton;
+    archive->setObjectName("monitorArchive");
+    archive->setText(ui::text("通道拼接图"));
+    archive->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    archive->setPopupMode(QToolButton::MenuButtonPopup);
+    archive->setFixedHeight(25);
+    auto *archiveMenu = new QMenu(archive);
+    archive->setMenu(archiveMenu);
+    auto *folder = archiveMenu->addAction(ui::text("选择 masaic 目录…"));
+    folder->setObjectName("monitorArchiveDirectory");
+    auto *loaders = new QHBoxLayout;
+    loaders->addWidget(load, 1);
+    loaders->addWidget(archive);
+    view->addLayout(loaders);
+    const auto directory = [] {
+        const QSettings prefs;
+        const auto base = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
+        const auto root = prefs.value("video/folder", QDir(base).filePath("TOFU6")).toString();
+        return prefs.value("video/masaicDirectory", QDir(root).filePath("masaic")).toString();
+    };
+    archive->setToolTip(directory());
+    connect(folder, &QAction::triggered, this, [this, archive, directory] {
+        const auto root =
+            QFileDialog::getExistingDirectory(this, ui::text("选择 masaic 目录…"), directory(),
+                                              QFileDialog::ShowDirsOnly | QFileDialog::DontUseNativeDialog);
+        if (root.isEmpty())
+            return;
+        QSettings().setValue("video/masaicDirectory", root);
+        archive->setToolTip(root);
+        archive->click();
+    });
+    connect(archive, &QToolButton::clicked, this, [this, directory] {
+        const int ch = property("archiveChannel").toInt();
+        const QFileInfo base(directory());
+        const QFileInfo sub(QDir(base.absoluteFilePath()), QString("Ch%1").arg(ch));
+        const QDir dir(sub.absoluteFilePath());
+        mosaic->setProperty("archiveChannel", ch);
+        mosaic->setToolTip(dir.filePath("show.ini"));
+        const auto fail = [this](const QString &reason) {
+            mosaic->setText(ui::text(reason));
+            console::information(this, "提示", ui::text(reason));
+        };
+        QFile index(dir.filePath("show.ini"));
+        const QFileInfo item(index);
+        if (ch < 1 || ch > 64 || !base.isDir() || base.isSymLink() || !sub.isDir() || sub.isSymLink() ||
+            !item.isFile() || item.isSymLink() || !index.open(QFile::ReadOnly))
+            return fail("没有此通道对应的拼接信息!");
+        auto data = index.read(65537);
+        if (data.size() > 65536 || index.error() != QFileDevice::NoError)
+            return fail("拼接图读取失败");
+        if (data.startsWith("\xef\xbb\xbf"))
+            data.remove(0, 3);
+        // Only the five fixed object names select JPEGs. Never follow paths, deserialize
+        // settings or turn an archived angle into a movement command.
+        QSet<QByteArray> sections;
+        for (const auto &line : data.split('\n'))
+            sections.insert(line.trimmed());
+        QList<QImage> strips;
+        QStringList files;
+        for (int i = 1; i <= 5; ++i) {
+            const auto name = QString("mosaic%1").arg(i);
+            if (!sections.contains(("[" + name + "]").toLatin1()))
+                continue;
+            const QFileInfo jpg(dir, name + ".jpg");
+            if (!jpg.isFile() || jpg.isSymLink() || jpg.size() > 64 * 1024 * 1024)
+                continue;
+            QImageReader reader(jpg.absoluteFilePath(), "jpeg");
+            reader.setAutoDetectImageFormat(false);
+            const auto size = reader.size();
+            if (size.isEmpty() || qint64(size.width()) * size.height() > 64000000)
+                continue;
+            reader.setScaledSize(size.scaled(mosaic->size().boundedTo({2048, 1024}), Qt::KeepAspectRatio));
+            const auto image = reader.read();
+            if (!image.isNull()) {
+                strips.append(image);
+                files.append(jpg.fileName());
+            }
+        }
+        if (strips.isEmpty())
+            return fail("拼接图读取失败");
+        QPixmap display(mosaic->size().boundedTo({2048, 1024}));
+        display.fill(Qt::black);
+        QPainter painter(&display);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        const int height = display.height() / int(strips.size());
+        for (int i = 0; i < strips.size(); ++i) {
+            const QRect row(0, i * height, display.width(), height);
+            const auto size = strips[i].size().scaled(row.size(), Qt::KeepAspectRatio);
+            painter.drawImage(QStyle::alignedRect(Qt::LeftToRight, Qt::AlignCenter, size, row), strips[i]);
+        }
+        painter.end();
+        mosaic->setPixmap(display);
+        mosaic->setToolTip((dir.absolutePath() + "/" + files.join(", ")).toHtmlEscaped());
+    });
     connect(load, &QPushButton::clicked, this, [this] {
         const auto file = QFileDialog::getOpenFileName(this, "加载拼接图", {},
             "全景图 (*.png *.jpg *.jpeg *.bmp)", nullptr, QFileDialog::DontUseNativeDialog);
         if (file.isEmpty())
             return;
+        mosaic->setProperty("archiveChannel", {});
+        mosaic->setToolTip({});
         if (!QFileInfo::exists(file)) {
             const auto message = ui::text("找不到所选的拼接图文件。");
             mosaic->setText(message);
@@ -569,6 +664,8 @@ void MonitorPanel::present(const QString &address, bool matched, bool busy, bool
     const bool reset = address != previousAddress || wasMatched != matched || !changed;
     if (address != previousAddress || wasMatched != matched) {
         positions->setRowCount(0);
+        mosaic->setProperty("archiveChannel", {});
+        mosaic->setToolTip({});
         mosaic->setText("尚未加载拼接图");
     }
     record->setEnabled(matched && readings.contains(0x0C08));

@@ -19,6 +19,71 @@ QPushButton *key(const QString &text, const QString &id) {
 QString rootKey(const QString &address) {
     return "camera/" + address + "/";
 }
+// This editor models a local loopback only. It has no reference to CameraTools or its transport.
+QGroupBox *querySimulator() {
+    auto *box = new QGroupBox(ui::text("本机模拟 · 不向设备发送"));
+    box->setObjectName("cameraSimulation");
+    auto *grid = new QGridLayout(box);
+    auto *receiver = new QComboBox;
+    receiver->setObjectName("cameraSimulationTarget");
+    receiver->addItem(ui::text("透传云台指令"), 0);
+    receiver->addItem(ui::text("透传相机指令"), 1);
+    auto *input = new QLineEdit;
+    input->setObjectName("cameraSimulationInput");
+    input->setPlaceholderText(ui::text("输入十六进制字节，可用空格分隔"));
+    auto *simulate = key(ui::text("模拟发送"), "cameraSimulationSend");
+    auto *label = new QLabel(ui::text("模拟接收"));
+    label->setObjectName("cameraSimulationLabel");
+    auto *output = new QLineEdit;
+    output->setObjectName("cameraSimulationResult");
+    output->setReadOnly(true);
+    output->setMaxLength(input->maxLength() / 2 * 3);
+    auto *clear = key(ui::text("清空"), "cameraSimulationClear");
+    for (auto *button : {simulate, clear})
+        button->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
+    grid->addWidget(receiver, 0, 0);
+    grid->addWidget(input, 0, 1);
+    grid->addWidget(simulate, 0, 2);
+    grid->addWidget(label, 1, 0);
+    grid->addWidget(output, 1, 1);
+    grid->addWidget(clear, 1, 2);
+    grid->setColumnStretch(1, 1);
+
+    auto *error = new QLabel(ui::text("请输入完整的十六进制字节，每两个字符表示一个字节。"));
+    error->setObjectName("cameraSimulationError");
+    error->setWordWrap(true);
+    error->hide();
+    grid->addWidget(error, 2, 0, 1, 3);
+    QObject::connect(input, &QLineEdit::textChanged, error, &QLabel::hide);
+    QObject::connect(input, &QLineEdit::returnPressed, simulate, &QPushButton::click);
+    QObject::connect(simulate, &QPushButton::clicked, box, [receiver, input, label, output, error] {
+        static const QRegularExpression spaces("\\s", QRegularExpression::UseUnicodePropertiesOption);
+        const auto hex = input->text().remove(spaces);
+        const auto data = QByteArray::fromHex(hex.toLatin1());
+        // QByteArray::fromHex silently skips invalid digits. Keep the last valid echo on input errors.
+        if (data.isEmpty() || QString::fromLatin1(data.toHex()).compare(hex, Qt::CaseInsensitive) != 0) {
+            error->show();
+            input->setFocus();
+            return;
+        }
+        error->hide();
+        label->setText(ui::text(receiver->currentIndex() == 0 ? "云台回显" : "相机回显"));
+        output->setText(QString::fromLatin1(data.toHex(' ').toUpper()));
+        output->setCursorPosition(0);
+    });
+    QObject::connect(clear, &QPushButton::clicked, box, [label, output] {
+        output->clear();
+        label->setText(ui::text("模拟接收"));
+    });
+    return box;
+}
+
+// Generate the four authenticated requests independently of both the table and the simulation editor.
+QByteArray diagnosticFrame(int row, int ptz) {
+    if (row == 2)
+        return QByteArray::fromHex("81090447ff");
+    return pelco(ptz, row == 0 ? 0x51 : row == 1 ? 0x53 : 0, 0).mid(1);
+}
 } // namespace
 
 CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view, QLabel *mosaic,
@@ -201,7 +266,10 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     dialog->setObjectName("cameraQueries");
     dialog->setWindowTitle("云台和镜头透传");
     auto *layout = new QVBoxLayout(dialog);
+    layout->addWidget(querySimulator());
+    layout->addWidget(new QLabel(ui::text("设备指令 · 登录后可用")));
     auto *table = queryTable = new QTableWidget(4, 4);
+    table->setObjectName("cameraFixedQueries");
     table->setHorizontalHeaderLabels({"名称", "类型", "指令", "发送"});
     table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
     table->setColumnWidth(0, 68);
@@ -222,18 +290,15 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     clear->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     clear->setFixedWidth(56);
     row->addWidget(clear);
-    connect(clear, &QPushButton::clicked, feedback, &QLineEdit::clear);
+    connect(clear, &QPushButton::clicked, this, [this] {
+        feedback->clear();
+        feedback->setToolTip({});
+    });
     layout->addLayout(row);
-    dialog->resize(480, 235);
+    dialog->resize(600, 410);
     connect(diagnostics, &QPushButton::clicked, this, [this, table, dialog] {
         for (int i = 0; i < 4; ++i) {
-            const auto frame = i == 2 ? QByteArray::fromHex("81090447ff")
-                                      : pelco(ptzId,
-                                              i == 0   ? 0x51
-                                              : i == 1 ? 0x53
-                                                       : 0,
-                                              0)
-                                            .mid(1);
+            const auto frame = enabled ? diagnosticFrame(i, ptzId) : QByteArray();
             table->setItem(i, 2, new QTableWidgetItem(QString::fromLatin1(frame.toHex(' ').toUpper())));
         }
         dialog->open();
@@ -242,17 +307,18 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
         auto *send = key("▶", "cameraQuery" + QString::number(i));
         const auto name = QStringList{"pan", "tilt", "zoom", "stop"}[i];
         table->setItem(i, 0, new QTableWidgetItem(name));
-        table->setItem(i, 1, new QTableWidgetItem(i == 2 ? "相机" : "云台"));
+        table->setItem(i, 1, new QTableWidgetItem(ui::text(i == 2 ? "相机" : "云台")));
         table->setCellWidget(i, 3, send);
-        send->setAccessibleName("发送 " + name);
-        connect(send, &QPushButton::clicked, this, [this, i, table, name] {
+        send->setAccessibleName(ui::text("发送") + " " + name);
+        connect(send, &QPushButton::clicked, this, [this, i, name] {
             if (busy() || !enabled)
                 return;
             const int route = i == 2 ? lensId : ptzId;
-            const auto bytes = QByteArray::fromHex(table->item(i, 2)->text().toLatin1());
+            const auto bytes = diagnosticFrame(i, ptzId);
             label = name;
             active = Query;
-            feedback->setText("等待应答");
+            feedback->setToolTip({});
+            feedback->setText(ui::text("等待应答"));
             dispatch(i == 2 ? 0x0D0B : 0x0D0C, QByteArray(1, char(route)) + bytes);
         });
     }
@@ -345,6 +411,7 @@ void CameraTools::refresh(QString ip, int head, int camera, bool ready, QByteArr
         pod->reject();
         feedback->window()->hide();
         feedback->clear();
+        feedback->setToolTip({});
         scanner->clearDevice(scanAddress == address ? scanDirection : -1);
         restoreRows();
     }
@@ -357,7 +424,7 @@ void CameraTools::refresh(QString ip, int head, int camera, bool ready, QByteArr
 void CameraTools::updateButtons() {
     const bool ready = enabled && !busy();
     presets->setEnabled(ready);
-    diagnostics->setEnabled(ready);
+    diagnostics->setEnabled(!busy());
     focusMode->setEnabled(ready);
     podButton->setEnabled(ready);
     podFields->setEnabled(ready);
@@ -428,8 +495,14 @@ bool CameraTools::receive(int code, const QByteArray &data, const QString &error
     if (!pending || code != pending)
         return false;
     pending = 0;
-    if (active == Query)
-        feedback->setText(error.isEmpty() ? QString::fromLatin1(data.toHex(' ').toUpper()) : error);
+    if (active == Query) {
+        // sendPhotoPenetrate removes the status byte from camera replies longer than two bytes.
+        // Short acknowledgements stay visible for diagnostics. Preserve the full payload on hover.
+        const bool camera = code == 0x0D0B && data.size() > 2 && data.front() == 0 && error.isEmpty();
+        const auto raw = QString::fromLatin1(data.toHex(' ').toUpper());
+        feedback->setToolTip(camera ? raw : QString());
+        feedback->setText(error.isEmpty() ? (camera ? raw.mid(3) : raw) : ui::text(error));
+    }
     if (!error.isEmpty()) {
         if (active == Scan)
             scanner->stop("扫描指令未确认，" + error);

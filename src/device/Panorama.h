@@ -1,4 +1,5 @@
 #pragma once
+#include "PanoramaStrip.h"
 #include <QDialog>
 #include <QElapsedTimer>
 #include <QImage>
@@ -51,7 +52,7 @@ class Panorama final : public QDialog {
     void drawPreview();
     void selectPoint(const QPointF &position);
     bool completed = false, capturedReverse = false;
-    double origin = 0, capturedFov = 0, capturedPitch = 0;
+    double origin = 0, capturedFov = 0, capturedPitch = 0, capturedScope = 0;
     int destination = 0;
     quint64 observations = 0, beforePoint = 0;
     QComboBox *clickMode;
@@ -63,7 +64,9 @@ class Panorama final : public QDialog {
     double pan = 0, tilt = 0, lastPan = 0, travel = 0, lastCapture = 0, singleArc = 360;
     QElapsedTimer poseTime, timeout, motion, interval;
     QTimer pulse;
-    QImage composite;
+    PanoramaStrip strip;
+    double lapOffset = 0;
+    bool seamSeen = false;
     QSize frameSize, inputSize;
     QWidget *options;
     QLabel *preview, *thumbnail, *status;

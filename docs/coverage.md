@@ -1,6 +1,8 @@
-# TOFU6指挥系统 v0.16.0 功能对照与验证范围
+# TOFU6指挥系统 v0.17.3 功能对照与验证范围
 
-本版核对[设备搜索和码流](onvif.md)、[目标统计同步与删除](target-statistics.md)、[通道模型](local-ai.md)、[工作库切换](database.md)和[专用雨刷模拟](wiper.md)。
+0.17 系列补充[整组恢复](restore-defaults.md)、[透传模拟和全景校正](review-device.md)、[按通道读取归档](review-video.md)、[ONVIF 事件拉取](onvif.md)及[原版 CSV](table-export.md)。
+
+0.16 版核对[设备搜索和码流](onvif.md)、[目标统计同步与删除](target-statistics.md)、[通道模型](local-ai.md)、[工作库切换](database.md)和[专用雨刷模拟](wiper.md)。
 
 0.14 版补充[目标统计仪表盘](operating-options.md#目标统计)、[日志报表](local-log-reports.md)、[普通提示](tips.md)和[数据库设置](database.md)。此前的操作核对见 [0.13 地图、警情和外设](parity-013.md)、[0.12 设备历史、设备密码、全景及 48M 检测区](parity-012.md)和[原版操作复核](operator-workflows.md)。
 

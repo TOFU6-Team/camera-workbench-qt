@@ -4,29 +4,40 @@
 #include <QDateTime>
 #include <QRandomGenerator>
 #include <QXmlStreamReader>
+#include <QUuid>
 
 namespace onvif {
 namespace {
 const QString device = "http://www.onvif.org/ver10/device/wsdl";
 const QString media = "http://www.onvif.org/ver10/media/wsdl";
+const QString events = "http://www.onvif.org/ver10/events/wsdl";
+const QString addressing = "http://www.w3.org/2005/08/addressing";
+const QString schema = "http://www.onvif.org/ver10/schema";
 const QString soap = "http://www.w3.org/2003/05/soap-envelope";
 
 QString methodName(Method method) {
     switch (method) {
     case Method::Device:
         return "GetDeviceInformation";
+    case Method::EventCapabilities:
     case Method::Capabilities:
         return "GetCapabilities";
     case Method::Profiles:
         return "GetProfiles";
     case Method::Stream:
         return "GetStreamUri";
+    case Method::Subscribe:
+        return "CreatePullPointSubscription";
+    case Method::Pull:
+        return "PullMessages";
     }
     return {};
 }
 
 QString service(Method method) {
-    return method == Method::Device || method == Method::Capabilities ? device : media;
+    if (method == Method::Subscribe || method == Method::Pull)
+        return events;
+    return method == Method::Profiles || method == Method::Stream ? media : device;
 }
 
 // OASIS WS-Security UsernameToken Profile, PasswordDigest. Fresh nonce per request.
@@ -59,11 +70,35 @@ QString token(const QString &user, const QString &password) {
 } // namespace
 
 QString action(Method method) {
+    if (method == Method::Subscribe)
+        return events + "/EventPortType/CreatePullPointSubscriptionRequest";
+    if (method == Method::Pull)
+        return events + "/PullPointSubscription/PullMessagesRequest";
     return service(method) + "/" + methodName(method);
 }
 
 QByteArray envelope(Method method, const QString &username, const QString &password, const QString &profile) {
-    QString fields;
+    QString fields, header = token(username, password);
+    if (method == Method::EventCapabilities)
+        fields = "<m:Category>Events</m:Category>";
+    if (method == Method::Subscribe || method == Method::Pull) {
+        // For PullPoint calls profile carries the same-origin request URL, never credentials.
+        const auto destination = profile.toHtmlEscaped();
+        const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto routing =
+            QString(
+                "<a:Action xmlns:a=\"%1\">%2</a:Action><a:MessageID xmlns:a=\"%1\">urn:uuid:%3</a:MessageID>"
+                "<a:To xmlns:a=\"%1\">%4</a:To><a:ReplyTo xmlns:a=\"%1\">"
+                "<a:Address>%1/anonymous</a:Address></a:ReplyTo>")
+                .arg(addressing, action(method), id, destination);
+        if (header.isEmpty())
+            header = "<s:Header>" + routing + "</s:Header>";
+        else
+            header.insert(header.lastIndexOf("</s:Header>"), routing);
+        fields = method == Method::Subscribe
+                     ? "<m:InitialTerminationTime>PT600S</m:InitialTerminationTime>"
+                     : "<m:Timeout>PT1M</m:Timeout><m:MessageLimit>16</m:MessageLimit>";
+    }
     if (method == Method::Capabilities)
         fields = "<m:Category>Media</m:Category>";
     if (method == Method::Stream) {
@@ -75,7 +110,7 @@ QByteArray envelope(Method method, const QString &username, const QString &passw
     return QString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                    "<s:Envelope xmlns:s=\"%1\" xmlns:m=\"%2\" xmlns:tt=\"http://www.onvif.org/ver10/schema\">"
                    "%3<s:Body><m:%4>%5</m:%4></s:Body></s:Envelope>")
-        .arg(soap, service(method), token(username, password), methodName(method), fields)
+        .arg(soap, service(method), header, methodName(method), fields)
         .toUtf8();
 }
 
@@ -109,6 +144,21 @@ Response parse(Method method, const QByteArray &data) {
                     return reject("回复与当前操作不符");
                 found = true;
             }
+            if (method == Method::Subscribe && stack.size() >= 6 && stack[3] == "SubscriptionReference" &&
+                stack[4] == "ReferenceParameters")
+                return reject("设备要求额外订阅参数，已停止订阅。");
+            if (method == Method::Pull && stack.size() == 8 && stack[3] == "NotificationMessage" &&
+                stack[4] == "Message" && stack[5] == "Message" && stack[6] == "Data" &&
+                stack[7] == "SimpleItem" && xml.namespaceUri() == schema) {
+                const auto name = xml.attributes().value("Name").toString();
+                const auto value = xml.attributes().value("Value").toString();
+                if ((name == "IsMotion" || name == "LogicalState") &&
+                    (value == "true" || value == "false" || value == "1" || value == "0")) {
+                    if (result.events.size() >= 16)
+                        return reject("事件条数超过请求上限，已停止订阅。");
+                    result.events.append({name, value == "true" || value == "1"});
+                }
+            }
             if (method == Method::Profiles && stack.size() == 4 && stack[3] == "Profiles") {
                 const auto id = xml.attributes().value("token").toString();
                 if (id.isEmpty() || id.size() > 512 || result.profiles.size() >= 256)
@@ -130,6 +180,15 @@ Response parse(Method method, const QByteArray &data) {
                 if (method == Method::Capabilities && stack.size() == 6 && stack[3] == "Capabilities" &&
                     stack[4] == "Media" && key == "XAddr")
                     result.endpoint = value;
+                if ((method == Method::EventCapabilities && stack.size() == 6 && stack[3] == "Capabilities" &&
+                     stack[4] == "Events" && key == "XAddr") ||
+                    (method == Method::Subscribe && stack.size() == 5 &&
+                     stack[3] == "SubscriptionReference" && key == "Address" &&
+                     xml.namespaceUri() == addressing)) {
+                    if (!result.endpoint.isEmpty())
+                        return reject("订阅地址不唯一，已停止订阅。");
+                    result.endpoint = value;
+                }
                 if (method == Method::Stream && stack.size() == 5 && stack[3] == "MediaUri" && key == "Uri")
                     result.stream = value;
                 if (method == Method::Profiles && !result.profiles.isEmpty() && stack[3] == "Profiles") {

@@ -2,6 +2,7 @@
 
 #include <QWidget>
 #include <memory>
+#include <functional>
 
 class OnvifPage final : public QWidget {
     Q_OBJECT
@@ -13,7 +14,10 @@ class OnvifPage final : public QWidget {
     void stopAll();
     void setEndpoint(const QUrl &url);
     static int selfTest();
+    std::function<QString(const QUrl &)> eventDevice;
+
   signals:
+    void eventReceived(const QString &name, const QString &ip, const QString &state, bool active);
     void streamSelected(const QString &url);
 
   protected:
