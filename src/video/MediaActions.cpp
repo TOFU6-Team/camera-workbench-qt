@@ -69,7 +69,7 @@ QString Review::mediaType() const {
 bool Review::stillSelected(quint64 revision, const QStringList &paths, bool all) {
     if (revision == queryRevision && paths == checkedFiles(all))
         return true;
-    notice->setText(ui::text("查询结果或勾选范围已变化，请重新选择。"));
+    setNotice(ui::text("查询结果或勾选范围已变化，请重新选择。"));
     return false;
 }
 
@@ -97,7 +97,7 @@ void Review::syncMediaActions() {
     progress->setRange(0, images ? qMax(0, files->rowCount() - 1) : 10000);
     progress->setEnabled(images ? files->rowCount() > 1 : duration > 0);
     toggle->setEnabled(images ? files->rowCount() > 0 : video);
-    toggle->setText(ui::text((slides.isActive() || channel.active()) ? "暂停" : "播放"));
+    toggle->setText(ui::text((slides.isActive() || playing()) ? "暂停" : "播放"));
     updateTime();
 }
 
@@ -112,7 +112,7 @@ void Review::report(bool toPrinter) {
         for (const auto &path : paths) {
             auto it = listedFiles.constFind(path);
             if (it == listedFiles.cend() || !it->unchanged(path)) {
-                notice->setText(ui::text("图片已变化，请重新查询并勾选。"));
+                setNotice(ui::text("图片已变化，请重新查询并勾选。"));
                 return false;
             }
         }
@@ -130,7 +130,7 @@ void Review::report(bool toPrinter) {
         connect(&preview, &QPrintPreviewDialog::paintRequested, this,
                 [this, paths, currentFiles](QPrinter *p) {
                     if (currentFiles() && !drawReport(*p, paths))
-                        notice->setText("打印预览失败，请检查图片");
+                        setNotice("打印预览失败，请检查图片");
                 });
         preview.exec();
         return;
@@ -149,8 +149,8 @@ void Review::report(bool toPrinter) {
         writer.setTitle("TOFU6 图片报告");
         ok = drawReport(writer, paths);
     }
-    notice->setText(ok && output.commit() ? QString("已保存 %1 页图片报告").arg(paths.size())
-                                          : QString("报告失败，请检查图片或目录"));
+    setNotice(ok && output.commit() ? QString("已保存 %1 页图片报告").arg(paths.size())
+                                    : QString("报告失败，请检查图片或目录"));
 }
 
 void Review::moveToBin(bool all) {
@@ -170,7 +170,7 @@ void Review::moveToBin(bool all) {
         alarms += file->alarm;
     }
     if (items.isEmpty()) {
-        notice->setText(ui::text("没有可批量移除的文件。其他文件请单独选择后删除。"));
+        setNotice(ui::text("没有可批量移除的文件。其他文件请单独选择后删除。"));
         return;
     }
     slides.stop();
@@ -206,7 +206,7 @@ void Review::moveToBin(bool all) {
             currentBatch.append(qMakePair(destination, entry.canonical));
     }
     refresh();
-    notice->setText(ui::text("移入回收站 %1 / %2 个").arg(currentBatch.size()).arg(items.size()));
+    setNotice(ui::text("移入回收站 %1 / %2 个").arg(currentBatch.size()).arg(items.size()));
     if (!currentBatch.isEmpty()) {
         moved = std::move(currentBatch);
         emit userAction(action + QString("，移入回收站 %1 / %2 个").arg(moved.size()).arg(candidates.size()),
@@ -227,6 +227,6 @@ void Review::restore() {
         }
     }
     refresh();
-    notice->setText(QString("已恢复 %1 个，未恢复 %2 个").arg(restored).arg(moved.size()));
+    setNotice(QString("已恢复 %1 个，未恢复 %2 个").arg(restored).arg(moved.size()));
 }
 } // namespace media

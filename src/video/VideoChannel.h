@@ -31,6 +31,7 @@ struct Source {
     int networkTimeoutMs = 6000;
     bool replay = false; // NVR playback over RTSP keeps its normal timing.
     bool directPreview = false;
+    bool singleFrame = false; // Decode one silent frame for a paused local seek.
     bool rgbPreview() const { return directPreview && !audio && !replay && mode != Local; }
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;

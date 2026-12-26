@@ -377,6 +377,10 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     click("playbackSearch");
     auto *table = page.findChild<QTableWidget *>();
     REQUIRE(table->rowCount() == 2);
+    auto *hint = page.findChild<QLabel *>("playbackHint");
+    auto *notice = page.findChild<QLabel *>("playbackNotice");
+    REQUIRE(hint && hint->isVisible() && hint->text().contains("单击勾选") &&
+            hint->text().contains("双击打开") && notice);
     int row = table->item(0, 0)->text() == movies().last() ? 0 : 1;
     spin(60);
     auto *viewport = table->viewport();
@@ -411,8 +415,39 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     click("playbackToggle");
     auto *toggle = page.findChild<QPushButton *>("playbackToggle");
     REQUIRE(toggle->text() == "播放");
+    const auto filename = table->item(row, 0)->text();
+    REQUIRE(hint->isVisible() && notice->toolTip().endsWith(filename));
+    REQUIRE(notice->text().startsWith("已暂停") && notice->text().endsWith(filename.right(6)));
+    REQUIRE(notice->fontMetrics().horizontalAdvance(notice->text()) <= notice->contentsRect().width());
+    auto *progress = page.findChild<QSlider *>("playbackProgress");
+    REQUIRE(waitFor([&] { return progress->isEnabled(); }));
+    auto seek = [&](int x) {
+        const auto point = progress->mapToGlobal(QPoint(x, progress->height() / 2));
+        mouseAt(progress, QEvent::MouseButtonPress, point);
+        mouseAt(progress, QEvent::MouseButtonRelease, point);
+    };
+    const auto before = page.previewFrame(0);
+    seek(progress->width() / 2);
+    REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull() && page.previewFrame(0) != before; }));
+    const auto frozen = page.previewFrame(0);
+    const int middle = progress->value();
+    REQUIRE(middle > 4300 && middle < 5700);
+    spin(450);
+    REQUIRE(toggle->text() == "播放" && notice->text().startsWith("已暂停"));
+    REQUIRE(progress->value() == middle && page.previewFrame(0) == frozen);
+    REQUIRE(page.grab().save(folder + "/paused-seek.png"));
+    seek(progress->width() - 1);
+    REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull() && page.previewFrame(0) != frozen; }));
+    REQUIRE(progress->value() == 10000 && toggle->text() == "播放");
+    // Supersede a pending preview before it can return. The last click wins.
+    seek(progress->width() / 4);
+    seek(progress->width() / 2);
+    REQUIRE(waitFor([&] { return page.previewFrame(0) == frozen; }));
+    REQUIRE(progress->value() == middle && toggle->text() == "播放");
     click("playbackToggle");
     REQUIRE(toggle->text() == "暂停");
+    REQUIRE(waitFor([&] { return progress->value() > middle + 100 && toggle->text() == "暂停"; }));
+    qInfo() << "PASS playback instructions, file tooltip, paused frame seek, end, rapid seek and resume";
     click("playbackStop");
     REQUIRE(page.previewFrame(0).isNull() && !tool("playbackSound")->isVisible());
     if (!legacy) {
