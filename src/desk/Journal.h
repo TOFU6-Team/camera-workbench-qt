@@ -5,7 +5,7 @@
 class Journal : public QWidget {
     Q_OBJECT
   public:
-    Journal(Store &s, bool logs, QWidget *parent = nullptr);
+    Journal(Store &s, bool logs, QWidget *parent = nullptr, bool loadNow = true);
     void refresh();
     static QString csv(QString s);
     void showAlarm(qint64 id = 0);

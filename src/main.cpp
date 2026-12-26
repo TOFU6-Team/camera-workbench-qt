@@ -1,3 +1,4 @@
+#include "lab/FrameLab.h"
 #include "desk/Language.h"
 #include "desk/SqlWorkspace.h"
 #include "desk/Operators.h"
@@ -28,7 +29,7 @@ int main(int argc, char **argv) {
         QCoreApplication app(argc, argv);
         if (verb == "--help" || verb == "-h") {
             print("TOFU6指挥系统 " WORKBENCH_VERSION "\n"
-                  "camera [--video | --device | --tofu | --ai]\n"
+                  "camera [--video | --device | --tofu | --ai | --lab]\n"
                   "camera --map LONGITUDE LATITUDE ZOOM\n"
                   "camera query IP [--user NAME --password-stdin] [--json]\n"
                   "camera demo [--json]\ncamera inspect [HEX] [--json]\n"
@@ -62,6 +63,11 @@ int main(int argc, char **argv) {
         QStandardPaths::setTestModeEnabled(true);
     }
     ui::installLanguage();
+    if (mode == "--lab" && args.size() == 1) {
+        lab::FrameLab labWindow;
+        labWindow.show();
+        return app.exec();
+    }
     if (mode == "--check-sql") {
         QJsonObject result;
         for (const auto &driver : QSqlDatabase::drivers()) {

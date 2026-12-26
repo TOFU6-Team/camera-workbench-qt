@@ -165,7 +165,8 @@ class Histogram : public QWidget {
     }
 };
 
-Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store(s), logs(isLog) {
+Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
+    : QWidget(parent), store(s), logs(isLog) {
     setObjectName(logs ? "journalLogs" : "journalEvents");
     auto *main = new QHBoxLayout(this);
     main->setContentsMargins(5, 5, 5, 5);
@@ -652,7 +653,8 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent) : QWidget(parent), store
         if (live->isChecked() && isVisible() && page == 0 && !QApplication::activeModalWidget())
             refresh();
     });
-    refresh();
+    if (loadNow)
+        refresh();
 }
 // The device does not attach a channel or a request ID. Resolve the live session
 // before sending and again before committing a complete response.

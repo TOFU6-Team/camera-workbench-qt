@@ -23,7 +23,8 @@ class Workbench final : public QMainWindow {
     class LocalAIPage *localAI;
     class Fleet *fleet;
     class Atlas *atlas;
-    class Journal *events, *logs;
+    class Journal *events = nullptr, *logs = nullptr;
+    void ensureAuxiliaryPage(int index);
     QStackedWidget *stack;
     QWidget *mast, *side, *monitor, *devices, *controls;
     QTreeWidget *tree;
