@@ -46,3 +46,9 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCAMERA_MEDIA_TESTS=${{ runner.os == 'Windows' && 'OFF' || 'ON' }}
       - run: cmake --build build --config Release --parallel 3
       - run: ctest --test-dir build -C Release --output-on-failure
+      # Two extra consecutive passes, never a retry after failure. Windows builds without FFmpeg.
+      - name: Repeat discovery stop checks
+        run: ctest --test-dir build -C Release -R '^discovery_ui$' --repeat until-fail:2 --no-tests=error --output-on-failure
+      - name: Repeat NVR pause checks
+        if: runner.os != 'Windows'
+        run: ctest --test-dir build -C Release -R '^nvr$' --repeat until-fail:2 --no-tests=error --output-on-failure

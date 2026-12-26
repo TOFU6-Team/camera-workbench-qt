@@ -33,7 +33,9 @@ def main(binary, output):
     output.mkdir(parents=True, exist_ok=True)
     source = make_source()
     old = re.match(rb"ffmpeg version [nN]?[0-4][.]", subprocess.check_output(["ffmpeg", "-version"]))
-    with tempfile.TemporaryDirectory() as root, Camera(source, "normal" if old else "auth") as ok, Camera(source, "denied") as bad:
+    # Exercise a real, wrapping saved-file notification even on hosts with short temp paths.
+    prefix = "Recorder archive for the paused playback layout regression " + "long path " * 5
+    with tempfile.TemporaryDirectory(prefix=prefix) as root, Camera(source, "normal" if old else "auth") as ok, Camera(source, "denied") as bad:
         ok.requests = []
         ok.disconnect = Path(root) / "disconnect"
         ok.RequestHandlerClass = Recorder

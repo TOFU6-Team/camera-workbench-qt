@@ -289,7 +289,9 @@ struct Nvr::Ui {
         status->setObjectName("nvrStatus");
         status->setWordWrap(true);
         status->setTextFormat(Qt::PlainText);
-        status->setMaximumHeight(44);
+        // An asynchronous save replaces the pause message with a wrapping path.
+        // Reserve two lines so a status update cannot resize and rescale frozen frames.
+        status->setFixedHeight(qMax(44, 2 * status->fontMetrics().lineSpacing() + 4));
         outer->addWidget(status);
         QObject::connect(reset, &QPushButton::clicked, owner, [this] { updateUrl(); });
         auto applyVendor = [this](int idx) {
