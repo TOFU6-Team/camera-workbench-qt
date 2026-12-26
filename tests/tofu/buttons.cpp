@@ -505,10 +505,78 @@ int main(int argc, char **argv) {
     page.setHost(ip);
     page.setPort(server.serverPort());
     VERIFY(click("自动重连") && click("连接") && until([&]{return server.hasPendingConnections();}));
+    // Run the independent control and data keepalives just like the simulated
+    // device. A slower UI run can span both timers during the maintenance test.
+    auto acknowledgePulse = [](QTcpSocket *peer, const QByteArray &pulse, const QByteArray &reply) {
+        while (peer->bytesAvailable() >= pulse.size() && peer->peek(pulse.size()) == pulse) {
+            peer->read(pulse.size());
+            peer->write(reply);
+            qInfo() << "Loopback heartbeat" << pulse.toHex();
+        }
+    };
+    auto controlPulse = [=](QTcpSocket *peer) {
+        acknowledgePulse(peer, CameraWire::encode(0x0A03, QByteArray::fromHex("000f")),
+                         CameraWire::encode(0x0A03, QByteArray(1, 0)));
+    };
+    auto dataPulse = [=](QTcpSocket *peer) {
+        acknowledgePulse(peer, tofu::request(17), tofu::request(18));
+    };
+    // A 48M write and its delayed readback are separate frames. An idle
+    // heartbeat may arrive between them, even in a single TCP read.
+    auto takeData = [&](QTcpSocket *peer, const QByteArray &expected) {
+        qsizetype pos = 0;
+        while (pos < expected.size()) {
+            if (expected.size() - pos < 7 || expected.mid(pos, 2) != QByteArray::fromHex("ec91"))
+                return false;
+            const auto length = qFromBigEndian<quint32>(expected.constData() + pos + 3);
+            if (length > quint32(expected.size() - pos - 7))
+                return false;
+            const auto frame = expected.mid(pos, 7 + length);
+            if (!until([&] {
+                    dataPulse(peer);
+                    return peer->bytesAvailable() >= frame.size();
+                }) || peer->read(frame.size()) != frame)
+                return false;
+            pos += frame.size();
+        }
+        dataPulse(peer);
+        return true;
+    };
+
+    // Every write schedules its own readback after 450 ms. A slow sequence
+    // of dialogs can interleave replies with later writes. Require exact
+    // frames in write order and one query per preceding write.
+    auto takeWrites = [&](QTcpSocket *socket, const QList<QByteArray> &writes, const QByteArray &query) {
+        int sent = 0, queries = 0;
+        while (sent < writes.size() || queries < writes.size()) {
+            if (!until([&] {
+                    dataPulse(socket);
+                    return socket->bytesAvailable() >= 7;
+                })) {
+                qWarning() << "Missing write or query after" << sent << "writes and" << queries << "queries";
+                return false;
+            }
+            if (socket->peek(query.size()) == query) {
+                if (queries >= sent)
+                    return false;
+                socket->read(query.size());
+                ++queries;
+            } else {
+                if (sent >= writes.size() || !takeData(socket, writes.at(sent))) {
+                    qWarning() << "Unexpected 48M write" << sent << "after" << queries << "queries";
+                    return false;
+                }
+                ++sent;
+            }
+        }
+        dataPulse(socket);
+        return !socket->bytesAvailable();
+    };
     auto *peer = server.nextPendingConnection();
+    QObject::connect(peer, &QTcpSocket::readyRead, peer, [dataPulse, peer] { dataPulse(peer); });
     const auto reads = tofu::request(5) + tofu::request(12) + tofu::request(14);
-    VERIFY(until([&]{return peer->bytesAvailable() >= reads.size();}) && peer->readAll() == reads);
-    VERIFY(click("读取参数") && until([&]{return peer->bytesAvailable() >= reads.size();}) && peer->readAll() == reads);
+    VERIFY(takeData(peer, reads) && !peer->bytesAvailable());
+    VERIFY(click("读取参数") && takeData(peer, reads) && !peer->bytesAvailable());
     QImage source(160, 120, QImage::Format_RGB32);
     source.fill(Qt::darkBlue);
     QByteArray jpg;
@@ -548,6 +616,12 @@ int main(int argc, char **argv) {
     VERIFY(until([&]{
         pending += peer->readAll();
         while (pending.size() >= 7) {
+            const auto beat = tofu::request(17);
+            if (pending.startsWith(beat)) {
+                pending.remove(0, beat.size());
+                peer->write(tofu::request(18));
+                continue;
+            }
             const auto length = qFromBigEndian<quint32>(pending.constData() + 3);
             if (length > 65536 || pending.size() < int(length) + 7)
                 return false;
@@ -568,7 +642,7 @@ int main(int argc, char **argv) {
         VERIFY(uploadMenu(option));
     }
     VERIFY(dialogs==8 && !peer->bytesAvailable());
-    VERIFY(click("读取区域") && until([&]{return peer->bytesAvailable();}) && peer->readAll()==tofu::request(14));
+    VERIFY(click("读取区域") && takeData(peer, tofu::request(14)) && !peer->bytesAvailable());
     VERIFY(click("检测区") && click("开始绘制围栏"));
     twice({19, 23});
     single({18, 22});
@@ -610,28 +684,27 @@ int main(int argc, char **argv) {
     VERIFY(until([&]{return mode->currentIndex()==0;}));
     confirm(true);
     mode->activated(1);
-    VERIFY(until([&]{return peer->bytesAvailable();}) &&
-           peer->readAll()==tofu::request(3,{{"ControlType","SetWorkMode"},{"SetWorkMode",1}}));
+    VERIFY(takeData(peer, tofu::request(3,{{"ControlType","SetWorkMode"},{"SetWorkMode",1}})));
     VERIFY(mode->currentIndex()==0);
     peer->write(tofu::request(5,{{"ControlType","ImageSetting"},{"WorkMode",1}}));
     VERIFY(until([&]{return mode->currentIndex()==1;}));
-    VERIFY(until([&]{return peer->bytesAvailable();}) && peer->readAll()==tofu::request(5));
+    VERIFY(takeData(peer, tofu::request(5)) && !peer->bytesAvailable());
     auto *params=page.findChild<QTableWidget *>("tofuSettings");
     VERIFY(params && params->item(4,1)->text()=="48");
     params->cellDoubleClicked(4,0);
     VERIFY(tabs->currentIndex()==4 && click("读取当前参数"));
-    VERIFY(until([&]{return peer->bytesAvailable() >= reads.size();}) && peer->readAll()==reads);
+    VERIFY(takeData(peer, reads) && !peer->bytesAvailable());
     page.findChild<QLineEdit *>("tofuNewValue")->setText("49");
     confirm(true);
     VERIFY(click("确认并写入此项"));
-    VERIFY(until([&]{return peer->bytesAvailable();}) && peer->readAll().contains("Tofu6ExpectedSize"));
+    VERIFY(takeData(peer, tofu::request(13, {{"ControlType", "48MTofu7Setting"}, {"Tofu6ExpectedSize", 49}})));
     VERIFY(params->item(4,1)->text()=="48");
     auto updated=settings;
     updated.replace("48}", "49}");
     peer->write(updated);
     VERIFY(until([&]{return params->item(4,1)->text()=="49";}));
     const auto reread = tofu::request(12);
-    VERIFY(until([&] { return peer->bytesAvailable() >= reread.size(); }) && peer->read(reread.size()) == reread);
+    VERIFY(takeData(peer, reread) && !peer->bytesAvailable());
     VERIFY(tabs->isTabVisible(3));
     page.setBandSession(ip,true);
     tabs->setCurrentIndex(3);
@@ -661,10 +734,9 @@ int main(int argc, char **argv) {
         confirm(true);
         VERIFY(uploadMenu(option));
         const auto command = tofu::request(9, {{"ControlType", "ImageUpload"}, {"Upload", option}});
-        VERIFY(until([&] { return peer->bytesAvailable() >= command.size(); }) &&
-               peer->read(command.size()) == command);
+        VERIFY(takeData(peer, command) && !peer->bytesAvailable());
     }
-    QByteArray axis;
+    QList<QByteArray> axis;
     const QList<QPair<QString, QString>> motionCodes{{"水平归零", "FF01004B00004C"},
                                                      {"垂直归零", "FF01004D00004E"},
                                                      {"变倍", "FF01005F0064C4"},
@@ -673,14 +745,14 @@ int main(int argc, char **argv) {
     for (const auto &item : motionCodes) {
         confirm(true);
         VERIFY(click(item.first));
+        // Force at least one 450 ms readback between two writes, even on fast hosts.
+        if (axis.size() == 1)
+            wait(520);
         axis += tofu::request(3, {{"ControlType", "SerialControl"},
                                   {"SerialType", "PELCO_D"},
                                   {"SerialData", QJsonObject{{"Data", item.second}, {"Lens", 7}}}});
     }
-    VERIFY(until([&] { return peer->bytesAvailable() >= axis.size(); }) && peer->read(axis.size()) == axis);
-    const QByteArray refresh = tofu::request(5).repeated(5);
-    VERIFY(until([&] { return peer->bytesAvailable() >= refresh.size(); }) &&
-           peer->read(refresh.size()) == refresh);
+    VERIFY(takeWrites(peer, axis, tofu::request(5)));
     VERIFY(click("开始绘制区域"));
     QJsonArray points;
     for (auto point : {QPointF(14, 21), QPointF(64, 21), QPointF(40, 73)}) {
@@ -701,9 +773,7 @@ int main(int argc, char **argv) {
     VERIFY(click("清空区域"));
     const auto clear =
         tofu::request(15, {{"ControlType", "SetIgnoreArea"}, {"IgnoreArea", QJsonObject{{"AreaItem", 0}}}});
-    const auto zonePackets = replace + clear + tofu::request(14).repeated(2);
-    VERIFY(until([&] { return peer->bytesAvailable() >= zonePackets.size(); }) &&
-           peer->read(zonePackets.size()) == zonePackets);
+    VERIFY(takeWrites(peer, {replace, clear}, tofu::request(14)));
     VERIFY(click("取消绘制"));
     auto secondCsv = dir.filePath("menu-all.csv");
     file(secondCsv);
@@ -815,43 +885,6 @@ int main(int argc, char **argv) {
     });
     QObject::connect(&controller, &DevicePage::sessionClosed, &service, [&] { service.stopAll(); });
     QTcpSocket *ctrl = nullptr, *stream = nullptr;
-    // Run the independent control and data keepalives just like the simulated
-    // device. A slower UI run can span both timers during the maintenance test.
-    auto acknowledgePulse = [](QTcpSocket *peer, const QByteArray &pulse, const QByteArray &reply) {
-        while (peer->bytesAvailable() >= pulse.size() && peer->peek(pulse.size()) == pulse) {
-            peer->read(pulse.size());
-            peer->write(reply);
-            qInfo() << "Loopback heartbeat" << pulse.toHex();
-        }
-    };
-    auto controlPulse = [=](QTcpSocket *peer) {
-        acknowledgePulse(peer, CameraWire::encode(0x0A03, QByteArray::fromHex("000f")),
-                         CameraWire::encode(0x0A03, QByteArray(1, 0)));
-    };
-    auto dataPulse = [=](QTcpSocket *peer) {
-        acknowledgePulse(peer, tofu::request(17), tofu::request(18));
-    };
-    // A 48M write and its delayed readback are separate frames. An idle
-    // heartbeat may arrive between them, even in a single TCP read.
-    auto takeData = [&](QTcpSocket *peer, const QByteArray &expected) {
-        qsizetype pos = 0;
-        while (pos < expected.size()) {
-            if (expected.size() - pos < 7 || expected.mid(pos, 2) != QByteArray::fromHex("ec91"))
-                return false;
-            const auto length = qFromBigEndian<quint32>(expected.constData() + pos + 3);
-            if (length > quint32(expected.size() - pos - 7))
-                return false;
-            const auto frame = expected.mid(pos, 7 + length);
-            if (!until([&] {
-                    dataPulse(peer);
-                    return peer->bytesAvailable() >= frame.size();
-                }) || peer->read(frame.size()) != frame)
-                return false;
-            pos += frame.size();
-        }
-        dataPulse(peer);
-        return true;
-    };
     {
         QTcpServer fixture;
         fixture.setProxy(QNetworkProxy::NoProxy);
@@ -873,6 +906,15 @@ int main(int argc, char **argv) {
         VERIFY(until([&] { return client.bytesAvailable() >= ack.size(); }) && client.readAll() == ack);
         client.write(change + tofu::request(14));
         VERIFY(!takeData(peer, change + query));
+        const auto other = tofu::request(13, {{"Tofu6ExpectedSize", 31}});
+        client.write(change + query + beat + other + query);
+        VERIFY(takeWrites(peer, {change, other}, query));
+        VERIFY(until([&] { return client.bytesAvailable() >= ack.size(); }) && client.readAll() == ack);
+        client.write(query);
+        VERIFY(!takeWrites(peer, {change}, query) && peer->readAll() == query);
+        client.write(change + query + query);
+        VERIFY(!takeWrites(peer, {change, other}, query) && peer->readAll() == query);
+        qInfo() << "PASS interleaved 48M readbacks, early and duplicate query rejection";
         qInfo() << "PASS delayed 48M readback with split heartbeat, coalesced query and wrong opcode";
     }
     auto take = [&](QTcpSocket *peer, const QByteArray &expected) {
@@ -1007,7 +1049,7 @@ int main(int argc, char **argv) {
                              "Tofu6ExpectedSize", "MinZoomOffsetX", "MinZoomOffsetY", "MaxZoomOffsetX",
                              "MaxZoomOffsetY", "MinZoomOffsetX_IR", "MinZoomOffsetY_IR", "MaxZoomOffsetX_IR",
                              "MaxZoomOffsetY_IR", "PTZSerialportServerAddr", "Tofu6IPAddr", "Tofu6IPAddr_IR"};
-    QByteArray collected, expectedWrites;
+    QList<QByteArray> expectedWrites;
     for (int i = 0; i < fields.size(); ++i) {
         serviceTabs->setCurrentIndex(0);
         VERIFY(doubleClickValue(params48, i) && selectField->currentData().toString() == fields[i] &&
@@ -1018,9 +1060,7 @@ int main(int argc, char **argv) {
         VERIFY(press("WriteField"));
         expectedWrites += tofu::request(13, {{"ControlType", "48MTofu7Setting"}, {fields[i], setting}});
     }
-    const auto size = expectedWrites.size() + fields.size() * reread.size();
-    VERIFY(until([&] { collected += stream->readAll(); return collected.size() >= size; }));
-    VERIFY(collected.size() == size && collected.replace(reread, QByteArray{}) == expectedWrites);
+    VERIFY(takeWrites(stream, expectedWrites, reread));
     service.stopAll();
     VERIFY(until([&] { return stream->state() == QAbstractSocket::UnconnectedState; }));
     serviceTabs->setCurrentIndex(1);
@@ -1576,8 +1616,19 @@ int main(int argc, char **argv) {
             stream->write(h + part + char(check) + QByteArray::fromHex("eb900a"));
         }
     };
-    sendNative(171);
-    VERIFY(until([&] { return service.hasPreview(); }));
+    auto shows = [&](int id) {
+        QString origin;
+        service.previewFrame(&origin);
+        return origin.startsWith(QString::number(id) + " ·");
+    };
+    // Supply independent current samples for each calibration pair and for
+    // positioning. Keep the separate 5 s stale-frame rejection case below.
+    auto freshSample = [&](int id) {
+        stream->write(pose);
+        sendNative(id);
+        return until([&] { return service.hasPreview() && shows(id); });
+    };
+    VERIFY(freshSample(169));
     const auto center = nativeView->mapFromScene(QPointF(4000, 3000));
     auto align = [&](int index, bool accept) {
         bool seen = false;
@@ -1600,6 +1651,8 @@ int main(int argc, char **argv) {
     };
     VERIFY(align(0, false) && !stream->bytesAvailable());
     for (int i = 0; i < 4; ++i) {
+        if (i == 2)
+            VERIFY(freshSample(170));
         VERIFY(align(i, true));
         const QString prefix = i % 2 ? "MaxZoomOffset" : "MinZoomOffset", suffix = i >= 2 ? "_IR" : "";
         auto update = QJsonObject{
@@ -1612,6 +1665,7 @@ int main(int argc, char **argv) {
                    params48->item(6 + i * 2, 1)->text() == "-1";
         }));
     }
+    VERIFY(freshSample(171));
     auto *go = service.findChild<QPushButton *>("tofuPointPosition");
     VERIFY(go && go->isEnabled());
     auto selectCenter = [&] {
@@ -1651,11 +1705,6 @@ int main(int argc, char **argv) {
     // without becoming a fresh reference for either calibration or positioning.
     arm->click();
     auto *categories = serviceTabs->widget(2)->findChild<QComboBox *>();
-    auto shows = [&](int id) {
-        QString origin;
-        service.previewFrame(&origin);
-        return origin.startsWith(QString::number(id) + " ·");
-    };
     auto chooseCategory = [&](int index, int expected) {
         serviceTabs->setCurrentIndex(2);
         categories->setCurrentIndex(index);
