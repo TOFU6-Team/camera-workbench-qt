@@ -893,23 +893,38 @@ int main(int argc, char **argv) {
             return false;
         bool approved = false;
         QTimer timer;
-        timer.setSingleShot(true);
         QObject::connect(&timer, &QTimer::timeout, [&] {
             auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            if (!box)
+            if (!box || !box->isVisible())
                 return;
             auto *option = box->findChild<QCheckBox *>("tofuRestartReconnect");
             if (!option || !option->isChecked() || !box->text().contains(profile.ip))
                 return box->reject();
-            approved = clickVisible(box->button(QMessageBox::Yes));
+            if (box->button(QMessageBox::Yes)->isVisible()) {
+                timer.stop();
+                approved = clickVisible(box->button(QMessageBox::Yes));
+            }
         });
         timer.start(20);
         restart->click();
+        timer.stop();
         if (!approved || !expect(peer, encode(0x0E04)))
             return false;
         peer->write(encode(0x0E04, QByteArray(1, 0)));
-        return finished(peer) && finished(aux) && countdown->isActive() && clickVisible(monitor) &&
-               !preview->isVisible() && !control.hasPendingConnections() && !data.hasPendingConnections();
+        // The pair may have sent a final heartbeat before the restart ACK.
+        // Once both ends close, require an empty queue apart from those exact frames.
+        if (!until([&] { return peer->state() == QAbstractSocket::UnconnectedState &&
+                                aux->state() == QAbstractSocket::UnconnectedState; }))
+            return false;
+        const auto controlBeat = encode(0x0A03, QByteArray::fromHex("000f"));
+        const auto dataBeat = tofu::request(17);
+        while (peer->peek(controlBeat.size()) == controlBeat)
+            peer->read(controlBeat.size());
+        while (aux->peek(dataBeat.size()) == dataBeat)
+            aux->read(dataBeat.size());
+        return !peer->bytesAvailable() && !aux->bytesAvailable() && countdown->isActive() &&
+               clickVisible(monitor) && !preview->isVisible() && !control.hasPendingConnections() &&
+               !data.hasPendingConnections();
     };
     if (!reboot())
         return fail("reboot submitted from paired 48M window");

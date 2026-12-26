@@ -220,33 +220,49 @@ int checkDashboard(const QString &database, const QDir &output) {
             const auto path = output.absoluteFilePath(file);
             if (QFileInfo::exists(path) && !QFile::remove(path))
                 return QByteArray{};
-            QObject owner;
             bool visited = false;
-            QTimer::singleShot(80, &owner, [&] {
+            QTimer picker;
+            QElapsedTimer elapsed;
+            elapsed.start();
+            QObject::connect(&picker, &QTimer::timeout, [&] {
                 auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
-                if (!dialog)
+                if (!dialog || !dialog->isVisible())
                     return;
-                visited = true;
-                if (cancel)
+                if (elapsed.elapsed() > 4000) {
+                    picker.stop();
+                    visited = false;
                     return dialog->reject();
-                if (revoke)
-                    store.permissions = 2;
-                if (file.endsWith(".xlsx"))
-                    dialog->selectNameFilter("Excel (*.xlsx)");
-                dialog->setDirectory(output);
+                }
+                if (!visited) {
+                    visited = true;
+                    if (cancel) {
+                        picker.stop();
+                        return dialog->reject();
+                    }
+                    if (revoke)
+                        store.permissions = 2;
+                    if (file.endsWith(".xlsx"))
+                        dialog->selectNameFilter("Excel (*.xlsx)");
+                    dialog->setDirectory(output);
+                    return; // File-system model changes are asynchronous.
+                }
                 dialog->selectFile(path);
                 if (auto *edit = dialog->findChild<QLineEdit *>("fileNameEdit"))
                     edit->setText(file);
-                if (dialog->selectedFiles().value(0) == path)
-                    static_cast<QDialog *>(dialog)->accept();
+                if (dialog->selectedFiles().value(0) != path)
+                    return;
+                static_cast<QDialog *>(dialog)->accept();
                 if (dialog->isVisible())
-                    dialog->reject();
+                    return;
+                picker.stop();
                 if (!revoke && sidebar->isVisible())
-                    QTimer::singleShot(15, &owner, [&] {
+                    QTimer::singleShot(20, &picker, [&] {
                         answer(file.endsWith(".xlsx") ? QMessageBox::Cancel : QMessageBox::Ok, revokeOpen);
                     });
             });
+            picker.start(60);
             const bool clicked = click("statisticsXlsx");
+            picker.stop();
             store.permissions = 127;
             if (!visited || !clicked)
                 return QByteArray{};

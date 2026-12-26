@@ -182,6 +182,19 @@ int main(int argc, char **argv) {
         EXPECT(panel->horizontalScrollBar()->maximum() == 0);
         EXPECT(snap("home-" + QString::number(width)));
     }
+    // Exercise the 433 px English content width observed on Windows even
+    // when this runner has narrower default fonts.
+    const int savedContent = panel->widget()->minimumWidth();
+    const int savedMin = panel->minimumWidth(), savedMax = panel->maximumWidth();
+    panel->widget()->setMinimumWidth(433);
+    w.resize(1280, 760);
+    wait();
+    EXPECT(panel->viewport()->width() >= 433 && !panel->horizontalScrollBar()->maximum());
+    EXPECT(snap("home-wide-controls"));
+    qInfo() << "PASS wide English controls" << panel->viewport()->width();
+    panel->widget()->setMinimumWidth(savedContent);
+    panel->setMinimumWidth(savedMin);
+    panel->setMaximumWidth(savedMax);
     w.resize(1440, 880);
     auto *deviceSearch = w.findChild<QLineEdit *>("deviceSearch");
     EXPECT(deviceSearch && button("quickAccess"));
