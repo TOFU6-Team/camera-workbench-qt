@@ -18,6 +18,19 @@ class StatisticsFileProbe final : public QObject {
     Q_OBJECT
   public:
     QList<QUrl> opened;
+    bool awaitingWarning = false;
+    bool permissionWarning = false;
+    bool eventFilter(QObject *obj, QEvent *event) override {
+        if (awaitingWarning && event->type() == QEvent::Show) {
+            if (auto *box = qobject_cast<QMessageBox *>(obj)) {
+                awaitingWarning = false;
+                permissionWarning = box->text().contains("统计权限") ||
+                                    box->informativeText().contains("统计权限");
+                QTimer::singleShot(0, box, &QDialog::accept);
+            }
+        }
+        return false;
+    }
   public slots:
     void capture(const QUrl &url) { opened.append(url); }
 };
@@ -186,7 +199,7 @@ int checkDashboard(const QString &database, const QDir &output) {
             return query.exec() && query.next() ? query.value(0).toInt() : -1;
         };
         int requests = 0;
-        bool permissionWarning = false;
+        qApp->installEventFilter(&probe);
         auto answer = [&](QMessageBox::StandardButton choice, bool revoke = false) {
             auto *prompt = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
             if (!prompt || prompt->objectName() != "statisticsOpenResult" ||
@@ -197,13 +210,8 @@ int checkDashboard(const QString &database, const QDir &output) {
                 qFatal("Cannot save the statistics confirmation screenshot");
             if (revoke) {
                 store.permissions = 2;
-                QTimer::singleShot(15, &probe, [&] {
-                    auto *warning = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                    if (warning) {
-                        permissionWarning = warning->text().contains("统计权限");
-                        warning->accept();
-                    }
-                });
+                // Follow the actual warning window, not a timer racing the old prompt.
+                probe.awaitingWarning = true;
             }
             prompt->button(choice)->click();
         };
@@ -257,8 +265,10 @@ int checkDashboard(const QString &database, const QDir &output) {
                 exportExcel("revoked.xls", false, true) == "skipped");
         REQUIRE(requests == 2 && probe.opened.size() == 1 &&
                 probe.opened.first() == QUrl::fromLocalFile(output.absoluteFilePath("target.xls")));
-        REQUIRE(!exportExcel("open-denied.xls", false, false, true).isEmpty() && permissionWarning &&
-                requests == 3 && probe.opened.size() == 1);
+        REQUIRE(!exportExcel("open-denied.xls", false, false, true).isEmpty());
+        REQUIRE(probe.permissionWarning);
+        REQUIRE(requests == 3 && probe.opened.size() == 1);
+        qApp->removeEventFilter(&probe);
         store.permissions = 16;
         journal->refresh();
         REQUIRE(!sidebar->findChild<QPushButton *>("statisticsDelete")->isVisible() &&
