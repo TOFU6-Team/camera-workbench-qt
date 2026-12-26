@@ -42,9 +42,26 @@ jobs:
           arch: win64_msvc2022_64
           archives: qtbase
       - run: python scripts/audit.py
+      - name: Test the editable NumPy adapter
+        run: |
+          python scripts/setup_example.py
+          python -c "import os,subprocess; subprocess.check_call(['.venv/Scripts/python.exe' if os.name == 'nt' else '.venv/bin/python', '-B', 'tests/ai/test_worker.py'])"
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCAMERA_MEDIA_TESTS=${{ runner.os == 'Windows' && 'OFF' || 'ON' }}
       - run: cmake --build build --config Release --parallel 3
+      - name: Start from source on macOS and Linux
+        if: runner.os != 'Windows'
+        run: |
+          export TOFU_NO_INSTALL=1
+          test "$(./Start.command --version)" = "$(build/bin/camera --version)"
+          ./run.sh Tofu7_48M_Management --version
+      - name: Start from source on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set TOFU_NO_INSTALL=1
+          call Start.cmd --version || exit /b 1
+          call run.cmd Tofu7_48M_Management --version || exit /b 1
       - run: ctest --test-dir build -C Release --output-on-failure
       # Two extra consecutive passes, never a retry after failure. Windows builds without FFmpeg.
       - name: Repeat discovery stop checks

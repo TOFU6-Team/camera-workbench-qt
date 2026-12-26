@@ -7,3 +7,6 @@
 *.md text eol=lf
 *.yml text eol=lf
 assets/blue-marble-200408.jpg binary
+*.command text eol=lf
+*.cmake text eol=lf
+*.in text eol=lf
