@@ -8,6 +8,8 @@ confirm() {
     read -r answer || return 1
     case "$answer" in y|Y|yes|YES) return 0;; *) return 1;; esac
 }
+# Preserve the application's stdout for --version and JSON commands.
+# Route setup advice and package manager output to the terminal's stderr.
 case "$(uname -s)" in
     Darwin)
         PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
@@ -54,5 +56,5 @@ case "$(uname -s)" in
             fi
         fi
         ;;
-esac
+esac >&2
 exec ./run.sh "$@"
