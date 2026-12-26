@@ -4,6 +4,25 @@
 
 [统计回环对照](target-statistics.md)默认使用合成记录。若有授权参考库，设置 `TOFU6_STATS_REFERENCE` 为原包的 `db/video_system.db` 后运行 `admin_review`，仅以只读方式载入两天参考数据。另用 `wiper` 测试[专用雨刷](wiper.md)虚拟机构，验证按钮、动作、回执与复位。该测试无需连接设备。
 
+## V1.2 扩展与报表回归
+
+用独立构建目录和新的记录目录运行。要覆盖全部识别与视频操作，先按[本地识别](local-ai.md)配好推理依赖，并安装 FFmpeg、FFprobe。以下示例在 macOS 或 Ubuntu 的仓库根目录执行。
+
+```sh
+cmake -S . -B build-trace -DCMAKE_BUILD_TYPE=Release -DCAMERA_UI_TRACE=ON \
+  -DCAMERA_AI_TESTS=ON -DCAMERA_MEDIA_TESTS=ON -DCAMERA_VIDEO16_TEST=ON \
+  -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
+cmake --build build-trace --config Release --parallel 4
+trace=$(mktemp -d)
+TOFU6_UI_TRACE="$trace" ctest --test-dir build-trace -C Release --output-on-failure
+python3 scripts/ui_report.py "$trace" build-trace/controls.tsv --strict
+ctest --test-dir build-trace -C Release -R '^(policies|extensions)$' --repeat until-fail:3 --output-on-failure
+```
+
+- `extensions` 检查 48M 延迟加载、图像工具注册、阈值变化、导出到中文路径后的 PNG 文件及自研模型菜单。「自研模型」的三个选项由 `ai_page` 在独立示例中继续验证。
+- `policies` 模拟导出期间权限撤销，强制按低权限刷新一次，核对按钮禁用。恢复身份后再刷新并核对启用，防止上次操作污染下一次。写入前撤权不得生成文件。文件生成后撤权不得打开文件。
+- 界面记录按对象名合并。控件被点击过，只能证明入口可触发。核对文件内容、权限和设备应答仍须检查各项断言。记录目录不要复用，以免混入上次测试的事件。
+
 ## 重跑
 
 先按 [README](../README.md) 安装 Qt 及 FFmpeg。完整配置还需按 [本地推理指南](local-ai.md) 安装 Python 测试依赖。以下命令适用于 macOS 和 Ubuntu，从工程根目录运行。

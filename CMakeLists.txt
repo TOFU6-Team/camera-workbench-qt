@@ -225,7 +225,7 @@ endif()
 
 option(CAMERA_UI_TRACE "Instrument the local test build for a named-button interaction audit" OFF)
 if(BUILD_TESTING AND CAMERA_UI_TRACE AND NOT CMAKE_CROSSCOMPILING)
-  foreach(ui_target camera device_session paired_session access_options serial_check policies language entry_points wiper account_review ranging tips sql_workspace presets
+  foreach(ui_target camera extension_check device_session paired_session access_options serial_check policies language entry_points wiper account_review ranging tips sql_workspace presets
                     discovery_ui map_test desktop_review admin_review tofu_buttons ai_page video_front nvr_check open_stream)
     if(TARGET ${ui_target})
       target_sources(${ui_target} PRIVATE tests/device/ui_trace.cpp)
