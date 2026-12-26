@@ -107,12 +107,33 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     spin(2400);
     CHECK(pane(1)->accessibleName().contains("录像"));
     CHECK(view->grab().save(folder + "/nvr.png"));
-    CHECK(click("Pause") && !button("Pause")->isEnabled());
-    // Compare the picture itself, excluding the status strip as the file finishes flushing.
-    const auto field = pane(1)->rect().adjusted(8, 50, -8, -8);
-    const auto paused = pane(1)->grab(field).toImage();
-    spin(220);
-    CHECK(paused == pane(1)->grab(field).toImage());
+    auto frozen = [&](int index, bool waitForSave) -> int {
+        auto *tile = pane(index);
+        CHECK(button("Pause")->isEnabled() && button("Pause")->isVisible());
+        // Capture synchronously, before the event loop dispatches the recorder's saved signal.
+        button("Pause")->click();
+        view->layout()->activate();
+        CHECK(!button("Pause")->isEnabled() && button("Continue")->isEnabled());
+        CHECK(tile->accessibleName().contains("已暂停"));
+        const auto size = tile->size();
+        const auto field = tile->rect().adjusted(8, 50, -8, -8);
+        const auto paused = tile->grab(field).toImage();
+        CHECK(!paused.isNull());
+        if (waitForSave) {
+            CHECK(status->toolTip().isEmpty());
+            CHECK(until([&] { return !status->toolTip().isEmpty(); }));
+            CHECK(QFileInfo(status->toolTip()).size() > 0);
+        }
+        spin(220);
+        const auto after = tile->grab(field).toImage();
+        qInfo() << "Paused pane" << index << size << tile->size() << "saved" << waitForSave
+                << "same pixels" << (paused == after);
+        CHECK(button("Continue")->isEnabled() && tile->accessibleName().contains("已暂停"));
+        CHECK(size == tile->size());
+        CHECK(paused == after);
+        return 0;
+    };
+    CHECK(!frozen(1, !old));
     CHECK(click("Continue"));
     CHECK(until([&] { return button("Pause")->isEnabled(); }));
     CHECK(click("Save"));
@@ -124,7 +145,8 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     if (!old)
         vendor->setCurrentIndex(1);
     CHECK(click("Play") && until([&] { return button("Pause")->isEnabled(); }));
-    CHECK(click("Pause") && click("Continue") && button("Pause")->isEnabled());
+    CHECK(!frozen(2, false));
+    CHECK(click("Continue") && button("Pause")->isEnabled());
     CHECK(view->grab().save(folder + "/nvr-dual.png"));
     for (int i : {3, 4}) {
         choose(i);
