@@ -319,8 +319,13 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
                         "force_divisible_by=2:flags=%1")
                     .arg(imageFlag == 1   ? "bicubic"
                          : imageFlag == 2 ? "bilinear"
-                                          : "fast_bilinear")
-             << "-c:v"
+                                          : "fast_bilinear");
+        if (rgbPreview()) {
+            args << "-c:v" << "ppm" << "-threads" << "1" << "-pix_fmt" << "rgb24"
+                 << "-flush_packets" << "1" << "-f" << "image2pipe" << "pipe:1";
+            return args;
+        }
+        args << "-c:v"
              << "mjpeg"
              << "-threads"
              << "1"
@@ -430,6 +435,8 @@ bool Channel::start(const Source &source, const QString &program) {
     sound.stop();
     bytes.clear();
     lastFrame.clear();
+    lastRgb = {};
+    rgb = {};
     previewTime.invalidate();
     // Keep the original frame watchdog grace period for slow initial decodes,
     // and never abort before a longer network timeout selected by the operator.
@@ -444,7 +451,18 @@ bool Channel::start(const Source &source, const QString &program) {
 void Channel::readPlayerError() {
     // Never forward FFmpeg output to the GUI or journal. It can contain credentials.
     const auto line = diagnosticTail + player.readAllStandardError().toLower();
-    if (stopRequested || permanentError || current.mode == Source::Demo)
+    if (stopRequested || permanentError)
+        return;
+    // FFmpeg can split a single diagnostic over multiple pipe reads.
+    diagnosticTail = line.right(64);
+    if (current.rgbPreview() && (line.contains("unknown encoder 'ppm'") ||
+                                 line.contains("encoder 'ppm' not found") ||
+                                 line.contains("encoder (codec ppm) not found"))) {
+        permanentError = true;
+        playerError = "RGB 预览格式无效，请关闭 RGB 直传后重试";
+        return;
+    }
+    if (current.mode == Source::Demo)
         return;
     if (!current.hardware.isEmpty() && current.hardware != "none" && current.hardware != "auto" &&
         (line.contains("no device available") || line.contains("device setup failed") ||
@@ -456,8 +474,6 @@ void Channel::readPlayerError() {
     }
     if (current.mode == Source::Local)
         return;
-    // FFmpeg can split a single diagnostic over multiple pipe reads.
-    diagnosticTail = line.right(64);
     if (line.contains("401 unauthorized") || line.contains("403 forbidden") ||
         line.contains("authorization failed") || line.contains("authentication failed") ||
         line.contains("server returned 401") || line.contains("server returned 403")) {
@@ -515,6 +531,20 @@ void Channel::pumpFrames() {
         player.readAllStandardOutput();
         return;
     }
+    if (current.rgbPreview()) {
+        QImage latest;
+        const auto input = player.readAllStandardOutput();
+        if (!rgb.push(input, latest)) {
+            permanentError = true;
+            shutdown(false, "RGB 预览格式无效，请关闭 RGB 直传后重试");
+            return;
+        }
+        if (!latest.isNull()) {
+            lastRgb = latest;
+            publish(latest);
+        }
+        return;
+    }
     qsizetype search = qMax(qsizetype(0), bytes.size() - 1);
     bytes += player.readAllStandardOutput();
     const QByteArray eoi = QByteArray::fromHex("ffd9");
@@ -545,6 +575,10 @@ void Channel::pumpFrames() {
     if (image.isNull())
         return;
     lastFrame = latest;
+    publish(image);
+}
+
+void Channel::publish(const QImage &image) {
     playerError.clear();
     watchdog.start();
     if (!frames) {
@@ -582,11 +616,16 @@ QString Channel::saveAlarmFrame(const QString &directory, int number, const QByt
     return file.fileName();
 }
 
+// Keep JPEG work off the preview path. Only encode direct frames on a real capture request.
+bool Channel::saveFrame(QFile &file) const {
+    return lastRgb.isNull() ? file.write(lastFrame) == lastFrame.size() : lastRgb.save(&file, "JPEG", 95);
+}
+
 QString Channel::snapshot(const QString &directory, bool fromAlarm) {
     if (!ready())
         return {};
     QFile file(newPath(directory, current.channel, "jpg", fromAlarm));
-    if (!createPrivate(file) || file.write(lastFrame) != lastFrame.size() || !file.flush()) {
+    if (!createPrivate(file) || !saveFrame(file) || !file.flush()) {
         if (file.isOpen())
             file.remove();
         emit status("抓图失败，请检查磁盘和目录权限", true);
@@ -635,7 +674,7 @@ QString Channel::collect(const QString &directory) {
         if (!createPrivate(file))
             return fail();
     }
-    if (file.write(lastFrame) != lastFrame.size() || !file.flush()) {
+    if (!saveFrame(file) || !file.flush()) {
         file.remove();
         return fail();
     }
@@ -795,6 +834,8 @@ void Channel::shutdown(bool userRequest, const QString &error) {
     diagnosticTail.clear();
     bytes.clear();
     lastFrame.clear();
+    lastRgb = {};
+    rgb = {};
     emit status(error.isEmpty() ? (userRequest ? "已停止" : "播放结束") : error, !error.isEmpty());
     emit ended(!userRequest && error.isEmpty());
 }

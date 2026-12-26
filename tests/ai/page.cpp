@@ -353,6 +353,72 @@ int main(int argc, char **argv) {
             return 9;
         qInfo() << "PASS Qt live FFmpeg sampling";
     }
+    // A self-contained custom backend must work without a YOLO checkpoint.
+    auto *setup = page.findChild<QAction *>("aiSetupCustom");
+    auto *numpy = page.findChild<QAction *>("aiNumpyDemo");
+    auto *restore = page.findChild<QAction *>("aiRestoreCustom");
+    auto *adapter = page.findChild<QLineEdit *>("aiPlugin");
+    auto *edge = page.findChild<QSpinBox *>("aiSize");
+    if (!setup || !numpy || !restore || !adapter || !edge)
+        return error(60);
+    preset->click();
+    setup->trigger();
+    if (backend->currentData() != "custom" || !file->text().isEmpty() || !adapter->text().isEmpty())
+        return error(70);
+    numpy->trigger();
+    if (backend->currentData() != "custom" || !file->text().endsWith("example.json") ||
+        !adapter->text().endsWith("example_numpy.py") || !page.currentResult().isEmpty())
+        return error(61);
+    edge->setValue(299);
+    start->click();
+    if (!until([&] { return start->isEnabled(); }))
+        return error(62);
+    const auto example = page.currentResult();
+    const auto boxes = example["detections"].toArray();
+    if (example["size"].toInt() != 299 || example["class_names"].toArray() != QJsonArray{"red"} ||
+        example["model_info"].toObject()["model_version"] != "demo-1" || boxes.size() != 1 ||
+        boxes.first().toObject()["points"].toArray() !=
+            QJsonArray{QJsonArray{272, 64}, QJsonArray{448, 64}, QJsonArray{448, 256}, QJsonArray{272, 256}})
+        return error(63);
+    const auto localWeights = tmp.filePath("自研模型.json");
+    const auto localScript = tmp.filePath("自研适配器.py");
+    if (!QFile::copy(file->text(), localWeights) || !QFile::copy(adapter->text(), localScript))
+        return error(64);
+    file->setText(localWeights);
+    adapter->setText(localScript);
+    version->setText("custom-A");
+    start->click();
+    if (!until([&] { return start->isEnabled(); }) || !restore->isEnabled() || page.currentResult().isEmpty())
+        return error(65);
+    preset->click();
+    if (backend->currentData() != "onnx")
+        return error(66);
+    restore->trigger();
+    if (backend->currentData() != "custom" || file->text() != localWeights || edge->value() != 299 ||
+        adapter->text() != localScript || version->text() != "custom-A" || !start->isEnabled() ||
+        !page.currentResult().isEmpty())
+        return error(67);
+    QFile modified(localScript);
+    if (!modified.open(QIODevice::Append) || modified.write("\n# changed\n") < 0)
+        return error(68);
+    modified.close();
+    start->click();
+    if (!start->isEnabled() || !status->text().contains("适配脚本已更改") || !page.currentResult().isEmpty())
+        return error(69);
+    // An adapter that fails only on the first frame must not replace the working profile.
+    const auto broken = tmp.filePath("bad.py");
+    QFile invalid(broken);
+    if (!invalid.open(QIODevice::WriteOnly) || invalid.write("def load(config): return lambda rgb: [1]") < 0)
+        return error(71);
+    invalid.close();
+    adapter->setText(broken);
+    start->click();
+    if (!until([&] { return start->isEnabled(); }) || !page.currentResult().isEmpty())
+        return error(72);
+    restore->trigger();
+    if (adapter->text() != localScript)
+        return error(73);
+    qInfo() << "PASS NumPy custom detector, class metadata, preset switching and changed adapter check";
     // An unusable preset must never fall back to an arbitrary file sharing its basename.
     const auto originalDir = QDir::currentPath();
     QFile empty(tmp.filePath("local/flight-eval/three-1280.onnx"));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AudioOutput.h"
+#include "RgbPreview.h"
 #include <QElapsedTimer>
 #include <QFile>
 #include <QImage>
@@ -29,6 +30,8 @@ struct Source {
     int imageFlag = -1; // Resolve the saved preference once when this channel starts.
     int networkTimeoutMs = 6000;
     bool replay = false; // NVR playback over RTSP keeps its normal timing.
+    bool directPreview = false;
+    bool rgbPreview() const { return directPreview && !audio && !replay && mode != Local; }
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;
     bool matchesIPv4(const QString &ip) const;
@@ -51,7 +54,7 @@ class Channel final : public QObject {
     void stop();
     void waitForStop(int timeoutMs);
     bool active() const { return player.state() != QProcess::NotRunning; }
-    bool ready() const { return active() && !lastFrame.isEmpty(); }
+    bool ready() const { return active() && (!lastFrame.isEmpty() || !lastRgb.isNull()); }
     bool retryAllowed() const { return !permanentError; }
     bool recording() const { return recorder.state() != QProcess::NotRunning; }
     const Source &source() const { return current; }
@@ -87,6 +90,8 @@ class Channel final : public QObject {
     void readPlayerError();
     void pumpFrames();
     bool readAvi(QByteArray &latest);
+    bool saveFrame(QFile &file) const;
+    void publish(const QImage &image);
     void pumpMovie();
     void finalize();
     bool writeSegments(QByteArrayView chunk);
@@ -106,6 +111,8 @@ class Channel final : public QObject {
     QElapsedTimer previewTime, recordingTime;
     Source current;
     QByteArray bytes, lastFrame;
+    RgbPreview rgb;
+    QImage lastRgb;
     QString executable, movie, playerError;
     QFile output;
     bool stopRequested = false;

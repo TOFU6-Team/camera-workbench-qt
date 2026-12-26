@@ -1,3 +1,4 @@
+#include "lab/FrameLab.h"
 #include "MonitorKeys.h"
 #include "desk/Language.h"
 #include "ConsoleStyle.h"
@@ -403,12 +404,21 @@ QWidget *Workbench::buildPreferences() {
     auto *dashboard = toggle(common, "目标统计仪表盘（本机）", "desktop/dashboard", false, [](bool) {});
     dashboard->setObjectName("ckEnableDashboard");
     dashboard->setToolTip("从视频回放进入目标统计，查看本机统计图表。关闭后仍可查询明细。");
-    connect(dashboard, &QCheckBox::toggled, events, &Journal::refresh);
+    connect(dashboard, &QCheckBox::toggled, this, [this] {
+        if (events && events->isVisible())
+            events->refresh();
+    });
     auto *keys = cmd("快捷键设置", "shortcutSettings"), *restart = cmd("软件重启", "appRestart");
     auto *db = cmd("数据库设置", "databaseSettings");
     db->setEnabled(store.permissions == 127);
     connect(db, &QPushButton::clicked, this, &Workbench::databaseSettings);
     common->addRow(bar({keys, db, restart}));
+    auto *labButton = cmd(ui::english() ? "Frame extension lab" : "图像扩展调试", "openFrameLab");
+    common->addRow(labButton);
+    connect(labButton, &QPushButton::clicked, this, [this] {
+        lab::FrameLab dialog(this);
+        dialog.exec();
+    });
     connect(keys, &QPushButton::clicked, this, &Workbench::editShortcuts);
     connect(restart, &QPushButton::clicked, w, [this] {
         if (QMessageBox::question(this, "软件重启",

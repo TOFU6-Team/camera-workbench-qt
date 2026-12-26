@@ -4,6 +4,7 @@
 // as the fallback language. Keep placeholders and units aligned when editing.
 struct EnglishLabel { const char *source; const char *english; };
 inline constexpr EnglishLabel englishLabels[] = {
+    {"RGB 预览格式无效，请关闭 RGB 直传后重试", "Invalid RGB preview. Turn off direct RGB and retry."},
     {"    ·    名称按最近一次查询到的模型显示，与 8089 的 Class 不直接对应。", "    ·    Names use the last queried model and may differ from Class values on 8089."},
     {"    不能交叉或连续三点共线", "    No intersections or three consecutive collinear points"},
     {"    合成源", "    Test pattern"},

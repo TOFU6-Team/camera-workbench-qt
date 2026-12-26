@@ -194,14 +194,6 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     auto *imageMap = new ImageMap(s);
     atlas = new Atlas(s, true, imageMap);
     connect(imageMap, &ImageMap::selected, this, &Workbench::route);
-    events = new Journal(s, false);
-    events->bindHistory(tofu, [this](const QString &ip, int port) {
-        if (!joined || !active.control || !monitorSession || authenticatedHost != ip ||
-            active.device.control != current.control)
-            return 0;
-        return eventChannel(ip, port);
-    });
-    logs = new Journal(s, true);
     monitor = new QWidget;
     monitor->setObjectName("shell");
     auto *layout = new QHBoxLayout(monitor);
@@ -250,20 +242,20 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     layout->addWidget(video, 60);
     layout->addWidget(controls, 21);
     stack->addWidget(monitor);
-    for (QWidget *w : QList<QWidget *>{device, tofu, fleet, onvif, events, atlas, logs, localAI}) {
+    // Keep navigation indices stable. A direct 48M launch need not query history,
+    // enumerate serial devices or construct the operator editor before first use.
+    for (QWidget *w : QList<QWidget *>{device, tofu, fleet, onvif, nullptr, atlas, nullptr, localAI,
+                                      buildPreferences(), nullptr, nullptr}) {
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(true);
         scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setWidget(w);
+        if (w)
+            scroll->setWidget(w);
         stack->addWidget(scroll);
     }
-    for (auto *w : QList<QWidget *>{buildPreferences(), new Operators(s), buildSerial()}) {
-        auto *scroll = new QScrollArea;
-        scroll->setWidgetResizable(true);
-        scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setWidget(w);
-        stack->addWidget(scroll);
-    }
+    if (initial != 2)
+        for (int index : {5, 7, 13, 14})
+            ensureAuxiliaryPage(index);
     for (int i = 0; i < 10; ++i) {
         auto *shortCut =
             new QShortcut(QKeySequence::fromString(QSettings()
@@ -892,7 +884,8 @@ void Workbench::openAlarmRow(int row) {
         return;
     }
     setPage(5);
-    events->showAlarm(id);
+    if (page == 5)
+        events->showAlarm(id);
 }
 
 void Workbench::renderProfiles() {
@@ -1214,6 +1207,31 @@ void Workbench::route(const Profile &p, int action) {
     session->setText(p.ip);
     setPage(action == 1 ? 2 : 1);
 }
+void Workbench::ensureAuxiliaryPage(int index) {
+    if (index != 5 && index != 7 && index != 13 && index != 14)
+        return;
+    auto *area = qobject_cast<QScrollArea *>(stack->widget(index >= 13 ? index - 3 : index));
+    if (!area || area->widget())
+        return;
+    if (index == 5) {
+        events = new Journal(store, false, nullptr, false);
+        events->bindHistory(tofu, [this](const QString &ip, int port) {
+            if (!joined || !active.control || !monitorSession || authenticatedHost != ip ||
+                active.device.control != current.control)
+                return 0;
+            return eventChannel(ip, port);
+        });
+        area->setWidget(events);
+    } else if (index == 7) {
+        logs = new Journal(store, true, nullptr, false);
+        area->setWidget(logs);
+    } else if (index == 13) {
+        area->setWidget(new Operators(store));
+    } else {
+        area->setWidget(buildSerial());
+    }
+}
+
 void Workbench::setPage(int i) {
     if (i < 0 || i >= pages.size())
         return;
@@ -1224,6 +1242,7 @@ void Workbench::setPage(int i) {
     }
     if (immersive && i != page)
         setImmersive(false);
+    ensureAuxiliaryPage(i);
     page = i;
     if (i == 6)
         atlas->loadLocalOnce();

@@ -201,6 +201,7 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
 
     REQUIRE(QUrl(url).host() == "127.0.0.1");
     configure->click();
+    check("videoDirectPreview")->click();
     check("videoAudioDefault")->click();
     REQUIRE(check("videoAudioDefault")->isChecked());
     dialog->reject();
@@ -273,6 +274,7 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     channelAudio->click();
     REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull() && state->text() == "本路未接收音频"; }));
     REQUIRE(!channelAudio->isChecked());
+    REQUIRE(page.previewFrame(1).format() == QImage::Format_RGB888);
     popup->hide();
     REQUIRE(context(first, "videoSourceAudio"));
     REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull() && state->text() == "已接收本路音频"; }));

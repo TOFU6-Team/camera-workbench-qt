@@ -12,6 +12,7 @@ class QCheckBox;
 class QComboBox;
 
 namespace tofu {
+class ImageControls;
 class ProtocolPanel final : public QScrollArea {
   public:
     struct Session {
@@ -31,6 +32,7 @@ class ProtocolPanel final : public QScrollArea {
   private:
     std::function<Session()> current;
     std::function<bool(int, const QJsonObject &)> transmit;
+    ImageControls *image;
     QTimer expiry, pending, loop;
     int iterations = 0;
     void stopLoop();

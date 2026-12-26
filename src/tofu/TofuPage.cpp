@@ -3263,9 +3263,13 @@ int TofuPage::selfTest(const QString &directory) {
     if (!until([&] { return p.parser.packets == 1; }) || status.size() != 3 ||
         !status.last().contains("协议帧") || page.hasPreview())
         return bad("heartbeat only");
-    sender->write(request(5, {{"ControlType", " ImageSetting "}, {"MaxVisFL", 25}}));
+    sender->write(request(5, {{"ControlType", " ImageSetting "}, {"MaxVisFL", 25}, {"ImageCode", 1},
+                              {"ImageSize", 3}, {"Model", 14}, {"PipShow", 2}}));
     if (!until([&] { return p.settings.contains("MaxVisFL"); }) || !status.last().contains("业务帧"))
         return bad("normalized control type");
+    auto *imageInfo = page.findChild<QLabel *>("protocolImageInfo");
+    if (!imageInfo || !imageInfo->text().contains("H265") || !imageInfo->text().contains("1440P"))
+        return bad("image setting report");
     sender->write(snap + snap + a.first());
     if (!until([&] { return p.shots == 2 && page.hasPreview(); }) ||
         status.count("已收到图像") != 1 || p.parser.complete() || resets != 1)

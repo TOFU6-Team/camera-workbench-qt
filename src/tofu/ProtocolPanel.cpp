@@ -1,4 +1,5 @@
 #include "ProtocolPanel.h"
+#include "ImageControls.h"
 #include "Stream.h"
 #include "desk/Language.h"
 #include "device/RangeReport.h"
@@ -42,6 +43,34 @@ bool inquiry(const QJsonObject &obj) {
 QString scalar(const QJsonValue &v) {
     return v.isDouble() && v.toDouble() >= 0 ? QString::number(v.toDouble(), 'f', 1) : QStringLiteral("—");
 }
+
+QString zoomDetails(const QJsonObject &o) {
+    const auto number = [](const QJsonValue &v, int decimals = 1) {
+        return v.isDouble() && qIsFinite(v.toDouble()) ? QString::number(v.toDouble(), 'f', decimals)
+                                                        : QStringLiteral("—");
+    };
+    const auto coordinate = [](const QJsonValue &v, int limit) {
+        const auto value = v.toVariant().toString().trimmed();
+        bool ok = false;
+        const auto n = value.toDouble(&ok);
+        return value.size() <= 32 && ok && qAbs(n) <= limit ? value : QStringLiteral("—");
+    };
+    QString details;
+    if (o.contains("PTZInfoH") || o.contains("PTZInfoV") || o.contains("CamShowMode")) {
+        const auto code = o["CamShowMode"].toInt(-1);
+        const QString mode = code < 0 ? "—" : code == 0 ? (ui::english() ? "Color" : "彩色")
+                                                         : (ui::english() ? "B&W" : "黑白");
+        details += (ui::english() ? QStringLiteral("\nPan %1 · Tilt %2 · %3")
+                                  : QStringLiteral("\n水平 %1 · 俯仰 %2 · %3"))
+                       .arg(number(o["PTZInfoH"]), number(o["PTZInfoV"]), mode);
+    }
+    if (o.contains("Longitude") || o.contains("Latitude") || o.contains("Height") || o.contains("NorthOffset"))
+        details += (ui::english() ? QStringLiteral("\nLon %1 · Lat %2\nHeight %3 · North offset %4")
+                                  : QStringLiteral("\n经度 %1 · 纬度 %2\n高度 %3 · 北向偏移 %4"))
+                       .arg(coordinate(o["Longitude"], 180), coordinate(o["Latitude"], 90),
+                            number(o["Height"]), number(o["NorthOffset"], 2));
+    return details;
+}
 } // namespace
 
 ProtocolPanel::ProtocolPanel(std::function<Session()> session,
@@ -72,6 +101,15 @@ ProtocolPanel::ProtocolPanel(std::function<Session()> session,
     vendor->setToolTip(text("适用于 2.0.3.6。仅影响当前会话，连接中断仍按原设置处理。"));
     live->addWidget(vendor);
     layout->addWidget(stream);
+
+    image = new ImageControls(current, [this](int type, const QJsonObject &value) {
+        stopLoop();
+        if (pending.isActive() || !transmit(type, value))
+            return false;
+        ack->setText(text("暂无通道应答"));
+        return true;
+    });
+    layout->addWidget(image);
 
     auto *editor = new QGroupBox(text("串口透传 · 0x03"));
     auto *grid = new QGridLayout(editor);
@@ -168,15 +206,19 @@ ProtocolPanel::ProtocolPanel(std::function<Session()> session,
     infrared = new QLineEdit;
     infrared->setObjectName("protocolIR");
     infrared->setPlaceholderText(text("红外"));
-    rows->addWidget(visible, 0, 0);
-    rows->addWidget(infrared, 0, 1);
+    visible->setAccessibleName(text("可见光"));
+    infrared->setAccessibleName(text("红外"));
+    rows->addWidget(new QLabel(text("可见光") + " (mm)"), 0, 0);
+    rows->addWidget(new QLabel(text("红外") + " (mm)"), 0, 1);
+    rows->addWidget(visible, 1, 0);
+    rows->addWidget(infrared, 1, 1);
     query = action("protocolRead", "读取焦距");
     apply = action("protocolWrite", "写入已填值…");
-    rows->addWidget(query, 1, 0);
-    rows->addWidget(apply, 1, 1);
+    rows->addWidget(query, 2, 0);
+    rows->addWidget(apply, 2, 1);
     readout = result("protocolFocal");
     readout->setText(text("空白通道不写入。写入后请重新读取核对。"));
-    rows->addWidget(readout, 2, 0, 1, 2);
+    rows->addWidget(readout, 3, 0, 1, 2);
     layout->addWidget(lens);
     layout->addStretch();
     pending.setSingleShot(true);
@@ -203,6 +245,7 @@ void ProtocolPanel::stopLoop() {
 void ProtocolPanel::reset() {
     stopLoop();
     expiry.stop();
+    image->reset();
     model->setText(text("未收到设备模型编号"));
     setPending(false);
     vendor->setChecked(false);
@@ -249,7 +292,7 @@ void ProtocolPanel::sendOnce(int type, const QJsonObject &value) {
     stopLoop();
     auto *label = type == 3 ? status : readout;
     const auto before = current();
-    if (!isVisible() || before.endpoint.isEmpty() || !before.admin || pending.isActive()) {
+    if (!isVisible() || before.endpoint.isEmpty() || !before.admin || image->busy() || pending.isActive()) {
         label->setText(text("请用管理员账号联动同一设备，并等待当前操作完成。"));
         return;
     }
@@ -261,7 +304,7 @@ void ProtocolPanel::sendOnce(int type, const QJsonObject &value) {
     if (decision != QMessageBox::Yes)
         return;
     const auto after = current();
-    if (!isVisible() || pending.isActive() || !after.admin || before.endpoint != after.endpoint ||
+    if (!isVisible() || pending.isActive() || image->busy() || !after.admin || before.endpoint != after.endpoint ||
         before.generation != after.generation || before.authorization != after.authorization ||
         (type == 3 && serial() != value) || !transmit(type, value)) {
         label->setText(text("会话已变化或发送失败，未确认结果"));
@@ -277,7 +320,7 @@ void ProtocolPanel::sendOnce(int type, const QJsonObject &value) {
 }
 
 void ProtocolPanel::applyFocal() {
-    static const QRegularExpression format("\\A[0-9]+(?:\\.[0-9])?\\z");
+    static const QRegularExpression format(R"(\A(?:[0-9]+(?:\.[0-9]?)?|\.[0-9])\z)");
     QJsonObject values{{"ControlType", "SetMinFocalLength"}};
     for (auto *edit : {visible, infrared}) {
         const auto str = edit->text().trimmed();
@@ -311,6 +354,7 @@ void ProtocolPanel::setPending(bool active) {
 
 void ProtocolPanel::hideEvent(QHideEvent *event) {
     stopLoop();
+    image->cancelRead();
     if (pending.isActive()) {
         setPending(false);
         readout->setText(text("已取消等待读取"));
@@ -320,7 +364,7 @@ void ProtocolPanel::hideEvent(QHideEvent *event) {
 
 void ProtocolPanel::queryFocal() {
     const auto s = current();
-    if (!isVisible() || s.endpoint.isEmpty() || pending.isActive() || !transmit(0x22, {})) {
+    if (!isVisible() || s.endpoint.isEmpty() || image->busy() || pending.isActive() || !transmit(0x22, {})) {
         readout->setText(text("请先联动同一设备并等待通道空闲"));
         return;
     }
@@ -339,6 +383,7 @@ void ProtocolPanel::onAck(int status) {
 
 void ProtocolPanel::onReport(int type, const QJsonObject &obj, quint64 packet) {
     if ((type == 1 || type == 5) && obj["ControlType"] == "ImageSetting") {
+        image->observe(obj, packet);
         // The category in a report is the units digit, not the complete
         // selection index of the separate write command.
         const int code = obj.value("Model").toInt(-1);
@@ -360,10 +405,15 @@ void ProtocolPanel::onReport(int type, const QJsonObject &obj, quint64 packet) {
         return;
     }
     if ((type == 1 || type == 5) && obj["ControlType"] == "ZoomInfo") {
+        if (obj.contains("Error")) {
+            expiry.stop();
+            range->setText(text("回报已过期"));
+            return;
+        }
         auto distance = RangeReport::laserRange(obj);
         range->setText(text("可见光 %1  ·  红外 %2  ·  测距原值 %3")
                            .arg(scalar(obj["ZoomInfo"]), scalar(obj["ZoomInfoIR"]),
-                                distance.isEmpty() ? QStringLiteral("—") : distance));
+                                distance.isEmpty() ? QStringLiteral("—") : distance) + zoomDetails(obj));
         expiry.start(5000);
         return;
     }
@@ -371,6 +421,10 @@ void ProtocolPanel::onReport(int type, const QJsonObject &obj, quint64 packet) {
         packet < threshold)
         return;
     setPending(false);
+    if (obj.contains("Error") || (!obj["MinVisFL"].isDouble() && !obj["MinIRFL"].isDouble())) {
+        readout->setText(text("焦距回报格式无效，输入未改动"));
+        return;
+    }
     bool matches = true;
     for (const auto key : {"MinVisFL", "MinIRFL"}) {
         const auto value = obj.value(key);

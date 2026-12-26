@@ -111,6 +111,14 @@ QString labelDigest(const QByteArray &bytes) {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
 
+QString scriptDigest(const QString &path) {
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!file.open(QIODevice::ReadOnly) || !hash.addData(&file))
+        return {};
+    return QString::fromLatin1(hash.result().toHex());
+}
+
 QString stamp(const QFileInfo &file) {
     return file.canonicalFilePath() + "|" + QString::number(file.size()) + "|" +
            QString::number(file.lastModified().toMSecsSinceEpoch());
@@ -136,7 +144,10 @@ struct LocalAIPage::Impl {
                 *pause = new QPushButton("暂停取帧"), *save = new QPushButton("导出结果 JSON…");
     QPushButton *details = new QPushButton(ui::text("类别与版本…"));
     QJsonObject config, result, info;
-    QString modelStamp, labelsStamp;
+    QString modelStamp, labelsStamp, scriptStamp, torchDemo;
+    std::unique_ptr<QTemporaryDir> numpyFiles;
+    QPushButton *custom;
+    QAction *restore;
     bool threePreset = false;
     QImage still;
     qint64 previous = 0;
@@ -283,7 +294,10 @@ struct LocalAIPage::Impl {
         form->addRow("NMS IoU", iou);
         python = field("Python", "aiPython", "虚拟环境中的解释器", "全部文件 (*)");
         auto adjust = [this] {
-            plugin->parentWidget()->setEnabled(backend->currentData() == "custom");
+            const bool adapter = backend->currentData() == "custom";
+            plugin->parentWidget()->setEnabled(adapter);
+            size->setSingleStep(adapter ? 1 : 32);
+            size->setMinimum(adapter ? 1 : 32);
             if (backend->currentData() == "onnx")
                 device->setCurrentIndex(0);
             if (backend->currentData() == "tensorrt")
@@ -299,10 +313,12 @@ struct LocalAIPage::Impl {
         labels->setText(saved.value("labels").toString());
         version->setText(saved.value("version").toString());
         modelStamp = saved.value("stamp").toString();
+        scriptStamp = saved.value("plugin_sha256").toString();
         backend->setCurrentIndex(qMax(0, backend->findData(saved.value("backend", "ultralytics"))));
         task->setCurrentIndex(qMax(0, task->findData(saved.value("task", "detect"))));
         device->setCurrentIndex(qMax(0, device->findData(saved.value("device", "cpu"))));
         size->setValue(saved.value("size", 640).toInt());
+        fps->setValue(saved.value("fps", 5).toInt());
         confidence->setValue(saved.value("conf", 0.25).toDouble());
         iou->setValue(saved.value("iou", 0.45).toDouble());
         adjust();
@@ -328,7 +344,8 @@ struct LocalAIPage::Impl {
             source->setCurrentIndex(0);
             picture->setText(dir.absoluteFilePath("input.png"));
             backend->setCurrentIndex(backend->findData("custom"));
-            model->setText(dir.absoluteFilePath("demo.pth"));
+            torchDemo = dir.absoluteFilePath("demo.pth");
+            model->setText(torchDemo);
             plugin->setText(QCoreApplication::applicationDirPath() + "/adapters/example_custom.py");
             labels->clear();
             task->setCurrentIndex(0);
@@ -357,6 +374,32 @@ struct LocalAIPage::Impl {
         }
 #endif
         presets->addWidget(three);
+        custom = new QPushButton(ui::english() ? "Custom" : "自研模型");
+        custom->setObjectName("aiCustom");
+        auto *menu = new QMenu(custom);
+        auto *setup = menu->addAction(ui::english() ? "Set up a custom model" : "配置自研模型");
+        setup->setObjectName("aiSetupCustom");
+        QObject::connect(setup, &QAction::triggered, q, [this] {
+            if (worker.running())
+                return;
+            if (backend->currentData() != "custom") {
+                backend->setCurrentIndex(backend->findData("custom"));
+                model->clear();
+                plugin->clear();
+            }
+            model->setFocus();
+            status->setText(ui::english() ? "Select a local model and a trusted Python script with load(config)."
+                                          : "请选择本地模型文件和提供 load(config) 的可信 Python 适配脚本。");
+        });
+        restore = menu->addAction(ui::english() ? "Restore last custom setup" : "恢复上次自研配置");
+        restore->setObjectName("aiRestoreCustom");
+        restore->setEnabled(saved.contains("customProfile/model"));
+        QObject::connect(restore, &QAction::triggered, q, [this] { restoreCustom(); });
+        auto *numpy = menu->addAction(ui::english() ? "Try NumPy example" : "试用 NumPy 示例");
+        numpy->setObjectName("aiNumpyDemo");
+        QObject::connect(numpy, &QAction::triggered, q, [this] { loadNumpyDemo(); });
+        custom->setMenu(menu);
+        presets->addWidget(custom);
         right->addLayout(presets);
         buttons->addWidget(start, 1);
         buttons->addWidget(halt);
@@ -409,15 +452,12 @@ struct LocalAIPage::Impl {
             }
             info = worker.modelInfo();
             details->setEnabled(true);
-            QSettings out;
-            out.beginGroup("localAI");
-            out.setValue("stamp", modelStamp);
-            for (const auto &k : config.keys())
-                if (k != "labels")
-                    out.setValue(k, config[k].toVariant());
-            out.setValue("labels", absolute(labels));
-            out.setValue("python", python->text().trimmed());
-            rememberChannel();
+            // A broken adapter may load but fail on its first image. Preserve the
+            // last working setup until a custom detector has returned a valid result.
+            if (config.value("backend").toString() != "custom") {
+                remember("localAI");
+                rememberChannel();
+            }
             status->setText("模型已加载，等待画面");
             if (source->currentIndex() >= 3)
                 emit q->streamAnalysis(source->currentIndex() - 2, "本地识别运行中");
@@ -436,6 +476,7 @@ struct LocalAIPage::Impl {
             labels->clear();
             version->clear();
         });
+        QObject::connect(plugin, &QLineEdit::textChanged, q, [this] { scriptStamp.clear(); });
         for (auto *edit : {model, plugin, labels, picture, python, version})
             QObject::connect(edit, &QLineEdit::textChanged, q, [this] { reset(); });
         for (auto *combo : {task, backend, device})
@@ -451,6 +492,94 @@ struct LocalAIPage::Impl {
             model->text().trimmed().isEmpty())
             three->click();
 #endif
+    }
+
+    void remember(const QString &root) const {
+        QSettings out;
+        out.beginGroup(root);
+        out.setValue("stamp", modelStamp);
+        for (const auto &k : config.keys())
+            if (k != "labels")
+                out.setValue(k, config[k].toVariant());
+        out.setValue("labels", absolute(labels));
+        out.setValue("labelsStamp", labelsStamp);
+        out.setValue("python", python->text().trimmed());
+        out.setValue("fps", fps->value());
+        if (!config.contains("plugin_sha256"))
+            out.remove("plugin_sha256");
+    }
+
+    void restoreCustom() {
+        QSettings saved;
+        saved.beginGroup("localAI/customProfile");
+        if (worker.running() || !saved.contains("model"))
+            return;
+        threePreset = false;
+        backend->setCurrentIndex(backend->findData("custom"));
+        model->setText(saved.value("model").toString());
+        plugin->setText(saved.value("plugin").toString());
+        python->setText(saved.value("python").toString());
+        modelStamp = saved.value("stamp").toString();
+        scriptStamp = saved.value("plugin_sha256").toString();
+        version->setText(saved.value("version").toString());
+        labels->setText(saved.value("labels").toString());
+        task->setCurrentIndex(qMax(0, task->findData(saved.value("task"))));
+        device->setCurrentIndex(qMax(0, device->findData(saved.value("device"))));
+        size->setValue(saved.value("size").toInt());
+        confidence->setValue(saved.value("conf").toDouble());
+        iou->setValue(saved.value("iou").toDouble());
+        fps->setValue(saved.value("fps", 5).toInt());
+        reset();
+        if (!absolute(labels).isEmpty() &&
+            labelDigest(labelFile(absolute(labels))) != saved.value("labelsStamp").toString()) {
+            labels->clear();
+            status->setText(ui::english() ? "Labels changed. Select the class list again."
+                                          : "类别表已更改或不可读，请重新选择类别表。");
+            return;
+        }
+        status->setText(ui::english() ? "Settings restored. Check the script and input before starting."
+                                      : "已恢复自研配置。请核对可信脚本和当前画面来源后手动加载。");
+    }
+
+    void loadNumpyDemo() {
+        if (worker.running())
+            return;
+        // Never overwrite a project file or retain a path to temporary data in settings.
+        if (!numpyFiles)
+            numpyFiles = std::make_unique<QTemporaryDir>();
+        if (!numpyFiles->isValid())
+            return status->setText(ui::english() ? "Cannot create sample folder." : "无法创建示例目录。");
+        const auto params = numpyFiles->filePath("example.json");
+        const auto frame = numpyFiles->filePath("example.png");
+        QFile f(params);
+        const auto payload = QJsonDocument(QJsonObject{{"minimum_red", 180}, {"margin", 80},
+                                                       {"name", "red"}, {"version", "demo-1"}}).toJson();
+        QImage image(512, 320, QImage::Format_RGB32);
+        image.fill(QColor("#142635"));
+        {
+            QPainter draw(&image);
+            draw.fillRect(56, 96, 128, 128, QColor("#3282e0"));
+            draw.fillRect(272, 64, 176, 192, QColor("#ff3232"));
+        }
+        if (!f.open(QIODevice::WriteOnly) || f.write(payload) != payload.size() || !f.flush() ||
+            !image.save(frame))
+            return status->setText(ui::english() ? "Cannot write sample files." : "无法写入示例文件。");
+        threePreset = false;
+        source->setCurrentIndex(0);
+        picture->setText(frame);
+        backend->setCurrentIndex(backend->findData("custom"));
+        model->setText(params);
+        plugin->setText(QCoreApplication::applicationDirPath() + "/adapters/example_numpy.py");
+        labels->clear();
+        version->clear();
+        task->setCurrentIndex(0);
+        device->setCurrentIndex(0);
+        size->setValue(512);
+        confidence->setValue(0.25);
+        modelStamp.clear();
+        reset();
+        status->setText(ui::english() ? "NumPy example. Run to detect the red rectangle on the right."
+                                      : "仅需 NumPy。点击加载并运行，检查是否仅框出右侧红色矩形。");
     }
 
     bool loadThree() {
@@ -500,6 +629,7 @@ struct LocalAIPage::Impl {
         start->setEnabled(!running);
         demo->setEnabled(!running);
         three->setEnabled(!running);
+        custom->setEnabled(!running);
         source->setEnabled(!running);
         picture->parentWidget()->setEnabled(!running);
         halt->setEnabled(running);
@@ -634,9 +764,20 @@ struct LocalAIPage::Impl {
                 return status->setText("请选择本机 YOLO .engine 文件。");
 #endif
         }
-        if (backend->currentData() == "custom" && !QFileInfo(absolute(plugin)).isFile())
-            return status->setText("自定义后端需要选择包含 load(config) 的 Python 适配脚本");
-        if (size->value() % 32)
+        if (backend->currentData() == "custom") {
+            const auto path = absolute(plugin);
+            if (!QFileInfo(path).isFile() || !path.endsWith(".py", Qt::CaseInsensitive))
+                return status->setText("自定义后端需要选择包含 load(config) 的 Python 适配脚本");
+            const auto digest = scriptDigest(path);
+            if (digest.isEmpty())
+                return status->setText(ui::english() ? "Cannot read adapter." : "无法读取适配脚本。");
+            if (!scriptStamp.isEmpty() && digest != scriptStamp) {
+                scriptStamp.clear();
+                return status->setText(ui::english() ? "Adapter changed. Verify it before running again."
+                                                     : "适配脚本已更改，请核对后手动重新加载。");
+            }
+            scriptStamp = digest;
+        } else if (size->value() % 32)
             return status->setText("输入边长需要是 32 的倍数");
         QJsonArray names;
         labelsStamp.clear();
@@ -679,10 +820,12 @@ struct LocalAIPage::Impl {
                   {"iou", iou->value()},
                   {"labels", names},
                   {"version", version->text().trimmed()}};
+        if (backend->currentData() == "custom")
+            config.insert("plugin_sha256", scriptStamp);
         enable(true);
         status->setText("正在启动本地进程并加载模型…");
         auto request = config;
-        if (threePreset)
+        if (threePreset && backend->currentData() == "onnx")
             request.insert("three_preset", true);
         worker.start(python->text().trimmed(), QCoreApplication::applicationDirPath() + "/adapters/worker.py",
                      request);
@@ -729,6 +872,15 @@ struct LocalAIPage::Impl {
         if (sourceEpoch != submittedEpoch)
             return;
         ++accepted;
+        if (accepted == 1 && config.value("backend").toString() == "custom" &&
+            (!numpyFiles || config.value("model").toString() != numpyFiles->filePath("example.json"))) {
+            remember("localAI");
+            const auto demoPath = QCoreApplication::applicationDirPath() + "/adapters/example_custom.py";
+            if (absolute(model) != torchDemo || QFileInfo(absolute(plugin)) != QFileInfo(demoPath)) {
+                remember("localAI/customProfile");
+                restore->setEnabled(true);
+            }
+        }
         preview->frame = r;
         preview->update();
         QJsonArray detections;

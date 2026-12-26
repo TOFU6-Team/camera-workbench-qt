@@ -14,9 +14,9 @@ def git(*args):
 root = Path(os.fsdecode(git("rev-parse", "--show-toplevel").strip()))
 os.chdir(root)
 allowed = {".gitignore", ".clang-format", ".gitattributes", "CMakeLists.txt", "run.sh", "run.cmd", "LICENSE", "README.md", "CONTRIBUTING.md",
-           "CHANGELOG.md", "SECURITY.md"}
+           "CHANGELOG.md", "SECURITY.md", "Start.command", "Start.cmd"}
 rules = {
-    "src": {".cpp", ".h", ".hpp"}, "tests": {".cpp", ".h", ".py"}, "scripts": {".py", ".sh", ".cpp"},
+    "src": {".cpp", ".h", ".hpp", ".in"}, "extensions": {".cmake", ".cpp", ".h"}, "tests": {".cpp", ".h", ".py"}, "scripts": {".py", ".sh", ".cmd", ".cpp"},
     "adapters": {".py", ".txt"}, "docs": {".md"}, ".github": {".md", ".yml", ".yaml"}
 }
 patterns = [

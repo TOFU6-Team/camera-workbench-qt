@@ -1,0 +1,6 @@
+@tool_declarations@
+QList<Entry> tools() {
+    return {
+@tool_entries@
+    };
+}
