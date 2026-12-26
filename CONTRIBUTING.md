@@ -1,21 +1,20 @@
 # 团队协作
 
-## 共同使用一个 Git 远端
+## 仓库与分支
 
-`.bundle` 保存提交和标签，可以直接克隆。它不会接收推送或自动更新。若要持续同步，请用共享磁盘的裸仓库，或在获授权的 GitHub、GitLab、Gitee、公司服务器上建立同一个空仓库。确认进入了本项目根目录，避免把上级设备资料一并发布。
+项目地址为 [tbw121/camera-workbench-qt](https://github.com/tbw121/camera-workbench-qt)，主分支为 `main`。首次克隆后先用 `git remote -v` 核对所有者。每人使用自己的 GitHub 身份，不共享部署密钥。以下示例假定 GitHub 远端名为 `origin`。保留本机镜像作为 origin 的维护者，请将示例中的远端名换为 `github`。
 
-已有本地 origin 的维护者可为团队仓库另取名字。下列命令中的地址需要替换成实际的克隆地址。
+| 用途 | 做法 |
+|---|---|
+| 新功能、修复与维护 | 从最新主线创建 `feature/主题`、`fix/主题` 或 `chore/主题`，每次提交聚焦一个改动 |
+| 合并 | 向 main 提交拉取请求，附复现步骤、实测平台、风险和回退方式。检查通过后保留合并提交。删除已合并分支前确认提交仍可从主线访问 |
+| 版本 | 使用带说明的 `v主版.次版.修订版` 标签，写明对应提交和验证范围。历史标签不移动 |
+| 回退 | 在修复分支执行 `git revert`，保留原有提交和审查记录，避免重写共享主线 |
+
+从离线包克隆后，先核对 `origin` 确实指向该快照，再切换到项目远端。
 
 ```sh
-git remote add team "<团队空仓库地址>"
-git push -u team main
-git push team v0.2.0 v0.2.1 v0.2.2 v0.3.0 v0.3.1 v0.3.2
-```
-
-已从快照克隆的成员，在团队 main 发布之后切换远端。
-
-```sh
-git remote set-url origin "<同一个团队仓库地址>"
+git remote set-url origin https://github.com/tbw121/camera-workbench-qt.git
 git fetch origin --tags
 git branch --set-upstream-to=origin/main main
 git pull --ff-only
@@ -49,7 +48,7 @@ git push -u origin HEAD
 | device、demo | 帧检查、组合字节、参数编解码、离线演示 |
 | device_session | 图形会话、参数读写、告警、云台释放、波段回读及注销 |
 | verify、check_cli | 20 个本机模拟场景、JSON、标准输入和错误码 |
-| desktop | 九个工作页离屏绘制、档案导入回滚、统计与地图、CSV 转义 |
+| desktop | 十五个工作页离屏绘制、档案导入回滚、统计与地图、CSV 转义 |
 | tofu | JPEG 拆分与还原、图号匹配、屏蔽、双机调度、TCP 和停止指令 |
 | onvif | 四个本机 SOAP 操作以及地址限制 |
 | video、rtsp | 四路合成源、告警短录、媒体回放与单路 RTSP 预览/录制 |
