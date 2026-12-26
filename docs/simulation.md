@@ -4,6 +4,8 @@
 
 [统计回环对照](target-statistics.md)默认使用合成记录。若有授权参考库，设置 `TOFU6_STATS_REFERENCE` 为原包的 `db/video_system.db` 后运行 `admin_review`，仅以只读方式载入两天参考数据。另用 `wiper` 测试[专用雨刷](wiper.md)虚拟机构，验证按钮、动作、回执与复位。该测试无需连接设备。
 
+不写代码也可以在启动页选「离线演练」使用[带界面的虚拟设备](phase1.md)。它会分配临时端口，上文固定端口要求只针对自动测试。
+
 ## V1.2 扩展与报表回归
 
 用独立构建目录和新的记录目录运行。要覆盖全部识别与视频操作，先按[本地识别](local-ai.md)配好推理依赖，并安装 FFmpeg、FFprobe。以下示例在 macOS 或 Ubuntu 的仓库根目录执行。

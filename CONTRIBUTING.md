@@ -72,6 +72,9 @@ git push -u origin HEAD
 
 ## 代码位置
 
+- [模拟器](src/simulation)负责双口应答、故障模拟与演练隔离。增加设备接口时，在传输入口限制演练目标，并补充[回环用例](tests/simulation)。避免让模拟端直接返回客户端断言所用的结果。
+- [首次只读检查](src/inspection)独立于日常设备会话。涉及发送范围的修改请同时核对[全部发包断言](tests/inspection/readonly.cpp)和[首次检查步骤](docs/phase1.md)。
+
 - [桌面与数据](src/desk) 连接各模块，维护 SQLite、地图、档案、日志和事件。
 - [8888](src/device) 负责设备会话、参数和命令行。[8089](src/tofu) 负责消息流、图像和控制。
 - [本地模型](src/ai) 管理取帧、进程与结果预览。[适配器](adapters) 负责模型加载和解码。新模型的私有代码、数据集和权重放在本地忽略目录 `local/` 内。
