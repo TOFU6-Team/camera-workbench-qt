@@ -11,7 +11,11 @@
 #include <cstdio>
 #ifdef Q_OS_WIN
 #include <io.h>
+#include <qt_windows.h>
 #else
+#include <cerrno>
+#include <poll.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -19,6 +23,34 @@ namespace {
 volatile std::sig_atomic_t interrupted = 0;
 void interrupt(int) {
     interrupted = 1;
+}
+
+// Opt-in lifetime of a scripted query. Never read the password here or block
+// the Qt event loop waiting for a writer. A terminal or plain file is invalid.
+enum class PipeState { Open, Closed, Invalid };
+PipeState inputPipe() {
+#ifdef Q_OS_WIN
+    const auto handle = GetStdHandle(STD_INPUT_HANDLE);
+    if (!handle || handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_PIPE)
+        return PipeState::Invalid;
+    DWORD available = 0;
+    if (PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr))
+        return PipeState::Open;
+    const auto error = GetLastError();
+    return error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED
+               ? PipeState::Closed : PipeState::Invalid;
+#else
+    struct stat info{};
+    if (fstat(STDIN_FILENO, &info) < 0 || !S_ISFIFO(info.st_mode))
+        return PipeState::Invalid;
+    // Darwin needs read interest to report a hangup on an anonymous pipe.
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    if (::poll(&input, 1, 0) < 0)
+        return errno == EINTR ? PipeState::Open : PipeState::Invalid;
+    if (input.revents & (POLLNVAL | POLLERR))
+        return PipeState::Invalid;
+    return input.revents & POLLHUP ? PipeState::Closed : PipeState::Open;
+#endif
 }
 
 bool openInput(QFile &input) {
@@ -87,6 +119,15 @@ int DevicePage::cli(const QStringList &args) {
     const auto ip = canonical(options.takeFirst());
     if (ip.isEmpty())
         return problem("请提供单台设备的 IPv4 地址");
+    const bool cancelOnEof = options.value(0) == "--cancel-on-eof";
+    if (cancelOnEof) {
+        options.removeFirst();
+        const auto state = inputPipe();
+        if (state == PipeState::Invalid)
+            return problem("--cancel-on-eof 需要标准输入管道");
+        if (state == PipeState::Closed)
+            return 130;
+    }
     QByteArray login;
     if (!options.isEmpty()) {
         if (options.size() != 3 || options[0] != "--user" || options[2] != "--password-stdin")
@@ -94,6 +135,10 @@ int DevicePage::cli(const QStringList &args) {
         if (!openInput(input))
             return problem("密码请通过标准输入管道提供");
         QByteArray line = input.readLine(8196);
+        if (cancelOnEof && inputPipe() != PipeState::Open) {
+            line.fill(0);
+            return 130;
+        }
         if (line.endsWith('\n'))
             line.chop(1);
         if (line.endsWith('\r'))
@@ -107,6 +152,8 @@ int DevicePage::cli(const QStringList &args) {
             return problem("账号和密码不能为空且应为 Latin-1 可表示字符");
     }
 
+    if (cancelOnEof && inputPipe() != PipeState::Open)
+        return 130;
     Session session;
     QEventLoop loop;
     QTimer signalPoll;
@@ -116,6 +163,8 @@ int DevicePage::cli(const QStringList &args) {
     const auto previousBreak = std::signal(SIGBREAK, interrupt);
 #endif
     connect(&signalPoll, &QTimer::timeout, &loop, [&] {
+        if (cancelOnEof && inputPipe() != PipeState::Open)
+            interrupted = 1;
         if (interrupted)
             session.cancel();
     });

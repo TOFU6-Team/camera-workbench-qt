@@ -59,7 +59,7 @@ git push -u origin HEAD
 | --- | --- |
 | device、demo | 帧检查、组合字节、参数编解码、离线演示 |
 | device_session | 图形会话、参数读写、告警、云台释放、波段回读及注销 |
-| verify、check_cli | 20 个本机模拟场景、JSON、标准输入和错误码 |
+| verify、verify_pipe、check_cli | 分别用控制台信号和[关闭管道](docs/start.md#让外部脚本取消查询)跑同一组 20 个回环场景，另测管道输入检查、JSON 和错误码。Windows 的 Ctrl+Break 结果单独记录 |
 | desktop | 十五个工作页离屏绘制、档案导入回滚、统计与地图、CSV 转义 |
 | tofu | JPEG 拆分与还原、图号匹配、屏蔽、双机调度、TCP 和停止指令 |
 | onvif | 四个本机 SOAP 操作以及地址限制 |

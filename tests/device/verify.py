@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 
 from fixture import CASES, HOST, PORT, check, serve
 
@@ -83,29 +84,41 @@ def verify(case, exit_code, stdout):
             check(isinstance(actual, str) and actual and pattern in actual, "missing " + key)
 
 
-def exercise(binary, listener, case):
+def exercise(binary, listener, case, cancel_on_eof=False):
     # No user input is ever supplied to the endpoint or credential fields.
     login = case in ("login", "denied")
     user = "local_" + secrets.token_hex(4)
     password = secrets.token_hex(12)
     args = [str(binary), "query", HOST, "--json"]
+    if cancel_on_eof:
+        args.append("--cancel-on-eof")
     if login:
         args.extend(["--user", user, "--password-stdin"])
-    with subprocess.Popen(args, stdin=subprocess.PIPE if login else subprocess.DEVNULL,
+    with subprocess.Popen(args, stdin=subprocess.PIPE if login or cancel_on_eof else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0) as client:
+        # Keep the writer alive through communicate() for successful queries.
+        writer, client.stdin = client.stdin, None
         try:
             if login:
-                client.stdin.write(password.encode("ascii") + b"\n")
-                client.stdin.close()
-                client.stdin = None
+                writer.write(password.encode("ascii") + b"\n")
+                writer.flush()
+                if not cancel_on_eof:
+                    writer.close()
             peer, _ = listener.accept()
             with peer, peer.makefile("rb") as stream:
                 peer.settimeout(7)
-                serve(peer, stream, case, user, password, lambda: client.send_signal(
-                    signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT))
+                def interrupt():
+                    if cancel_on_eof:
+                        peer.settimeout(2)
+                        writer.close()
+                    else:
+                        client.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                serve(peer, stream, case, user, password, interrupt)
             out, err = client.communicate(timeout=5)
         finally:
+            if writer is not None:
+                writer.close()
             if client.poll() is None:
                 client.kill()
 
@@ -116,9 +129,36 @@ def exercise(binary, listener, case):
     verify(case, client.returncode, out)
 
 
+def check_pipe_startup(binary, listener):
+    """Reject non-pipes, or cancel before connecting if the writer has gone."""
+    args = [str(binary), "query", HOST, "--cancel-on-eof", "--json"]
+    with tempfile.TemporaryFile() as regular:
+        for source in (subprocess.DEVNULL, regular):
+            result = subprocess.run(args, stdin=source, capture_output=True, timeout=10)
+            check(result.returncode == 2 and b"--cancel-on-eof" in result.stdout,
+                  "expected an input pipe diagnostic")
+    reader, writer = os.pipe()
+    os.close(writer)
+    with os.fdopen(reader, "rb") as source:
+        result = subprocess.run(args, stdin=source, capture_output=True, timeout=10)
+        check(result.returncode == 130 and not result.stdout and not result.stderr,
+              "closed input should cancel without output")
+    listener.setblocking(False)
+    try:
+        pending, _ = listener.accept()
+    except BlockingIOError:
+        return
+    else:
+        pending.close()
+        raise AssertionError("invalid or closed input started a connection")
+    finally:
+        listener.settimeout(10)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True, help="locally built executable")
+    parser.add_argument("--cancel-on-eof", action="store_true", help="test the opt-in pipe instead of console signals")
     args = parser.parse_args()
     binary = args.binary.resolve()
     if not binary.is_file():
@@ -132,16 +172,20 @@ def main():
         except OSError:
             parser.error("cannot bind 127.0.0.1:8888, no query started")
         listener.settimeout(10)
+        if args.cancel_on_eof:
+            check_pipe_startup(binary, listener)
+            print("PASS pipe preflight: null, file, closed writer", flush=True)
         for case in CASES:
             try:
-                exercise(binary, listener, case)
+                exercise(binary, listener, case, args.cancel_on_eof)
             except AssertionError as exc:
                 sys.exit(f"FAIL {case} ({exc})")
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 # Never print request bodies, login arguments, or raw program output.
                 sys.exit(f"FAIL {case} ({type(exc).__name__})")
             print("PASS", case, flush=True)
-    print(f"PASS {len(CASES)} loopback cases")
+    mode = "pipe EOF" if args.cancel_on_eof else "console signal"
+    print(f"PASS {len(CASES)} loopback cases ({mode})")
 
 
 if __name__ == "__main__":
