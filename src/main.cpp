@@ -1,3 +1,7 @@
+#include "desk/Startup.h"
+#include "inspection/ReadOnlyWindow.h"
+#include "simulation/Isolation.h"
+#include "simulation/SimDevice.h"
 #include "lab/FrameLab.h"
 #include "desk/Language.h"
 #include "desk/SqlWorkspace.h"
@@ -29,7 +33,7 @@ int main(int argc, char **argv) {
         QCoreApplication app(argc, argv);
         if (verb == "--help" || verb == "-h") {
             print("TOFU6指挥系统 " WORKBENCH_VERSION "\n"
-                  "camera [--video | --device | --tofu | --ai | --lab]\n"
+                  "camera [--simulate | --read-only | --video | --device | --tofu | --ai | --lab]\n"
                   "camera --map LONGITUDE LATITUDE ZOOM\n"
                   "camera query IP [--user NAME --password-stdin] [--json]\n"
                   "camera demo [--json]\ncamera inspect [HEX] [--json]\n"
@@ -51,18 +55,58 @@ int main(int argc, char **argv) {
     app.setApplicationVersion(WORKBENCH_VERSION);
     app.setStyle(QStyleFactory::create("Fusion"));
     app.setApplicationDisplayName("TOFU6指挥系统");
-    console::theme();
     auto args = app.arguments().mid(1);
+    if (args.isEmpty()) {
+        switch (startup::choose()) {
+        case startup::Cancel: return 0;
+        case startup::Simulate: args << "--simulate"; break;
+        case startup::Inspect: args << "--read-only"; break;
+        case startup::Live: break;
+        default: return 1;
+        }
+    }
     const auto mode = args.value(0);
+    const bool simulate = mode == "--simulate";
+    const bool inspect = mode == "--read-only";
+    if ((simulate || inspect) && args.size() != 1)
+        return 2;
     QTemporaryDir sandbox;
-    if (checking) {
+    if (checking || simulate || inspect) {
         if (!sandbox.isValid())
             return 1;
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, sandbox.path());
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, sandbox.path());
         QStandardPaths::setTestModeEnabled(true);
     }
+    console::theme();
     ui::installLanguage();
+    if (inspect) {
+        ReadOnlyWindow window;
+        window.show();
+        return app.exec();
+    }
+    if (simulate) {
+        SimDevice server;
+        if (!server.start() || !isolation::enterSimulation(server.devicePort(), server.tofuPort())) {
+            QMessageBox::critical(nullptr, "离线演练", "本机虚拟设备启动失败。请检查回环接口。");
+            return 1;
+        }
+        QSettings().setValue("video/folder", sandbox.filePath("media"));
+        Store store(sandbox.filePath("practice.sqlite"));
+        if (!store.error.isEmpty()) {
+            QMessageBox::critical(nullptr, "无法初始化临时演练库", store.error);
+            return 1;
+        }
+        store.operatorName = "离线演练";
+        Workbench window(store, 2);
+        if (!window.attachSimulation(server)) {
+            QMessageBox::critical(nullptr, "离线演练", "虚拟设备档案初始化失败。");
+            return 1;
+        }
+        window.show();
+        return app.exec();
+    }
     if (mode == "--lab" && args.size() == 1) {
         lab::FrameLab labWindow;
         labWindow.show();

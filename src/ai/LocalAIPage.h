@@ -13,6 +13,7 @@ class LocalAIPage final : public QWidget {
     LocalAIPage(VideoPage *video, TofuPage *tofu, QWidget *parent = nullptr);
     ~LocalAIPage() override;
     void stop();
+    void prepareSimulation();
     QJsonObject currentResult() const;
     bool prepareChannel(int channel);
     bool analyzeChannel(int channel);

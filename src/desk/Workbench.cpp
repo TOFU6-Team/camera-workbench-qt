@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "MonitorKeys.h"
 #include "SqlWorkspace.h"
 #include "Operators.h"
@@ -662,7 +663,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             resize(qMin(1600, size.width() - 38), qMin(1020, size.height() - 68));
         }
         store.log("系统", "启动 " + pages.value(initial));
-        if (initial == 0 && store.permissions == 127 && Access::hasStartup(store)) {
+        if (!isolation::simulated() && initial == 0 && store.permissions == 127 && Access::hasStartup(store)) {
             Access a;
             if (Access::restore(store, a))
                 connectPlan(a);

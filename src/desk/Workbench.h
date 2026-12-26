@@ -11,6 +11,7 @@ class Workbench final : public QMainWindow {
     Workbench(Store &s, int initial, bool checking = false);
     ~Workbench() override;
     bool check(const QString &dir);
+    bool attachSimulation(class SimDevice &server);
 
   protected:
     void closeEvent(QCloseEvent *event) override;

@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "Access.h"
 #include "ConsoleStyle.h"
 #include "onvif/ModelProbe.h"
@@ -836,6 +837,8 @@ class SearchPane final : public QWidget {
                             : ui::text("已发送 %1 / 4 次发现请求，等待应答…").arg(sent));
     }
     void start(bool justOne) {
+        if (isolation::simulated())
+            return note.setText(isolation::notice());
         if (timer.isActive() || probe.busy())
             return;
         const QString ip = target.currentText().trimmed();
