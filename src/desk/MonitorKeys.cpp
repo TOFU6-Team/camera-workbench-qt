@@ -1,5 +1,6 @@
 #include "MonitorKeys.h"
 #include "Language.h"
+#include "simulation/Isolation.h"
 
 const QList<MonitorKeys::Binding> &MonitorKeys::bindings() {
     // frmModule dispatches a logical key, not the user's remapped key.
@@ -25,7 +26,14 @@ const QList<MonitorKeys::Binding> &MonitorKeys::bindings() {
                                      {"presetpos2", "预置位第 2 行", Qt::Key_F2, Preset, 1},
                                      {"presetpos3", "预置位第 3 行", Qt::Key_F3, Preset, 2},
                                      {"presetpos4", "预置位第 4 行", Qt::Key_F4, Preset, 3}};
-    return list;
+    // The two additional bindings only exist inside the loopback practice desktop.
+    // No fallback to an iris, lamp or PTZ command in a regular session.
+    if (!isolation::simulated())
+        return list;
+    static const QList<Binding> practice = list + QList<Binding>{
+        {"lampon", ui::english() ? "Spot on (demo)" : "激光打开（演练）", Qt::Key_J, Hold, 0, "btnPtzApertureIn"},
+        {"lampoff", ui::english() ? "Spot off (demo)" : "激光关闭（演练）", Qt::Key_K, Hold, 0, "btnPtzApertureOut"}};
+    return practice;
 }
 
 bool MonitorKeys::valid(const QKeySequence &key) {

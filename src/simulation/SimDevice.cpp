@@ -245,7 +245,10 @@ struct SimDevice::Impl : QObject {
                          {"Tofu6IPAddr_IR", "127.0.0.1"}};
     QJsonObject zoom{{"ControlType", "ZoomInfo"}, {"ZoomInfoIR", 1},
                      {"PTZInfoHTofu6", 6}, {"PTZInfoVTofu6", -2},
-                     {"LaserRange", 123.4}};
+                     {"ZoomInfoTofu6", 2.0}, {"ZoomInfoTofu6IR", 1.5},
+                     {"ImageWidthTofu6", 1920}, {"ImageHeightTofu6", 1080},
+                     {"ImageWidthTofu6IR", 640}, {"ImageHeightTofu6IR", 512},
+                     {"VisOrIr", 1}, {"LaserRange", 123.4}};
     QJsonObject focal{{"ControlType", "GetMinFocalLength"}, {"MinVisFL", 4.5}, {"MinIRFL", 6.0}};
     QJsonArray zones;
 
@@ -443,6 +446,35 @@ struct SimDevice::Impl : QObject {
         return true;
     }
 
+    // Fixtures for the inquiry examples in ProtocolPanel. Responses stay
+    // on the requesting loopback peer. A channel ACK alone is not a reply.
+    QByteArray demoSerial(const QJsonObject &obj) const {
+        if (obj.size() != 3 || obj.value("ControlType") != "SerialControl")
+            return {};
+        const auto kind = obj.value("SerialType").toString();
+        const auto serial = obj.value("SerialData").toObject();
+        const auto hex = serial.value("Data").toString().toUpper();
+        if (serial.size() != 2 || serial.value("Lens").toInt(-1) * 2LL != hex.size())
+            return {};
+        QByteArray reply;
+        if (kind == "PELCO_D" && (hex == "FF010051000052" || hex == "FF010053000054")) {
+            const bool pan = hex == "FF010051000052";
+            reply = QByteArray::fromHex(pan ? "ff010059" : "ff01005b");
+            reply += CameraWire::be16(pan ? pose.heading : (36000 - pose.pitch) % 36000);
+            quint8 sum = 0;
+            for (int i = 1; i < reply.size(); ++i)
+                sum += quint8(reply[i]);
+            reply.append(char(sum));
+        } else if ((kind == "VISCA" || kind == "VISCAIR") && hex == "81090447FF") {
+            // Distinguishable synthetic lens positions, not calibrated zoom values.
+            reply = QByteArray::fromHex(kind == "VISCA" ? "905001020304ff" : "905000050607ff");
+        } else {
+            return {};
+        }
+        const QJsonObject bytes{{"Lens", int(reply.size())}, {"Data", QString::fromLatin1(reply.toHex().toUpper())}};
+        return request(3, {{"ControlType", "SerialControl"}, {"SerialType", kind}, {"SerialData", bytes}});
+    }
+
     QByteArray data(Peer *peer, int type, const QJsonObject &obj) {
         if (type == 17 && obj.isEmpty())
             return request(18);
@@ -462,6 +494,13 @@ struct SimDevice::Impl : QObject {
                 return request(type, focal);
             default:
                 return ack(false);
+            }
+        }
+        if (type == 3) {
+            const auto reply = demoSerial(obj);
+            if (!reply.isEmpty()) {
+                emit q->message("8089 · 串口只读查询 · 模拟回报");
+                return ack(true) + reply;
             }
         }
         const bool accepted = !reject && change(peer, type, obj);

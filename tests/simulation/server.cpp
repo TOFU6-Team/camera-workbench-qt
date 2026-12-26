@@ -124,6 +124,28 @@ int main(int argc, char **argv) {
     CHECK(waitFor([&] { return reports.value("ZoomInfo").value("PTZInfoH") == 42.56; }));
     CHECK(session.request(0x0D0C, presetCommand(7, Preset::Go, 2)));
     CHECK(waitFor([&] { return reports.value("ZoomInfo").value("PTZInfoH") == 12.34; }));
+    CHECK(reports.value("ZoomInfo").value("ImageWidthTofu6") == 1920 &&
+          reports.value("ZoomInfo").value("ImageHeightTofu6IR") == 512);
+    auto serialQuery = [&](const QString &kind, const QString &hex, int size, const QString &expected) {
+        acks.clear();
+        reports.remove("SerialControl");
+        const QJsonObject block{{"Lens", size}, {"Data", hex}};
+        data.write(request(3, {{"ControlType", "SerialControl"}, {"SerialType", kind}, {"SerialData", block}}));
+        if (expected.isEmpty())
+            return waitFor([&] { return !acks.isEmpty(); }) && acks == QList<int>{2} && !reports.contains("SerialControl");
+        if (!waitFor([&] { return reports.contains("SerialControl"); }))
+            return false;
+        const auto reply = reports.value("SerialControl");
+        const auto serial = reply.value("SerialData").toObject();
+        return acks == QList<int>{0} && reply.value("SerialType") == kind &&
+               serial.value("Lens") == 7 && serial.value("Data") == expected;
+    };
+    CHECK(serialQuery("PELCO_D", "FF010051000052", 7, "FF01005904D230"));
+    CHECK(serialQuery("VISCA", "81090447FF", 5, "905001020304FF"));
+    CHECK(serialQuery("VISCAIR", "81090447FF", 5, "905000050607FF"));
+    CHECK(serialQuery("VISCA", "81090447FF", 4, {}));
+    CHECK(serialQuery("VISCA", "81090447FF81090447FF", 10, {}));
+    acks.clear();
     CHECK(session.request(0x0D0C, pelco(7, 2, 8)) &&
           waitFor([&] { return reports.value("ZoomInfo").value("PTZInfoH").toDouble() > 12.34; }));
     CHECK(session.request(0x0D0C, pelco(7, 0, 0)) && waitFor([&] { return session.idle(); }));

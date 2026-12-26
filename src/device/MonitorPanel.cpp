@@ -4,6 +4,7 @@
 #include "DeviceWire.h"
 #include "WiperMode.h"
 #include "WiperSimulator.h"
+#include "simulation/Isolation.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/Language.h"
 #include <QtWidgets>
@@ -347,6 +348,36 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     focus->addStretch();
     focus->addWidget(focusOut = action("−", "monitorFocusOut"));
     bottom->addLayout(focus);
+    if (isolation::simulated()) {
+        // Exercise only the original press/release UI. No hardware signal or transport.
+        auto *row = new QHBoxLayout;
+        row->addWidget(new QLabel(ui::english() ? "Spot" : "激光"));
+        auto *plus = action("+", "btnPtzApertureIn");
+        auto *minus = action("−", "btnPtzApertureOut");
+        const auto idle = ui::english() ? QString("Demo only") : QString("仅演练");
+        auto *indicator = new QLabel(idle);
+        indicator->setObjectName("practiceSpotStatus");
+        indicator->setAlignment(Qt::AlignCenter);
+        row->addWidget(plus);
+        row->addWidget(indicator, 1);
+        row->addWidget(minus);
+        for (auto *key : {plus, minus}) {
+            key->setFixedSize(27, 27);
+            key->setProperty("round", true);
+            key->setAccessibleName((ui::english() ? "Spot demo " : "激光按键演练 ") + key->text());
+            key->setToolTip(ui::english() ? "Practice only. No device command." : "仅演练按键，不发送设备指令");
+            connect(key, &QPushButton::pressed, indicator, [key, indicator] {
+                indicator->setText((ui::english() ? "Demo · Held " : "演练 · 按住 ") + key->text());
+            });
+            connect(key, &QPushButton::released, indicator, [indicator, idle] { indicator->setText(idle); });
+        }
+        connect(this, &MonitorPanel::releaseLens, indicator, [indicator, idle, plus, minus] {
+            plus->setDown(false);
+            minus->setDown(false);
+            indicator->setText(idle);
+        });
+        bottom->addLayout(row);
+    }
     for (auto *key : {zoomIn, zoomOut, focusIn, focusOut}) {
         key->setFixedSize(27, 27);
         key->setProperty("round", true);
