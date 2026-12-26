@@ -1,5 +1,6 @@
 """One trusted local detector per process. stdin and stdout carry protocol v1 JSONL."""
 import base64
+import hashlib
 import importlib.util
 import json
 import math
@@ -76,8 +77,14 @@ def detector(config):
         spec = importlib.util.spec_from_file_location("camera_custom_model", plugin)
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        create = module.load
+        # Execute the exact bytes checked by the GUI, even after rapid same-size edits.
+        source = plugin.read_bytes()
+        if "plugin_sha256" in config and hashlib.sha256(source).hexdigest() != config["plugin_sha256"]:
+            raise ValueError("适配脚本已更改，请核对后手动重新加载")
+        exec(compile(source, str(plugin), "exec"), module.__dict__)
+        create = getattr(module, "load", None)
+        if not callable(create):
+            raise ValueError("适配脚本必须提供 load(config) 函数")
     elif config["backend"] in ("ultralytics", "tensorrt"):
         from torch_backend import create
     else:
@@ -90,12 +97,16 @@ def detector(config):
 
 def model_info(config, infer):
     # Expose only ordered labels and explicit version fields. No training paths or other metadata.
-    raw = {} if config["backend"] == "custom" else infer.model_info
+    raw = getattr(infer, "model_info", {})
+    if not isinstance(raw, dict) or not isinstance(raw.get("names", []), (list, tuple)):
+        raise ValueError("model_info 必须为字典，names 需要按类别编号排列的名称数组")
     names = [label(item) for item in raw.get("names", [])]
     labels = config["labels"]
     if config.get("three_preset") and names != ["人", "无人机", "鸟"]:
         raise ValueError("三类预设的内置类别或顺序不符，请核对模型文件")
     if labels and names:
+        if len(labels) != len(names):
+            raise ValueError("类别表与模型内置类别数量不符")
         original = [v.strip().casefold() for v in names]
         override = [v.strip().casefold() for v in labels]
         if original != override and sorted(original) == sorted(override):
@@ -141,6 +152,16 @@ def normalize(items, config):
             raise ValueError("检测结果类别编号超出类别表范围")
         name = labels[cls] if labels else label(obj.get("label", str(cls)))
         points = obj.get("points")
+        if "xyxy" in obj:
+            if "points" in obj or config["task"] != "detect":
+                raise ValueError("xyxy 仅适用于普通检测框，请勿与 points 混用")
+            rect = obj["xyxy"]
+            if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+                raise ValueError("xyxy 需要四个像素坐标")
+            x1, y1, x2, y2 = (number(v, "xyxy") for v in rect)
+            if x1 >= x2 or y1 >= y2:
+                raise ValueError("xyxy 的右下角必须在左上角右下方")
+            points = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
         if not isinstance(points, (list, tuple)) or len(points) != 4:
             raise ValueError("检测框需要四个顶点")
         corners = []
@@ -170,6 +191,8 @@ def run(stream):
         infer = detector(config)
         import numpy as np
         info = model_info(config, infer)
+        if config["backend"] == "custom" and not config["labels"] and info["names"]:
+            config["labels"] = info["names"]
         fields = {"model_info": info} if config.get("include_model_info") else {}
         send("ready", backend=config["backend"], task=config["task"], **fields)
         while True:

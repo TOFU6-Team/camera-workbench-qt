@@ -39,7 +39,7 @@ def deploy(app, build):
         if not source:
             raise SystemExit(f"Missing {name}")
         copy(source, binary / name)
-    for name in ("worker.py", "torch_backend.py", "onnx_backend.py", "example_custom.py"):
+    for name in ("worker.py", "torch_backend.py", "onnx_backend.py", "example_custom.py", "example_numpy.py"):
         copy(build / "adapters" / name, resources / "adapters" / name)
     (binary / "adapters").symlink_to("../Resources/adapters", target_is_directory=True)
     plist = dict(CFBundleIdentifier="com.cameraworkbench.CameraWorkbenchQt",

@@ -1,5 +1,7 @@
 # 把自训模型接入TOFU6指挥系统
 
+第一次接入自己的识别器，建议从[仅依赖 NumPy 的示例](extensions.md)开始。自研脚本支持可选的 `predict.model_info` 类别和版本元数据，普通框可返回 `xyxy`，旋转框保留原有四点接口。
+
 还没有自训权重时，可以先运行[人、无人机、鸟三类检测](three-classes.md)。
 
 先确认训练产物。保留一张非敏感的验收图片、训练时的类别顺序和一份参考预测。程序默认只从一个画面来源取样。设备的模型编号、波段和算法版本仍然从「设备参数」读取。
@@ -94,7 +96,7 @@ print(model.export(format="onnx", imgsz=640, batch=1, dynamic=False,
 
 - `load(config)` 每次启动调用一次，返回 `predict(image_rgb)`。脚本目录加入 Python 导入路径，便于复用同目录下的网络定义。
 - `config` 提供 model、plugin 的本地绝对路径，backend、task、device、size、conf、iou、labels、version。device 取 cpu、mps 或 cuda:0。
-- 输入是 H × W × 3 的连续 NumPy uint8 RGB 数组。返回一个列表，每个条目包含从 0 开始的整数 class_id、可显示的 label、0 到 1 的 score 及 4 个按周向排列的像素点。没有目标时返回空列表。指定了类别表时，输出的类别编号必须在表内。普通框也使用四角，图像左上角是原点，x 向右，y 向下。
+- 输入是 H × W × 3 的连续 NumPy uint8 RGB 数组。返回一个列表，每个条目包含从 0 开始的整数 class_id、可显示的 label、0 到 1 的 score 及 4 个按周向排列的像素点。没有目标时返回空列表。指定了类别表时，输出的类别编号必须在表内。普通框也可改用 xyxy 四坐标，程序会自动转为四角，图像左上角是原点，x 向右，y 向下。
 
 ```json
 [{"class_id":0,"label":"样例区域","score":0.93,"points":[[10,20],[90,20],[90,75],[10,75]]}]

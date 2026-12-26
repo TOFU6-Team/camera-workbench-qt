@@ -1,5 +1,6 @@
 """Run with python tests/ai/test_worker.py. No model or network downloads."""
 import base64
+from hashlib import sha256
 from importlib.util import find_spec
 import json
 from pathlib import Path
@@ -63,6 +64,47 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(replies[-1]["type"], "error")
             self.assertTrue(replies[-1]["message"])
         return replies
+
+    @unittest.skipUnless(NUMPY, "requires NumPy")
+    def test_numpy_detector_and_custom_metadata(self):
+        script = ADAPTERS / "example_numpy.py"
+        self.model.write_text(json.dumps(dict(minimum_red=180, margin=80, name="red", version="demo-1")),
+                              encoding="utf-8")
+        cfg = dict(self.config, plugin=str(script), task="detect", size=299, labels=[],
+                   include_model_info=True, plugin_sha256=sha256(script.read_bytes()).hexdigest())
+        ready, res, empty = self.exchange(cfg, frame(), frame(False))
+        self.assertEqual(ready["model_info"], dict(names=["red"], model_version="demo-1"))
+        self.assertEqual(res["detections"], [dict(class_id=0, label="red", score=1,
+                                                  points=[[1, 0], [2, 0], [2, 1], [1, 1]])])
+        self.assertEqual(empty["detections"], [])
+        _, alias = self.exchange(dict(cfg, labels=["红色"]), frame())
+        self.assertEqual(alias["detections"][0]["label"], "红色")
+        error, = self.exchange(dict(cfg, labels=["a", "b"]), failed=True)
+        self.assertIn("数量不符", error["message"])
+
+    @unittest.skipUnless(NUMPY, "requires NumPy")
+    def test_custom_validation_before_execution(self):
+        digest = sha256(self.plugin.read_bytes()).hexdigest()
+        self.plugin.write_text("raise RuntimeError('should not execute')", encoding="utf-8")
+        error, = self.exchange(dict(self.config, plugin_sha256=digest), failed=True)
+        self.assertIn("适配脚本已更改", error["message"])
+        self.plugin.write_text("x = 1", encoding="utf-8")
+        error, = self.exchange(self.config, failed=True)
+        self.assertIn("load(config)", error["message"])
+        self.plugin.write_text("def load(c):\n    f=lambda x: []\n    f.model_info={'names':'red'}\n    return f",
+                               encoding="utf-8")
+        error, = self.exchange(self.config, failed=True)
+        self.assertIn("model_info", error["message"])
+
+    @unittest.skipUnless(NUMPY, "requires NumPy")
+    def test_invalid_xyxy(self):
+        for task, bad in (("obb", "[0,0,2,2]"), ("detect", "[2,2,0,0]"),
+                          ("detect", "[1,2]"), ("detect", "[0,0,2,2], points=[]")):
+            with self.subTest(task=task, bad=bad):
+                self.plugin.write_text(f"def load(c): return lambda x: [dict(class_id=0,score=1,xyxy={bad})]",
+                                       encoding="utf-8")
+                _, error = self.exchange(dict(self.config, task=task), frame(), failed=True)
+                self.assertIn("xyxy", error["message"])
 
     def test_tensorrt_requires_cuda_and_engine(self):
         engine = self.model.with_suffix(".engine")
