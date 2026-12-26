@@ -55,7 +55,9 @@ bool factoryDefaultsChecks(DevicePage &page, QTcpSocket *peer, Expect expect, Se
     auto finished = [&] {
         return waitFor([&] { return submit->isEnabled() && !stop->isEnabled(); }) && !controlBytes(peer);
     };
+    QElapsedTimer timer;
     auto review = [&](bool simulated, bool approve, bool revoke = false) {
+        timer.invalidate();
         bool opened = false, valid = false;
         QTimer answer;
         QObject::connect(&answer, &QTimer::timeout, &page, [&] {
@@ -87,6 +89,12 @@ bool factoryDefaultsChecks(DevicePage &page, QTcpSocket *peer, Expect expect, Se
             }
             if (revoke)
                 page.setMaintenanceAdmin(false);
+            // The 50 ms delay starts as exec() returns. waitFor() may still be
+            // processing events or sleeping when the dialog has already closed.
+            QObject::connect(box, &QDialog::finished, &answer, [&](int outcome) {
+                if (outcome == QMessageBox::Yes)
+                    timer.start();
+            });
             box->button(approve ? QMessageBox::Yes : QMessageBox::Cancel)->click();
         });
         answer.start(15);
@@ -113,9 +121,7 @@ bool factoryDefaultsChecks(DevicePage &page, QTcpSocket *peer, Expect expect, Se
     VERIFY_FACTORY(finished() && result->text().contains("未写入"));
     for (int stage = 0; stage < 4; ++stage) {
         VERIFY_FACTORY(speed->value() == 9);
-        VERIFY_FACTORY(review(false, true));
-        QElapsedTimer timer;
-        timer.start();
+        VERIFY_FACTORY(review(false, true) && timer.isValid());
         int index = 0;
         for (const auto &step : steps) {
             VERIFY_FACTORY(expect(step.code, QByteArray::fromHex(step.payload)));
@@ -133,6 +139,7 @@ bool factoryDefaultsChecks(DevicePage &page, QTcpSocket *peer, Expect expect, Se
                                result->text().contains("已提交 2 项"));
                 break;
             }
+            timer.restart();
             send(step.code, QByteArray(1, 0));
             if (step.verify) {
                 VERIFY_FACTORY(query(step.verify));
@@ -141,9 +148,9 @@ bool factoryDefaultsChecks(DevicePage &page, QTcpSocket *peer, Expect expect, Se
                     VERIFY_FACTORY(finished() && result->text().contains("读回与发送值不同"));
                     break;
                 }
+                timer.restart();
                 send(step.verify, QByteArray::fromHex(step.returned));
             }
-            timer.restart();
             ++index;
         }
         if (stage == 3)

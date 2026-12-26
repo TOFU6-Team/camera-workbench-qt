@@ -825,7 +825,10 @@ int main(int argc, char **argv) {
                 if (!observed)
                     box->reject();
                 else
-                    QTimer::singleShot(6500, box, &QDialog::reject);
+                    QTimer::singleShot(6500, Qt::PreciseTimer, box, [box, &observed] {
+                        observed = false; // A watchdog dismissal must never count as auto-close.
+                        box->reject();
+                    });
             }
         });
         timer.start(25);
