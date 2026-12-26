@@ -72,8 +72,10 @@ bool searchPresets(Simulator &s, const QString &out) {
     s.silent = true;
     ASSERT_OK(selectPreset(clear, 1));
     btn("All")->click();
-    ASSERT_OK(waitUntil([&] { return s.ids.size() == before + 1; }) && rows->rowCount() == 1);
+    ASSERT_OK(btn("Stop")->isEnabled() && rows->rowCount() == 1);
     btn("Stop")->click();
+    ASSERT_OK(waitUntil([&] { return s.ids.size() > before; }));
+    ASSERT_OK(s.ids.size() == before + 1 && rows->rowCount() == 1);
     btn("One")->click();
     ASSERT_OK(waitUntil([&] { return s.ids.size() == before + 2; }) && !rows->rowCount() &&
               clear->currentIndex() == 0 && !prefs.value("discovery/clear", true).toBool());

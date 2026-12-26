@@ -241,9 +241,17 @@ bool exercise(QDialog *dialog, Simulator &s, bool multi, const QString &dir) {
         ASSERT_OK(s.probeBodies == QStringList({"scope", "scope", "anonymous", "anonymous"}));
         clear->setCurrentIndex(1);
         s.silent = true;
-        ASSERT_OK(tap("All") && waitUntil([&] { return s.ids.size() == 5; }) && tap("Stop"));
-        spin(310);
-        ASSERT_OK(s.ids.size() == 5 && table->rowCount() == 1);
+        // begin() sends synchronously. Stop in the same event turn: spinning the GUI
+        // to receive that datagram can also send the next probe before Stop runs.
+        const auto before = s.ids.size();
+        ASSERT_OK(tap("All") && b("Stop")->isEnabled() && !b("One")->isEnabled());
+        ASSERT_OK(tap("Stop") && !b("Stop")->isEnabled() && b("One")->isEnabled());
+        ASSERT_OK(waitUntil([&] { return s.ids.size() > before; }));
+        spin(310); // More than two 120 ms retransmission intervals.
+        s.read();
+        qInfo() << "Stopped discovery: new probes" << s.ids.size() - before << "rows" << table->rowCount();
+        ASSERT_OK(s.ids.size() == before + 1);
+        ASSERT_OK(table->rowCount() == 1 && table->item(0, 0) && table->item(0, 0)->text() == "127.0.0.1");
         table->clearSelection();
         ASSERT_OK(!b("Pick")->isEnabled());
         ASSERT_OK(tap("SelectAll") && b("Pick")->isEnabled());
