@@ -54,7 +54,16 @@
 
 ## 获取源码
 
-已拿到 Git 快照时，进入文件所在目录，在终端执行以下命令。
+有访问权限的成员可直接克隆 [tbw121/camera-workbench-qt](https://github.com/tbw121/camera-workbench-qt)。
+
+```sh
+git clone https://github.com/tbw121/camera-workbench-qt.git
+cd camera-workbench-qt
+```
+
+默认分支为 `main`。复现已验收版本可在独立副本中运行 `git switch --detach v1.1.0`。提交修改请按[协作说明](CONTRIBUTING.md)从最新主线创建分支。
+
+使用离线 Git 快照时，进入文件所在目录，在终端执行以下命令。
 
 ```sh
 git clone ./camera-workbench-qt.bundle camera-dev
