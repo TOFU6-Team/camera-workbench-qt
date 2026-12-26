@@ -6,7 +6,76 @@
 #include <QtWidgets>
 
 #define CHECK(expr) do { if (!(expr)) { qCritical() << __LINE__ << #expr; return 1; } } while (false)
+
+static bool savePreview(QPushButton *save, const QString &path, const QString &tool) {
+    QTimer chooser;
+    QElapsedTimer elapsed;
+    elapsed.start();
+    bool selected = false;
+    QObject::connect(&chooser, &QTimer::timeout, &chooser, [&] {
+        if (elapsed.elapsed() > 5000)
+            qFatal("Timed out saving the frame lab PNG");
+        auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+        if (!dialog || !dialog->isVisible() || selected)
+            return;
+        auto *field = dialog->findChild<QLineEdit *>("fileNameEdit");
+        if (!field || dialog->acceptMode() != QFileDialog::AcceptSave)
+            qFatal("Missing PNG save field");
+        selected = true;
+        field->setText(QDir::toNativeSeparators(path));
+        QMetaObject::invokeMethod(dialog, "accept");
+    });
+    chooser.start(30);
+    save->click();
+    chooser.stop();
+    QFile png(path);
+    if (!selected || !png.open(QIODevice::ReadOnly))
+        return false;
+    const auto bytes = png.readAll();
+    const auto image = QImage::fromData(bytes, "PNG");
+    if (!bytes.endsWith(QByteArray::fromHex("0000000049454e44ae426082")) || image.isNull())
+        return false;
+    if (tool == "luminance")
+        return image.size() == QSize(800, 450) && image.pixel(235, 225) == qRgb(255, 65, 72);
+    if (tool == "edges")
+        return image.size() == QSize(800, 450) && qGray(image.pixel(451, 180)) == 255 &&
+               qGray(image.pixel(452, 180)) == 0;
+    return true;
+}
+
+static bool inspectCustomMenu(QPushButton *button) {
+    if (!button || !button->isEnabled() || !button->isVisible() || !button->menu())
+        return false;
+    QTimer poll;
+    QElapsedTimer elapsed;
+    QEventLoop wait;
+    bool inspected = false, valid = false;
+    elapsed.start();
+    QObject::connect(&poll, &QTimer::timeout, &poll, [&] {
+        if (elapsed.elapsed() > 5000)
+            qFatal("Timed out waiting for the custom model menu");
+        auto *menu = button->menu();
+        if (!menu->isVisible())
+            return;
+        QSet<QString> actions;
+        for (auto *action : menu->actions())
+            if (action->isVisible())
+                actions.insert(action->objectName());
+        valid = actions.contains("aiSetupCustom") && actions.contains("aiNumpyDemo") &&
+                actions.contains("aiRestoreCustom");
+        inspected = true;
+        menu->close();
+        wait.quit();
+    });
+    poll.start(25);
+    button->click();
+    if (!inspected)
+        wait.exec();
+    return valid && !button->menu()->isVisible();
+}
+
 int main(int argc, char **argv) {
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     QTemporaryDir dir;
     CHECK(dir.isValid());
@@ -68,15 +137,19 @@ int main(int argc, char **argv) {
             run->click();
             worked &= save->isEnabled() && status->text().startsWith(tools->currentData().toString());
         }
+        if (worked && tools->count() > 0)
+            worked = savePreview(save, dir.filePath("图像扩展结果.png"), tools->currentData().toString());
         if (worked && !qEnvironmentVariableIsEmpty("TOFU_LAB_CAPTURE"))
             worked = d->grab().save(qEnvironmentVariable("TOFU_LAB_CAPTURE"));
         d->accept();
     });
     CHECK(click("openFrameLab") && worked);
+    CHECK(click("goto本地识别"));
+    CHECK(inspectCustomMenu(window.findChild<QPushButton *>("aiCustom")));
     CHECK(click("goto目标与告警") && window.findChildren<Journal *>().size() == 2);
     CHECK(click("goto其他设置") && window.findChild<QWidget *>("serialSettings"));
     CHECK(click("goto用户管理") && window.findChild<Operators *>());
     CHECK(click("goto目标与告警") && window.findChildren<Journal *>().size() == 2);
-    qInfo() << "PASS 48M deferred pages, settings dialog and frame tools" << ids;
+    qInfo() << "PASS 48M deferred pages, frame tools, PNG export and custom model menu" << ids;
     return 0;
 }

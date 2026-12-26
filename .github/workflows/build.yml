@@ -64,8 +64,8 @@ jobs:
           call run.cmd Tofu7_48M_Management --version || exit /b 1
       - run: ctest --test-dir build -C Release --output-on-failure
       # Two extra consecutive passes, never a retry after failure. Windows builds without FFmpeg.
-      - name: Repeat discovery stop checks
-        run: ctest --test-dir build -C Release -R '^discovery_ui$' --repeat until-fail:2 --no-tests=error --output-on-failure
+      - name: Repeat discovery and report permission checks
+        run: ctest --test-dir build -C Release -R '^(discovery_ui|policies)$' --repeat until-fail:2 --no-tests=error --output-on-failure
       - name: Repeat NVR pause checks
         if: runner.os != 'Windows'
         run: ctest --test-dir build -C Release -R '^nvr$' --repeat until-fail:2 --no-tests=error --output-on-failure
