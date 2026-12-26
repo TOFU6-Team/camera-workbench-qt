@@ -23,6 +23,14 @@ QStringList pipLabels() {
     return {lang("大图可见光", "Thermal in visible"), lang("红外", "Infrared"), lang("可见光", "Visible"),
             lang("融合", "Fusion"), lang("大图红外", "Visible in thermal")};
 }
+int modelValue(int code, int choice) {
+    if (choice < 0 || choice > 6 || code < 0 || code > 19)
+        return -1;
+    if (choice < 2)
+        return code / 10;
+    const int kind = code % 10;
+    return kind >= 2 && kind <= 6 ? kind : -1;
+}
 QString enumText(const QJsonValue &v, const QStringList &labels) {
     auto code = v.toInt(-1);
     return code < 0 ? QStringLiteral("—") : labels.value(code, QString("#%1").arg(code));
@@ -136,10 +144,7 @@ int ImageControls::reported() const {
         return -1;
     if (type() == Pip)
         return reportedPip;
-    if (type() != Model || selection() == 7 || reportedModel < 0 || reportedModel > 19)
-        return -1;
-    const int kind = reportedModel % 10;
-    return selection() < 2 ? reportedModel / 10 : (kind >= 2 && kind <= 6 ? kind : -1);
+    return type() == Model ? modelValue(reportedModel, selection()) : -1;
 }
 
 void ImageControls::draft() {
@@ -261,18 +266,25 @@ void ImageControls::observe(const QJsonObject &o, quint64 packet) {
     if (packet < source.fresh || !sameSession())
         return;
     const auto target = expectedType;
-    expectedType = 0;
     reportedPip = mode;
     reportedModel = model;
-    if (!error && (mode >= 0 || (model >= 0 && model <= 19)))
+    // An incomplete report can still describe the stream. It cannot verify
+    // a pending write or open a new write window for an unrelated field.
+    const int actual = target == Pip ? mode : modelValue(model, expectedValue);
+    const bool usable = target ? actual >= 0 : mode >= 0 || modelValue(model, 0) >= 0;
+    if (usable) {
+        expectedType = 0;
         fresh.start(30000);
+    }
     pending(false);
     if (error) {
         status->setText(lang("读取失败，未核实设备状态", "Read failed. Device state unverified."));
+    } else if (!usable) {
+        status->setText(target ? lang("未取得上次写入字段的有效回报，请重新读取。",
+                                     "Missing or invalid readback for the last write. Read again.")
+                               : lang("未取得有效的画中画或模型编号，仅显示已有参数。",
+                                      "No valid picture-in-picture or model code. Display only."));
     } else if (target) {
-        const auto actual = target == Pip ? reportedPip
-                            : reportedModel < 0 || reportedModel > 19 ? -1
-                            : expectedValue < 2 ? reportedModel / 10 : reportedModel % 10;
         status->setText(ui::text(actual == expectedValue ? "本次读回与上次写入值一致"
                                                          : "读回缺项或与上次写入值不同"));
     } else if (!current().admin) {
