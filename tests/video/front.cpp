@@ -45,6 +45,7 @@ class AlarmEvents final : public QObject {
 #include "drag_controls.h"
 #include "extensions.h"
 #include "sampling.h"
+#include "direct_preview.h"
 
 static int checkMediaSeparation() {
     QTemporaryDir temp;
@@ -236,6 +237,7 @@ int main(int argc, char **argv) {
         return checkDragControls();
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--sampling")
         return checkSamplingControls();
+    REQUIRE(checkDirectPreview() == 0);
     REQUIRE(checkMediaSeparation() == 0);
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--catalog")
         return 0;
@@ -344,9 +346,14 @@ int main(int argc, char **argv) {
     QObject::disconnect(buffer);
     REQUIRE(page.channelIdle(4));
     button("videoConfigure")->click();
+    auto *direct = page.findChild<QCheckBox *>("videoDirectPreview");
+    REQUIRE(direct && direct->isVisible() && !direct->isChecked());
+    direct->click();
+    REQUIRE(QSettings().value("video/directPreview").toBool());
     page.findChild<QComboBox *>("videoMode")->setCurrentIndex(3);
     page.findChild<QPushButton *>("videoStart")->click();
     REQUIRE(waitFor([&] { return !page.previewFrame(4).isNull(); }));
+    REQUIRE(page.previewFrame(4).format() == QImage::Format_RGB888);
     REQUIRE(!page.channelIdle(4));
     REQUIRE(page.selectedHost().isEmpty() && button("videoSnapshot")->isEnabled());
     const auto frame = page.previewFrame(4);
@@ -403,6 +410,10 @@ int main(int argc, char **argv) {
     REQUIRE(page.previewFrame(4).isNull() && activity.join(' ').contains("后重连"));
     REQUIRE(waitFor([&] { return page.selectedHost() == "127.0.0.1"; }, 11000));
     REQUIRE(hosts.count("4/127.0.0.1") == 2);
+    REQUIRE(page.previewFrame(4).format() == QImage::Format_RGB888);
+    direct->click();
+    REQUIRE(!QSettings().value("video/directPreview").toBool());
+    REQUIRE(page.previewFrame(4).format() == QImage::Format_RGB888);
     REQUIRE(waitFor([&] { return page.selectedHost().isEmpty(); }));
     REQUIRE(!page.channelIdle(4));
     REQUIRE(taken == collectedImages(samples.path()));

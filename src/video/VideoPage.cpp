@@ -659,7 +659,19 @@ struct VideoPage::Impl {
         hardware->setCurrentIndex(qMax(0, hardware->findData(media::selectedDecoder())));
         QObject::connect(hardware, &QComboBox::currentIndexChanged, page,
                          [this] { QSettings().setValue("video/hardware", hardware->currentData()); });
-        form->addRow("硬件解码", hardware);
+        auto *decoderOptions = new QHBoxLayout;
+        decoderOptions->addWidget(hardware, 1);
+        auto *direct = new QCheckBox(ui::english() ? "Direct RGB" : "RGB 直传");
+        direct->setObjectName("videoDirectPreview");
+        direct->setChecked(saved.value("video/directPreview", false).toBool());
+        direct->setToolTip(ui::english()
+                               ? "On next live preview, skip JPEG conversion. Uses more pipe bandwidth. "
+                                 "Audio and playback keep the compatible path."
+                               : "下次预览跳过 JPEG 转换，会增加进程间传输量。启用音频和回放时使用兼容模式。");
+        QObject::connect(direct, &QCheckBox::toggled, page,
+                         [](bool on) { QSettings().setValue("video/directPreview", on); });
+        decoderOptions->addWidget(direct);
+        form->addRow("硬件解码", decoderOptions);
         auto *pictureOptions = new QHBoxLayout;
         imageFlag = new QComboBox;
         imageFlag->setObjectName("videoImageFlag");
@@ -1679,6 +1691,7 @@ struct VideoPage::Impl {
     void applySourceOptions(Source &source, bool explicitAudio) {
         source.hardware = media::selectedDecoder();
         source.imageFlag = imageFlag->currentIndex();
+        source.directPreview = QSettings().value("video/directPreview", false).toBool();
         source.networkTimeoutMs = checkTime->currentData().toInt();
         if (!explicitAudio && source.mode == Source::Local)
             source.audio = audioDefault->isChecked();
