@@ -225,8 +225,25 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     });
     controls->setMinimumWidth(ui::english() ? 347 : 259);
     controls->setMaximumWidth(ui::english() ? 386 : 325);
-    if (auto *panel = qobject_cast<QScrollArea *>(controls))
+    if (auto *panel = qobject_cast<QScrollArea *>(controls)) {
         panel->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        // Native font metrics vary considerably. Fit the widest control row,
+        // reserving room for vertical scrolling without hiding the fallback bar.
+        auto fitControls = [panel] {
+            if (!panel->isVisible() || !panel->widget() || !panel->horizontalScrollBar()->maximum())
+                return;
+            const int content = qMax(panel->widget()->minimumSizeHint().width(),
+                                     panel->widget()->minimumWidth());
+            const int chrome = 2 * panel->frameWidth() + panel->verticalScrollBar()->sizeHint().width();
+            const int width = qMin(520, content + chrome);
+            if (width > panel->minimumWidth()) {
+                panel->setMaximumWidth(qMax(panel->maximumWidth(), width));
+                panel->setMinimumWidth(width);
+            }
+        };
+        connect(panel->horizontalScrollBar(), &QScrollBar::rangeChanged, panel, fitControls,
+                Qt::QueuedConnection);
+    }
     devices->setMinimumWidth(233);
     devices->setMaximumWidth(330);
     layout->addWidget(devices, 19);
