@@ -64,6 +64,7 @@ class TofuPage final : public QWidget {
     void deviceMessage(const QJsonObject &message);
 
   private:
+    bool hasPairingHandler() const;
     class Impl;
     std::unique_ptr<Impl> d;
 };

@@ -975,7 +975,7 @@ class TofuPage::Impl : public QObject {
     void editConnection() {
         if (requested || maintenance->busy())
             return;
-        if (!q->isSignalConnected(QMetaMethod::fromSignal(&TofuPage::pairedConnectionRequested))) {
+        if (!q->hasPairingHandler()) {
             note(ui::text("此窗口未接入控制服务。请使用主界面登录设备。"));
             return;
         }
@@ -2757,6 +2757,10 @@ class TofuPage::Impl : public QObject {
         }));
     }
 };
+
+bool TofuPage::hasPairingHandler() const {
+    return isSignalConnected(QMetaMethod::fromSignal(&TofuPage::pairedConnectionRequested));
+}
 
 TofuPage::TofuPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl>(this)) {
 }
