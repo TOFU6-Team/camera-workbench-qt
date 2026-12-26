@@ -53,7 +53,11 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           export TOFU_NO_INSTALL=1
-          test "$(./Start.command --version)" = "$(build/bin/camera --version)"
+          version=$(./Start.command --version)
+          echo "Source launcher version: $version"
+          test -n "$version"
+          test "$version" = "$(build/bin/camera --version)"
+          ./Start.command demo --json | python -c "import json,sys; assert json.load(sys.stdin)['example'] is True"
           ./run.sh Tofu7_48M_Management --version
       - name: Start from source on Windows
         if: runner.os == 'Windows'
