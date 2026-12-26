@@ -2220,8 +2220,10 @@ bool networkEditorChecks() {
         }
         QElapsedTimer lastBlock;
         lastBlock.start();
-        CHECK_NET(callback.write("R", 1) == 1 && expect(0x0E03) && lastBlock.elapsed() >= 195 &&
-                  !cancel->isEnabled());
+        CHECK_NET(callback.write("R", 1) == 1);
+        // Close from the simulated receiver so TIME_WAIT uses its ephemeral port, not 5555.
+        callback.disconnectFromHost();
+        CHECK_NET(expect(0x0E03) && lastBlock.elapsed() >= 195 && !cancel->isEnabled());
         send(0x0E03, zero);
         CHECK_NET(waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) &&
                   result->text().contains("传输已应答"));

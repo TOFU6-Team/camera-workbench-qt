@@ -278,7 +278,10 @@ bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
         return false;
     QElapsedTimer done;
     done.start();
-    device.write("R", 1);
+    if (device.write("R", 1) != 1)
+        return false;
+    // The simulated receiver closes first so the next table can still use port 5555.
+    device.disconnectFromHost();
     if (!expect(peer, encode(0x0D10)) || done.elapsed() < 190 || cancel->isEnabled())
         return false;
     peer->write(encode(0x0D10, QByteArray(1, 0)));
@@ -854,8 +857,17 @@ int main(int argc, char **argv) {
         controlBytes(peer))
         return fail("device history entered without issuing commands");
     qInfo() << "PASS joined history dialog uses the current paired session and waits for explicit read";
-    aux->write(frame);
-    if (!until([&] { return state(auxState, "已收到图像"); }))
+    // The decoder drops identical retransmissions. Require a new frame instead
+    // of accepting an old status label or depending on the speed of the GUI.
+    const auto freshPreview = [&](const QColor &color) {
+        const auto bytes = picture(color);
+        bool received = false;
+        QObject observer;
+        QObject::connect(tofuPage, &TofuPage::framesReceived, &observer, [&](quint64) { received = true; });
+        return !bytes.isEmpty() && aux->write(bytes) == bytes.size() &&
+               until([&] { return received && state(auxState, "已收到图像") && state(mainState, "已登录"); });
+    };
+    if (!freshPreview(QColor(45, 96, 205)))
         return fail("resume preview after event");
     QString frameId;
     if (preview->icon().isNull() || !clickVisible(preview) || !tofuPage->isVisible() ||
@@ -874,13 +886,20 @@ int main(int argc, char **argv) {
         if (list->isVisible() && list->currentItem() &&
             list->currentItem()->data(Qt::UserRole).toInt() == 0x0B34)
             selectedThreshold = true;
-    if (!selectedThreshold || !tableTrial(controller, peer, 512) || !clickVisible(monitor) ||
-        controlBytes(peer))
+    if (!selectedThreshold)
         return fail("48M address-matched 0B34 shortcut");
+    if (!tableTrial(controller, peer, 512))
+        return fail("512 byte table transfer");
+    if (!clickVisible(monitor) || controlBytes(peer))
+        return fail("return to monitor after table transfer");
     if (!operatePod(window, peer))
         return fail("pod choices or device reply");
     qInfo() << "PASS pod work modes, four palettes, five digital zooms, ratio, pitch, heading, rejection and "
                "cancel";
+    // Table and pod checks can outlast the preview's freshness window. Establish
+    // a live pair again before testing the effect of a different device's update.
+    if (!freshPreview(QColor(200, 30, 40)))
+        return fail("refresh paired preview before other device update");
     controller->networkRestartRequested("127.0.0.2");
     if (!state(mainState, "已登录") || !state(auxState, "已收到图像"))
         return fail("other device network update interrupted this pair");

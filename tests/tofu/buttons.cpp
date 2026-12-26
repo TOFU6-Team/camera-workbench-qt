@@ -1452,6 +1452,21 @@ int main(int argc, char **argv) {
     VERIFY(occupied.listen(QHostAddress::LocalHost, 5555));
     VERIFY(sendFirmware(1536, true, true) && !ctrl->bytesAvailable() && state->text().contains("端口"));
     occupied.close();
+    // On rejection and cancellation the sender closes first. An exclusive
+    // bind may be unavailable until TIME_WAIT expires (e.g. WinSock on Wine).
+    // Probe between scenarios only. Never retry the command or share the port.
+    auto callbackReleased = [&] {
+        QDeadlineTimer deadline(65000);
+        while (!occupied.listen(QHostAddress::LocalHost, 5555)) {
+            if (occupied.serverError() != QAbstractSocket::AddressInUseError || deadline.hasExpired()) {
+                qWarning() << "Callback listener unavailable" << occupied.errorString();
+                return false;
+            }
+            wait(200);
+        }
+        occupied.close();
+        return true;
+    };
     for (int size : {1536, 1024, -1, -2, -3, -4}) {
         VERIFY(sendFirmware(size > 0 ? size : 15, true, true));
         VERIFY(take(ctrl, offer));
@@ -1466,6 +1481,8 @@ int main(int argc, char **argv) {
         if (size == -1) {
             VERIFY(until([&] { return !transfer->isVisible(); }) && state->text().contains("0x03"));
             VERIFY(!pull.bytesAvailable());
+            pull.abort();
+            VERIFY(callbackReleased());
             continue;
         }
         const auto content = read(path);
@@ -1483,9 +1500,15 @@ int main(int argc, char **argv) {
                 pull.abort();
             VERIFY(until([&] { return !transfer->isVisible(); }) && !ctrl->bytesAvailable());
             VERIFY(state->text().contains(size == -2 ? "停止" : "中断"));
+            if (size == -2) {
+                pull.abort();
+                VERIFY(callbackReleased());
+            }
             continue;
         }
-        pull.write("R", 1);
+        VERIFY(pull.write("R", 1) == 1);
+        // Close from the simulated receiver so TIME_WAIT does not block 5555.
+        pull.disconnectFromHost();
         VERIFY(take(ctrl, CameraWire::encode(0x0E03)));
         VERIFY(!service.findChild<QPushButton *>("tofuCancelTransfer")->isVisible());
         ctrl->write(CameraWire::encode(0x0E03, QByteArray(1, size == -4 ? 3 : 0)));
