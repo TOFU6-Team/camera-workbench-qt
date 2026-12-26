@@ -894,9 +894,19 @@ int main(int argc, char **argv) {
             if (!replies.contains(code) ||
                 !take(ctrl, encode(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray{})))
                 return false;
-            ctrl->write(encode(code, replies.value(code)));
+            const auto reply = encode(code, replies.value(code));
+            if (i + 1 == replies.size()) {
+                // The separate data socket can be ready before the final
+                // control reply. Make this order deterministic in the fixture.
+                QTimer::singleShot(75, ctrl, [ctrl, reply] { ctrl->write(reply); });
+            } else {
+                ctrl->write(reply);
+            }
         }
-        if (!take(stream, reads))
+        if (!take(stream, reads) || !until([&] {
+                return ctrl->state() == QAbstractSocket::ConnectedState &&
+                       stream->state() == QAbstractSocket::ConnectedState && controller.canDragVideo();
+            }))
             return false;
         qInfo() << "Network readback" << field(0)->text() << field(1)->text() << field(2)->text();
         return !field(3)->text().isEmpty() && !field(4)->text().isEmpty() &&
@@ -1468,7 +1478,11 @@ int main(int argc, char **argv) {
         VERIFY(press("Restart"));
         answerRestart.stop();
         VERIFY(confirmed);
-        VERIFY(take(ctrl, CameraWire::encode(0x0E04)));
+        if (!take(ctrl, CameraWire::encode(0x0E04))) {
+            qCritical() << "Missing restart request" << attempt << state->text() << ctrl->state()
+                        << stream->state() << controller.canDragVideo();
+            return 1;
+        }
         ctrl->write(CameraWire::encode(0x0E04, QByteArray(1, 0)));
         VERIFY(until([&] { return stream->state() == QAbstractSocket::UnconnectedState; }));
         VERIFY(scheduled == attempt + 1 && countdown->isActive() == (attempt != 0));
