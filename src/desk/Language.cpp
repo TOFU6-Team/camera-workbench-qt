@@ -58,12 +58,17 @@ class Labels final : public QObject {
             edit->setPlaceholderText(text(edit->placeholderText()));
         if (auto *edit = qobject_cast<QPlainTextEdit *>(widget))
             edit->setPlaceholderText(text(edit->placeholderText()));
-        if (auto *spin = qobject_cast<QSpinBox *>(widget)) {
+        auto translateSpin = [](auto *spin) {
             QSignalBlocker block(spin);
+            spin->setPrefix(text(spin->prefix()));
             spin->setSuffix(text(spin->suffix()));
-            spin->setSpecialValueText(spin->specialValueText() == "关闭" ? "Off"
-                                                                         : text(spin->specialValueText()));
-        }
+            const auto special = spin->specialValueText();
+            spin->setSpecialValueText(special == "关闭" ? QStringLiteral("Off") : text(special));
+        };
+        if (auto *spin = qobject_cast<QSpinBox *>(widget))
+            translateSpin(spin);
+        else if (auto *spin = qobject_cast<QDoubleSpinBox *>(widget))
+            translateSpin(spin);
         if (auto *combo = qobject_cast<QComboBox *>(widget)) {
             combo->setPlaceholderText(text(combo->placeholderText()));
             const auto key = combo->objectName();

@@ -1,6 +1,7 @@
 #include "Isolation.h"
 #include "SimDevice.h"
 #include "desk/Workbench.h"
+#include "desk/Language.h"
 #include "ai/LocalAIPage.h"
 #include "device/DevicePage.h"
 #include "inspection/ReadOnlyWindow.h"
@@ -18,13 +19,13 @@ bool Workbench::attachSimulation(SimDevice &server) {
     if (!isolation::simulated() || !isolation::controlAllowed(p.ip, p.control) ||
         !isolation::dataAllowed(p.ip, p.data) || !store.profiles().isEmpty())
         return false;
-    p.name = "虚拟相机 01";
-    p.group = "离线演练";
+    p.name = ui::text("虚拟相机 01");
+    p.group = ui::text("离线演练");
     p.kind = "GSS";
     p.located = true;
     p.lon = 116.4;
     p.lat = 39.9;
-    p.note = "临时演练档案，位置与目标均为模拟数据";
+    p.note = ui::text("临时演练档案，位置与目标均为模拟数据");
     if (!store.save(p))
         return false;
     p = store.profiles().value(0);
@@ -36,7 +37,7 @@ bool Workbench::attachSimulation(SimDevice &server) {
 
     setWindowTitle("TOFU6 指挥系统  ·  离线演练");
     subtitle->setText("虚拟相机 01    /    临时数据");
-    auto *bar = new QToolBar("离线演练", this);
+    auto *bar = new QToolBar(ui::text("离线演练"), this);
     bar->setObjectName("practiceBar");
     bar->setMovable(false);
     bar->setFloatable(false);
@@ -48,7 +49,7 @@ bool Workbench::attachSimulation(SimDevice &server) {
     addToolBar(bar);
     auto *badge = new QLabel("离线演练");
     badge->setStyleSheet("font-weight:bold;color:#89f4d0");
-    badge->setToolTip(QString("仅限本机 127.0.0.1，控制端口 %1，数据端口 %2。退出时清除临时库与默认抓图。")
+    badge->setToolTip(ui::text("仅限本机 127.0.0.1，控制端口 %1，数据端口 %2。退出时清除临时库与默认抓图。")
                           .arg(p.control).arg(p.data));
     bar->addWidget(badge);
     auto *state = new QLabel("正在接入虚拟相机");
@@ -59,7 +60,7 @@ bool Workbench::attachSimulation(SimDevice &server) {
     notice->setObjectName("practiceMessages");
     notice->setReadOnly(true);
     notice->setMaximumBlockCount(250);
-    auto *panel = new QDockWidget("模拟通信记录  ·  仅保留最近 250 条", this);
+    auto *panel = new QDockWidget(ui::text("模拟通信记录  ·  仅保留最近 250 条"), this);
     panel->setWidget(notice);
     panel->setFeatures(QDockWidget::DockWidgetClosable);
     addDockWidget(Qt::BottomDockWidgetArea, panel);
@@ -89,10 +90,10 @@ bool Workbench::attachSimulation(SimDevice &server) {
         server.setRejectWrites(mode == 2);
         server.setStreaming(mode != 3);
         server.setSilent(mode == 4);
-        notice->appendPlainText("切换至" + fault->currentText());
-        state->setText(!tofu->connectedPort() ? QStringLiteral("数据已断开")
+        notice->appendPlainText(ui::text("切换至%1").arg(fault->currentText()));
+        state->setText(!tofu->connectedPort() ? ui::text("数据已断开")
                        : mode >= 3            ? fault->currentText()
-                                              : QStringLiteral("等待新图像"));
+                                              : ui::text("等待新图像"));
     });
     button("模拟掉线", "practiceDrop", [&server] { server.dropClients(); });
     button("恢复连接", "practiceReconnect", [this, plan, fault] {
@@ -107,17 +108,18 @@ bool Workbench::attachSimulation(SimDevice &server) {
     });
     button("通信记录", "practiceLog", [panel] { panel->setVisible(!panel->isVisible()); });
 
-    connect(device, &DevicePage::monitorEnded, state, [state] { state->setText("控制已断开"); });
+    connect(device, &DevicePage::monitorEnded, state, [state] { state->setText(ui::text("控制已断开")); });
     connect(tofu, &TofuPage::previewReset, state, [this, state] {
-        state->setText(tofu->connectedPort() ? "等待新图像" : "数据已断开");
+        state->setText(ui::text(tofu->connectedPort() ? "等待新图像" : "数据已断开"));
     });
     connect(tofu, &TofuPage::dataStatus, state, [this, state](const QString &, int, const QString &) {
         if (!tofu->connectedPort())
-            state->setText("数据已断开");
+            state->setText(ui::text("数据已断开"));
     });
     connect(tofu, &TofuPage::framesReceived, state, [state, fault](quint64 count) {
         if (fault->currentIndex() < 3)
-            state->setText(QString("本次已接收 %1 帧").arg(count));
+            state->setText(ui::english() && count == 1 ? QStringLiteral("1 frame received")
+                                                       : ui::text("本次已接收 %1 帧").arg(count));
     });
     findChild<QComboBox *>("desktop/imageAlarmStyle")->setCurrentIndex(1);
     video->findChild<QCheckBox *>("videoAlarmPhoto")->setChecked(true);
