@@ -23,6 +23,26 @@ template<class F> bool until(F done) {
         wait(10);
     return done();
 }
+// A loopback peer may receive a heartbeat while returning a deliberately
+// fragmented frame. Queue its replies on that socket until the frame is whole.
+constexpr auto pendingPongs = "fixtureDeferredPongs";
+bool beginSplit(QTcpSocket *socket, const QByteArray &prefix) {
+    if (socket->property(pendingPongs).isValid())
+        return false;
+    socket->setProperty(pendingPongs, QByteArray());
+    if (socket->write(prefix) != prefix.size())
+        return false;
+    socket->flush();
+    return true;
+}
+bool endSplit(QTcpSocket *socket, const QByteArray &suffix) {
+    const auto queued = socket->property(pendingPongs);
+    if (!queued.isValid())
+        return false;
+    socket->setProperty(pendingPongs, QVariant());
+    const auto bytes = suffix + queued.toByteArray();
+    return socket->write(bytes) == bytes.size();
+}
 QByteArray picture(const QByteArray &jpg, int index) {
     QByteArray h(25, 0);
     h.replace(0, 3, QByteArray::fromHex("eb900d"));
@@ -510,7 +530,11 @@ int main(int argc, char **argv) {
     auto acknowledgePulse = [](QTcpSocket *peer, const QByteArray &pulse, const QByteArray &reply) {
         while (peer->bytesAvailable() >= pulse.size() && peer->peek(pulse.size()) == pulse) {
             peer->read(pulse.size());
-            peer->write(reply);
+            const auto queue = peer->property(pendingPongs);
+            if (queue.isValid())
+                peer->setProperty(pendingPongs, queue.toByteArray() + reply);
+            else
+                peer->write(reply);
             qInfo() << "Loopback heartbeat" << pulse.toHex();
         }
     };
@@ -1185,7 +1209,7 @@ int main(int argc, char **argv) {
             return tofu::request(5, {{"ControlType", "ZoomInfo"}, {"Latitude", lat}, {"Longitude", lon}});
         };
         const auto echo = zoom("23.7654321s", "72.1234567W");
-        stream->write(echo.left(11));
+        VERIFY(beginSplit(stream, echo.left(11)));
         wait(30);
         VERIFY(!stream->bytesAvailable() && act(true, true) && !write->isEnabled() &&
                note->text().contains("已发送") && take(stream, packet) && timeout->isActive());
@@ -1195,7 +1219,7 @@ int main(int argc, char **argv) {
                       zoom("23.7654322S", "72.1234567W") + packet + echo.left(17));
         wait(40);
         VERIFY(!stream->bytesAvailable() && !write->isEnabled() && note->text().contains("等待同值"));
-        stream->write(echo.mid(17));
+        VERIFY(endSplit(stream, echo.mid(17)));
         VERIFY(until([&] { return write->isEnabled(); }) && note->text().contains("上报坐标相同") &&
                !timeout->isActive() && !locations.profiles().first().located);
         auto withFields = QJsonDocument::fromJson(body).object();
@@ -1276,10 +1300,10 @@ int main(int argc, char **argv) {
     });
     VERIFY(queryDays());
     auto valid = reply({nextDay, day});
-    stream->write(valid.left(11));
+    VERIFY(beginSplit(stream, valid.left(11)));
     wait(25);
     VERIFY(!readHistory->isEnabled() && !rows->rowCount());
-    stream->write(valid.mid(11));
+    VERIFY(endSplit(stream, valid.mid(11)));
     VERIFY(until([&] { return exportHistory->isEnabled(); }) && rows->rowCount() == 48 &&
            rows->item(0, 0)->text() == "2026-02-28" && rows->item(47, 0)->text() == "2026-03-01" &&
            rows->item(47, 2)->text() == "23" && exportHistory->isVisible());
@@ -1345,17 +1369,25 @@ int main(int argc, char **argv) {
             }
             packets += tofu::request(13, write);
         }
-        if (!take(stream, packets + tofu::request(12)))
+        if (!take(stream, packets + tofu::request(12))) {
+            qWarning() << "Reset requests" << infrared << mismatch << state->text();
             return false;
+        }
         const auto reading = tofu::request(12, reply);
-        stream->write(reading.left(6));
-        stream->flush();
-        wait(10);
-        if (!field(0)->isReadOnly())
+        if (!beginSplit(stream, reading.left(6)))
             return false;
-        stream->write(reading.mid(6));
-        return until([&] { return !field(0)->isReadOnly(); }) &&
-               state->text().contains(mismatch ? "不符" : "回读一致");
+        // Force a pulse between the length bytes, even on a fast runner.
+        if (!service.send8089(17) || !until([&] {
+                return stream->property(pendingPongs).toByteArray().startsWith(tofu::request(18));
+            }))
+            return false;
+        wait(10);
+        if (!field(0)->isReadOnly() || !endSplit(stream, reading.mid(6)))
+            return false;
+        const bool done = until([&] { return !field(0)->isReadOnly(); });
+        qInfo() << "Reset with heartbeat" << infrared << mismatch << state->text()
+                << params48->item(4, 1)->text();
+        return done && state->text().contains(mismatch ? "不符" : "回读一致");
     };
     VERIFY(checkReset(true, true) && params48->item(4, 1)->text() == "44");
     VERIFY(checkReset(true, false) && params48->item(4, 1)->text() == "30");
