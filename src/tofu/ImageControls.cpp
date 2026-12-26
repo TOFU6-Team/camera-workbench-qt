@@ -55,10 +55,10 @@ QString describe(const QJsonObject &o) {
 }
 } // namespace
 
-ImageControls::ImageControls(std::function<Session()> session,
+ImageControls::ImageControls(QLabel *model, std::function<Session()> session,
                              std::function<bool(int, const QJsonObject &)> send)
     : QGroupBox(lang("设备图像参数 · TJSON", "Device image settings · TJSON")),
-      current(std::move(session)), transmit(std::move(send)) {
+      current(std::move(session)), transmit(std::move(send)), modelLabel(model) {
     auto *grid = new QGridLayout(this);
     details = line("protocolImageInfo");
     grid->addWidget(details, 0, 0, 1, 2);
@@ -97,12 +97,15 @@ ImageControls::ImageControls(std::function<Session()> session,
     connect(read, &QPushButton::clicked, this, &ImageControls::query);
     connect(apply, &QPushButton::clicked, this, &ImageControls::write);
     fresh.setSingleShot(true);
+    fresh.setTimerType(Qt::PreciseTimer);
     connect(&fresh, &QTimer::timeout, this, [this] {
+        clearReadback();
         draft();
         status->setText(lang("参数已过期，请重新读取。", "Settings expired. Read again."));
     });
     timeout.setSingleShot(true);
     connect(&timeout, &QTimer::timeout, this, [this] {
+        clearReadback();
         pending(false);
         status->setText(lang("读取超时，未核实设备状态", "Read timed out. Device state unverified."));
     });
@@ -179,16 +182,27 @@ void ImageControls::pending(bool active) {
     read->setEnabled(!active);
     draft();
 }
-void ImageControls::reset() {
+void ImageControls::clearReadback() {
+    // Invalidate both the summary and the separate model label. Keep the
+    // operator's draft and the expected readback across timeouts.
     fresh.stop();
+    reportedPip = reportedModel = -1;
+    details->setText(lastReportTime.isEmpty()
+                         ? lang("等候图像参数回报", "Waiting for image settings")
+                         : lang("参数未核实 · 上次回报 %1", "Unverified · last report %1").arg(lastReportTime));
+    modelLabel->setText(lastReportTime.isEmpty() ? ui::text("未收到设备模型编号")
+                                                 : lang("模型编号未核实", "Model code unverified"));
+}
+void ImageControls::reset() {
+    lastReportTime.clear();
+    clearReadback();
     expectedType = 0;
-    reportedModel = reportedPip = -1;
     source = {};
-    details->setText(lang("等候图像参数回报", "Waiting for image settings"));
     pending(false);
 }
 void ImageControls::cancelRead() {
-    fresh.stop();
+    if (fresh.isActive() || timeout.isActive())
+        clearReadback();
     draft();
     if (timeout.isActive()) {
         pending(false);
@@ -205,13 +219,13 @@ void ImageControls::query() {
     if (!isVisible() || busy())
         return;
     const auto before = current();
+    clearReadback();
+    draft();
     if (before.endpoint.isEmpty() || !transmit(5, {})) {
         status->setText(ui::text("请先联动同一设备并等待通道空闲"));
         return;
     }
-    fresh.stop();
     source = before;
-    reportedPip = reportedModel = -1;
     pending(true);
     status->setText(lang("正在读取图像参数…", "Reading image settings…"));
 }
@@ -241,15 +255,18 @@ void ImageControls::write() {
         status->setText(ui::text("会话已变化或发送失败，未确认结果"));
         return;
     }
-    fresh.stop();
+    clearReadback();
     expectedType = frameType;
     expectedValue = wanted;
-    reportedPip = reportedModel = -1;
     draft();
     status->setText(lang("已发送。请重新读取图像参数核对。", "Sent. Read image settings again to verify."));
 }
-void ImageControls::observe(const QJsonObject &o, quint64 packet) {
+bool ImageControls::observe(const QJsonObject &o, quint64 packet) {
+    if (timeout.isActive() && (packet < source.fresh || !sameSession()))
+        return false;
     const bool error = o.contains("Error");
+    if (!error)
+        lastReportTime = QTime::currentTime().toString("HH:mm:ss");
     details->setText(error ? lang("设备返回错误", "Device reported an error") : describe(o));
     const auto pip = o.value("PipShow").toInt(-1);
     const int model = error ? -1 : o.value("Model").toInt(-1);
@@ -261,10 +278,8 @@ void ImageControls::observe(const QJsonObject &o, quint64 packet) {
             draft();
             status->setText(lang("图像参数已变化，请重新读取。", "Settings changed. Read again."));
         }
-        return;
+        return true;
     }
-    if (packet < source.fresh || !sameSession())
-        return;
     const auto target = expectedType;
     reportedPip = mode;
     reportedModel = model;
@@ -293,5 +308,6 @@ void ImageControls::observe(const QJsonObject &o, quint64 packet) {
         status->setText(lang("已读取。30 秒内仅可写入能核对的字段。",
                              "Read complete. Only verifiable settings can be changed for 30 s."));
     }
+    return true;
 }
 } // namespace tofu

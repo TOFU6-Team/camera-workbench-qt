@@ -102,7 +102,7 @@ ProtocolPanel::ProtocolPanel(std::function<Session()> session,
     live->addWidget(vendor);
     layout->addWidget(stream);
 
-    image = new ImageControls(current, [this](int type, const QJsonObject &value) {
+    image = new ImageControls(model, current, [this](int type, const QJsonObject &value) {
         stopLoop();
         if (pending.isActive() || !transmit(type, value))
             return false;
@@ -383,7 +383,8 @@ void ProtocolPanel::onAck(int status) {
 
 void ProtocolPanel::onReport(int type, const QJsonObject &obj, quint64 packet) {
     if ((type == 1 || type == 5) && obj["ControlType"] == "ImageSetting") {
-        image->observe(obj, packet);
+        if (!image->observe(obj, packet))
+            return;
         // The category in a report is the units digit, not the complete
         // selection index of the separate write command.
         const int code = obj.value("Model").toInt(-1);

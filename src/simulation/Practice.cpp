@@ -84,13 +84,15 @@ bool Workbench::attachSimulation(SimDevice &server) {
     fault->setObjectName("practiceFault");
     fault->addItems({"正常应答", "分片应答", "拒绝写入", "暂停图像", "不应答"});
     bar->addWidget(fault);
-    connect(fault, &QComboBox::currentIndexChanged, this, [&server, state, notice, fault](int mode) {
+    connect(fault, &QComboBox::currentIndexChanged, this, [this, &server, state, notice, fault](int mode) {
         server.setFragmented(mode == 1);
         server.setRejectWrites(mode == 2);
         server.setStreaming(mode != 3);
         server.setSilent(mode == 4);
         notice->appendPlainText("切换至" + fault->currentText());
-        state->setText(mode >= 3 ? fault->currentText() : QStringLiteral("等待新图像"));
+        state->setText(!tofu->connectedPort() ? QStringLiteral("数据已断开")
+                       : mode >= 3            ? fault->currentText()
+                                              : QStringLiteral("等待新图像"));
     });
     button("模拟掉线", "practiceDrop", [&server] { server.dropClients(); });
     button("恢复连接", "practiceReconnect", [this, plan, fault] {
@@ -106,10 +108,16 @@ bool Workbench::attachSimulation(SimDevice &server) {
     button("通信记录", "practiceLog", [panel] { panel->setVisible(!panel->isVisible()); });
 
     connect(device, &DevicePage::monitorEnded, state, [state] { state->setText("控制已断开"); });
-    connect(tofu, &TofuPage::previewReset, state, [state] { state->setText("等待新图像"); });
-    connect(tofu, &TofuPage::imageReady, state, [state, fault, count = 0]() mutable {
+    connect(tofu, &TofuPage::previewReset, state, [this, state] {
+        state->setText(tofu->connectedPort() ? "等待新图像" : "数据已断开");
+    });
+    connect(tofu, &TofuPage::dataStatus, state, [this, state](const QString &, int, const QString &) {
+        if (!tofu->connectedPort())
+            state->setText("数据已断开");
+    });
+    connect(tofu, &TofuPage::framesReceived, state, [state, fault](quint64 count) {
         if (fault->currentIndex() < 3)
-            state->setText(QString("已接收 %1 帧").arg(++count));
+            state->setText(QString("本次已接收 %1 帧").arg(count));
     });
     findChild<QComboBox *>("desktop/imageAlarmStyle")->setCurrentIndex(1);
     video->findChild<QCheckBox *>("videoAlarmPhoto")->setChecked(true);

@@ -158,6 +158,14 @@ int main(int argc, char **argv) {
     CHECK(waitFor([&] { return alarms == 1 && rows("告警") == 1; }));
     QDirIterator photos(tmp.filePath("media"), {"*.jpg", "*.jpeg"}, QDir::Files, QDirIterator::Subdirectories);
     CHECK(photos.hasNext() && QImage(photos.next()).size() == QSize(480, 270));
+    button("practiceAlarm");
+    CHECK(waitFor([&] { return alarms == 2 && rows("告警") == 2; }));
+    {
+        QSqlQuery last(store.db);
+        CHECK(last.exec("SELECT data FROM event WHERE kind='告警' ORDER BY id DESC LIMIT 1") && last.next());
+        const auto event = QJsonDocument::fromJson(last.value(0).toByteArray()).object();
+        CHECK(event["SnapshotSkipped"] == "interval" && event["SnapshotGapSeconds"] == 2);
+    }
     button("practiceEvents");
     CHECK(!tofu->isVisible());
     button("practicePreview");
@@ -211,6 +219,14 @@ int main(int argc, char **argv) {
     auto *model = tofu->findChild<QLabel *>("protocolModel");
     CHECK(model && write(6) && state->text().contains("值一致") && model->text().contains("鸟类"));
     capture(&window, "model-readback.png");
+    button("practiceInspect");
+    auto *bird = window.findChild<ReadOnlyWindow *>();
+    CHECK(bird && bird->isVisible());
+    button("readOnlyStart");
+    CHECK(waitFor([&] { return bird->findChild<QLabel *>("readOnlyValue6")->text() == "0x27"; }));
+    CHECK(bird->findChild<QLabel *>("readOnlyValue4")->text().contains("鸟"));
+    capture(bird, "bird-inspection.png");
+    bird->close();
     tabs->setCurrentIndex(0);
     button("practiceAI");
     auto *ai = window.findChild<LocalAIPage *>();
@@ -251,6 +267,13 @@ int main(int argc, char **argv) {
     CHECK(fault->currentIndex() == 0 && !trap.hasPendingConnections());
     tabs->setCurrentIndex(5);
     CHECK(refresh() && model->text().contains("鸟类"));
+    button("stopAll");
+    auto *summary = window.findChild<QLabel *>("practiceState");
+    CHECK(!tofu->connectedPort() && summary && summary->text() == "数据已断开");
+    for (int mode : {3, 1, 0}) {
+        fault->setCurrentIndex(mode);
+        CHECK(summary->text() == "数据已断开");
+    }
     window.close();
     CHECK(!tofu->connectedPort());
     qInfo() << "PASS startup, isolation, dual login, frames, alarm archive, read-only window and recovery";

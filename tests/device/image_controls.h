@@ -23,10 +23,11 @@ bool imageControls(const QString &screens) {
     auto *field = page.findChild<QComboBox *>("protocolImageField");
     auto *choice = page.findChild<QComboBox *>("protocolImageValue");
     auto *status = page.findChild<QLabel *>("protocolImageStatus");
+    auto *model = page.findChild<QLabel *>("protocolModel");
     auto *info = page.findChild<QLabel *>("protocolImageInfo");
     auto *range = page.findChild<QLabel *>("protocolRange");
     auto *preview = page.findChild<QPlainTextEdit *>("protocolImagePreview");
-    CHECK(read && write && field && choice && status && info && range && preview);
+    CHECK(read && write && field && choice && status && info && range && preview && model);
     CHECK(!write->isEnabled() && read->isEnabled() && sent.isEmpty());
     CHECK(decoder.feed(tofu::request(1, {{"ControlType", "ZoomInfo"}, {"PTZInfoH", 332.5},
                                          {"PTZInfoV", -33.1}, {"CamShowMode", 1}, {"Longitude", "-120.125"},
@@ -62,7 +63,14 @@ bool imageControls(const QString &screens) {
         });
     };
     session.admin = true;
-    CHECK(refresh(report));
+    CHECK(refresh(report) && model->text().contains("无人机"));
+    read->click();
+    CHECK(!write->isEnabled() && !info->text().contains("1440P") && !model->text().contains("无人机"));
+    spin(3300);
+    CHECK(read->isEnabled() && status->text().contains("超时") && !write->isEnabled() &&
+          info->text().contains("上次回报") && model->text().contains("未核实"));
+    CHECK(sent.size() == 1 && sent.takeFirst() == query);
+    CHECK(refresh(report) && model->text().contains("无人机") && info->text().contains("1440P"));
     choice->setCurrentIndex(2);
     CHECK(!write->isEnabled());
     choice->setCurrentIndex(4);

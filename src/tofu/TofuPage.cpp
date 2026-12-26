@@ -557,6 +557,8 @@ class TofuPage::Impl : public QObject {
 
     TofuPage *q;
     Canvas *canvas = new Canvas;
+    QLabel *frameNotice = new QLabel(canvas->viewport());
+    bool stalled = false;
     QLineEdit *host = new QLineEdit;
     QSpinBox *port = new QSpinBox;
     QPushButton *pair = new QPushButton("双口接入…");
@@ -875,7 +877,14 @@ class TofuPage::Impl : public QObject {
             g->addWidget(l);
         }
         g->addWidget(filter);
+        frameNotice->setObjectName("tofuFrameNotice");
+        frameNotice->setAttribute(Qt::WA_TransparentForMouseEvents);
+        frameNotice->setTextFormat(Qt::PlainText);
+        frameNotice->setStyleSheet("background: #542e12; color: #ffe3aa; padding: 4px 8px; border-radius: 3px");
+        frameNotice->move(7, 7);
+        frameNotice->hide();
         follow->setChecked(true);
+        connect(follow, &QCheckBox::toggled, this, [this] { updateFrameNotice(); });
         connect(follow, &QCheckBox::clicked, this, [this](bool enabled) {
             if (enabled) {
                 canvas->clearDrafts();
@@ -2144,6 +2153,12 @@ class TofuPage::Impl : public QObject {
                 lost("连接错误 · " + socket.errorString());
         });
         connect(&clock, &QTimer::timeout, this, [this] {
+            updateFrameNotice();
+            if (sawPicture && !stalled && !frames.isEmpty() && frames.last().receivedAt.isValid() &&
+                frames.last().receivedAt.elapsed() >= TofuPage::StaleFrameMs) {
+                stalled = true;
+                emit q->dataStatus(hostName, activePort, ui::english() ? "No new images" : "画面停更");
+            }
             const bool modern = protocol->vendorTiming() && socket.state() == QAbstractSocket::ConnectedState;
             if (!modern && lastRx.elapsed() >= 11000) {
                 lost("设备超时");
@@ -2474,7 +2489,9 @@ class TofuPage::Impl : public QObject {
         if (follow->isChecked())
             times->scrollToTop();
         rebuild(follow->isChecked(), prior);
-        if (!sawPicture) {
+        emit q->framesReceived(shots);
+        if (!sawPicture || stalled) {
+            stalled = false;
             sawPicture = true;
             refreshPosition();
             channel("已收到图像");
@@ -2501,6 +2518,8 @@ class TofuPage::Impl : public QObject {
         guidance->setRowCount(0);
         guideCount = 0;
         shots = 0;
+        stalled = false;
+        frameNotice->hide();
         infos.clear();
         autoPaths.clear();
         earlyTargets.clear();
@@ -2576,7 +2595,25 @@ class TofuPage::Impl : public QObject {
             table->setCurrentCell(qMax(0, selected), 0);
         render();
     }
+    void updateFrameNotice() {
+        // Receiving, rendering and reviewing a cached frame are independent.
+        // Show the age of the actual displayed frame, even when the socket is busy.
+        const auto age = displayed.receivedAt.isValid() ? displayed.receivedAt.elapsed() : -1;
+        const bool review = onlineView && !follow->isChecked();
+        if (!onlineView || canvas->previewImage.isNull() || age < 0 ||
+            (!review && age < TofuPage::StaleFrameMs)) {
+            frameNotice->hide();
+            return;
+        }
+        const auto message = review ? (ui::english() ? "Review · %1s ago" : "历史回看 · %1 秒前")
+                                    : (ui::english() ? "Still frame · %1s ago" : "画面停更 · %1 秒前");
+        frameNotice->setText(QString::fromUtf8(message).arg(age / 1000));
+        frameNotice->adjustSize();
+        frameNotice->show();
+        frameNotice->raise();
+    }
     void updateFrameControls() {
+        updateFrameNotice();
         const int row = table->currentRow();
         previousFrame->setEnabled(row > 0);
         nextFrame->setEnabled(row >= 0 && row + 1 < table->rowCount());
@@ -2887,13 +2924,19 @@ QImage TofuPage::previewFrame(QString *frameId) const {
     if (frameId) {
         frameId->clear();
         if (!d->canvas->previewImage.isNull()) {
-            const QString source = d->onlineView                 ? "设备接收"
+            const QString source = d->onlineView ? (followingLive() ? "设备接收" : "历史回看")
                                    : d->displayed.path.isEmpty() ? "合成演示"
                                                                  : "本地回放";
             *frameId = d->displayed.id + " · " + source;
         }
     }
     return d->canvas->previewImage;
+}
+bool TofuPage::followingLive() const {
+    return d->requested && d->onlineView && d->follow->isChecked();
+}
+qint64 TofuPage::previewAgeMs() const {
+    return hasPreview() && d->displayed.receivedAt.isValid() ? d->displayed.receivedAt.elapsed() : -1;
 }
 bool TofuPage::hasPreview() const {
     return !d->canvas->previewImage.isNull();

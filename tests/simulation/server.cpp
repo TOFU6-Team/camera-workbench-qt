@@ -116,6 +116,7 @@ int main(int argc, char **argv) {
     data.write(request(5) + request(12) + request(14) + request(17));
     CHECK(waitFor([&] { return reports.contains("GetIgnoreArea") && pictures >= 2; }) && valid);
     CHECK(reports.value("ImageSetting").value("WorkMode") == 2);
+    CHECK(reports.value("ImageSetting").value("Model") == 14); // thermal, drone
     CHECK(reports.value("48MTofu7Getting").value("Tofu6ExpectedSize") == 48);
     CHECK(session.request(0x0D0C, panoramaHeading(7, 1234, false)) &&
           session.request(0x0D0C, presetCommand(7, Preset::Set, 2)) &&
@@ -152,9 +153,31 @@ int main(int argc, char **argv) {
     acks.clear();
     data.write(request(7, {{"ControlType", "PipShowSetting"}, {"PipShow", 16}}) +
                request(8, {{"ControlType", "ModelSetting"}, {"Model", 6}}) + request(5));
-    CHECK(waitFor([&] { return reports.value("ImageSetting").value("Model") == 6; }));
+    CHECK(waitFor([&] { return reports.value("ImageSetting").value("Model") == 16; }));
     CHECK(reports.value("ImageSetting").value("PipShow") == 4 && acks == QList<int>({0, 0}));
     acks.clear();
+    auto checkModel = [&](int expected) {
+        responses.remove(0x0B1E);
+        return session.request(0x0B1E) && waitFor([&] { return session.idle(); }) &&
+               responses.value(0x0B1E) == QByteArray(1, 0) + char(expected);
+    };
+    CHECK(checkModel(0x17)); // 8089 bird preserves thermal band.
+    auto choosePreset = [&](int preset, int expected, int ack = 0) {
+        reports.remove("ImageSetting");
+        data.write(request(8, {{"ControlType", "ModelSetting"}, {"Model", preset}}) + request(5));
+        return waitFor([&] { return reports.value("ImageSetting").value("Model") == expected; }) &&
+               acks.size() == 1 && acks.takeFirst() == ack;
+    };
+    CHECK(choosePreset(0, 6) && checkModel(0x27));
+    server.setRejectWrites(true);
+    CHECK(choosePreset(4, 6, 2) && checkModel(0x27));
+    server.setRejectWrites(false);
+    for (int n = 2; n <= 6; ++n)
+        CHECK(choosePreset(n, n) && checkModel(0x20 + n + 1));
+    CHECK(session.request(0x0B1F, QByteArray(1, 3)) && checkModel(0x23));
+    reports.remove("ImageSetting");
+    data.write(request(5));
+    CHECK(waitFor([&] { return reports.value("ImageSetting").value("Model") == 2; }));
     data.write(request(0x21, {{"ControlType", "SetMinFocalLength"}, {"MinVisFL", 3.5}}) +
                request(0x22) + request(0x20, {{"ControlType", "SetLatlng"}, {"Latitude", "23.7654321S"},
                                               {"Longitude", "72.1234567W"}}) + request(5));

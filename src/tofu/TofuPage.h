@@ -30,6 +30,9 @@ class TofuPage final : public QWidget {
     QString currentHost() const;
     int connectedPort() const;
     bool hasPreview() const;
+    static constexpr int StaleFrameMs = 2000;
+    bool followingLive() const;
+    qint64 previewAgeMs() const; // -1 when no timestamped frame is on screen.
     QImage previewFrame(QString *frameId = nullptr) const;
     void connectDevice(const QString &ip, int port = 8089);
     bool send8089(int type, const QJsonObject &body = {});
@@ -45,6 +48,7 @@ class TofuPage final : public QWidget {
     static QJsonObject unpack(const QString &file, const QString &destination);
   signals:
     void imageReady();
+    void framesReceived(quint64 total); // Per connection, independent of presentation and filters.
     void alarmImage(const QString &ip, int dataPort, const QByteArray &jpeg);
     void deviceDetailsRequested();
     void thresholdDetailsRequested(const QString &ip);
