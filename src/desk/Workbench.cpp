@@ -1266,11 +1266,15 @@ void Workbench::setPage(int i) {
     headings.value(i, headings[3])->setChecked(true);
     if (sections.contains(i))
         sections[i]->setChecked(true);
+    // Never lay out the wider playback panel alongside both monitor sidebars.
+    // That transient minimum width can push the disconnect button off screen.
+    if (i == 0)
+        video->setPlayback(false);
     devices->setVisible(i == 0 && !immersive);
     controls->setVisible(i == 0 && !immersive);
     link->setVisible(i == 1 || i == 2);
-    if (i == 0 || i == 9)
-        video->setPlayback(i == 9);
+    if (i == 9)
+        video->setPlayback(true);
     if (i == 5)
         events->refresh();
     if (i == 7)

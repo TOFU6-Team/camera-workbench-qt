@@ -278,6 +278,20 @@ int main(int argc, char **argv) {
     logs->findChild<QPushButton *>("journalReset")->click();
     VERIFY(table->rowCount() == 28 &&
            logs->findChild<QDateEdit *>("periodFrom")->date() <= QDate::currentDate());
+    auto *format = logs->findChild<QComboBox *>("journalOutputMode");
+    VERIFY(format);
+    format->setCurrentIndex(1);
+    search->setText("审查记录 03");
+    filter->click();
+    moreLogs->click();
+    VERIFY(moreLogs->text().contains("已应用") && table->rowCount() == 1);
+    moreLogs->click();
+    logs->findChild<QPushButton *>("journalReset")->click();
+    moreLogs->click();
+    VERIFY(search->text().isEmpty() && table->rowCount() == 28 && format->currentIndex() == 1 &&
+           moreLogs->text().contains("完整明细") && !moreLogs->text().contains("已应用"));
+    moreLogs->click();
+    format->setCurrentIndex(0);
     auto records = [&] {
         return QSqlQuery("SELECT id,stamp,module,source,note FROM diary ORDER BY id", store.db);
     };
@@ -380,6 +394,13 @@ int main(int argc, char **argv) {
     }
     for (auto size : {QSize(1024, 640), QSize(1280, 720), QSize(1440, 822)}) {
         window.resize(size);
+        VERIFY(open("视频监控"));
+        const int monitorWidth = window.width();
+        VERIFY(open("视频回放"));
+        const int playbackWidth = window.width();
+        VERIFY(open("视频监控") && window.width() <= qMax(monitorWidth, playbackWidth));
+        auto *stop = window.findChild<QPushButton *>("stopAll");
+        VERIFY(stop && stop->isVisible() && window.rect().contains(stop->mapTo(&window, stop->rect().center())));
         for (auto name : QStringList{"视频监控", "视频回放", "电子地图", "日志查询", "系统设置", "设备参数",
                                      "ONVIF", "目标与告警", "本地识别", "48M 管理"}) {
             VERIFY(open(name));

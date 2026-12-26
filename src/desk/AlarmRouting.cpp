@@ -102,6 +102,11 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
                 info.insert("File", QFileInfo(file).fileName());
                 report(ui::text("已保存设备告警图  ·  ") + QFileInfo(file).fileName());
             }
+        } else {
+            // An intentionally skipped image is distinct from a failed disk write.
+            info.insert("SnapshotSkipped", save ? "interval" : "disabled");
+            if (save)
+                info.insert("SnapshotGapSeconds", gap / 1000);
         }
         if (store.ingest(ip, info, &id, channel))
             store.log("告警", "收到 EB 92 04 设备告警图", ip, channel);
