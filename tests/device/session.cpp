@@ -2051,9 +2051,9 @@ bool networkEditorChecks() {
     tabs->setCurrentIndex(1);
     tabs->setCurrentIndex(0);
     CHECK_NET(!waitFor([&] { return controlBytes(peer); }, 90));
-    tabs->setCurrentIndex(1);
     QElapsedTimer delay;
     delay.start();
+    tabs->setCurrentIndex(1);
     CHECK_NET(expect(0x0B21) && delay.elapsed() >= 45 && !page.canDragVideo());
     send(0x0B21, QByteArray(25, 0));
     CHECK_NET(waitFor([&] { return events.contains("图像融合 已读取"); }));

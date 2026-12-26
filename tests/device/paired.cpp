@@ -885,6 +885,7 @@ int main(int argc, char **argv) {
     auto *tabs = tofuPage->findChild<QTabWidget *>("tofuPages");
     auto *restart = tofuPage->findChild<QPushButton *>("tofuRestart");
     auto *countdown = tofuPage->findChild<QTimer *>("tofuRestartCountdown");
+    QElapsedTimer rebootClock;
     auto reboot = [&] {
         if (!tabs || !countdown || !clickVisible(preview))
             return false;
@@ -910,6 +911,7 @@ int main(int argc, char **argv) {
         timer.stop();
         if (!approved || !expect(peer, encode(0x0E04)))
             return false;
+        rebootClock.start();
         peer->write(encode(0x0E04, QByteArray(1, 0)));
         // The pair may have sent a final heartbeat before the restart ACK.
         // Once both ends close, require an empty queue apart from those exact frames.
@@ -928,14 +930,15 @@ int main(int argc, char **argv) {
     };
     if (!reboot())
         return fail("reboot submitted from paired 48M window");
-    QElapsedTimer clock;
-    clock.start();
+    // Teardown and switching the view already consumed part of the 10 s countdown.
     QEventLoop waiting;
-    QTimer::singleShot(9100, Qt::PreciseTimer, &waiting, &QEventLoop::quit);
+    const int remaining = int(qMax<qint64>(0, 9100 - rebootClock.elapsed()));
+    QTimer::singleShot(remaining, Qt::PreciseTimer, &waiting, &QEventLoop::quit);
     waiting.exec();
     if (control.hasPendingConnections() || data.hasPendingConnections() || !countdown->isActive())
         return fail("premature reboot retry");
-    if (!joinMonitor() || clock.elapsed() < 9700 || countdown->isActive())
+    if (!until([&] { return control.hasPendingConnections(); }) || rebootClock.elapsed() < 9700 ||
+        !joinMonitor() || countdown->isActive())
         return fail("one authenticated rejoin after reboot");
     qInfo() << "PASS tree drop cancel, reboot, ten-second delay, fresh login and paired query only";
     if (!clickVisible(preview))
@@ -943,11 +946,12 @@ int main(int argc, char **argv) {
     tofuPage->thresholdDetailsRequested(profile.ip);
     if (!tableTrial(controller, peer, 1024) || !clickVisible(monitor))
         return fail("1024 byte table transfer");
-    if (!loseControl())
-        return fail("monitor loss");
     QElapsedTimer elapsed;
     elapsed.start();
-    if (!joinMonitor() || elapsed.elapsed() < 1500)
+    if (!loseControl())
+        return fail("monitor loss");
+    if (!until([&] { return control.hasPendingConnections(); }) || elapsed.elapsed() < 1500 ||
+        !joinMonitor())
         return fail("monitor automatic reconnect");
     if (!loseControl())
         return fail("monitor loss after reconnect");
