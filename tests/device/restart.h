@@ -2,8 +2,8 @@
 #include "desk/ConsoleStyle.h"
 #include "desk/Language.h"
 #include "desk/Workbench.h"
-#include <QLocalServer>
-#include <QLocalSocket>
+#include <QSaveFile>
+#include <QThread>
 
 namespace restart_test {
 // A fresh instance of the test program is launched by the real restart button.
@@ -36,28 +36,22 @@ inline int reopened() {
         return 1;
     }
     window.close();
-    QLocalSocket socket;
-    socket.connectToServer(name);
-    if (!socket.waitForConnected(3000)) {
-        qWarning() << "Child probe failed" << __LINE__;
-        return 1;
-    }
-    const auto pid = QByteArray::number(QCoreApplication::applicationPid()) + "\n";
-    if (socket.write(pid) != pid.size() || (socket.bytesToWrite() && !socket.waitForBytesWritten(3000))) {
-        qWarning() << "Child probe failed" << __LINE__;
+    // Publish the complete result atomically. A short-lived child can close
+    // a Windows named pipe before its parent has finished reading the PID.
+    QSaveFile result(QDir(folder).filePath("restart-result.txt"));
+    const auto record = name.toUtf8() + '\n' + QByteArray::number(QCoreApplication::applicationPid());
+    if (!result.open(QIODevice::WriteOnly) || result.write(record) != record.size() || !result.commit()) {
+        qWarning() << "Child probe failed" << result.errorString();
         return 1;
     }
     return 0;
 }
 
 inline bool verify(const QString &path) {
-    QLocalServer signal;
-    signal.setSocketOptions(QLocalServer::UserAccessOption);
     const auto key = "tofu6-" + QUuid::createUuid().toString(QUuid::Id128).left(20);
-    if (!signal.listen(key)) {
-        qWarning() << "Restart failed" << __LINE__;
+    QFile result(QDir(path).filePath("restart-result.txt"));
+    if (result.exists())
         return false;
-    }
     Store store(QDir(path).filePath("restart.sqlite"));
     if (!store.error.isEmpty()) {
         qWarning() << "Restart failed" << __LINE__;
@@ -90,17 +84,19 @@ inline bool verify(const QString &path) {
     button->click();
     qunsetenv("TOFU6_TEST_RESTART_DIR");
     qunsetenv("TOFU6_TEST_RESTART");
-    if (!confirmed || window.isVisible() ||
-        (!signal.hasPendingConnections() && !signal.waitForNewConnection(15000))) {
-        qWarning() << "Restart failed" << __LINE__;
+    if (!confirmed || window.isVisible()) {
+        qWarning() << "Restart dialog rejected or old window still visible";
         return false;
     }
-    auto *socket = signal.nextPendingConnection();
-    if (!socket || (!socket->canReadLine() && !socket->waitForReadyRead(3000))) {
-        qWarning() << "Restart failed" << __LINE__;
+    QElapsedTimer deadline;
+    deadline.start();
+    while (!result.exists() && deadline.elapsed() < 15000)
+        QThread::msleep(20);
+    if (!result.open(QIODevice::ReadOnly) || result.readLine().trimmed() != key.toUtf8()) {
+        qWarning() << "Restart child did not confirm the current probe" << result.errorString();
         return false;
     }
-    const auto pid = socket->readLine().trimmed().toLongLong();
+    const auto pid = result.readAll().trimmed().toLongLong();
     if (pid <= 0 || pid == QCoreApplication::applicationPid()) {
         qWarning() << "Restart failed" << __LINE__;
         return false;

@@ -70,7 +70,7 @@ include(CTest)
 if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
   function(cw_test name)
     add_test(NAME ${name} COMMAND ${ARGN})
-    set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_FORCE_STDERR_LOGGING=1"
       TIMEOUT 90 RUN_SERIAL TRUE)
   endfunction()
   add_executable(device_session tests/device/session.cpp)
