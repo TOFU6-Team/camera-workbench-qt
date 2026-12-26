@@ -21,11 +21,14 @@ void interrupt(int) {
     interrupted = 1;
 }
 
-bool interactive() {
+bool openInput(QFile &input) {
 #ifdef Q_OS_WIN
-    return _isatty(_fileno(stdin)) != 0;
+    // MinGW and Qt can use different C runtimes. Never pass one runtime's
+    // FILE* for stdin to the other. Both expose standard input as descriptor 0.
+    constexpr int fd = 0;
+    return !_isatty(fd) && input.open(fd, QIODevice::ReadOnly);
 #else
-    return isatty(fileno(stdin)) != 0;
+    return !isatty(fileno(stdin)) && input.open(stdin, QIODevice::ReadOnly);
 #endif
 }
 
@@ -66,7 +69,7 @@ int DevicePage::cli(const QStringList &args) {
     if (verb == "inspect") {
         auto text = options.join(' ');
         if (options.isEmpty()) {
-            if (interactive() || !input.open(stdin, QIODevice::ReadOnly))
+            if (!openInput(input))
                 return problem("请提供回包");
             const auto bytes = input.read(262145);
             if (bytes.size() > 262144)
@@ -88,7 +91,7 @@ int DevicePage::cli(const QStringList &args) {
     if (!options.isEmpty()) {
         if (options.size() != 3 || options[0] != "--user" || options[2] != "--password-stdin")
             return problem("账号登录需要 --user NAME --password-stdin");
-        if (interactive() || !input.open(stdin, QIODevice::ReadOnly))
+        if (!openInput(input))
             return problem("密码请通过标准输入管道提供");
         QByteArray line = input.readLine(8196);
         if (line.endsWith('\n'))
