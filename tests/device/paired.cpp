@@ -2,7 +2,7 @@
 #include "desk/ConsoleStyle.h"
 #include "desk/Fleet.h"
 #include "desk/Workbench.h"
-#include "device/DeviceWire.h"
+#include "control_peer.h"
 #include "device/DevicePage.h"
 #include "video/VideoPage.h"
 #include "tofu/Stream.h"
@@ -29,8 +29,38 @@ QTcpSocket *acceptOne(QTcpServer &listener) {
 }
 
 bool expect(QTcpSocket *peer, const QByteArray &bytes) {
-    return peer && until([&] { return peer->bytesAvailable() >= bytes.size(); }) &&
+    const bool control = bytes.startsWith(QByteArray::fromHex("eb90"));
+    return peer && until([&] { return (control ? controlBytes(peer) : peer->bytesAvailable()) >= bytes.size(); }) &&
            peer->read(bytes.size()) == bytes;
+}
+
+bool checkControlInterleaving() {
+    using namespace CameraWire;
+    QTcpServer server;
+    server.setProxy(QNetworkProxy::NoProxy);
+    if (!server.listen(QHostAddress::LocalHost, 0))
+        return false;
+    QTcpSocket client;
+    client.setProxy(QNetworkProxy::NoProxy);
+    client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+    auto *peer = acceptOne(server);
+    if (!peer || !until([&] { return client.state() == QAbstractSocket::ConnectedState; }))
+        return false;
+    const auto beat = encode(0x0A03, QByteArray::fromHex("000f"));
+    const auto command = encode(0x0B29);
+    client.write(beat.left(6));
+    if (!until([&] { return peer->bytesAvailable() == 6; }) || controlBytes(peer) != 0 ||
+        peer->bytesAvailable() != 6)
+        return false;
+    client.write(beat.mid(6) + beat + command);
+    const auto ack = encode(0x0A03, QByteArray(1, 0));
+    if (!expect(peer, command) || !until([&] { return client.bytesAvailable() >= 2 * ack.size(); }) ||
+        client.readAll() != ack + ack)
+        return false;
+    // A different payload must remain visible to the protocol assertions.
+    const auto other = encode(0x0A03, QByteArray::fromHex("000e"));
+    client.write(other);
+    return expect(peer, other) && !peer->bytesAvailable();
 }
 
 bool finished(QTcpSocket *peer) {
@@ -106,7 +136,7 @@ bool operatePod(Workbench &window, QTcpSocket *peer) {
         if (!clickVisible(apply) || replied != bool(expected))
             return false;
         if (!yes || !expected)
-            return apply->isEnabled() && !peer->bytesAvailable();
+            return apply->isEnabled() && !controlBytes(peer);
         if (apply->isEnabled() || !expect(peer, CameraWire::encode(0x0D0C, QByteArray::fromHex(expected)))) {
             qWarning() << "Unexpected camera frame" << name << input << state->text();
             return false;
@@ -136,7 +166,7 @@ bool operatePod(Workbench &window, QTcpSocket *peer) {
     if (auto path = qEnvironmentVariable("TOFU6_POD_TEST"); !path.isEmpty() && !pod->grab().save(path))
         return false;
     return clickVisible(pod->findChild<QPushButton *>("podClose")) && !pod->isVisible() &&
-           !peer->bytesAvailable();
+           !controlBytes(peer);
 }
 
 bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
@@ -187,7 +217,7 @@ bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
     if (!clickVisible(chooser) || sample->rowCount() != 2 || !sample->item(0, 0) ||
         sample->item(0, 0)->text() != (block == 512 ? "100" : "010") || !clickVisible(trial) ||
         !until([&] { return status->text().contains("模拟收发一致"); }) || !clickVisible(upgrade) ||
-        peer->bytesAvailable()) {
+        controlBytes(peer)) {
         qWarning() << "table preparation" << status->text() << sample->rowCount() << upgrade->isEnabled();
         return false;
     }
@@ -242,7 +272,7 @@ bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
         if (!size)
             break;
     }
-    if (received.size() != length || !received.contains("lsp_focus") || peer->bytesAvailable())
+    if (received.size() != length || !received.contains("lsp_focus") || controlBytes(peer))
         return false;
     QElapsedTimer done;
     done.start();
@@ -257,7 +287,7 @@ bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
     kind->setCurrentIndex(2);
     qInfo() << "PASS table conversion, cancellation, negative status, callback, empty final block and 0D10"
             << block;
-    return !trial->isEnabled() && !upgrade->isEnabled() && !peer->bytesAvailable();
+    return !trial->isEnabled() && !upgrade->isEnabled() && !controlBytes(peer);
 }
 
 // A one-part 48M JPEG with the same index as the AIInfo payload.
@@ -300,6 +330,11 @@ int main(int argc, char **argv) {
     app.setApplicationName("PairedSession");
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
+    if (!checkControlInterleaving()) {
+        qCritical() << "Fragmented heartbeat, two replies or control payload mismatch";
+        return 1;
+    }
+    qInfo() << "PASS fragmented and coalesced heartbeats preserve control payloads";
     QTcpServer control, data;
     for (auto *listener : {&control, &data}) {
         listener->setProxy(QNetworkProxy::NoProxy);
@@ -601,7 +636,7 @@ int main(int argc, char **argv) {
         return fail("unbind data only");
     link->click();
     aux = acceptOne(data);
-    if (!expect(aux, reads) || peer->bytesAvailable())
+    if (!expect(aux, reads) || controlBytes(peer))
         return fail("rejoin or unexpected control command");
     peer->disconnectFromHost();
     if (!finished(aux) || !state(mainState, "连接中断") || !state(auxState, "未连接"))
@@ -749,7 +784,7 @@ int main(int argc, char **argv) {
                    return state(auxState, "已收到图像") && tofuPage->hasPreview() &&
                           (fromTofu ? tofuPage->isVisible() : preview->isVisible());
                }) &&
-               !peer->bytesAvailable() && !aux->bytesAvailable() && !data.hasPendingConnections();
+               !controlBytes(peer) && !aux->bytesAvailable() && !data.hasPendingConnections();
     };
     const auto loseControl = [&] {
         peer->abort();
@@ -814,7 +849,7 @@ int main(int argc, char **argv) {
         return fail("joined device history dialog");
     history->close();
     if (!clickVisible(monitor) || !apply->isEnabled() || !preview->isVisible() || aux->bytesAvailable() ||
-        peer->bytesAvailable())
+        controlBytes(peer))
         return fail("device history entered without issuing commands");
     qInfo() << "PASS joined history dialog uses the current paired session and waits for explicit read";
     aux->write(frame);
@@ -838,7 +873,7 @@ int main(int argc, char **argv) {
             list->currentItem()->data(Qt::UserRole).toInt() == 0x0B34)
             selectedThreshold = true;
     if (!selectedThreshold || !tableTrial(controller, peer, 512) || !clickVisible(monitor) ||
-        peer->bytesAvailable())
+        controlBytes(peer))
         return fail("48M address-matched 0B34 shortcut");
     if (!operatePod(window, peer))
         return fail("pod choices or device reply");

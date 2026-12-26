@@ -173,6 +173,10 @@ int checkTransmission() {
     peer->write(reply);
     wait(40);
     VERIFY(vis->text() == "9.0");
+    // The timeout above can end on either side of the first 5 s heartbeat.
+    // Verify it before issuing a new request so TCP cannot coalesce both
+    // frames into the same read on a slower runner.
+    VERIFY(expect(tofu::request(17)));
     query->click();
     VERIFY(expect(ask));
     page.showShieldControls();
@@ -181,7 +185,6 @@ int checkTransmission() {
     VERIFY(vis->text() == "9.0" && query->isEnabled());
     page.showTransmission(1, "81 09 04 47 FF");
     VERIFY(until([&] { return range->text().contains("过期"); }));
-    VERIFY(expect(tofu::request(17)));
     wait(6100);
     VERIFY(peer->state() == QAbstractSocket::ConnectedState && expect(tofu::request(17)));
     page.setBandSession(ip, false);

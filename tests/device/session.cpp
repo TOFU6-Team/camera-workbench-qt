@@ -1,7 +1,7 @@
 // Offscreen GUI and synthetic local peers. The firmware receiver uses loopback TCP 5555.
 #include "device/DevicePage.h"
 #include "device/DeviceSettings.h"
-#include "device/DeviceWire.h"
+#include "control_peer.h"
 #include "device/Panorama.h"
 #include "desk/ConsoleStyle.h"
 #include "query_simulation.h"
@@ -231,16 +231,7 @@ bool monitorChecks() {
                      });
     page.setMonitorTarget(ip);
     QTcpSocket *peer = nullptr;
-    // The two-second motion guard can span a five-second heartbeat boundary.
-    // Acknowledge only the exact keepalive and keep every control byte for comparison.
-    const auto pulse = QByteArray::fromHex("eb900000000a030002000f04fa90");
-    auto commandBytes = [&] {
-        while (peer->peek(pulse.size()) == pulse) {
-            peer->read(pulse.size());
-            peer->write(encode(0x0A03, QByteArray(1, 0)));
-        }
-        return peer->bytesAvailable();
-    };
+    auto commandBytes = [&] { return controlBytes(peer); };
     auto expect = [&](int code, const QByteArray &data = {}) {
         const auto frame = encode(code, data);
         if (!waitFor([&] { return commandBytes() >= frame.size(); }) || peer->read(frame.size()) != frame) {
@@ -1776,7 +1767,7 @@ bool networkEditorChecks() {
     QTcpSocket *peer = nullptr;
     auto expect = [&](int code, const QByteArray &payload = {}) {
         const auto packet = encode(code, payload);
-        return waitFor([&] { return peer->bytesAvailable() >= packet.size(); }) &&
+        return waitFor([&] { return controlBytes(peer) >= packet.size(); }) &&
                peer->read(packet.size()) == packet;
     };
     auto fields = [](const QStringList &addresses) {
@@ -1874,7 +1865,7 @@ bool networkEditorChecks() {
     CHECK_NET(expect(0x0B44));
     send(0x0B44, QByteArray::fromHex("0001"));
     CHECK_NET(waitFor([&] { return list->currentItem()->text().endsWith("✓"); }) && !apply->isEnabled());
-    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 120));
+    CHECK_NET(!waitFor([&] { return controlBytes(peer); }, 120));
     list->setCurrentRow(5);
     link->click();
     connect->click();
@@ -1882,7 +1873,7 @@ bool networkEditorChecks() {
     CHECK_NET(start(true) && !serial->isEnabled() && address->isEnabled() && stream->isEnabled());
     CHECK_NET(!page.showThresholdDetails("127.0.0.2") && page.showThresholdDetails(host));
     CHECK_NET(tabs->currentIndex() == 1 && list->currentItem() &&
-              list->currentItem()->data(Qt::UserRole).toInt() == 0x0B34 && !peer->bytesAvailable());
+              list->currentItem()->data(Qt::UserRole).toInt() == 0x0B34 && !controlBytes(peer));
     list->setCurrentRow(5);
     link->click();
     CHECK_NET(panel->isVisible());
@@ -1908,7 +1899,7 @@ bool networkEditorChecks() {
         });
         timer.start(15);
         key->click();
-        return !dialog && !report->text().isEmpty() && !peer->bytesAvailable();
+        return !dialog && !report->text().isEmpty() && !controlBytes(peer);
     };
     CHECK_NET(reject(address));
     mask->setText("255.0.255.0");
@@ -1931,7 +1922,7 @@ bool networkEditorChecks() {
     const QByteArray suffix = "255.255.255.000127.000.000.254010.005.000.002";
     const auto serialPacket = "127.000.000.009" + suffix;
     srv->setText("127.0.0.9");
-    CHECK_NET(confirm(serial, false) && !peer->bytesAvailable());
+    CHECK_NET(confirm(serial, false) && !controlBytes(peer));
     for (auto ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
         CHECK_NET(confirm(serial, true) && expect(0x0B30, serialPacket) && !read->isEnabled());
         send(0x0B30, ack);
@@ -1961,12 +1952,12 @@ bool networkEditorChecks() {
     });
     closeDialog.start(15);
     open->click();
-    CHECK_NET(seenDialog && !peer->bytesAvailable());
+    CHECK_NET(seenDialog && !controlBytes(peer));
     seenDialog = false;
     range->setText("127.0.0.10");
     open->click();
     closeDialog.stop();
-    CHECK_NET(!seenDialog && report->text().contains("核对") && !peer->bytesAvailable());
+    CHECK_NET(!seenDialog && report->text().contains("核对") && !controlBytes(peer));
     range->setText("127.0.0.6");
     for (bool isRange : {true, false}) {
         auto *key = isRange ? writeRange : writeLight;
@@ -1981,12 +1972,12 @@ bool networkEditorChecks() {
             CHECK_NET(reject(key));
         }
         field->setText(next);
-        CHECK_NET(confirm(key, false) && !peer->bytesAvailable());
+        CHECK_NET(confirm(key, false) && !controlBytes(peer));
         for (auto ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
             CHECK_NET(confirm(key, true) && expect(set, packet) && !read->isEnabled());
             send(set, ack);
             CHECK_NET(waitFor([&] { return read->isEnabled(); }) && !key->isEnabled() &&
-                      report->text().contains("未确认") && !peer->bytesAvailable());
+                      report->text().contains("未确认") && !controlBytes(peer));
             CHECK_NET(reread(network));
             field->setText(next);
         }
@@ -2012,7 +2003,7 @@ bool networkEditorChecks() {
     qInfo() << "PASS peripheral IP controls: cancel, validation, 60-byte requests, bad ack, missing, stale "
                "and matching readback, passive dialog";
     ip->setText("127.0.0.13");
-    CHECK_NET(confirm(address, false) && !peer->bytesAvailable());
+    CHECK_NET(confirm(address, false) && !controlBytes(peer));
     CHECK_NET(confirm(address, true) && expect(0x0B14, "127.000.000.013" + suffix));
     send(0x0B14, QByteArray(1, char(0xff)));
     CHECK_NET(waitFor([&] { return ends.size() == 2; }) && !ends.last() && restarts == QStringList{host} &&
@@ -2020,7 +2011,7 @@ bool networkEditorChecks() {
     CHECK_NET(start(true));
     const auto source = QString("rtsp://127.0.0.8:554/示例?fixture=private-query");
     url->setText(source);
-    CHECK_NET(confirm(stream, false) && !peer->bytesAvailable());
+    CHECK_NET(confirm(stream, false) && !controlBytes(peer));
     CHECK_NET(confirm(stream, true) && expect(0x0B18, source.toUtf8()) && url->text().isEmpty());
     send(0x0B18, QByteArray(1, 0));
     CHECK_NET(waitFor([&] { return ends.size() == 3; }) && !ends.last() && restarts.size() == 2 &&
@@ -2056,10 +2047,10 @@ bool networkEditorChecks() {
         return confirm(apply, true) && expect(0x0E0F, expected);
     };
     CHECK_NET(start(true, "2.1.3.9"));
-    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 90)); // Network page only.
+    CHECK_NET(!waitFor([&] { return controlBytes(peer); }, 90)); // Network page only.
     tabs->setCurrentIndex(1);
     tabs->setCurrentIndex(0);
-    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 90));
+    CHECK_NET(!waitFor([&] { return controlBytes(peer); }, 90));
     tabs->setCurrentIndex(1);
     QElapsedTimer delay;
     delay.start();
@@ -2068,12 +2059,12 @@ bool networkEditorChecks() {
     CHECK_NET(waitFor([&] { return events.contains("图像融合 已读取"); }));
     tabs->setCurrentIndex(0);
     tabs->setCurrentIndex(1);
-    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 120));
+    CHECK_NET(!waitFor([&] { return controlBytes(peer); }, 120));
     page.stopAll();
     CHECK_NET(start(true, "2.1.3.9") && expect(0x0B21));
     send(0x0B21, QByteArray(24, 0));
     CHECK_NET(waitFor([&] { return page.canDragVideo(); }));
-    CHECK_NET(!waitFor([&] { return peer->bytesAvailable(); }, 120));
+    CHECK_NET(!waitFor([&] { return controlBytes(peer); }, 120));
     qInfo() << "PASS fusion initial read: 50 ms, visible parameter page, once per authenticated session";
     for (const auto &ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
         CHECK_NET(loadEncoding() && updateEncoding());
@@ -2095,15 +2086,11 @@ bool networkEditorChecks() {
         CHECK_NET(page.grab().save(QDir(dest).filePath("encoding-wait.png")));
     CHECK_NET(waitFor(
         [&] {
-            const auto pulse = encode(0x0A03, QByteArray::fromHex("000f"));
-            if (peer->peek(pulse.size()) == pulse) {
-                peer->read(pulse.size());
-                send(0x0A03, QByteArray(1, 0));
-            }
+            controlBytes(peer);
             return finishes == 2;
         },
         15500));
-    CHECK_NET(!resumes && !progress->isVisible() && apply->isEnabled() && !peer->bytesAvailable());
+    CHECK_NET(!resumes && !progress->isVisible() && apply->isEnabled() && !controlBytes(peer));
     if (!dest.isEmpty())
         CHECK_NET(page.grab().save(QDir(dest).filePath("encoding.png")));
     page.stopAll();
@@ -2140,7 +2127,7 @@ bool networkEditorChecks() {
     page.setMaintenanceAdmin(false);
     CHECK_NET(!restart->isEnabled() && !restore->isEnabled() && !trial->isEnabled());
     page.setMaintenanceAdmin(true);
-    CHECK_NET(confirm(restart, false) && confirm(restore, false) && !peer->bytesAvailable());
+    CHECK_NET(confirm(restart, false) && confirm(restore, false) && !controlBytes(peer));
     CHECK_NET(confirm(restart, true) && expect(0x0E04));
     send(0x0E04, QByteArray(1, char(0xff)));
     CHECK_NET(waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) &&
@@ -2162,7 +2149,7 @@ bool networkEditorChecks() {
     }
     CHECK_NET(confirm(restore, true) && expect(0x0B27));
     send(0x0B27, zero + char(9));
-    CHECK_NET(waitFor([&] { return restore->isEnabled(); }) && !peer->bytesAvailable());
+    CHECK_NET(waitFor([&] { return restore->isEnabled(); }) && !controlBytes(peer));
     CHECK_NET(confirm(restore, true) && expect(0x0B27));
     send(0x0B27, zero + char(1));
     CHECK_NET(expect(0x0B28, zero));
@@ -2206,7 +2193,7 @@ bool networkEditorChecks() {
     CHECK_NET(chooseFirmware(trial, true) &&
               waitFor([&] { return result->text().contains("模拟收发一致"); }));
     const auto offer = QByteArray::fromHex("09") + host.toLatin1() + char(8) + "test.dev" + be16(5555);
-    CHECK_NET(start(true, "2.0.2.3") && chooseFirmware(upgrade, false) && !peer->bytesAvailable());
+    CHECK_NET(start(true, "2.0.2.3") && chooseFirmware(upgrade, false) && !controlBytes(peer));
     CHECK_NET(chooseFirmware(upgrade, true) && expect(0x0E02, offer) && cancel->isEnabled());
     cancel->click();
     CHECK_NET(waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) &&
