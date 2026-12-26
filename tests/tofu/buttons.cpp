@@ -1440,20 +1440,35 @@ int main(int argc, char **argv) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         VERIFY(login());
         bool confirmed = false;
-        QTimer::singleShot(20, &service, [&] {
+        // On busy offscreen runners the first timer tick may happen while
+        // the dialog is still being laid out. Bind the timer to this attempt.
+        QTimer answerRestart;
+        QElapsedTimer opening;
+        opening.start();
+        QObject::connect(&answerRestart, &QTimer::timeout, &service, [&] {
             auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-            if (!box)
+            if (!box || !box->isVisible())
                 return;
             auto *option = box->findChild<QCheckBox *>("tofuRestartReconnect");
+            if ((!option || !option->isVisible()) && opening.elapsed() < 2000)
+                return;
+            answerRestart.stop();
             if (!option || !option->isVisible() || !option->isChecked() ||
-                !box->text().contains(ip) || !box->text().contains("10 秒"))
+                !box->text().contains(ip) || !box->text().contains("10 秒") ||
+                !box->button(QMessageBox::Yes))
                 return box->reject();
             if (attempt == 0)
                 option->click();
             confirmed = option->isChecked() == (attempt != 0);
             box->button(QMessageBox::Yes)->click();
         });
-        VERIFY(press("Restart") && confirmed && take(ctrl, CameraWire::encode(0x0E04)));
+        answerRestart.start(20);
+        if (attempt == 1)
+            wait(50); // Exercise a tick before the confirmation window exists.
+        VERIFY(press("Restart"));
+        answerRestart.stop();
+        VERIFY(confirmed);
+        VERIFY(take(ctrl, CameraWire::encode(0x0E04)));
         ctrl->write(CameraWire::encode(0x0E04, QByteArray(1, 0)));
         VERIFY(until([&] { return stream->state() == QAbstractSocket::UnconnectedState; }));
         VERIFY(scheduled == attempt + 1 && countdown->isActive() == (attempt != 0));

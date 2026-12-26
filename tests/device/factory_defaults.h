@@ -53,7 +53,7 @@ bool factoryDefaultsChecks(DevicePage &page, QTcpSocket *peer, Expect expect, Se
         {0x0B1F, "03", 0x0B1E, "0023"}};
     auto query = [&](int code) { return expect(code, code == 0x0D08 ? QByteArray(1, 1) : QByteArray()); };
     auto finished = [&] {
-        return waitFor([&] { return submit->isEnabled() && !stop->isEnabled(); }) && !peer->bytesAvailable();
+        return waitFor([&] { return submit->isEnabled() && !stop->isEnabled(); }) && !controlBytes(peer);
     };
     auto review = [&](bool simulated, bool approve, bool revoke = false) {
         bool opened = false, valid = false;
@@ -104,7 +104,7 @@ bool factoryDefaultsChecks(DevicePage &page, QTcpSocket *peer, Expect expect, Se
     VERIFY_FACTORY(review(true, true) && finished() && result->text().contains("本机演练") &&
                    result->text().contains("读回一致 7 项"));
     VERIFY_FACTORY(review(false, false) && finished() && result->text().contains("未写入"));
-    VERIFY_FACTORY(review(false, true, true) && !submit->isEnabled() && !peer->bytesAvailable());
+    VERIFY_FACTORY(review(false, true, true) && !submit->isEnabled() && !controlBytes(peer));
     page.setMaintenanceAdmin(true);
     VERIFY_FACTORY(finished());
     submit->click();
