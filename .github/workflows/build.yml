@@ -49,6 +49,12 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCAMERA_MEDIA_TESTS=${{ runner.os == 'Windows' && 'OFF' || 'ON' }}
       - run: cmake --build build --config Release --parallel 3
+      - name: Verify live frames with the local NumPy example
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_FORCE_STDERR_LOGGING: '1'
+        run: |
+          python -c "import os,pathlib,subprocess; win=os.name=='nt'; venv=pathlib.Path('.venv', 'Scripts/python.exe' if win else 'bin/python').absolute(); subprocess.run(['build/bin/practice.exe' if win else 'build/bin/practice', str(venv)], check=True, timeout=90)"
       - name: Start from source on macOS and Linux
         if: runner.os != 'Windows'
         run: |

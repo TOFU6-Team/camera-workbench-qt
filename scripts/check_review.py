@@ -38,7 +38,24 @@ def check_differences(source, document):
     print(f"逐项核对 {len(expected)} 条已披露差异")
 
 
-def check(base, differences=None):
+def compare_current(linked, directory):
+    # Match new runs by test executable, signal and widget, never by old PID or row number.
+    require(directory.is_dir(), "本轮操作记录目录不存在")
+    found = set()
+    for path in directory.glob("*.tsv"):
+        program = path.stem.rsplit("-", 1)[0]
+        for row in path.read_text(encoding="utf-8").splitlines():
+            found.add((program, row))
+    missing = []
+    for app, form, key, _, name, event, relative, _, _ in linked:
+        program = Path(relative).stem.rsplit("-", 1)[0]
+        if (program, event + "\t" + name) not in found:
+            missing.append(f"{app} {form}.{key} → {program} {event} {name}")
+    require(not missing, f"本轮记录缺少 {len(missing)} 条关联，前五条 {missing[:5]}")
+    print(f"本轮独立复测匹配 {len(linked)} 条关联，测试程序、事件与控件名称一致")
+
+
+def check(base, differences=None, current_trace=None):
     source = read(base, "原版条目核对", 9)
     signals = read(base, "按钮记录", 4)
     linked = read(base, "逐钮关联", 9)
@@ -72,9 +89,12 @@ def check(base, differences=None):
         require(name in actions and event in actions[name][2].split(", ") and
                 path.stem.rsplit("-", 1)[0] in actions[name][3].split(", "),
                 f"{label} 事件与触发程序不匹配")
+    if current_trace:
+        require(current_trace.resolve() != trace, "请选择本轮独立生成的记录目录")
+        compare_current(linked, current_trace)
     if differences:
         check_differences(source, differences)
-    print(f"原版 {len(source)} 项，新版记录 {len(signals)} 个标识")
+    print(f"原版 {len(source)} 项，历史对照表 {len(signals)} 个标识")
     print(f"相关动作 {len(linked)} 条，对应 {len(set(r[4] for r in linked))} 个不同控件，分组 {len(groups)} 条")
     print("已核对事件出处和分组范围，功能结果及硬件行为需另行验证。")
 
@@ -83,8 +103,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="只读核对本机原版对照表、分组和逐钮信号")
     parser.add_argument("directory", type=Path, help="本机验收目录，含四张 TSV 和 trace 子目录")
     parser.add_argument("--differences", type=Path, help="选填与本机资料配套的差异说明 Markdown")
+    parser.add_argument("--current-trace", type=Path, help="选填本轮完整 CTest 新生成的事件目录")
     args = parser.parse_args()
     try:
-        check(args.directory, args.differences)
+        check(args.directory, args.differences, args.current_trace)
     except (ValueError, OSError, csv.Error) as err:
         parser.error(str(err))
