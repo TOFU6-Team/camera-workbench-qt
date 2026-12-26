@@ -799,14 +799,58 @@ int main(int argc, char **argv) {
     auto dataPulse = [=](QTcpSocket *peer) {
         acknowledgePulse(peer, tofu::request(17), tofu::request(18));
     };
+    // A 48M write and its delayed readback are separate frames. An idle
+    // heartbeat may arrive between them, even in a single TCP read.
+    auto takeData = [&](QTcpSocket *peer, const QByteArray &expected) {
+        qsizetype pos = 0;
+        while (pos < expected.size()) {
+            if (expected.size() - pos < 7 || expected.mid(pos, 2) != QByteArray::fromHex("ec91"))
+                return false;
+            const auto length = qFromBigEndian<quint32>(expected.constData() + pos + 3);
+            if (length > quint32(expected.size() - pos - 7))
+                return false;
+            const auto frame = expected.mid(pos, 7 + length);
+            if (!until([&] {
+                    dataPulse(peer);
+                    return peer->bytesAvailable() >= frame.size();
+                }) || peer->read(frame.size()) != frame)
+                return false;
+            pos += frame.size();
+        }
+        dataPulse(peer);
+        return true;
+    };
+    {
+        QTcpServer fixture;
+        fixture.setProxy(QNetworkProxy::NoProxy);
+        VERIFY(fixture.listen(QHostAddress::LocalHost, 0));
+        QTcpSocket client;
+        client.setProxy(QNetworkProxy::NoProxy);
+        client.connectToHost(QHostAddress::LocalHost, fixture.serverPort());
+        VERIFY(until([&] { return fixture.hasPendingConnections() &&
+                                  client.state() == QAbstractSocket::ConnectedState; }));
+        auto *peer = fixture.nextPendingConnection();
+        const auto change = tofu::request(13, {{"Tofu6ExpectedSize", 30}});
+        const auto query = tofu::request(12);
+        const auto beat = tofu::request(17);
+        client.write(change + beat.left(4));
+        VERIFY(until([&] { return peer->bytesAvailable() == change.size() + 4; }));
+        QTimer::singleShot(20, &client, [&] { client.write(beat.mid(4) + query); });
+        VERIFY(takeData(peer, change + query) && !peer->bytesAvailable());
+        const auto ack = tofu::request(18);
+        VERIFY(until([&] { return client.bytesAvailable() >= ack.size(); }) && client.readAll() == ack);
+        client.write(change + tofu::request(14));
+        VERIFY(!takeData(peer, change + query));
+        qInfo() << "PASS delayed 48M readback with split heartbeat, coalesced query and wrong opcode";
+    }
     auto take = [&](QTcpSocket *peer, const QByteArray &expected) {
+        if (peer == stream)
+            return takeData(peer, expected);
         if (!until([&] { return peer->bytesAvailable() >= expected.size(); }))
             return false;
         const auto match = peer->read(expected.size()) == expected;
         if (peer == ctrl)
             controlPulse(peer);
-        if (peer == stream)
-            dataPulse(peer);
         return match;
     };
     const QString user = "fixture", secret = "demo";
