@@ -34,12 +34,24 @@ int checkTransmission() {
     VERIFY(send->isVisible() && preview->toPlainText().contains("FF010051000052"));
     auto *cycles = page.findChild<QSpinBox *>("protocolCycles");
     auto *interval = page.findChild<QSpinBox *>("protocolInterval");
-    VERIFY(cycles && interval);
+    auto *history = page.findChild<QPlainTextEdit *>("protocolHistory");
+    auto *hideZoom = page.findChild<QCheckBox *>("protocolHideZoom");
+    auto *clear = button("protocolClearLog");
+    VERIFY(cycles && interval && history && history->isReadOnly() && history->maximumBlockCount() == 200 &&
+           hideZoom && hideZoom->isChecked() && clear);
     cycles->setValue(2);
     interval->setValue(1);
     VERIFY(interval->value() == 100);
     button("protocolLocal")->click();
     VERIFY(until([&] { return status->text().contains("2 / 2"); }) && !peer->bytesAvailable());
+    VERIFY(history->toPlainText().count("本机回读  PELCO_D") == 2 &&
+           history->toPlainText().contains("7 B  FF 01 00 51 00 00 52"));
+    button("protocolLocal")->click();
+    VERIFY(button("protocolLocal")->text().contains("停止"));
+    button("protocolLocal")->click();
+    VERIFY(status->text().contains("已停止"));
+    clear->click();
+    VERIFY(history->toPlainText().isEmpty() && !input->text().isEmpty());
     button("protocolLocal")->click();
     button("protocolStop")->click();
     wait(139);
@@ -89,8 +101,15 @@ int checkTransmission() {
         VERIFY(preview->toPlainText().endsWith(QString::fromLatin1(expected.toHex(' ').toUpper())));
         respond(true);
         send->click();
-        VERIFY(expect(expected));
+        VERIFY(expect(expected) && history->toPlainText().contains("已发送  " + name + " ·"));
+        peer->write(expected);
+        VERIFY(until([&] { return history->toPlainText().contains("收到报文  " + name + " ·"); }));
     }
+    peer->write(tofu::request(3, {{"ControlType", "SerialControl"}, {"SerialType", "VISCA"},
+                                   {"SerialData", QJsonObject{{"Lens", 2}, {"Data", "DD"}}},
+                                   {"private", "never-log-this"}}));
+    VERIFY(until([&]{return history->toPlainText().contains("串口数据无效");}));
+    VERIFY(!history->toPlainText().contains("never-log-this"));
     input->setText("81 01 04 47 FF");
     send->click();
     VERIFY(status->text().contains("单条查询"));
@@ -126,12 +145,16 @@ int checkTransmission() {
         peer->write(frame);
         VERIFY(until([&] { return ack->text().contains(QString("ACK %1 ").arg(code)); }));
     }
+    VERIFY(history->toPlainText().contains("ACK 2 ") && history->toPlainText().contains("ACK 256 "));
     peer->write(tofu::request(1, {{"ControlType", "ZoomInfo"}, {"LaserRange", -5}}));
     wait(20);
-    VERIFY(!range->text().contains("-5"));
+    VERIFY(!range->text().contains("-5") && !history->toPlainText().contains("ZoomInfo"));
+    hideZoom->click();
     peer->write(tofu::request(
         5, {{"ControlType", "ZoomInfo"}, {"LaserRange", 123.45}, {"ZoomInfo", 3}, {"ZoomInfoIR", 5.5}}));
     VERIFY(until([&] { return range->text().contains("123.5") && range->text().contains("5.5"); }));
+    VERIFY(history->toPlainText().contains("LaserRange 123.5"));
+    hideZoom->click();
     apply->click();
     VERIFY(out->text().contains("至少"));
     vis->setText("3.55");
@@ -188,7 +211,8 @@ int checkTransmission() {
     wait(6100);
     VERIFY(peer->state() == QAbstractSocket::ConnectedState && expect(tofu::request(17)));
     page.setBandSession(ip, false);
-    VERIFY(vis->text().isEmpty() && !pulse->isChecked() && !ack->text().contains("ACK"));
+    VERIFY(vis->text().isEmpty() && !pulse->isChecked() && !ack->text().contains("ACK") &&
+           history->toPlainText().isEmpty());
     page.stopAll();
     qInfo() << "PASS TJSON: three serial routes, permission loss, ACK, range expiry, focal errors, readback, "
                "stale replies, 5s heartbeat and idle connection";

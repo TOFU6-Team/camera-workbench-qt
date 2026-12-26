@@ -5,6 +5,7 @@
 #include "desk/Language.h"
 #include <QtNetwork>
 #include <QtWidgets>
+#include <QtEndian>
 
 namespace {
 constexpr int rows = 10;
@@ -116,6 +117,8 @@ struct RangingDialog::Impl {
         }
         controls->addWidget(mode);
         controls->addWidget(receive);
+        importData->setToolTip(ui::english() ? "Local binary, ZoomInfo JSON or TJSON recv# log (.txt)"
+                                            : "导入本机二进制、ZoomInfo JSON 或 TJSON 接收日志（.txt）");
         controls->addWidget(importData);
         status->setObjectName("rangingStatus");
         status->setTextFormat(Qt::PlainText);
@@ -507,11 +510,58 @@ struct RangingDialog::Impl {
             return record(State, ui::text("导出日志失败"));
         record(State, ui::text("已导出当前筛选日志"));
     }
+    // Inspector 2.0.3.6 logs contain both send# and recv# lines. Import only
+    // received ZoomInfo samples. Never log or replay other fields/commands.
+    void parseInspector(const QByteArray &bytes) {
+        int valid = 0, invalid = 0;
+        const auto bad = [this, &invalid] {
+            ++invalid;
+            reading->setText("—");
+        };
+        for (const auto &line : bytes.split('\n')) {
+            const auto raw = line.trimmed();
+            if (!raw.startsWith("recv# "))
+                continue;
+            const auto stamp = QString::fromLatin1(raw.mid(6, 12));
+            if (!QTime::fromString(stamp, "HH:mm:ss.zzz").isValid() || raw.mid(18, 6) != "------") {
+                bad();
+                continue;
+            }
+            const auto hex = raw.mid(24);
+            const auto frame = QByteArray::fromHex(hex);
+            if (frame.size() < 7 || frame.toHex(' ') != hex.toLower() ||
+                !frame.startsWith("\xec\x91") ||
+                qFromBigEndian<quint32>(frame.constData() + 3) != quint32(frame.size() - 7)) {
+                bad();
+                continue;
+            }
+            if (frame[2] != 1 && frame[2] != 5)
+                continue;
+            const auto obj = QJsonDocument::fromJson(frame.mid(7)).object();
+            if (!obj["ControlType"].isString()) {
+                bad();
+                continue;
+            }
+            if (obj["ControlType"] != "ZoomInfo")
+                continue;
+            const auto distance = RangeReport::laserRange(obj);
+            if (distance.isEmpty())
+                bad();
+            else {
+                ++valid;
+                reading->setText("LaserRange " + distance);
+            }
+            record(Input, "recv# " + stamp + "  ZoomInfo  " + reading->text());
+        }
+        setState((ui::english() ? QString("TJSON · %1 readings, %2 invalid · unit unspecified")
+                                : QString("TJSON · 有效 %1 条，无效 %2 条 · 单位未标明"))
+                     .arg(valid).arg(invalid));
+    }
     void loadCapture() {
         if (!local())
             return;
         const auto path =
-            QFileDialog::getOpenFileName(window, ui::text("导入接收数据"), {}, "*.bin *.dat *.json");
+            QFileDialog::getOpenFileName(window, ui::text("导入接收数据"), {}, "*.bin *.dat *.json *.txt");
         if (path.isEmpty() || !local())
             return;
         reading->setText("—");
@@ -525,6 +575,8 @@ struct RangingDialog::Impl {
         const auto bytes = input.read(maxFile + 1);
         if (bytes.size() != input.size() || bytes.size() > maxFile)
             return setState("读取文件失败");
+        if (QFileInfo(path).suffix().compare("txt", Qt::CaseInsensitive) == 0)
+            return parseInspector(bytes.startsWith("\xef\xbb\xbf") ? bytes.mid(3) : bytes);
         if (QFileInfo(path).suffix().compare("json", Qt::CaseInsensitive) == 0)
             return parseJson(bytes);
         parseBinary(bytes, true);
