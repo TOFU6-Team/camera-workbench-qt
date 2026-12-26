@@ -16,10 +16,11 @@ cmake --build build-trace --config Release --parallel 4
 trace=$(mktemp -d)
 TOFU6_UI_TRACE="$trace" ctest --test-dir build-trace -C Release --output-on-failure
 python3 scripts/ui_report.py "$trace" build-trace/controls.tsv --strict
-ctest --test-dir build-trace -C Release -R '^(policies|extensions)$' --repeat until-fail:3 --output-on-failure
+ctest --test-dir build-trace -C Release -R '^(alarm_images|policies|extensions)$' --repeat until-fail:3 --output-on-failure
 ```
 
 - `extensions` 检查 48M 延迟加载、图像工具注册、阈值变化、导出到中文路径后的 PNG 文件及自研模型菜单。「自研模型」的三个选项由 `ai_page` 在独立示例中继续验证。
+- `alarm_images` 使用独立的本机 TCP 连接检查 100 毫秒订阅。订阅开始时立即观察客户端状态，分别验证正常发送、断开取消和重连。刻意推迟 180 毫秒再从服务端检查取消结果，断开后不得收到订阅，重连时只能收到一次。CTest 外层看门狗为长流程留出界面渲染时间，设备和单项操作的等待时间不变。
 - `policies` 模拟导出期间权限撤销，强制按低权限刷新一次，核对按钮禁用。恢复身份后再刷新并核对启用，防止上次操作污染下一次。写入前撤权不得生成文件。文件生成后撤权不得打开文件。
 - 界面记录按对象名合并。控件被点击过，只能证明入口可触发。核对文件内容、权限和设备应答仍须检查各项断言。记录目录不要复用，以免混入上次测试的事件。
 

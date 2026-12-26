@@ -77,12 +77,32 @@ int checkAlarmImages(const QByteArray &jpg) {
     };
     service.setAlarmUpload(true);
     VERIFY(!timer->isActive() && !server.hasPendingConnections());
+    // The client and server socket notifications may be delivered in either
+    // order. Observe arming synchronously in the client's connected callback.
+    // A poll after accept can easily miss the entire 100 ms timer on a busy host.
+    int alarmsArmed = 0, expirations = 0;
+    bool cancelOnConnect = false, cancelled = false, duplicateIgnored = false;
+    QObject observer;
+    QObject::connect(timer, &QTimer::timeout, &observer, [&] { ++expirations; });
+    QObject::connect(&service, &TofuPage::dataStatus, &observer,
+                     [&](const QString &host, int remotePort, const QString &) {
+        if (host != ip || remotePort != port || !timer->isActive())
+            return;
+        ++alarmsArmed;
+        if (cancelOnConnect) {
+            service.stopAll();
+            cancelled = !timer->isActive();
+        } else if (alarmsArmed == 1) {
+            const int id = timer->timerId();
+            service.setAlarmUpload(true);
+            duplicateIgnored = timer->isActive() && timer->timerId() == id;
+        }
+    }, Qt::DirectConnection);
     service.connectDevice(ip, port);
-    VERIFY(until([&] { return server.hasPendingConnections() && timer->isActive(); }));
+    VERIFY(until([&] { return server.hasPendingConnections() && alarmsArmed == 1; }));
     auto *peer = server.nextPendingConnection();
-    VERIFY(!peer->bytesAvailable());
-    service.setAlarmUpload(true);
-    VERIFY(take(peer, subscribe + reads) && !timer->isActive());
+    VERIFY(duplicateIgnored && (expirations || !peer->bytesAvailable()));
+    VERIFY(take(peer, subscribe + reads) && !timer->isActive() && expirations == 1);
     peer->write(picture(jpg, 500) + image.chopped(1));
     VERIFY(until([&] { return times->rowCount() == 1; }) && !events);
     peer->write(image.right(1) + tofu::request(17) + image);
@@ -104,17 +124,21 @@ int checkAlarmImages(const QByteArray &jpg) {
     corrupt[corrupt.size() - 3] ^= 1;
     peer->write(corrupt);
     VERIFY(until([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) && events == 2);
+    cancelOnConnect = true;
+    const int beforeCancel = expirations;
     service.connectDevice(ip, port);
-    VERIFY(until([&] { return server.hasPendingConnections() && timer->isActive(); }));
+    // Deliberately do not sample the timer until after its full interval.
+    wait(180);
+    VERIFY(until([&] { return server.hasPendingConnections() && cancelled; }));
     peer = server.nextPendingConnection();
-    service.stopAll();
-    VERIFY(!timer->isActive() && until([&] { return peer->state() == QAbstractSocket::UnconnectedState; }));
-    wait(160);
-    VERIFY(!peer->bytesAvailable());
+    VERIFY(alarmsArmed == 2 && !timer->isActive());
+    VERIFY(until([&] { return peer->state() == QAbstractSocket::UnconnectedState; }));
+    VERIFY(expirations == beforeCancel && !peer->bytesAvailable());
+    cancelOnConnect = false;
     service.connectDevice(ip, port);
     VERIFY(until([&] { return server.hasPendingConnections(); }));
     peer = server.nextPendingConnection();
-    VERIFY(take(peer, subscribe + reads));
+    VERIFY(take(peer, subscribe + reads) && alarmsArmed == 3 && expirations == beforeCancel + 1);
     const auto stop = tofu::request(9, {{"ControlType", "ImageUpload"}, {"Upload", 0}});
     VERIFY(service.send8089(9, {{"ControlType", "ImageUpload"}, {"Upload", 0}}) && take(peer, stop));
     peer->write(image);
@@ -206,6 +230,14 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     QStandardPaths::setTestModeEnabled(true);
     console::theme();
+    if (app.arguments().contains("--alarm-images")) {
+        QImage source(160, 120, QImage::Format_RGB32);
+        source.fill(Qt::darkBlue);
+        QByteArray jpg;
+        QBuffer buffer(&jpg);
+        VERIFY(buffer.open(QIODevice::WriteOnly) && source.save(&buffer, "JPEG") && jpg.size() <= 4096);
+        return checkAlarmImages(jpg);
+    }
     VERIFY(checkPairedEntry() == 0);
     VERIFY(checkTransmission() == 0);
     TofuPage page;
@@ -1676,7 +1708,6 @@ int main(int argc, char **argv) {
     VERIFY(press("Restart") && !ctrl->bytesAvailable() && state->text().contains("未执行"));
     service.stopAll();
     controller.stopAll();
-    VERIFY(checkAlarmImages(jpg) == 0);
     VERIFY(checkEnglishFields() == 0);
     qInfo() << "PASS 48M real widgets, authenticated control and image peers, network change, restart, reset "
                "and firmware trial";
