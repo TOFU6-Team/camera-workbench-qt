@@ -1,5 +1,15 @@
 # 团队协作
 
+## 加入团队
+
+本仓库为私有。请把准确的 GitHub 用户名交给仓库所有者。所有者在仓库设置的 Collaborators 页面核对账号后发送邀请。收到邀请后使用自己的账号接受，并按[安装指南](docs/start.md)克隆。MIT 许可声明见 [LICENSE](LICENSE)。厂商示例、权重和现场数据不属于本项目原创授权范围。
+
+## 第一个改动
+
+- 想试自研检测器或调试 C++ 图像算法，可从[两个完整示例](docs/extensions.md)开始。私有脚本放在忽略目录 `local/`。团队可复用的示例请放在 `adapters/` 或 `extensions/`，并提交不依赖现场数据的测试。
+- 修改设备行为前先写回环测试，覆盖旧包、超时、权限变化和读回不一致。将发送成功、设备回报和人工观察的物理效果分开记录。
+- GitHub Actions 执行源码检查、NumPy 适配器、直接启动和各平台 CTest。Windows 任务不包含 FFmpeg 回归，完整 PyTorch、ONNX 与多路压力测试还需本地执行。
+
 ## 仓库与分支
 
 项目地址为 [tbw121/camera-workbench-qt](https://github.com/tbw121/camera-workbench-qt)，主分支为 `main`。首次克隆后先用 `git remote -v` 核对所有者。每人使用自己的 GitHub 身份，不共享部署密钥。以下示例假定 GitHub 远端名为 `origin`。保留本机镜像作为 origin 的维护者，请将示例中的远端名换为 `github`。
