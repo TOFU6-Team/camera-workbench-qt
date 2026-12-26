@@ -228,7 +228,11 @@ int main(int argc, char **argv) {
     button("readOnlyStart");
     CHECK(waitFor([&] { return view->findChild<QLabel *>("readOnlyValue6")->text().startsWith("0x"); }));
     capture(view, "inspection.png");
-    view->close();
+    // WA_DeleteOnClose queues destruction. Flush this window's close before
+    // the next inspection, so findChild cannot return its hidden controls.
+    CHECK(view->close());
+    QCoreApplication::sendPostedEvents(view, QEvent::DeferredDelete);
+    CHECK(!window.findChild<ReadOnlyWindow *>());
     button("practiceAlarm");
     CHECK(waitFor([&] { return alarms == 1 && rows("告警") == 1; }));
     QDirIterator photos(tmp.filePath("media"), {"*.jpg", "*.jpeg"}, QDir::Files, QDirIterator::Subdirectories);
