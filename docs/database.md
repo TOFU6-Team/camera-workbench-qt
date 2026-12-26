@@ -43,7 +43,7 @@
 
 从源码构建时只要求 Qt SQLite 驱动。额外驱动须与正在运行的 Qt 版本和架构匹配。用 `build/bin/camera --check-sql` 查看本机可加载的驱动。Mac 交付包内可运行 `Contents/MacOS/camera --check-sql`。此命令只核对 Qt 驱动加载，不尝试登录任何服务器。QMYSQL 和 QMARIADB 可以来自同一插件。
 
-Mac 打包脚本支持 `--sql-plugins /path/to/sqldrivers`，该目录应有配套的 libqsqlmysql.dylib、libqsqlpsql.dylib 和 libqsqlodbc.dylib。打包时按依赖查找 Homebrew 的 MariaDB Connector/C、libpq、unixODBC 及所需动态库。可多次指定 `--sql-root` 增加查找目录。未提供额外驱动时仍可正常使用 SQLite。
+Mac 打包脚本支持 `--sql-plugins /path/to/sqldrivers`，该目录应有配套的 libqsqlmysql.dylib、libqsqlpsql.dylib 和 libqsqlodbc.dylib。打包时按依赖查找 Homebrew 的 MariaDB Connector/C、libpq、unixODBC 及所需动态库。可多次指定 `--sql-root` 增加查找目录。也可将 `--sql-plugins` 指向已核验的同架构、同 Qt 版本应用中的 `Contents/PlugIns/sqldrivers`，脚本同时复用配套的动态库和许可说明。未提供额外驱动时仍可正常使用 SQLite。
 
 默认的 `ctest --test-dir build -R '^sql_workspace$' --output-on-failure` 使用临时目录检查七项顺序、三类可切换的连接方式、地址构造、无效输入、密码清空、确认时改动目标、不可达服务、使用本机库及退出。表单测试不代表 SQL Server、Oracle 或 KingbaseES 的服务端已通过联调。
 
