@@ -1,4 +1,5 @@
 // Standalone, temporary, offscreen 48M front-end exercise. Only connects to a local test server.
+#include "../callback_guard.h"
 #include "tofu/TofuPage.h"
 #include "tofu/Stream.h"
 #include "device/DeviceWire.h"
@@ -1444,6 +1445,8 @@ int main(int argc, char **argv) {
     VERIFY(sendFirmware(1536, true, false) && !ctrl->bytesAvailable());
     const auto offer = CameraWire::encode(0x0E02, QByteArray(1, 9) + "127.0.0.1" + QByteArray(1, 10) +
                                                       "sample.dev" + QByteArray::fromHex("15b3"));
+    CallbackGuard callbackGuard;
+    VERIFY(callbackGuard.acquire());
     QTcpServer occupied;
     occupied.setProxy(QNetworkProxy::NoProxy);
     VERIFY(occupied.listen(QHostAddress::LocalHost, 5555));
@@ -1492,6 +1495,7 @@ int main(int argc, char **argv) {
         VERIFY(state->toolTip().toLatin1() ==
                QCryptographicHash::hash(content, QCryptographicHash::Sha256).toHex());
     }
+    callbackGuard.release();
     field(0)->setText("192.168.0.100");
     confirm(true);
     VERIFY(press("UpdateIP"));

@@ -1,4 +1,5 @@
 // Offscreen GUI and synthetic local peers. The firmware receiver uses loopback TCP 5555.
+#include "../callback_guard.h"
 #include "device/DevicePage.h"
 #include "device/DeviceSettings.h"
 #include "control_peer.h"
@@ -2194,6 +2195,8 @@ bool networkEditorChecks() {
               waitFor([&] { return result->text().contains("模拟收发一致"); }));
     const auto offer = QByteArray::fromHex("09") + host.toLatin1() + char(8) + "test.dev" + be16(5555);
     CHECK_NET(start(true, "2.0.2.3") && chooseFirmware(upgrade, false) && !controlBytes(peer));
+    CallbackGuard callbackGuard;
+    CHECK_NET(callbackGuard.acquire());
     CHECK_NET(chooseFirmware(upgrade, true) && expect(0x0E02, offer) && cancel->isEnabled());
     cancel->click();
     CHECK_NET(waitFor([&] { return peer->state() == QAbstractSocket::UnconnectedState; }) &&

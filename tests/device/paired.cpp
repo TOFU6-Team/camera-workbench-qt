@@ -1,4 +1,5 @@
 // Exercise the real Workbench signal bindings against two loopback TCP peers.
+#include "../callback_guard.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/Fleet.h"
 #include "desk/Workbench.h"
@@ -231,7 +232,8 @@ bool tableTrial(DevicePage *controller, QTcpSocket *peer, int block) {
         }
         return true;
     };
-    if (!request())
+    CallbackGuard callbackGuard;
+    if (!callbackGuard.acquire() || !request())
         return false;
     peer->write(encode(0x0D0F, QByteArray(1, 7)));
     if (!until([&] { return upgrade->isEnabled(); }) || !status->text().contains("07") || !request())
