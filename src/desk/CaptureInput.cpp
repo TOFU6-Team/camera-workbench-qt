@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "CaptureInput.h"
 #include "ConsoleStyle.h"
 #include "Language.h"
@@ -211,6 +212,8 @@ struct CaptureInput::Controller {
         input.status->setText("已关闭");
     }
     void dial(Input &input) {
+        if (isolation::simulated())
+            return input.status->setText(isolation::notice());
         if (!input.enabled->isChecked())
             return;
         input.socket.abort();

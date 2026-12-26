@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "DeviceWire.h"
 
 #include <QCryptographicHash>
@@ -472,6 +473,8 @@ void Session::start(const QString &ip, quint16 port, const QByteArray &login, bo
         return;
     active = true;
     persistent = keep;
+    if (!isolation::controlAllowed(ip, port))
+        return fail(isolation::notice());
     identified = false;
     transientFailure = false;
     protocolFault = false;

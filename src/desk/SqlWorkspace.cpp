@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "SqlWorkspace.h"
 #include "Store.h"
 #include "Language.h"
@@ -81,6 +82,8 @@ bool isSqliteDsn(const QSqlDatabase &db) {
     return db.driverName() == "QODBC" && db.driver()->property("workspaceSQLite").toBool();
 }
 QString connectTo(QSqlDatabase &db, const Connection &server) {
+    if (isolation::simulated())
+        return isolation::notice();
     db.setDatabaseName(server.target());
     if (!server.backend.dsn() && server.backend.route != Route::SqlServer18 &&
         server.backend.route != Route::OracleService) {

@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "OnvifPage.h"
 #include "Soap.h"
 #include "desk/Store.h"
@@ -343,6 +344,8 @@ struct OnvifPage::Impl {
     }
 
     void send(Method method, const QString &profile = {}) {
+        if (isolation::simulated())
+            return message->setText(isolation::notice());
         const bool media = method == Method::Profiles || method == Method::Stream;
         const bool eventCall = method == Method::Subscribe || method == Method::Pull;
         const QUrl url = method == Method::Subscribe ? eventService

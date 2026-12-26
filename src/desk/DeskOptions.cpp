@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "lab/FrameLab.h"
 #include "MonitorKeys.h"
 #include "desk/Language.h"
@@ -355,7 +356,8 @@ QWidget *Workbench::buildPreferences() {
         layout->addRow(bar({a, b}));
     };
     merge(common, clockFlag, fullFlag);
-    desk::loginPreference(common, checking, QFileInfo(store.accounts().databaseName()).absolutePath());
+    if (!isolation::simulated())
+        desk::loginPreference(common, checking, QFileInfo(store.accounts().databaseName()).absolutePath());
     auto *idle = desk::idleChoices("desktop/idle", 86400);
     idle->setObjectName("idleFull");
     common->addRow("监控空闲全屏", idle);
@@ -410,7 +412,8 @@ QWidget *Workbench::buildPreferences() {
     });
     auto *keys = cmd("快捷键设置", "shortcutSettings"), *restart = cmd("软件重启", "appRestart");
     auto *db = cmd("数据库设置", "databaseSettings");
-    db->setEnabled(store.permissions == 127);
+    restart->setEnabled(!isolation::simulated());
+    db->setEnabled(store.permissions == 127 && !isolation::simulated());
     connect(db, &QPushButton::clicked, this, &Workbench::databaseSettings);
     common->addRow(bar({keys, db, restart}));
     auto *labButton = cmd(ui::english() ? "Frame extension lab" : "图像扩展调试", "openFrameLab");
@@ -614,7 +617,10 @@ QWidget *Workbench::buildPreferences() {
     right->addWidget(
         new CaptureInput(store, [this](int ch) { return video->previewFrame(ch); }, checking, w));
     auto *retention = panel(right, "告警文件管理");
-    desk::retentionPreference(retention, store, checking);
+    if (!isolation::simulated())
+        desk::retentionPreference(retention, store, checking);
+    else
+        retention->addRow(new QLabel("演练期间停用文件清理，默认抓图随临时库移除。"));
     auto *names = panel(right, "统计类型显示名称");
     auto *labels = new QGridLayout;
     const QStringList hints{"Person", "Car", "Ship", "UAV"};

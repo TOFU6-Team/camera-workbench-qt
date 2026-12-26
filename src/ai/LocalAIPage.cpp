@@ -541,7 +541,7 @@ struct LocalAIPage::Impl {
                                       : "已恢复自研配置。请核对可信脚本和当前画面来源后手动加载。");
     }
 
-    void loadNumpyDemo() {
+    void loadNumpyDemo(bool streaming = false) {
         if (worker.running())
             return;
         // Never overwrite a project file or retain a path to temporary data in settings.
@@ -565,7 +565,7 @@ struct LocalAIPage::Impl {
             !image.save(frame))
             return status->setText(ui::english() ? "Cannot write sample files." : "无法写入示例文件。");
         threePreset = false;
-        source->setCurrentIndex(0);
+        source->setCurrentIndex(streaming ? 1 : 0);
         picture->setText(frame);
         backend->setCurrentIndex(backend->findData("custom"));
         model->setText(params);
@@ -578,6 +578,8 @@ struct LocalAIPage::Impl {
         confidence->setValue(0.25);
         modelStamp.clear();
         reset();
+        if (streaming)
+            return status->setText("点击加载并运行，用 NumPy 示例检测 48M 画面中的红色标记。");
         status->setText(ui::english() ? "NumPy example. Run to detect the red rectangle on the right."
                                       : "仅需 NumPy。点击加载并运行，检查是否仅框出右侧红色矩形。");
     }
@@ -1032,6 +1034,10 @@ bool LocalAIPage::analyzeChannel(int channel) {
 int LocalAIPage::runningChannel() const {
     return d->worker.running() ? qMax(0, d->source->currentIndex() - 2) : 0;
 }
+void LocalAIPage::prepareSimulation() {
+    d->loadNumpyDemo(true);
+}
+
 void LocalAIPage::stop() {
     const int channel = runningChannel();
     d->worker.stop();

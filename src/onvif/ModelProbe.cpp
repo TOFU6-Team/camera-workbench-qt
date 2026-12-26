@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "ModelProbe.h"
 #include "desk/Access.h"
 #include "desk/Language.h"
@@ -34,11 +35,13 @@ void ModelProbe::stop() {
     }
 }
 void ModelProbe::enqueue(const QUrl &url) {
+    if (isolation::simulated())
+        return;
     waiting.enqueue(url);
     pump();
 }
 bool ModelProbe::single(const QUrl &url, const QString &user, const QString &secret, bool withStream) {
-    if (busy() || user.isEmpty() != secret.isEmpty() ||
+    if (isolation::simulated() || busy() || user.isEmpty() != secret.isEmpty() ||
         !::Profile::validOnvif(url.host(), url.toString(QUrl::FullyEncoded)))
         return false;
     DiscoveryInfo reading;

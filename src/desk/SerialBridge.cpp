@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "SerialBridge.h"
 #include "Store.h"
 #include <array>
@@ -47,6 +48,8 @@ struct Port {
         path.clear();
     }
     bool connect(const QString &name, int baud) {
+        if (isolation::simulated())
+            return false;
         if (!QRegularExpression(R"(^COM[1-9][0-9]{0,3}\z)").match(name).hasMatch())
             return false;
         const auto port = QStringLiteral("\\\\.\\") + name;
@@ -104,6 +107,8 @@ struct Port {
         configured = false;
     }
     bool connect(const QString &name, int baud) {
+        if (isolation::simulated())
+            return false;
         if (!QRegularExpression(R"(^/dev/(cu\.[\w.+-]+|tty[\w.+-]+|rfcomm[0-9]+|pts/[0-9]+)\z)")
                  .match(name)
                  .hasMatch())

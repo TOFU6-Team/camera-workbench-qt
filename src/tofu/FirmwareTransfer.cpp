@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "FirmwareTransfer.h"
 #include "device/DeviceWire.h"
 
@@ -131,6 +132,8 @@ struct FirmwareTransfer::Run : QObject {
     }
 
     void start(const File &file, const QString &target, const QString &address, bool simulation) {
+        if (isolation::simulated() && !simulation)
+            return fail(isolation::notice());
         const auto problem = check(file);
         if (!problem.isEmpty())
             return fail(problem);

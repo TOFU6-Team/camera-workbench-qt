@@ -84,6 +84,12 @@ bool imageControls(const QString &screens) {
     CHECK(sent.size() == 1 && sent.takeFirst() == pip && !write->isEnabled());
     page.onAck(0);
     CHECK(!status->text().contains("一致"));
+    CHECK(refresh({{"ControlType", "ImageSetting"}, {"Model", 14}}) &&
+          status->text().contains("上次写入字段") && !write->isEnabled());
+    field->setCurrentIndex(1);
+    CHECK(!write->isEnabled()); // A valid model cannot confirm the pending picture-in-picture change.
+    field->setCurrentIndex(0);
+    choice->setCurrentIndex(4);
     report["PipShow"] = 4;
     CHECK(refresh(report) && status->text().contains("一致") && !write->isEnabled());
     field->setCurrentIndex(1);
@@ -97,6 +103,10 @@ bool imageControls(const QString &screens) {
     write->click();
     CHECK(sent.size() == 1 &&
           sent.takeFirst() == tofu::request(8, {{"ControlType", "ModelSetting"}, {"Model", 6}}));
+    CHECK(refresh({{"ControlType", "ImageSetting"}, {"Model", "16"}, {"PipShow", 4}}) &&
+          status->text().contains("上次写入字段") && !write->isEnabled());
+    CHECK(refresh({{"ControlType", "ImageSetting"}, {"Model", 17}, {"PipShow", 4}}) &&
+          status->text().contains("上次写入字段") && !write->isEnabled()); // Known band, unknown class.
     report["Model"] = 16;
     CHECK(refresh(report) && status->text().contains("一致") && !write->isEnabled());
     choice->setCurrentIndex(0);
@@ -115,7 +125,15 @@ bool imageControls(const QString &screens) {
     CHECK(write->isEnabled() && decoder.feed(reply) && !write->isEnabled());
     report["Error"] = 1;
     CHECK(refresh(report) && !write->isEnabled() && status->text().contains("失败"));
-    CHECK(refresh({{"ControlType", "ImageSetting"}, {"PipShow", 16}}) && !write->isEnabled());
+    for (const auto &invalid : QList<QJsonObject>{{{"ControlType", "ImageSetting"}},
+                                                 {{"ControlType", "ImageSetting"}, {"PipShow", 16}},
+                                                 {{"ControlType", "ImageSetting"}, {"Model", 20}},
+                                                 {{"ControlType", "ImageSetting"}, {"Model", "14"}}}) {
+        CHECK(refresh(invalid) && !write->isEnabled() && status->text().contains("未取得有效") &&
+              !status->text().contains("30 秒") && sent.isEmpty());
+    }
+    CHECK(refresh({{"ControlType", "ImageSetting"}, {"ImageCode", 1}}) &&
+          info->text().contains("H265") && status->text().contains("仅显示") && !write->isEnabled());
     read->click();
     page.hide();
     CHECK(decoder.feed(reply) && !write->isEnabled() && sent.size() == 1 && sent.takeFirst() == query);

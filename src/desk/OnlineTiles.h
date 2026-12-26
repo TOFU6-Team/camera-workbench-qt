@@ -1,4 +1,5 @@
 #pragma once
+#include "simulation/Isolation.h"
 #include <QtWidgets>
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
@@ -73,6 +74,10 @@ class OnlineTiles final : public QObject {
         manager = nullptr;
     }
     bool configure(QWidget *parent) {
+        if (isolation::simulated()) {
+            QMessageBox::information(parent, "在线地图", isolation::notice());
+            return false;
+        }
         QDialog dialog(parent);
         dialog.setObjectName("mapOnlineDialog");
         dialog.setWindowTitle("在线地图");

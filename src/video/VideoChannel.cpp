@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "VideoChannel.h"
 
 #include <QCoreApplication>
@@ -397,6 +398,10 @@ void Channel::launch(QProcess &process, bool recordMode) {
 }
 
 bool Channel::start(const Source &source, const QString &program) {
+    if (isolation::simulated() && source.mode != Source::Demo && source.mode != Source::Local) {
+        emit status(isolation::notice(), true);
+        return false;
+    }
     if (active() || recording())
         return false;
     if (program.isEmpty() || !source.valid()) {

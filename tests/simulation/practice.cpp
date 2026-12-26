@@ -1,0 +1,258 @@
+#include "desk/ConsoleStyle.h"
+#include "ai/LocalAIPage.h"
+#include "desk/CredentialStore.h"
+#include "desk/Startup.h"
+#include "desk/Workbench.h"
+#include "device/DevicePage.h"
+#include "device/DeviceWire.h"
+#include "inspection/ReadOnlyWindow.h"
+#include "onvif/ModelProbe.h"
+#include "simulation/Isolation.h"
+#include "simulation/SimDevice.h"
+#include "tofu/TofuPage.h"
+#include "video/VideoChannel.h"
+#include <QTcpServer>
+#include <QNetworkProxy>
+
+#define CHECK(expr) do { if (!(expr)) { qCritical() << "FAIL line" << __LINE__ << #expr; return 1; } } while (0)
+
+namespace {
+template<class Test> bool waitFor(Test ok, int ms = 6000) {
+    QElapsedTimer clock;
+    clock.start();
+    while (!ok() && clock.elapsed() < ms) {
+        QEventLoop loop;
+        QTimer::singleShot(10, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    return ok();
+}
+
+void capture(QWidget *widget, const QString &name) {
+    const auto path = qEnvironmentVariable("TOFU_PRACTICE_CAPTURE");
+    if (!path.isEmpty() && (!QDir().mkpath(path) || !widget->grab().save(QDir(path).filePath(name))))
+        qFatal("Screenshot failed");
+}
+}
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false);
+    app.setOrganizationName("TOFU6Tests");
+    app.setApplicationName("OfflinePractice");
+    app.setStyle("Fusion");
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.path());
+    QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, tmp.path());
+    QStandardPaths::setTestModeEnabled(true);
+    QSettings().setValue("video/folder", tmp.filePath("media"));
+
+    const auto choose = [](QString name) {
+        QTimer::singleShot(40, qApp, [name] {
+            auto *dialog = QApplication::activeModalWidget();
+            if (!dialog)
+                qFatal("Missing startup dialog");
+            capture(dialog, "startup.png");
+            if (name == "startLive")
+                QTimer::singleShot(30, dialog, [dialog] {
+                    auto *warning = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+                    if (!warning || warning->defaultButton() != warning->button(QMessageBox::No))
+                        qFatal("Live mode needs an explicit confirmation");
+                    warning->button(QMessageBox::No)->click();
+                    QTimer::singleShot(10, dialog, &QWidget::close);
+                });
+            dialog->findChild<QPushButton *>(name)->click();
+        });
+        return startup::choose();
+    };
+    CHECK(choose("startLive") == startup::Cancel);
+    CHECK(choose("startReadOnly") == startup::Inspect);
+    CHECK(choose("startSimulation") == startup::Simulate);
+    console::theme();
+    SimDevice server;
+    CHECK(server.start());
+    const quint16 c = server.devicePort(), d = server.tofuPort();
+    CHECK(!isolation::enterSimulation(0, d) && !isolation::enterSimulation(c, c));
+    CHECK(isolation::enterSimulation(c, d) && !isolation::enterSimulation(d, c));
+    CHECK(!isolation::controlAllowed("192.0.2.5", c) && !isolation::dataAllowed("192.0.2.5", d));
+    CHECK(!isolation::controlAllowed("127.0.0.1", d) && !isolation::dataAllowed("127.0.0.1", c));
+    CHECK(!vault::supported());
+    QTcpServer trap;
+    trap.setProxy(QNetworkProxy::NoProxy);
+    CHECK(trap.listen(QHostAddress::LocalHost, 0));
+    const auto port = trap.serverPort();
+    const QString addr = "127.0.0.1";
+    CameraWire::Session session;
+    bool blocked = false;
+    QObject::connect(&session, &CameraWire::Session::response,
+                     [&](int, QByteArray, QString reason, QByteArray) { blocked = reason == isolation::notice(); });
+    session.start(addr, port, {}, true);
+    CHECK(blocked && !session.ready());
+    onvif::ModelProbe probe;
+    const QUrl endpoint(QString("http://127.0.0.1:%1/onvif/device_service").arg(port));
+    probe.enqueue(endpoint);
+    CHECK(!probe.busy() && !probe.single(endpoint, {}, {}));
+    media::Channel channel;
+    bool refused = false;
+    QObject::connect(&channel, &media::Channel::status, [&](QString msg, bool) { refused = msg == isolation::notice(); });
+    CHECK(!channel.start({media::Source::Http, endpoint.toString()}, {}) && refused);
+
+    Store store(tmp.filePath("practice.sqlite"));
+    CHECK(store.error.isEmpty());
+    store.operatorName = "离线演练";
+    Workbench window(store, 2);
+    auto *tofu = window.findChild<TofuPage *>();
+    auto *device = window.findChild<DevicePage *>();
+    CHECK(tofu && device);
+    tofu->connectDevice(addr, port);
+    CHECK(!tofu->connectedPort());
+    int frames = 0, logins = 0, drops = 0, alarms = 0;
+    QObject::connect(tofu, &TofuPage::imageReady, [&] { ++frames; });
+    QObject::connect(device, &DevicePage::monitorReady, [&](QString ip, bool auth) { logins += ip == addr && auth; });
+    QObject::connect(device, &DevicePage::monitorEnded, [&] { ++drops; });
+    QObject::connect(tofu, &TofuPage::alarmImage, [&](QString ip, int p, QByteArray jpeg) {
+        alarms += ip == addr && p == d && !QImage::fromData(jpeg).isNull();
+    });
+    CHECK(window.attachSimulation(server));
+    window.show();
+    window.resize(1400, 860);
+    auto button = [&](QString id) {
+        auto *b = window.findChild<QPushButton *>(id);
+        if (!b || !b->isEnabled())
+            qFatal("Cannot click %s", qPrintable(id));
+        b->click();
+    };
+    auto rows = [&](QString kind) {
+        QSqlQuery q(store.db);
+        q.prepare("SELECT COUNT(*) FROM event WHERE kind=? AND channel=1");
+        q.addBindValue(kind);
+        return q.exec() && q.next() ? q.value(0).toInt() : -1;
+    };
+    auto *fault = window.findChild<QComboBox *>("practiceFault");
+    auto *log = window.findChild<QPlainTextEdit *>("practiceMessages");
+    CHECK(fault && log && !window.findChild<QCheckBox *>("loginStartup"));
+    CHECK(!window.findChild<QPushButton *>("appRestart")->isEnabled());
+    CHECK(!window.findChild<QPushButton *>("databaseSettings")->isEnabled());
+    CHECK(waitFor([&] { return logins == 1 && frames >= 2 && tofu->hasPreview(); }));
+    CHECK(!trap.hasPendingConnections() && tofu->connectedPort() == d && rows("逐帧") > 0);
+    CHECK(store.profiles().size() == 1 && store.profiles().first().control == c);
+    capture(&window, "practice.png");
+    button("practiceLog");
+    CHECK(log->isVisible() && log->toPlainText().contains("8888") && log->toPlainText().contains("8089"));
+    button("practiceLog");
+    button("practiceSettings");
+    CHECK(device->isVisible());
+    button("practicePreview");
+    CHECK(tofu->isVisible());
+    fault->setCurrentIndex(1);
+    button("practiceInspect");
+    auto *view = window.findChild<ReadOnlyWindow *>();
+    CHECK(view && view->isVisible());
+    button("readOnlyStart");
+    CHECK(waitFor([&] { return view->findChild<QLabel *>("readOnlyValue6")->text().startsWith("0x"); }));
+    capture(view, "inspection.png");
+    view->close();
+    button("practiceAlarm");
+    CHECK(waitFor([&] { return alarms == 1 && rows("告警") == 1; }));
+    QDirIterator photos(tmp.filePath("media"), {"*.jpg", "*.jpeg"}, QDir::Files, QDirIterator::Subdirectories);
+    CHECK(photos.hasNext() && QImage(photos.next()).size() == QSize(480, 270));
+    button("practiceEvents");
+    CHECK(!tofu->isVisible());
+    button("practicePreview");
+    // Exercise the original 48M form through the wire, including a rejected
+    // change. The dialog must name exactly this session's simulated endpoint.
+    auto *tabs = tofu->findChild<QTabWidget *>("tofuPages");
+    CHECK(tabs);
+    tabs->setCurrentIndex(5);
+    auto *read = tofu->findChild<QPushButton *>("protocolImageRead");
+    auto *apply = tofu->findChild<QPushButton *>("protocolImageApply");
+    auto *info = tofu->findChild<QLabel *>("protocolImageInfo");
+    auto *state = tofu->findChild<QLabel *>("protocolImageStatus");
+    auto *field = tofu->findChild<QComboBox *>("protocolImageField");
+    auto *value = tofu->findChild<QComboBox *>("protocolImageValue");
+    CHECK(read && apply && info && field && value && state);
+    auto refresh = [&] {
+        read->click();
+        return waitFor([&] { return read->isEnabled() && !state->text().contains("正在读取"); });
+    };
+    auto write = [&](int wanted) {
+        value->setCurrentIndex(wanted);
+        if (!apply->isEnabled()) {
+            qCritical() << "write blocked" << info->text() << state->text();
+            return false;
+        }
+        QTimer review;
+        QObject::connect(&review, &QTimer::timeout, &review, [&] {
+            auto *confirm = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!confirm || !confirm->isVisible())
+                return;
+            review.stop();
+            if (!confirm->text().contains(QString("127.0.0.1:%1").arg(d)) ||
+                confirm->defaultButton() != confirm->button(QMessageBox::Cancel))
+                qFatal("Unexpected destination or confirmation default");
+            confirm->button(QMessageBox::Yes)->click();
+        });
+        review.start(10);
+        apply->click();
+        if (review.isActive())
+            return false;
+        const bool ok = refresh();
+        qInfo() << "field" << field->currentText() << value->currentText() << state->text() << info->text();
+        return ok;
+    };
+    CHECK(refresh());
+    CHECK(write(1) && state->text().contains("值一致"));
+    fault->setCurrentIndex(2);
+    CHECK(write(2) && state->text().contains("不同") && info->text().contains("红外"));
+    fault->setCurrentIndex(0);
+    field->setCurrentIndex(1);
+    auto *model = tofu->findChild<QLabel *>("protocolModel");
+    CHECK(model && write(6) && state->text().contains("值一致") && model->text().contains("鸟类"));
+    capture(&window, "model-readback.png");
+    tabs->setCurrentIndex(0);
+    button("practiceAI");
+    auto *ai = window.findChild<LocalAIPage *>();
+    CHECK(ai->isVisible() && ai->findChild<QComboBox *>("aiSource")->currentIndex() == 1);
+    CHECK(ai->findChild<QLineEdit *>("aiPlugin")->text().endsWith("example_numpy.py"));
+    if (app.arguments().size() == 2) {
+        ai->findChild<QLineEdit *>("aiPython")->setText(app.arguments().at(1));
+        button("aiStart");
+        auto detected = [&] {
+            const auto r = ai->currentResult();
+            return r["origin"] == "local" && r["backend"] == "custom" && r["width"] == 480 &&
+                   r["height"] == 270 && r["class_names"].toArray() == QJsonArray{"red"} &&
+                   r["detections"].toArray().size() == 1;
+        };
+        if (!waitFor(detected, 25000)) {
+            qCritical() << ai->findChild<QLabel *>("aiStatus")->text();
+            return 1;
+        }
+        const auto first = ai->currentResult();
+        CHECK(waitFor([&] {
+            const auto next = ai->currentResult();
+            return detected() && next["id"] != first["id"] && next["source"] != first["source"] &&
+                   next["detections"].toArray().first().toObject()["points"] !=
+                       first["detections"].toArray().first().toObject()["points"];
+        }));
+        capture(&window, "custom.png");
+        button("aiStop");
+    }
+    button("practicePreview");
+    fault->setCurrentIndex(2);
+    fault->setCurrentIndex(3);
+    fault->setCurrentIndex(4);
+    const auto old = frames;
+    button("practiceDrop");
+    CHECK(waitFor([&] { return drops > 0; }));
+    button("practiceReconnect");
+    CHECK(waitFor([&] { return logins >= 2 && frames > old + 1 && tofu->hasPreview(); }));
+    CHECK(fault->currentIndex() == 0 && !trap.hasPendingConnections());
+    tabs->setCurrentIndex(5);
+    CHECK(refresh() && model->text().contains("鸟类"));
+    window.close();
+    CHECK(!tofu->connectedPort());
+    qInfo() << "PASS startup, isolation, dual login, frames, alarm archive, read-only window and recovery";
+    return 0;
+}

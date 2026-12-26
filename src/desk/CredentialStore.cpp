@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "CredentialStore.h"
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -14,6 +15,8 @@
 
 namespace vault {
 bool supported() {
+    if (isolation::simulated())
+        return false;
 #if defined(Q_OS_MACOS) || defined(Q_OS_WIN) || defined(CAMERA_LIBSECRET)
     return true;
 #else
@@ -22,6 +25,8 @@ bool supported() {
 }
 
 bool access(Action mode, const QString &identity, QString &account, QString &secret) {
+    if (isolation::simulated())
+        return false;
 #ifdef Q_OS_MACOS
     auto item = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
                                           &kCFTypeDictionaryValueCallBacks);

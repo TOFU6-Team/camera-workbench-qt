@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "TofuPage.h"
 #include "desk/Language.h"
 #include "Stream.h"
@@ -10,6 +11,7 @@
 #include "device/DeviceWire.h"
 
 #include <QtWidgets>
+#include <QtNetwork/QNetworkProxy>
 #include <QtNetwork/QTcpServer>
 #include <QtNetwork/QTcpSocket>
 #include <QtConcurrent/QtConcurrentRun>
@@ -2206,6 +2208,8 @@ class TofuPage::Impl : public QObject {
             note(reason);
     }
     void begin(const QString &addr, int p) {
+        if (!isolation::dataAllowed(addr, p))
+            return note(isolation::notice());
         maintenance->cancelRestartReconnect();
         QHostAddress target;
         if (!target.setAddress(addr) || target.protocol() != QAbstractSocket::IPv4Protocol ||
@@ -2223,6 +2227,8 @@ class TofuPage::Impl : public QObject {
         dial();
     }
     void dial() {
+        if (!isolation::dataAllowed(hostName, activePort))
+            return shutdown(isolation::notice());
         refreshControls();
         replace({}, ui::text("实时接收 · %1:%2").arg(hostName).arg(activePort));
         onlineView = true;
@@ -2257,6 +2263,8 @@ class TofuPage::Impl : public QObject {
         lastRx.start();
         clock.setTimerType(Qt::PreciseTimer);
         clock.start(500);
+        if (isolation::simulated())
+            socket.setProxy(QNetworkProxy::NoProxy);
         socket.connectToHost(QHostAddress(hostName), quint16(activePort));
     }
 

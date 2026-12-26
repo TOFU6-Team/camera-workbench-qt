@@ -1,3 +1,4 @@
+#include "simulation/Isolation.h"
 #include "RangingDialog.h"
 #include "DeviceWire.h"
 #include "RangeReport.h"
@@ -367,6 +368,8 @@ struct RangingDialog::Impl {
     void start() {
         if (local() || listening)
             return;
+        if (isolation::simulated())
+            return setState(isolation::notice());
         const auto ip = address->text().trimmed();
         if (boundAddress.isEmpty() || ip != boundAddress)
             return setState("请先在网络设置中核对测距设备的 IPv4 地址。");

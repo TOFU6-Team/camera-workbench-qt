@@ -27,7 +27,7 @@ cd camera-dev
 - **Windows x64** 双击 `Start.cmd`。它先找 `Qt6_ROOT`、`QT_ROOT_DIR`、本项目 `local\Qt` 和 `C:\Qt` 下的 MSVC 2022 套件。可以确认使用 winget 安装所缺工具。如果选择自动下载 Qt，需有 Python 3 启动器 `py`，脚本会创建 `local\qt-setup` 并用 aqtinstall 下载 Qt 6.8.3 的 qtbase。安装器要求重启或刷新环境时，完成后再打开 `Start.cmd`。若已有 VS 但缺 C++ 工作负载，请在 Visual Studio Installer 中补选「使用 C++ 的桌面开发」。
 - 编译器、Qt 和 CMake 都已安装的电脑可直接使用 `run.sh` 或 `run.cmd`。禁用启动器安装提示可设环境变量 `TOFU_NO_INSTALL=1`。脚本不会自动更新 Git 代码、下载检测权重或运行实机写入。可选功能的依赖见下文。
 
-先用 `./Start.command --version` 或 `Start.cmd --version` 检查版本。再用 `--lab` 看离线测试图，或用 `--ai` 打开[自研模型示例](extensions.md)。常规启动省略参数。
+先用 `./Start.command --version` 或 `Start.cmd --version` 检查版本。再用 `--lab` 看离线测试图，或用 `--ai` 打开[自研模型示例](extensions.md)。省略参数时会先显示模式选择。无设备时选「离线演练」，也可直接用 `--simulate`。准备只读接入时单独使用 `--read-only`。常规工作台和 `--ai` 等页面快捷入口会使用日常工作库，详见[三种入口](phase1.md)。
 
 ## 更新与故障排查
 
