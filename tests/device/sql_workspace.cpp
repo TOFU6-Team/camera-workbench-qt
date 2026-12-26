@@ -26,6 +26,22 @@ bool settle(std::function<bool()> ready) {
     }
     return ready();
 }
+// Use visible widget coordinates for the transfer workflow, including the
+// nested open/save and confirmation dialogs. No QtTest dependency required.
+bool mouse(QWidget *target) {
+    qApp->processEvents();
+    VERIFY(target && target->isEnabled() && target->isVisible());
+    const auto point = target->rect().center();
+    auto *window = target->window();
+    VERIFY(window->childAt(target->mapTo(window, point)) == target);
+    for (const auto event : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+        QMouseEvent click(event, point, target->mapToGlobal(point), Qt::LeftButton,
+                          event == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(target, &click);
+    }
+    return true;
+}
+
 struct Form {
     QDialog &d;
     QComboBox *type = d.findChild<QComboBox *>("databaseType");
@@ -50,6 +66,25 @@ struct Form {
         if (!status->text().isEmpty())
             qInfo() << "database result" << status->text();
         return true;
+    }
+    bool pick(bool save, const QString &file) {
+        bool chosen = false;
+        QTimer::singleShot(80, &d, [&] {
+            auto *chooser = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (!chooser)
+                qFatal("Expected SQLite file chooser");
+            auto *box = chooser->findChild<QDialogButtonBox *>();
+            auto *edit = chooser->findChild<QLineEdit *>("fileNameEdit");
+            if (box && edit) {
+                chooser->setDirectory(QFileInfo(file).absolutePath());
+                edit->setText(QFileInfo(file).fileName());
+                chosen = mouse(box->button(save ? QDialogButtonBox::Save : QDialogButtonBox::Open));
+            }
+            if (chooser->isVisible())
+                chooser->reject();
+        });
+        return mouse(button(save ? "MigrationBrowse" : "Browse")) && chosen &&
+               QFileInfo(edit(save ? "MigrationPath" : "Path")->text()) == QFileInfo(file);
     }
     bool confirm(bool submit, const std::function<void()> &beforeAnswer = {}) {
         bool confirmed = false;
@@ -184,6 +219,108 @@ bool local(Store &s, const QDir &out) {
     return true;
 }
 
+bool legacyCopy(Store &s, const QDir &out) {
+    QTemporaryDir temp;
+    VERIFY(temp.isValid());
+    const auto source = temp.filePath("video_system.db");
+    const auto target = temp.filePath("new.sqlite");
+    auto old = QSqlDatabase::addDatabase("QSQLITE", "legacy-fixture");
+    old.setDatabaseName(source);
+    VERIFY(old.open());
+    QSqlQuery q(old);
+    // Recreate only the public column names. All records are synthetic.
+    const QStringList layout{
+        "IpcInfo IpcID IpcName NvrName IpcType IpcCode IpcNetWork IpcAIPort IpcJsonPort "
+        "OnvifAddr ProfileToken VideoSource RtspMain RtspSub IpcPosition IpcImage IpcX IpcY "
+        "UserName UserPwd IpcEnable IpcMaxDis IpcMaxZoom IpcMinFocalLen IpcZero IpcPtz "
+        "IpcPhotoStyle IpcPtzDir",
+        "LogInfo LogID TriggerTime UserName LogCh LogType LogContent LogMark",
+        "NvrInfo NvrID NvrName NvrType NvrIP UserName UserPwd NvrEnable NvrMark",
+        "PollInfo PollID PollGroup RtspMain RtspSub",
+        "SearchDeviceInfo IpcID IpcName IpcCode IpcNetWork IpcIpAddress IpcAIPort IpcJsonPort "
+        "IpcPosition IpcImage IpcX IpcY UserName UserPwd IpcEnable IpcMaxDis IpcMaxZoom "
+        "IpcMinFocalLen IpcZero IpcPtz IpcPtzDir",
+        "TargetStatistics SaveTime VideoCh Class1 Class2 Class3 Class4",
+        "UserInfo UserName UserPwd UserType Permission1 Permission2 Permission3 Permission4 "
+        "Permission5 Permission6 Permission7 UserMark",
+    };
+    for (auto line : layout) {
+        auto fields = line.split(' ');
+        const auto table = fields.takeFirst();
+        VERIFY(q.exec("CREATE TABLE " + table + "(" + fields.join(',') + ")"));
+    }
+    QJsonArray empty;
+    VERIFY(q.exec("PRAGMA user_version=4") && workspace::legacyProfiles(old, empty).contains("0 条") &&
+           empty.isEmpty() && q.exec("PRAGMA user_version=0"));
+    VERIFY(q.exec("INSERT INTO NvrInfo(NvrID,NvrName,NvrType,NvrIP,UserPwd) "
+                  "VALUES(1,'Recorder','NVR','127.0.0.3','excluded-value')"));
+    VERIFY(q.exec("INSERT INTO IpcInfo(IpcID,IpcName,IpcCode,OnvifAddr,IpcAIPort,IpcJsonPort,NvrName,"
+                  "RtspMain,UserName) VALUES(1,'Camera','IPC','http://127.0.0.1/onvif',9999,8889,"
+                  "'Recorder','excluded-value','excluded-value')"));
+    VERIFY(q.exec("INSERT INTO SearchDeviceInfo(IpcID,IpcName,IpcIpAddress,IpcAIPort,IpcJsonPort) "
+                  "VALUES(1,'Wide','127.0.0.2',8888,8089)"));
+    QSettings().setValue("workspace/ask", true);
+    VERIFY(startup(s, [&](Form &f) {
+        f.type->setCurrentIndex(1);
+        f.d.findChild<QComboBox *>("databaseFileMode")->setCurrentIndex(1);
+        VERIFY(f.pick(false, source));
+        auto *dest = f.edit("MigrationPath");
+        VERIFY(dest && f.click("Test") && !dest->isVisible() && !f.canUse());
+        VERIFY(q.exec("PRAGMA user_version=4"));
+        VERIFY(f.click("Test") && dest->isVisible() && !f.canUse() && f.status->text().contains("3 条"));
+        VERIFY(!f.button("Backup")->isEnabled());
+        dest->setText(source);
+        VERIFY(f.click("Initialize") && f.status->text().contains("不会被覆盖"));
+        dest->setText(target);
+        VERIFY(f.confirm(false) && !QFileInfo::exists(target));
+        VERIFY(f.confirm(true, [&] { dest->setText(target + ".changed"); }));
+        VERIFY(!QFileInfo::exists(target) && !QFileInfo::exists(target + ".changed"));
+        dest->setText(target);
+        VERIFY(f.confirm(true, [&] { q.exec("UPDATE NvrInfo SET NvrName='Wide'"); }));
+        VERIFY(!QFileInfo::exists(target) && !dest->isVisible() && !f.canUse());
+        VERIFY(f.click("Test") && !dest->isVisible());
+        VERIFY(q.exec("UPDATE NvrInfo SET NvrName='Recorder'"));
+        VERIFY(mouse(f.button("Test")) && dest->isVisible());
+        VERIFY(f.pick(true, target) && !QFileInfo::exists(target));
+        VERIFY(f.d.grab().save(out.filePath("database-original.png")));
+        auto contents = [](const QString &file) {
+            QFile input(file);
+            return input.open(QIODevice::ReadOnly) ? input.readAll() : QByteArray();
+        };
+        const auto before = contents(source);
+        bool reviewed = false;
+        QTimer::singleShot(60, &f.d, [&] {
+            auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!box)
+                qFatal("Expected target review");
+            reviewed = box->defaultButton() == box->button(QMessageBox::No) &&
+                       box->informativeText().contains(QDir::toNativeSeparators(target)) &&
+                       mouse(box->button(QMessageBox::Yes));
+            if (box->isVisible())
+                box->reject();
+        });
+        VERIFY(!before.isEmpty() && mouse(f.button("Initialize")) && reviewed && f.canUse() &&
+               QFileInfo(f.edit("Path")->text()) == QFileInfo(target));
+        VERIFY(before == contents(source) && !contents(target).contains("excluded-value"));
+        VERIFY(!s.remote() && s.profiles().isEmpty());
+        Store copy(target);
+        VERIFY(copy.error.isEmpty() && copy.profiles().size() == 3);
+        const auto profiles = copy.profiles();
+        for (const auto &p : profiles)
+            VERIFY(!p.enabled && p.main.isEmpty() && p.sub.isEmpty());
+        VERIFY(profiles.first().kind == "IPC" && profiles.first().recorderName == "Recorder" &&
+               profiles.first().control == 9999 && profiles.first().data == 8889 &&
+               profiles.first().onvifEndpoint == "http://127.0.0.1/onvif");
+        VERIFY(profiles.last().kind == "GSS" && profiles.at(1).kind == "NVR");
+        copy.db.close();
+        return f.click("Local");
+    }, true));
+    old.close();
+    qInfo() << "PASS v4 original schema, rejected duplicates, confirmation, unchanged source,"
+               "disabled IPC/NVR/GSS copy and no secrets";
+    return true;
+}
+
 bool fileWorkspace(Store &s, const QDir &out) {
     QTemporaryDir temp;
     VERIFY(temp.isValid());
@@ -231,6 +368,7 @@ bool fileWorkspace(Store &s, const QDir &out) {
             return f.click("Test") && f.canUse() && f.click("Use");
         },
         true));
+    VERIFY(QSettings().value("workspace/sqliteFile").toString() == file);
     VERIFY(s.remote() && !s.serverSchema() && s.accounts().databaseName() == original &&
            workspace::displayName(s).contains("样本 # 100%.sqlite"));
     Profile p;
@@ -280,6 +418,12 @@ bool fileWorkspace(Store &s, const QDir &out) {
     s.db.close();
     VERIFY(s.db.open() && s.profiles().size() == 1 && s.profiles().first().name == p.name);
     s.db.close();
+    Store restarted(temp.filePath("next.sqlite"));
+    VERIFY(startup(restarted, [&](Form &f) {
+        VERIFY(f.type->currentText() == "Sqlite" && f.edit("Path")->text() == file && !f.canUse());
+        return f.click("Local");
+    }, true));
+    VERIFY(!restarted.remote() && QSettings().value("workspace/sqliteFile").toString().isEmpty());
     qInfo() << "PASS SQLite workspace file: create, cancel, missing file, changed selection, permissions, "
                "reopen and isolation";
     return true;
@@ -493,6 +637,7 @@ bool external(Store &s, const QDir &out, QString kind) {
 }
 } // namespace
 int main(int argc, char **argv) {
+    QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     if (argc < 2 || argc > 3)
         return 2;
@@ -511,5 +656,5 @@ int main(int argc, char **argv) {
         return 3;
     if (argc == 3)
         return external(store, out, app.arguments()[2]) ? 0 : 1;
-    return local(store, out) && fileWorkspace(store, out) ? 0 : 1;
+    return local(store, out) && legacyCopy(store, out) && fileWorkspace(store, out) ? 0 : 1;
 }

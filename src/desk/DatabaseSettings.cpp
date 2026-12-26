@@ -6,7 +6,9 @@
 namespace {
 // Use a different connection for the test even when checking the running database.
 // Never create a missing database as a side effect of testing its name.
-QString checkFile(const QString &path, bool *usable = nullptr) {
+QString checkFile(const QString &path, bool *usable = nullptr, QJsonArray *legacy = nullptr) {
+    if (legacy)
+        *legacy = {};
     if (usable)
         *usable = false;
     const QFileInfo file(path);
@@ -22,14 +24,22 @@ QString checkFile(const QString &path, bool *usable = nullptr) {
             result = db.lastError().text();
         else {
             QSqlQuery query(db);
-            if (!query.exec("SELECT COUNT(*) FROM sqlite_master WHERE type='table'") || !query.next())
+            if (!query.exec("PRAGMA trusted_schema=OFF") ||
+                !query.exec("SELECT COUNT(*) FROM sqlite_master WHERE type='table'") || !query.next())
                 result = query.lastError().text();
             else {
                 result = ui::text("连接成功，读到 %1 张表。").arg(query.value(0).toInt());
                 query.finish();
                 if (usable) {
                     *usable = workspace::compatibleFile(db);
-                    result += ui::text(*usable ? "已核对工作库字段，可在启动时选择。"
+                    if (!*usable && legacy) {
+                        const auto message = workspace::legacyProfiles(db, *legacy);
+                        if (!message.isEmpty())
+                            result += message;
+                        else
+                            result += ui::text("此文件不符合本版工作库结构，仅供检查。");
+                    } else
+                        result += ui::text(*usable ? "已核对工作库字段，可在启动时选择。"
                                                : "此文件不符合本版工作库结构，仅供检查。");
                 }
             }
@@ -39,7 +49,7 @@ QString checkFile(const QString &path, bool *usable = nullptr) {
     return result;
 }
 
-QString createFile(const QString &path, QSqlDatabase source, bool backup) {
+QString createFile(const QString &path, QSqlDatabase source, bool backup, const QJsonArray &profiles = {}) {
     const QFileInfo target(path);
     if (!target.isAbsolute() || !target.dir().exists() || target.exists() || target.isSymLink())
         return ui::text("请输入不存在的绝对路径，已有文件不会被覆盖。");
@@ -57,6 +67,25 @@ QString createFile(const QString &path, QSqlDatabase source, bool backup) {
         q.addBindValue(tmp.fileName());
         if (!q.exec())
             return q.lastError().text();
+    } else if (!profiles.isEmpty()) {
+        QString id, issue;
+        {
+            Store destination(tmp.fileName());
+            id = destination.db.connectionName();
+            // A new copy must be self-contained for the same read-only test as
+            // an empty initialized file. Store normally enables WAL on open.
+            QSqlQuery journal(destination.db);
+            if (!destination.error.isEmpty() || !destination.importProfiles(profiles) ||
+                destination.profiles().size() != profiles.size() || !workspace::compatibleFile(destination.db) ||
+                !journal.exec("PRAGMA journal_mode=DELETE") || !journal.next() ||
+                journal.value(0).toString() != "delete")
+                issue = ui::english() ? "Failed to create the new workspace." : "新工作库转存或核对失败。";
+            journal.finish();
+            destination.db.close();
+        }
+        QSqlDatabase::removeDatabase(id);
+        if (!issue.isEmpty())
+            return issue;
     } else {
         const auto id = QUuid::createUuid().toString();
         QString error;
@@ -194,6 +223,22 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     fileRow->addWidget(path, 1);
     fileRow->addWidget(browse);
     fileForm->addRow("数据库文件", fileRow);
+    auto *migration = new QWidget;
+    auto *migrationRow = new QHBoxLayout(migration);
+    migrationRow->setContentsMargins(0, 0, 0, 0);
+    migrationRow->addWidget(new QLabel(ui::english() ? "New file" : "新工作库"));
+    auto *destination = new QLineEdit;
+    destination->setObjectName("databaseMigrationPath");
+    destination->setPlaceholderText(ui::english() ? "New workspace · absolute path to a new SQLite file"
+                                                   : "新工作库 · 请输入不存在的 SQLite 文件绝对路径");
+    auto *saveAs = new QPushButton(ui::english() ? "Save as…" : "另存到…");
+    saveAs->setObjectName("databaseMigrationBrowse");
+    saveAs->setAutoDefault(false);
+    migrationRow->addWidget(destination, 1);
+    migrationRow->addWidget(saveAs);
+    migration->hide();
+    layout->addWidget(migration);
+    QJsonArray reviewed;
     layout->addWidget(ask);
     layout->addWidget(note);
     layout->addWidget(status, 1);
@@ -225,6 +270,10 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     };
     auto *watcher = new QFutureWatcher<Result>(&dialog);
     auto clear = [&] {
+        reviewed = {};
+        migration->hide();
+        destination->clear();
+        backup->setEnabled(true);
         status->clear();
         if (use)
             use->setEnabled(false);
@@ -315,6 +364,18 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     QObject::connect(route, &QComboBox::currentIndexChanged, &dialog, change);
     QObject::connect(fileMode, &QComboBox::currentIndexChanged, &dialog, fileChange);
     changeType();
+    if (startup && isFile()) {
+        const auto saved = QSettings().value("workspace/sqliteFile").toString();
+        if (!saved.isEmpty()) {
+            fileMode->setCurrentIndex(1);
+            path->setText(saved);
+        }
+    }
+    auto rememberFile = [](const QString &file) {
+        QSettings cfg;
+        cfg.setValue("workspace/last", "Sqlite");
+        cfg.setValue("workspace/sqliteFile", file);
+    };
     auto allowUse = [&](bool ready) {
         if (ready && startup && !use) {
             use = new QPushButton(ui::text("使用此工作库"));
@@ -329,9 +390,11 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
                                             : attach(store, config());
                 busy(false);
                 password->clear();
-                if (issue.isEmpty())
+                if (issue.isEmpty()) {
+                    if (isFile())
+                        rememberFile(QDir::fromNativeSeparators(path->text()));
                     dialog.accept();
-                else
+                } else
                     status->setText(issue);
             });
         }
@@ -396,7 +459,11 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         status->setText(result.message);
         allowUse(result.ready);
     });
-    QObject::connect(local, &QPushButton::clicked, &dialog, &QDialog::accept);
+    QObject::connect(local, &QPushButton::clicked, &dialog, [&] {
+        if (store.permissions == 127)
+            rememberFile({});
+        dialog.accept();
+    });
     QObject::connect(path, &QLineEdit::textChanged, &dialog, clear);
     QObject::connect(close, &QPushButton::clicked, &dialog, &QDialog::reject);
     QObject::connect(browse, &QPushButton::clicked, &dialog, [&] {
@@ -406,13 +473,29 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         if (chooser.exec() && !chooser.selectedFiles().isEmpty())
             path->setText(chooser.selectedFiles().first());
     });
+    QObject::connect(saveAs, &QPushButton::clicked, &dialog, [&] {
+        if (reviewed.isEmpty() || !isFile() || activeFile() || store.permissions != 127)
+            return;
+        const QFileInfo source(path->text());
+        QFileDialog chooser(&dialog, ui::english() ? "New workspace" : "选择新工作库", source.absolutePath());
+        chooser.setAcceptMode(QFileDialog::AcceptSave);
+        chooser.setFileMode(QFileDialog::AnyFile);
+        chooser.setNameFilter("SQLite (*.sqlite *.db *.sqlite3)");
+        chooser.setDefaultSuffix("sqlite");
+        chooser.selectFile(source.completeBaseName() + "-TOFU6.sqlite");
+        if (chooser.exec() && !chooser.selectedFiles().isEmpty() && !reviewed.isEmpty())
+            destination->setText(chooser.selectedFiles().first());
+    });
     QObject::connect(test, &QPushButton::clicked, &dialog, [&] {
         if (!isFile())
             return start(false);
         const auto selected = QDir::fromNativeSeparators(path->text());
         bool usable = false;
         const bool other = !activeFile() && QFileInfo(selected) != QFileInfo(store.accounts().databaseName());
-        status->setText(checkFile(selected, other ? &usable : nullptr));
+        clear();
+        status->setText(checkFile(selected, other ? &usable : nullptr, other ? &reviewed : nullptr));
+        migration->setVisible(!reviewed.isEmpty());
+        backup->setEnabled(reviewed.isEmpty());
         allowUse(other && usable);
     });
     auto write = [&](bool copy) {
@@ -423,7 +506,13 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         }
         const auto actor = store.operatorName;
         const bool active = activeFile();
-        const auto file = active ? currentPath : QDir::fromNativeSeparators(path->text());
+        const auto source = QDir::fromNativeSeparators(path->text());
+        const auto expected = reviewed;
+        const bool migrating = !expected.isEmpty();
+        const auto file = migrating ? QDir::fromNativeSeparators(destination->text())
+                                    : active ? currentPath : source;
+        if (migrating && copy)
+            return;
         if (store.permissions != 127 || (active && copy) || dialog.busy)
             return;
         if (!active && (!QFileInfo(file).isAbsolute() || QFileInfo::exists(file))) {
@@ -431,7 +520,11 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
             return;
         }
         auto prompt =
-            copy && store.serverSchema()
+            migrating ? (ui::english() ? QString("Copy %1 disabled profiles to a new file? Accounts, streams "
+                                                 "and history will not be copied.").arg(expected.size())
+                                       : QString("向新文件转存 %1 条停用档案？不复制账号、码流和历史记录。"
+                                                 "原库保持不变。").arg(expected.size()))
+            : copy && store.serverSchema()
                 ? ui::text("仅备份本机 SQLite，不含服务器数据。备份含操作员验证信息。确认继续？")
             : copy   ? ui::text(
                            "备份包含本机操作员验证信息、设备档案、日志与告警。请妥善保管。确认备份到以下路径？")
@@ -440,20 +533,39 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         QMessageBox question(QMessageBox::Question, dialog.windowTitle(), prompt,
                              QMessageBox::Yes | QMessageBox::No, &dialog);
         question.setTextFormat(Qt::PlainText);
-        question.setInformativeText(copy ? QDir::toNativeSeparators(currentPath) + "  →  " +
+        question.setInformativeText(migrating ? QDir::toNativeSeparators(source) + "  →  " +
+                                                QDir::toNativeSeparators(file)
+                                     : copy ? QDir::toNativeSeparators(currentPath) + "  →  " +
                                                QDir::toNativeSeparators(file)
                                          : QDir::toNativeSeparators(file));
         question.setDefaultButton(QMessageBox::No);
         if (question.exec() != QMessageBox::Yes || store.permissions != 127 || !dialog.isVisible() ||
             actor != store.operatorName || !isFile() || active != activeFile() ||
-            file != QDir::fromNativeSeparators(path->text()) || dialog.busy)
+            source != QDir::fromNativeSeparators(path->text()) || reviewed != expected ||
+            (migrating && file != QDir::fromNativeSeparators(destination->text())) || dialog.busy)
             return;
-        const QString error = active ? Store::initializeSchema(fileDb) : createFile(file, fileDb, copy);
+        if (migrating) {
+            QJsonArray latest;
+            bool usable = false;
+            checkFile(source, &usable, &latest);
+            if (latest != expected) {
+                clear();
+                status->setText(ui::english() ? "Original file changed. Test the connection again."
+                                              : "原版库已变化，请重新测试连接。");
+                return;
+            }
+        }
+        const QString error = active ? Store::initializeSchema(fileDb) : createFile(file, fileDb, copy, expected);
         if (!error.isEmpty()) {
             status->setText(error);
             return;
         }
-        store.log("系统", copy ? "备份本机数据库" : active ? "检查并补建本机表和索引" : "新建空数据库");
+        if (migrating)
+            path->setText(file);
+        store.log("系统", migrating ? "转存原版停用档案"
+                          : copy    ? "备份本机数据库"
+                          : active  ? "检查并补建本机表和索引"
+                                    : "新建空数据库");
         bool usable = false;
         status->setText((copy ? ui::text("备份完成。") : ui::text("初始化完成。")) +
                         checkFile(file, active ? nullptr : &usable));
