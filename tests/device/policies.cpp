@@ -220,6 +220,7 @@ int checkDashboard(const QString &database, const QDir &output) {
             const auto path = output.absoluteFilePath(file);
             if (QFileInfo::exists(path) && !QFile::remove(path))
                 return QByteArray{};
+            const auto previousPermissions = store.permissions;
             bool visited = false;
             QTimer picker;
             QElapsedTimer elapsed;
@@ -263,9 +264,25 @@ int checkDashboard(const QString &database, const QDir &output) {
             picker.start(60);
             const bool clicked = click("statisticsXlsx");
             picker.stop();
-            store.permissions = 127;
-            if (!visited || !clicked)
+            // The audit append schedules a live refresh. It may run after the
+            // modal closes, while the simulated operator still lacks access.
+            // Exercise that order explicitly, then restore the UI as well as the
+            // role before starting the next independent export.
+            if (revoke || revokeOpen) {
+                journal->refresh();
+                if (store.permissions != 2 || xls->isEnabled())
+                    qFatal("Statistics export still enabled after permission revocation");
+                store.permissions = previousPermissions;
+                journal->refresh();
+                if (!xls->isEnabled())
+                    qFatal("Statistics export not restored with operator permissions");
+            }
+            if (!visited || !clicked) {
+                qWarning() << "Statistics export picker" << file << "clicked" << clicked
+                           << "visited" << visited << "enabled" << xls->isEnabled()
+                           << "elapsed ms" << elapsed.elapsed();
                 return QByteArray{};
+            }
             QFile f(path);
             if (cancel || revoke)
                 return !f.exists() ? QByteArray("skipped") : QByteArray{};
