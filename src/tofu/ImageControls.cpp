@@ -1,0 +1,285 @@
+#include "ImageControls.h"
+#include "Stream.h"
+#include "desk/Language.h"
+
+#include <QtWidgets>
+
+namespace tofu {
+namespace {
+constexpr int Pip = 0x07, Model = 0x08, Digital = 0x0a;
+QString lang(const QString &cn, const QString &en) {
+    return ui::english() ? en : cn;
+}
+QLabel *line(const QString &name) {
+    auto *label = new QLabel;
+    label->setObjectName(name);
+    label->setTextFormat(Qt::PlainText);
+    label->setWordWrap(true);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    return label;
+}
+QStringList pipLabels() {
+    return {lang("大图可见光", "Thermal in visible"), lang("红外", "Infrared"), lang("可见光", "Visible"),
+            lang("融合", "Fusion"), lang("大图红外", "Visible in thermal")};
+}
+QString enumText(const QJsonValue &v, const QStringList &labels) {
+    auto code = v.toInt(-1);
+    return code < 0 ? QStringLiteral("—") : labels.value(code, QString("#%1").arg(code));
+}
+QString maxFocal(const QJsonValue &value) {
+    const QString s = value.toVariant().toString().trimmed();
+    bool ok = false;
+    const auto n = s.toDouble(&ok);
+    return s.size() <= 32 && ok && qIsFinite(n) && n >= 0 ? s : QStringLiteral("—");
+}
+QString describe(const QJsonObject &o) {
+    const auto size = enumText(o["ImageSize"], {"1080P", "720P", "D1", "1440P"});
+    const auto codec = enumText(o["ImageCode"], {"H264", "H265"});
+    const auto rate = o["ImageBit"].toInt(-1);
+    const auto mode = enumText(o["WorkMode"], {lang("AI 关闭", "AI off"), lang("识别", "Detection"),
+                                               lang("自动跟踪", "Auto tracking"), lang("点选跟踪", "Click tracking"),
+                                               lang("框选跟踪", "ROI tracking")});
+    return lang("%1 · %2 · 码率原值 %3\n%4 · %5\n可见光上限 %6 · 红外上限 %7",
+                "%1 · %2 · ImageBit %3\n%4 · %5\nMaxVisFL %6 · MaxIRFL %7")
+        .arg(size, codec, rate >= 0 ? QString::number(rate) : QStringLiteral("—"), mode,
+             enumText(o["PipShow"], pipLabels()), maxFocal(o["MaxVisFL"]), maxFocal(o["MaxIRFL"]));
+}
+} // namespace
+
+ImageControls::ImageControls(std::function<Session()> session,
+                             std::function<bool(int, const QJsonObject &)> send)
+    : QGroupBox(lang("设备图像参数 · TJSON", "Device image settings · TJSON")),
+      current(std::move(session)), transmit(std::move(send)) {
+    auto *grid = new QGridLayout(this);
+    details = line("protocolImageInfo");
+    grid->addWidget(details, 0, 0, 1, 2);
+    read = new QPushButton(lang("读取图像参数", "Read image settings"));
+    read->setObjectName("protocolImageRead");
+    apply = new QPushButton(lang("确认写入…", "Review and send…"));
+    apply->setObjectName("protocolImageApply");
+    read->setAutoDefault(false);
+    apply->setAutoDefault(false);
+    setting = new QComboBox;
+    setting->setObjectName("protocolImageField");
+    setting->addItem(lang("画中画", "Picture in picture"), Pip);
+    setting->addItem(lang("设备预置模型", "Device preset"), Model);
+    setting->addItem(lang("数字变倍", "Digital zoom"), Digital);
+    choice = new QComboBox;
+    choice->setObjectName("protocolImageValue");
+    for (auto *combo : {setting, choice}) {
+        combo->setMinimumContentsLength(6);
+        combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        combo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    }
+    grid->addWidget(setting, 1, 0);
+    grid->addWidget(choice, 1, 1);
+    preview = new QPlainTextEdit;
+    preview->setReadOnly(true);
+    preview->setObjectName("protocolImagePreview");
+    preview->setFixedHeight(78);
+    preview->setTabChangesFocus(true);
+    grid->addWidget(preview, 2, 0, 1, 2);
+    grid->addWidget(read, 3, 0);
+    grid->addWidget(apply, 3, 1);
+    status = line("protocolImageStatus");
+    grid->addWidget(status, 4, 0, 1, 2);
+    connect(setting, &QComboBox::currentIndexChanged, this, &ImageControls::options);
+    connect(choice, &QComboBox::currentIndexChanged, this, &ImageControls::draft);
+    connect(read, &QPushButton::clicked, this, &ImageControls::query);
+    connect(apply, &QPushButton::clicked, this, &ImageControls::write);
+    fresh.setSingleShot(true);
+    connect(&fresh, &QTimer::timeout, this, [this] {
+        draft();
+        status->setText(lang("参数已过期，请重新读取。", "Settings expired. Read again."));
+    });
+    timeout.setSingleShot(true);
+    connect(&timeout, &QTimer::timeout, this, [this] {
+        pending(false);
+        status->setText(lang("读取超时，未核实设备状态", "Read timed out. Device state unverified."));
+    });
+    reset();
+    options();
+}
+
+void ImageControls::options() {
+    QSignalBlocker guard(choice);
+    choice->clear();
+    if (type() == Pip)
+        choice->addItems(pipLabels());
+    else if (type() == Model)
+        choice->addItems({lang("可见光模型", "Visible"), lang("红外模型", "Infrared"),
+                          lang("人车", "Person / vehicle"), lang("船舶", "Ship"), lang("无人机", "Drone"),
+                          lang("飞机和直升机", "Aircraft"), lang("鸟类", "Bird"),
+                          lang("自定义（预览）", "Custom (preview)")});
+    else
+        choice->addItems({lang("关闭", "Off"), lang("开启", "On")});
+    draft();
+}
+int ImageControls::type() const {
+    return setting->currentData().toInt();
+}
+int ImageControls::selection() const {
+    return choice->currentIndex();
+}
+QJsonObject ImageControls::payload() const {
+    const auto n = selection();
+    if (type() == Pip)
+        return {{"ControlType", "PipShowSetting"}, {"PipShow", n == 4 ? 16 : n}};
+    if (type() == Model)
+        return {{"ControlType", "ModelSetting"}, {"Model", n}};
+    return {{"ControlType", "DigitalZoomSetting"}, {"DigitalZoom", n}};
+}
+
+int ImageControls::reported() const {
+    if (!fresh.isActive() || selection() < 0)
+        return -1;
+    if (type() == Pip)
+        return reportedPip;
+    if (type() != Model || selection() == 7 || reportedModel < 0 || reportedModel > 19)
+        return -1;
+    const int kind = reportedModel % 10;
+    return selection() < 2 ? reportedModel / 10 : (kind >= 2 && kind <= 6 ? kind : -1);
+}
+
+void ImageControls::draft() {
+    const auto frame = request(type(), payload());
+    preview->setPlainText(QString::fromUtf8(frame.mid(7)) + "\n" + QString::fromLatin1(frame.toHex(' ').toUpper()));
+    choice->setToolTip(choice->currentText());
+    const bool previewOnly = type() == Digital || (type() == Model && selection() == 7);
+    const bool writable = !previewOnly && !busy() && !expectedType && reported() >= 0 &&
+                          reported() != selection() && sameSession() && current().admin;
+    apply->setEnabled(writable);
+    apply->setToolTip(previewOnly ? lang("未确认读回字段，仅可预览。", "No verified readback. Preview only.")
+                      : lang("先读取当前设备值，再选择不同的设置。", "Read this device first, then select a different value."));
+    if (busy() || expectedType)
+        return;
+    if (previewOnly)
+        status->setText(apply->toolTip());
+    else if (reported() >= 0 && !current().admin)
+        status->setText(ui::text("请用管理员账号联动同一设备，并等待当前操作完成。"));
+    else if (reported() == selection() && selection() >= 0)
+        status->setText(lang("与读回值相同，无需写入。", "Already set. No write needed."));
+    else if (type() == Model)
+        status->setText(lang("只切换设备预置编号，不上传权重。", "Device presets only. No weights are uploaded."));
+    else
+        status->setText(writable ? lang("请核对预览，确认后才发送。", "Review the preview before sending.")
+                                 : apply->toolTip());
+}
+void ImageControls::pending(bool active) {
+    if (active)
+        timeout.start(3000);
+    else
+        timeout.stop();
+    read->setEnabled(!active);
+    draft();
+}
+void ImageControls::reset() {
+    fresh.stop();
+    expectedType = 0;
+    reportedModel = reportedPip = -1;
+    source = {};
+    details->setText(lang("等候图像参数回报", "Waiting for image settings"));
+    pending(false);
+}
+void ImageControls::cancelRead() {
+    fresh.stop();
+    draft();
+    if (timeout.isActive()) {
+        pending(false);
+        status->setText(lang("已取消等待读取", "Read cancelled"));
+    }
+}
+
+bool ImageControls::sameSession() const {
+    const auto now = current();
+    return !source.endpoint.isEmpty() && source.endpoint == now.endpoint &&
+           source.generation == now.generation && source.authorization == now.authorization;
+}
+void ImageControls::query() {
+    if (!isVisible() || busy())
+        return;
+    const auto before = current();
+    if (before.endpoint.isEmpty() || !transmit(5, {})) {
+        status->setText(ui::text("请先联动同一设备并等待通道空闲"));
+        return;
+    }
+    fresh.stop();
+    source = before;
+    reportedPip = reportedModel = -1;
+    pending(true);
+    status->setText(lang("正在读取图像参数…", "Reading image settings…"));
+}
+
+void ImageControls::write() {
+    if (!isVisible() || busy() || expectedType || reported() < 0 || reported() == selection())
+        return;
+    if (!current().admin || !sameSession()) {
+        status->setText(ui::text("请用管理员账号联动同一设备，并等待当前操作完成。"));
+        return;
+    }
+    const auto command = payload();
+    const auto frameType = type();
+    const int wanted = selection();
+    confirming = true;
+    const auto decision = QMessageBox::question(
+        this, ui::text("确认数据通道操作"),
+        ui::text("向 %1 发送一次以下内容？").arg(source.endpoint) + "\n" + setting->currentText() +
+            " · " + choice->currentText() + "\n" + QString::fromUtf8(QJsonDocument(command).toJson(QJsonDocument::Compact)),
+        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+    confirming = false;
+    draft();
+    if (decision != QMessageBox::Yes)
+        return;
+    if (!isVisible() || !sameSession() || !current().admin || payload() != command ||
+        !apply->isEnabled() || !transmit(frameType, command)) {
+        status->setText(ui::text("会话已变化或发送失败，未确认结果"));
+        return;
+    }
+    fresh.stop();
+    expectedType = frameType;
+    expectedValue = wanted;
+    reportedPip = reportedModel = -1;
+    draft();
+    status->setText(lang("已发送。请重新读取图像参数核对。", "Sent. Read image settings again to verify."));
+}
+void ImageControls::observe(const QJsonObject &o, quint64 packet) {
+    const bool error = o.contains("Error");
+    details->setText(error ? lang("设备返回错误", "Device reported an error") : describe(o));
+    const auto pip = o.value("PipShow").toInt(-1);
+    const int model = error ? -1 : o.value("Model").toInt(-1);
+    const int mode = !error && pip >= 0 && pip <= 4 ? pip : -1;
+    if (!timeout.isActive()) {
+        // A new unsolicited report may invalidate the state the operator reviewed.
+        if (fresh.isActive() && (error || mode != reportedPip || model != reportedModel || !sameSession())) {
+            fresh.stop();
+            draft();
+            status->setText(lang("图像参数已变化，请重新读取。", "Settings changed. Read again."));
+        }
+        return;
+    }
+    if (packet < source.fresh || !sameSession())
+        return;
+    const auto target = expectedType;
+    expectedType = 0;
+    reportedPip = mode;
+    reportedModel = model;
+    if (!error && (mode >= 0 || (model >= 0 && model <= 19)))
+        fresh.start(30000);
+    pending(false);
+    if (error) {
+        status->setText(lang("读取失败，未核实设备状态", "Read failed. Device state unverified."));
+    } else if (target) {
+        const auto actual = target == Pip ? reportedPip
+                            : reportedModel < 0 || reportedModel > 19 ? -1
+                            : expectedValue < 2 ? reportedModel / 10 : reportedModel % 10;
+        status->setText(ui::text(actual == expectedValue ? "本次读回与上次写入值一致"
+                                                         : "读回缺项或与上次写入值不同"));
+    } else if (!current().admin) {
+        status->setText(lang("已读取。写入需要管理员权限。", "Read complete. Admin rights required to write."));
+    } else {
+        status->setText(lang("已读取。30 秒内仅可写入能核对的字段。",
+                             "Read complete. Only verifiable settings can be changed for 30 s."));
+    }
+}
+} // namespace tofu

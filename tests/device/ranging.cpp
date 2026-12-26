@@ -1,3 +1,5 @@
+#include "tofu/ProtocolPanel.h"
+#include "tofu/Stream.h"
 #include "desk/ConsoleStyle.h"
 #include "device/RangingDialog.h"
 #include "device/NetworkSettings.h"
@@ -25,6 +27,7 @@ bool until(std::function<bool()> ready) {
         spin(10);
     return ready();
 }
+#include "image_controls.h"
 // Synthetic incoming replies only. The test server accepts connections on loopback.
 QByteArray reply(quint8 type, quint8 state, quint16 units) {
     QByteArray frame(8, 0);
@@ -336,7 +339,7 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
-    if (!run(dir.path(), app.arguments()[1]))
+    if (!imageControls(app.arguments()[1]) || !run(dir.path(), app.arguments()[1]))
         return 1;
     qInfo() << "PASS ranging read-only loopback, split and combined inputs, status and OSD, log controls, "
                "offline entry, examples, ZoomInfo, partial-frame timeout, filtered export, templates, ten "
