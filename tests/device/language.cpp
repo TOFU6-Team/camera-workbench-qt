@@ -2,6 +2,11 @@
 #include "desk/Journal.h"
 #include "desk/FleetCsv.h"
 #include "desk/Language.h"
+#include "desk/Operators.h"
+#include "desk/Startup.h"
+#include "inspection/ReadOnlyWindow.h"
+#include "simulation/Isolation.h"
+#include "simulation/SimDevice.h"
 #include "desk/Workbench.h"
 #include "device/AccountDialog.h"
 #include "device/DevicePage.h"
@@ -80,13 +85,13 @@ int main(int argc, char **argv) {
     }
     for (const auto &state :
          QStringList{"连接中…", "TCP 已连接 · 等待协议数据", "已收协议帧 · 等待参数或图像",
-                     "已收业务帧 · 等待图像", "已收到图像", "已断开"}) {
+                     "已收业务帧 · 等待图像", "已收到图像", "画面停更", "已断开"}) {
         data->dataStatus(profile.ip, 8089, state);
         const auto tip = dataState->toolTip();
         EXPECT(tip.startsWith("Data  127.0.0.1:8089") && tip.endsWith(ui::text(state)) &&
                !tip.contains(chinese) && consoleLog->item(0, 1)->text().endsWith(ui::text(state)));
     }
-    qInfo() << "PASS 18 control and data transitions and console";
+    qInfo() << "PASS 19 control and data transitions and console";
     auto *tree = w.findChild<QTreeWidget *>("deviceTree");
     EXPECT(tree && !tree->findItems("视频监控", Qt::MatchContains | Qt::MatchRecursive).isEmpty());
     auto snap = [&](const QString &file) { return w.grab().save(app.arguments()[1] + "/" + file + ".png"); };
@@ -506,6 +511,24 @@ int main(int argc, char **argv) {
         EXPECT(table->rowCount() == 1 && status->text() == "Saved LocalFixture" &&
                table->item(0, 1)->text() == "Administrator" && table->item(0, 2)->text() == "Enabled");
 
+        bool retry = false;
+        QTimer::singleShot(60, &app, [&] {
+            auto *login = qobject_cast<QDialog *>(app.activeModalWidget());
+            if (!login)
+                qFatal("Missing fixture login");
+            auto *name = login->findChild<QLineEdit *>("loginName");
+            auto *secretEdit = login->findChild<QLineEdit *>("loginPassword");
+            name->setText("视频监控");
+            const bool retained = name->text() == "视频监控" && secretEdit->placeholderText() == "Enter local password";
+            login->findChild<QPushButton *>("operatorEnter")->click();
+            retry = retained && secretEdit->placeholderText() == "Re-enter local password" &&
+                    login->findChild<QLabel *>("loginStatus")->text() == "Incorrect credentials or inactive account.";
+            login->grab().save(app.arguments()[1] + "/login-retry.png");
+            login->reject();
+        });
+        EXPECT(!Operators::login(store, [](vault::Action, const QString &, QString &, QString &) { return false; }));
+        EXPECT(retry);
+
         const auto fileName = temp.filePath("operator.json");
         QFile sample(fileName);
         const QJsonObject record{{"name", "视频监控"}, {"note", "用户管理"}, {"rights", 13}};
@@ -750,6 +773,60 @@ int main(int argc, char **argv) {
     control->activity(profile.name);
     EXPECT(consoleLog->item(0, 1)->text() == profile.name);
     qInfo() << "PASS password warnings, cancel, original account and console payload";
+    QDoubleSpinBox measured;
+    measured.setSpecialValueText("请填写实测值");
+    measured.setSuffix(" 秒");
+    measured.show();
+    wait();
+    EXPECT(measured.specialValueText() == "Enter measured value" && measured.suffix() == " s");
+    measured.close();
+    // Check the launcher and the read-only form without opening any device.
+    bool localized = false;
+    QTimer::singleShot(60, &app, [&] {
+        auto *chooser = app.activeModalWidget();
+        if (!chooser)
+            qFatal("Missing launcher");
+        localized = chooser->windowTitle() == "TOFU6 Command System";
+        for (auto *b : chooser->findChildren<QPushButton *>())
+            localized &= !b->text().contains(chinese);
+        for (auto *l : chooser->findChildren<QLabel *>())
+            localized &= !l->text().contains(chinese);
+        chooser->grab().save(app.arguments()[1] + "/launcher.png");
+        chooser->findChild<QPushButton *>("startReadOnly")->click();
+    });
+    EXPECT(startup::choose() == startup::Inspect && localized);
+    ReadOnlyWindow inspection;
+    inspection.show();
+    wait();
+    EXPECT(inspection.findChild<QPushButton *>("readOnlyStart")->text() == "Query");
+    EXPECT(inspection.findChild<QLineEdit *>("readOnlyIp")->text().isEmpty());
+    EXPECT(inspection.grab().save(app.arguments()[1] + "/read-only.png"));
+    inspection.close();
+    SimDevice simulator;
+    EXPECT(simulator.start() && isolation::enterSimulation(simulator.devicePort(), simulator.tofuPort()));
+    Store session(temp.filePath("practice.sqlite"));
+    Workbench training(session, 2);
+    EXPECT(training.attachSimulation(simulator));
+    training.resize(1440, 880);
+    training.show();
+    auto *state = training.findChild<QLabel *>("practiceState");
+    auto *fault = training.findChild<QComboBox *>("practiceFault");
+    EXPECT(state && fault);
+    auto received = [&] {
+        return state->text() == "1 frame received" || state->text().endsWith(" frames received");
+    };
+    for (int attempt = 0; attempt < 60 && !received(); ++attempt)
+        wait(100);
+    EXPECT(received() && training.windowTitle().contains("Simulation"));
+    EXPECT(training.grab().save(app.arguments()[1] + "/simulation.png"));
+    for (auto *b : training.findChild<QToolBar *>("practiceBar")->findChildren<QPushButton *>())
+        EXPECT(!b->text().contains(chinese));
+    fault->setCurrentIndex(3);
+    EXPECT(state->text() == "Pause images");
+    training.findChild<QPushButton *>("stopAll")->click();
+    EXPECT(state->text() == "Data disconnected");
+    training.close();
+    qInfo() << "PASS launcher, read-only form, decimal units and virtual camera state transitions";
     lang->setCurrentIndex(0);
     EXPECT(!QSettings().value("desktop/language").toInt());
     w.close();

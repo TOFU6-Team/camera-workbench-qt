@@ -116,6 +116,7 @@ int main(int argc, char **argv) {
     data.write(request(5) + request(12) + request(14) + request(17));
     CHECK(waitFor([&] { return reports.contains("GetIgnoreArea") && pictures >= 2; }) && valid);
     CHECK(reports.value("ImageSetting").value("WorkMode") == 2);
+    CHECK(reports.value("ImageSetting").value("Model") == 14); // thermal, drone
     CHECK(reports.value("48MTofu7Getting").value("Tofu6ExpectedSize") == 48);
     CHECK(session.request(0x0D0C, panoramaHeading(7, 1234, false)) &&
           session.request(0x0D0C, presetCommand(7, Preset::Set, 2)) &&
@@ -123,6 +124,28 @@ int main(int argc, char **argv) {
     CHECK(waitFor([&] { return reports.value("ZoomInfo").value("PTZInfoH") == 42.56; }));
     CHECK(session.request(0x0D0C, presetCommand(7, Preset::Go, 2)));
     CHECK(waitFor([&] { return reports.value("ZoomInfo").value("PTZInfoH") == 12.34; }));
+    CHECK(reports.value("ZoomInfo").value("ImageWidthTofu6") == 1920 &&
+          reports.value("ZoomInfo").value("ImageHeightTofu6IR") == 512);
+    auto serialQuery = [&](const QString &kind, const QString &hex, int size, const QString &expected) {
+        acks.clear();
+        reports.remove("SerialControl");
+        const QJsonObject block{{"Lens", size}, {"Data", hex}};
+        data.write(request(3, {{"ControlType", "SerialControl"}, {"SerialType", kind}, {"SerialData", block}}));
+        if (expected.isEmpty())
+            return waitFor([&] { return !acks.isEmpty(); }) && acks == QList<int>{2} && !reports.contains("SerialControl");
+        if (!waitFor([&] { return reports.contains("SerialControl"); }))
+            return false;
+        const auto reply = reports.value("SerialControl");
+        const auto serial = reply.value("SerialData").toObject();
+        return acks == QList<int>{0} && reply.value("SerialType") == kind &&
+               serial.value("Lens") == 7 && serial.value("Data") == expected;
+    };
+    CHECK(serialQuery("PELCO_D", "FF010051000052", 7, "FF01005904D230"));
+    CHECK(serialQuery("VISCA", "81090447FF", 5, "905001020304FF"));
+    CHECK(serialQuery("VISCAIR", "81090447FF", 5, "905000050607FF"));
+    CHECK(serialQuery("VISCA", "81090447FF", 4, {}));
+    CHECK(serialQuery("VISCA", "81090447FF81090447FF", 10, {}));
+    acks.clear();
     CHECK(session.request(0x0D0C, pelco(7, 2, 8)) &&
           waitFor([&] { return reports.value("ZoomInfo").value("PTZInfoH").toDouble() > 12.34; }));
     CHECK(session.request(0x0D0C, pelco(7, 0, 0)) && waitFor([&] { return session.idle(); }));
@@ -152,9 +175,31 @@ int main(int argc, char **argv) {
     acks.clear();
     data.write(request(7, {{"ControlType", "PipShowSetting"}, {"PipShow", 16}}) +
                request(8, {{"ControlType", "ModelSetting"}, {"Model", 6}}) + request(5));
-    CHECK(waitFor([&] { return reports.value("ImageSetting").value("Model") == 6; }));
+    CHECK(waitFor([&] { return reports.value("ImageSetting").value("Model") == 16; }));
     CHECK(reports.value("ImageSetting").value("PipShow") == 4 && acks == QList<int>({0, 0}));
     acks.clear();
+    auto checkModel = [&](int expected) {
+        responses.remove(0x0B1E);
+        return session.request(0x0B1E) && waitFor([&] { return session.idle(); }) &&
+               responses.value(0x0B1E) == QByteArray(1, 0) + char(expected);
+    };
+    CHECK(checkModel(0x17)); // 8089 bird preserves thermal band.
+    auto choosePreset = [&](int preset, int expected, int ack = 0) {
+        reports.remove("ImageSetting");
+        data.write(request(8, {{"ControlType", "ModelSetting"}, {"Model", preset}}) + request(5));
+        return waitFor([&] { return reports.value("ImageSetting").value("Model") == expected; }) &&
+               acks.size() == 1 && acks.takeFirst() == ack;
+    };
+    CHECK(choosePreset(0, 6) && checkModel(0x27));
+    server.setRejectWrites(true);
+    CHECK(choosePreset(4, 6, 2) && checkModel(0x27));
+    server.setRejectWrites(false);
+    for (int n = 2; n <= 6; ++n)
+        CHECK(choosePreset(n, n) && checkModel(0x20 + n + 1));
+    CHECK(session.request(0x0B1F, QByteArray(1, 3)) && checkModel(0x23));
+    reports.remove("ImageSetting");
+    data.write(request(5));
+    CHECK(waitFor([&] { return reports.value("ImageSetting").value("Model") == 2; }));
     data.write(request(0x21, {{"ControlType", "SetMinFocalLength"}, {"MinVisFL", 3.5}}) +
                request(0x22) + request(0x20, {{"ControlType", "SetLatlng"}, {"Latitude", "23.7654321S"},
                                               {"Longitude", "72.1234567W"}}) + request(5));

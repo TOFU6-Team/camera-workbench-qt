@@ -1,11 +1,113 @@
 #include "SqlWorkspace.h"
 #include "Language.h"
 #include "Store.h"
+#include "FleetCsv.h"
 #include <QFileInfo>
 #include <QUrl>
 #include <QUuid>
 
 namespace workspace {
+// Recognize the seven tables in the v4 video_system.db shipped with 1.0.9.5.
+// Select only the public profile columns. Never execute the vendor initialization
+// script or carry over stream URLs, logins, operator records, or auto-connect flags.
+QString legacyProfiles(QSqlDatabase db, QJsonArray &out) {
+    out = {};
+    QSqlQuery q(db);
+    if (!q.exec("PRAGMA user_version") || !q.next() || q.value(0).toInt() != 4)
+        return {};
+    if (!q.exec("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name"))
+        return {};
+    QStringList tables;
+    while (q.next())
+        tables << q.value(0).toString();
+    if (tables != QStringList{"IpcInfo", "LogInfo", "NvrInfo", "PollInfo", "SearchDeviceInfo",
+                              "TargetStatistics", "UserInfo"})
+        return {};
+    const QStringList signatures{
+        "IpcID IpcName NvrName IpcType IpcCode IpcNetWork IpcAIPort IpcJsonPort OnvifAddr "
+        "ProfileToken VideoSource RtspMain RtspSub IpcPosition IpcImage IpcX IpcY UserName "
+        "UserPwd IpcEnable IpcMaxDis IpcMaxZoom IpcMinFocalLen IpcZero IpcPtz IpcPhotoStyle "
+        "IpcPtzDir",
+        "LogID TriggerTime UserName LogCh LogType LogContent LogMark",
+        "NvrID NvrName NvrType NvrIP UserName UserPwd NvrEnable NvrMark",
+        "PollID PollGroup RtspMain RtspSub",
+        "IpcID IpcName IpcCode IpcNetWork IpcIpAddress IpcAIPort IpcJsonPort IpcPosition "
+        "IpcImage IpcX IpcY UserName UserPwd IpcEnable IpcMaxDis IpcMaxZoom IpcMinFocalLen "
+        "IpcZero IpcPtz IpcPtzDir",
+        "SaveTime VideoCh Class1 Class2 Class3 Class4",
+        "UserName UserPwd UserType Permission1 Permission2 Permission3 Permission4 Permission5 "
+        "Permission6 Permission7 UserMark",
+    };
+    for (int i = 0; i < tables.size(); ++i) {
+        const auto record = db.record(tables.at(i));
+        QStringList fields;
+        for (int j = 0; j < record.count(); ++j)
+            fields << record.fieldName(j);
+        if (fields.join(' ') != signatures.at(i))
+            return {};
+    }
+    if (!q.exec("PRAGMA quick_check(1)") || !q.next() || q.value(0).toString() != "ok")
+        return {};
+    const auto invalid = ui::english()
+        ? QString("Original database contains invalid, duplicate or unsupported profiles. No files created.")
+        : QString("原版库有无效、重复或不支持的档案，未生成文件。");
+    struct Source {
+        QString kind, sql;
+    };
+    const Source sources[] = {
+        {"NVR", "SELECT NvrName,NvrType,NvrIP FROM NvrInfo ORDER BY NvrID LIMIT 2001"},
+        {"IPC", "SELECT IpcName,IpcCode,OnvifAddr,IpcAIPort,IpcJsonPort,NvrName,IpcType "
+                "FROM IpcInfo ORDER BY IpcID LIMIT 2001"},
+        {"GSS", "SELECT IpcName,IpcCode,IpcIpAddress,IpcAIPort,IpcJsonPort "
+                "FROM SearchDeviceInfo ORDER BY IpcID LIMIT 2001"}};
+    QJsonArray rows;
+    QSet<QString> names;
+    for (const auto &source : sources) {
+        if (!q.exec(source.sql))
+            return invalid;
+        QList<Profile> batch;
+        while (q.next()) {
+            Profile profile;
+            profile.kind = source.kind;
+            profile.enabled = false;
+            profile.name = q.value(0).toString();
+            profile.model = q.value(1).toString();
+            profile.ip = q.value(2).toString();
+            if (source.kind != "NVR") {
+                profile.control = q.value(3).toString().toInt();
+                profile.data = q.value(4).toString().toInt();
+            }
+            if (source.kind == "IPC") {
+                profile.recorderName = q.value(5).toString();
+                profile.vendor = q.value(6).toString();
+                if (profile.ip.contains(':')) {
+                    profile.onvifEndpoint = profile.ip;
+                    profile.ip = QUrl(profile.onvifEndpoint, QUrl::StrictMode).host();
+                }
+            }
+            if (names.size() >= 2000 || names.contains(profile.name) || !profile.validate().isEmpty())
+                return invalid;
+            names.insert(profile.name);
+            batch << profile;
+        }
+        // Reuse the original table export's validation of public text and URLs.
+        QByteArray checked;
+        if (q.lastError().isValid() || (!batch.isEmpty() && !FleetCsv::encode(batch, source.kind, checked).isEmpty()))
+            return invalid;
+        for (const auto &profile : std::as_const(batch))
+            rows.append(profile.toJson());
+    }
+    if (rows.isEmpty())
+        return ui::english() ? QString("Original v4 database · no device profiles to copy.")
+                             : QString("原版 v4 库 · 0 条设备档案，无需转存。");
+    out = rows;
+    return ui::english() ? QString("Original v4 database · %1 profiles. Initialize a new copy with disabled "
+                                   "devices only. Accounts, streams and history are excluded.").arg(rows.size())
+                         : QString("原版 v4 库 · %1 条档案。填写新路径后点初始化数据，仅转存停用的设备档案，"
+                                   "不含账号、码流或历史记录。").arg(rows.size());
+}
+
 // Other local files use the ordinary SQLite schema. Account lookup remains in
 // the original local database. Never auto-migrate an unrecognized file.
 bool compatibleFile(QSqlDatabase db) {

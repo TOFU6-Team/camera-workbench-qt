@@ -379,6 +379,11 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     total->setAlignment(Qt::AlignCenter);
     total->setStyleSheet("background:#333842;color:#f2f3f6;font-weight:bold;padding:6px;");
     side->addWidget(total);
+    auto *hint = new QLabel(ui::english() ? "Click to check, double-click to open" : "单击勾选，双击打开");
+    hint->setObjectName("playbackHint");
+    hint->setAlignment(Qt::AlignCenter);
+    hint->setWordWrap(true);
+    side->addWidget(hint);
     auto *list = new MediaList;
     files = list;
     list->pendingSelection = [this] { syncMediaActions(); };
@@ -394,12 +399,15 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     side->addWidget(files, 1);
     path = new QLabel;
     path->installEventFilter(this);
-    notice = new QLabel("选择录像或图片开始回放");
+    notice = new QLabel;
+    notice->setObjectName("playbackNotice");
+    notice->installEventFilter(this);
     for (auto *label : {notice, path}) {
         label->setTextFormat(Qt::PlainText);
         label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         side->addWidget(label);
     }
+    setNotice(ui::text("选择录像或图片开始回放"));
     connect(movies, &QToolButton::clicked, this, [this] { kind->setCurrentIndex(kind->findData(1)); });
     connect(photos, &QToolButton::clicked, this, [this] { kind->setCurrentIndex(2); });
     movies->setAutoExclusive(true);
@@ -426,7 +434,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     });
     connect(halt, &QPushButton::clicked, this, [this] {
         clearMedia();
-        notice->setText(ui::text("已停止回放"));
+        setNotice(ui::text("已停止回放"));
     });
     connect(remove, &QPushButton::clicked, this, [this] { moveToBin(false); });
     connect(clearList, &QPushButton::clicked, this, [this] { moveToBin(true); });
@@ -474,9 +482,8 @@ Review::Review(QWidget *parent) : QWidget(parent) {
                     job->deleteLater();
                     exporting = false;
                     syncMediaActions();
-                    notice->setText(
+                    setNotice(
                         ui::text("已复制 %1 / %2 个，跳过同名或不可用文件").arg(copied).arg(total));
-                    notice->setToolTip(notice->text());
                     if (copied)
                         emit userAction(action + QString("，已复制 %1 / %2 个").arg(copied).arg(total),
                                         selectedChannel);
@@ -572,20 +579,25 @@ Review::Review(QWidget *parent) : QWidget(parent) {
             syncMediaActions();
             return;
         }
-        if (channel.active())
+        if (playing())
             pause();
         else
             play(duration && position >= duration ? 0 : position);
     });
     connect(rate, &QComboBox::currentIndexChanged, this, [this] {
-        if (channel.active())
+        if (playing())
             play(channel.playbackMs());
     });
     connect(progress, &QSlider::sliderReleased, this, [this] {
         if (photosOnly() && !video)
             files->setCurrentCell(progress->value(), 0);
-        else if (duration > 0)
-            play(qMin(duration - 1, duration * progress->value() / 10000));
+        else if (duration > 0) {
+            const auto target = duration * progress->value() / 10000;
+            if (playing())
+                play(qMin(duration - 1, target));
+            else
+                play(target, true);
+        }
     });
     connect(progress, &QSlider::sliderMoved, this, [this](int value) {
         clock->setText(photosOnly() && !video ? ui::text("第 %1 张").arg(value + 1)
@@ -593,13 +605,15 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     });
     connect(&channel, &Channel::frame, this, &Review::draw);
     connect(&channel, &Channel::ended, this, [this](bool natural) {
-        if (natural)
+        if (natural && !channel.source().singleFrame)
             position = duration;
         toggle->setText(ui::text("播放"));
         updateTime();
     });
-    connect(&channel, &Channel::status, this,
-            [this](const QString &s, bool) { notice->setText(s + "    " + QFileInfo(location).fileName()); });
+    connect(&channel, &Channel::status, this, [this](const QString &s, bool warning) {
+        const auto state = channel.source().singleFrame && !warning ? ui::text("已暂停") : ui::text(s);
+        setNotice(state + "    " + QFileInfo(location).fileName());
+    });
     connect(&probe, &QProcess::finished, this, [this](int code, QProcess::ExitStatus result) {
         if (code || result != QProcess::NormalExit)
             return;
@@ -851,7 +865,7 @@ void Review::clearMedia() {
     save->setEnabled(false);
     progress->setEnabled(false);
     syncMediaActions();
-    notice->setText(ui::text("选择录像或图片开始回放"));
+    setNotice(ui::text("选择录像或图片开始回放"));
 }
 
 void Review::open(const QString &file) {
@@ -880,11 +894,11 @@ void Review::open(const QString &file) {
             reader.setAutoTransform(true);
             draw(reader.read());
         }
-        notice->setText(current.isNull() ? ui::text("图片过大或无法读取")
-                                         : QString("%1 × %2    %3")
-                                               .arg(size.width())
-                                               .arg(size.height())
-                                               .arg(QFileInfo(file).fileName()));
+        setNotice(current.isNull() ? ui::text("图片过大或无法读取")
+                                   : QString("%1 × %2    %3")
+                                         .arg(size.width())
+                                         .arg(size.height())
+                                         .arg(QFileInfo(file).fileName()));
         return;
     }
     const QString ffprobe = tool("ffprobe", preferred);
@@ -897,12 +911,16 @@ void Review::open(const QString &file) {
     play(0);
 }
 
-void Review::play(qint64 ms) {
+void Review::play(qint64 ms, bool singleFrame) {
     if (!video)
         return;
     channel.stop();
     channel.waitForStop(0);
     position = ms;
+    if (singleFrame) {
+        current = {};
+        surface->clear();
+    }
     // stop() emits ended() synchronously with the previous position. Keep the requested
     // position on screen while the replacement decoder starts.
     updateTime();
@@ -910,9 +928,12 @@ void Review::play(qint64 ms) {
                   rate->currentIndex() == 0   ? .5
                   : rate->currentIndex() == 1 ? 1.
                                               : 2.};
-    source.audio = true;
+    source.singleFrame = singleFrame;
+    source.audio = !singleFrame;
+    if (singleFrame)
+        source.rate = 1.;
     source.hardware = selectedDecoder();
-    if (channel.start(source, tool("ffmpeg", preferred)))
+    if (channel.start(source, tool("ffmpeg", preferred)) && !singleFrame)
         toggle->setText(ui::text("暂停"));
 }
 
@@ -920,7 +941,7 @@ void Review::pause() {
     position = channel.playbackMs();
     channel.stop();
     channel.waitForStop(0);
-    notice->setText(ui::text("已暂停    ") + QFileInfo(location).fileName());
+    setNotice(ui::text("已暂停    ") + QFileInfo(location).fileName());
 }
 
 void Review::updateTime() {
@@ -933,7 +954,7 @@ void Review::updateTime() {
         progress->setValue(qMax(0, row));
         return;
     }
-    if (channel.ready())
+    if (channel.ready() && playing())
         position = channel.playbackMs();
     if (duration)
         position = qMin(position, duration);
@@ -969,7 +990,16 @@ void Review::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
 }
 
+void Review::setNotice(const QString &message) {
+    fullNotice = message;
+    notice->setToolTip(message.toHtmlEscaped());
+    notice->setText(notice->fontMetrics().elidedText(message, Qt::ElideMiddle,
+                                                     qMax(0, notice->contentsRect().width() - 4)));
+}
+
 bool Review::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == notice && event->type() == QEvent::Resize)
+        setNotice(fullNotice);
     if (watched == path && event->type() == QEvent::Resize)
         setFolder(folder, configuredFolders);
     if (watched == surface && event->type() == QEvent::Resize && !current.isNull())

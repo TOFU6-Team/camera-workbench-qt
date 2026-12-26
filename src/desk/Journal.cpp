@@ -304,12 +304,16 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
         extended->hide();
         pane->addStretch();
         auto indicate = [=] {
-            const bool active = useChannel->isChecked() || category->currentIndex() ||
-                                !source->text().isEmpty() || outputMode->currentIndex();
+            const bool active = useChannel->isChecked() || category->currentIndex() || !source->text().isEmpty();
             more->setArrowType(more->isChecked() ? Qt::DownArrow : Qt::RightArrow);
-            more->setText(ui::text(more->isChecked() ? "收起更多筛选与操作"
-                                   : active          ? "更多筛选与操作（已应用）"
-                                                     : "更多筛选与操作"));
+            if (more->isChecked())
+                more->setText(ui::text("收起更多筛选与操作"));
+            else if (active)
+                more->setText(ui::text("更多筛选与操作（已应用）"));
+            else if (outputMode->currentIndex())
+                more->setText(ui::english() ? "More options · Full details" : "更多筛选与操作 · 完整明细");
+            else
+                more->setText(ui::text("更多筛选与操作"));
         };
         connect(more, &QToolButton::toggled, extended, &QWidget::setVisible);
         connect(more, &QToolButton::toggled, this, indicate);
@@ -1310,8 +1314,18 @@ void Journal::refresh() {
         else {
             const auto details = QJsonDocument::fromJson(q.value(4).toByteArray()).object();
             const auto values = Store::counts(details, stats);
-            const auto alarmText = ui::text(
+            auto alarmText = ui::text(
                 details.value("ControlType") == "Alarm8089" ? "EB 92 04 设备告警图" : "0C 01 设备告警");
+            if (alarm && details.value("ControlType") == "Alarm8089") {
+                const auto skipped = details.value("SnapshotSkipped").toString();
+                if (skipped == "interval")
+                    alarmText += (ui::english() ? QString(" · Skipped (%1 s interval)") : QString(" · %1 秒间隔内未存图"))
+                                     .arg(details.value("SnapshotGapSeconds").toInt());
+                else if (skipped == "disabled")
+                    alarmText += ui::english() ? " · Snapshots off" : " · 抓图已关闭";
+                else if (details.value("Saved").isBool() && !details.value("Saved").toBool())
+                    alarmText += ui::english() ? " · Save failed" : " · 存图失败";
+            }
             QStringList labels;
             for (auto it = values.cbegin(); it != values.cend(); ++it) {
                 if (visible)

@@ -456,6 +456,10 @@ bool exerciseEditing(const QString &db, const QDir &out) {
     CHECK_MAP(!save->isEnabled() && waitFor([&] { return devices->isEnabled(); }) &&
               save->isEnabled() && list->currentText() == p.name && nearest->text().isEmpty() &&
               list->currentData().toInt() == p.id);
+    devices->click();
+    find->click();
+    CHECK_MAP(!devices->isEnabled() && nearest->text() == p.name &&
+              waitFor([&] { return devices->isEnabled(); }) && nearest->text() == p.name);
     store.permissions = 4;
     v.atlas.setPositionSession(p.ip, p.data);
     CHECK_MAP(!save->isEnabled() && !send->isEnabled() && !button("mapControl")->isEnabled() &&
@@ -496,10 +500,16 @@ bool exerciseEditing(const QString &db, const QDir &out) {
     CHECK_MAP(capture("") && capture("wrong.txt") && !QFileInfo::exists(images.filePath("wrong.txt")) &&
               status->text().contains("格式"));
     for (const auto *name : {"saved-view.png", "saved-view.jpg"}) {
+        CHECK_MAP(plus->isVisible() && minus->isVisible());
         CHECK_MAP(capture(name) && status->text().contains("已保存地图截图"));
         const QImage saved(images.filePath(name));
         CHECK_MAP(!saved.isNull() && saved.size() == v.map->grab().size() &&
                   closeColor(saved.pixelColor(saved.rect().center()), QColor("#ea524a"), 20));
+        CHECK_MAP(plus->isVisible() && minus->isVisible());
+        zoom->click();
+        const QString clean = "without-buttons-" + QString(name);
+        CHECK_MAP(!plus->isVisible() && capture(clean) && QImage(images.filePath(clean)) == saved);
+        zoom->click();
         if (QString(name).endsWith(".png")) {
             auto bounds = QJsonDocument::fromJson(saved.text("MapBounds").toUtf8()).object();
             CHECK_MAP(bounds.value("zoom").toInt() == 3 &&
@@ -938,10 +948,10 @@ int main(int argc, char **argv) {
     settings.remove("map");
     {
         View view(store, out);
-        if (!geographical(view.capture("world-z3", 3, reported)))
+        if (!geographical(view.capture("world-z3", 3, reported)) || !view.level->toolTip().contains("XYZ"))
             return 4;
         view.grid->click();
-        if (!numberedGrid(view.capture("grid-z3", 3, reported)))
+        if (!numberedGrid(view.capture("grid-z3", 3, reported)) || view.level->toolTip().contains("XYZ"))
             return 5;
         view.offline->click();
         if (!geographical(view.capture("world-restored-z3", 3, reported)))

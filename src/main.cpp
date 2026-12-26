@@ -55,6 +55,10 @@ int main(int argc, char **argv) {
     app.setApplicationVersion(WORKBENCH_VERSION);
     app.setStyle(QStyleFactory::create("Fusion"));
     app.setApplicationDisplayName("TOFU6指挥系统");
+    // Read only the display preference before the chooser and the isolated
+    // sessions switch to temporary settings. Self-checks keep their own defaults.
+    if (!checking)
+        ui::installLanguage();
     auto args = app.arguments().mid(1);
     if (args.isEmpty()) {
         switch (startup::choose()) {
@@ -78,9 +82,10 @@ int main(int argc, char **argv) {
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, sandbox.path());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, sandbox.path());
         QStandardPaths::setTestModeEnabled(true);
+        if (ui::english())
+            QSettings().setValue("desktop/language", 1);
     }
     console::theme();
-    ui::installLanguage();
     if (inspect) {
         ReadOnlyWindow window;
         window.show();
@@ -98,7 +103,7 @@ int main(int argc, char **argv) {
             QMessageBox::critical(nullptr, "无法初始化临时演练库", store.error);
             return 1;
         }
-        store.operatorName = "离线演练";
+        store.operatorName = ui::text("离线演练");
         Workbench window(store, 2);
         if (!window.attachSimulation(server)) {
             QMessageBox::critical(nullptr, "离线演练", "虚拟设备档案初始化失败。");

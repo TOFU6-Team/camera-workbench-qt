@@ -23,16 +23,29 @@ bool imageControls(const QString &screens) {
     auto *field = page.findChild<QComboBox *>("protocolImageField");
     auto *choice = page.findChild<QComboBox *>("protocolImageValue");
     auto *status = page.findChild<QLabel *>("protocolImageStatus");
+    auto *model = page.findChild<QLabel *>("protocolModel");
     auto *info = page.findChild<QLabel *>("protocolImageInfo");
     auto *range = page.findChild<QLabel *>("protocolRange");
     auto *preview = page.findChild<QPlainTextEdit *>("protocolImagePreview");
-    CHECK(read && write && field && choice && status && info && range && preview);
+    CHECK(read && write && field && choice && status && info && range && preview && model);
     CHECK(!write->isEnabled() && read->isEnabled() && sent.isEmpty());
     CHECK(decoder.feed(tofu::request(1, {{"ControlType", "ZoomInfo"}, {"PTZInfoH", 332.5},
                                          {"PTZInfoV", -33.1}, {"CamShowMode", 1}, {"Longitude", "-120.125"},
                                          {"Latitude", 31.123}, {"Height", -9}, {"NorthOffset", -3.1}})));
     for (const auto *value : {"332.5", "-33.1", "黑白", "-120.125", "31.123", "-9.0", "-3.10"})
         CHECK(range->text().contains(value));
+    CHECK(decoder.feed(tofu::request(5, {{"ControlType", "ZoomInfo"}, {"ZoomInfoTofu6", 12.5},
+                                         {"ImageWidthTofu6", 1920}, {"ImageHeightTofu6", 1080},
+                                         {"ZoomInfoTofu6IR", 3}, {"ImageWidthTofu6IR", 640},
+                                         {"ImageHeightTofu6IR", 512}, {"VisOrIr", 1},
+                                         {"PTZInfoHTofu6", 16.1}, {"PTZInfoVTofu6", -8.2}})));
+    for (const auto *value : {"16.1", "-8.2", "12.5×", "1920 × 1080", "3.0×", "640 × 512", "VisOrIr · 1"})
+        CHECK(range->text().contains(value));
+    CHECK(!range->text().contains("332.5") && sent.isEmpty());
+    CHECK(decoder.feed(tofu::request(1, {{"ControlType", "ZoomInfo"}, {"ZoomInfoTofu6IR", -2},
+                                         {"ImageWidthTofu6IR", 640.5}, {"VisOrIr", "1"}})));
+    CHECK(!range->text().contains("640") && !range->text().contains("12.5") &&
+          !range->text().contains("-2") && !range->text().contains("VisOrIr · 1"));
     const auto query = QByteArray::fromHex("EC910500000000");
     QJsonObject report{{"ControlType", "ImageSetting"}, {"Model", 14}, {"PipShow", 2},
                        {"ImageSize", 3}, {"ImageCode", 1}, {"WorkMode", 1}, {"ImageBit", 3000},
@@ -62,7 +75,14 @@ bool imageControls(const QString &screens) {
         });
     };
     session.admin = true;
-    CHECK(refresh(report));
+    CHECK(refresh(report) && model->text().contains("无人机"));
+    read->click();
+    CHECK(!write->isEnabled() && !info->text().contains("1440P") && !model->text().contains("无人机"));
+    spin(3300);
+    CHECK(read->isEnabled() && status->text().contains("超时") && !write->isEnabled() &&
+          info->text().contains("上次回报") && model->text().contains("未核实"));
+    CHECK(sent.size() == 1 && sent.takeFirst() == query);
+    CHECK(refresh(report) && model->text().contains("无人机") && info->text().contains("1440P"));
     choice->setCurrentIndex(2);
     CHECK(!write->isEnabled());
     choice->setCurrentIndex(4);

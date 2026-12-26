@@ -9,9 +9,22 @@ namespace {
 class Preview final : public QWidget {
   public:
     ai::Result frame;
+    QLabel *notice = new QLabel(this);
     Preview() {
         setMinimumSize(310, 180);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        notice->setObjectName("aiFrameNotice");
+        notice->setTextFormat(Qt::PlainText);
+        notice->setWordWrap(true);
+        notice->setAlignment(Qt::AlignCenter);
+        notice->setAttribute(Qt::WA_TransparentForMouseEvents);
+        notice->setStyleSheet("QLabel#aiFrameNotice {background:#573a12;color:#ffe6ad;"
+                              "padding:5px;font-weight:600;border-bottom:1px solid #c29443}");
+        notice->hide();
+        auto *banner = new QVBoxLayout(this);
+        banner->setContentsMargins(0, 0, 0, 0);
+        banner->addWidget(notice);
+        banner->addStretch();
     }
 
     void paintEvent(QPaintEvent *) override {
@@ -130,7 +143,7 @@ struct LocalAIPage::Impl {
     VideoPage *video;
     TofuPage *tofu;
     ai::Inference worker;
-    QTimer sampling;
+    QTimer sampling, freshness;
     Preview *preview = new Preview;
     QWidget *settings = new QWidget;
     QComboBox *source = new QComboBox, *backend = new QComboBox, *task = new QComboBox,
@@ -156,7 +169,13 @@ struct LocalAIPage::Impl {
     quint64 sourceEpoch = 0, submittedEpoch = 0;
     QPushButton *demo, *three;
     int accepted = 0;
-    QElapsedTimer elapsed;
+    // Keep the image's original age separate from inference latency. A new input
+    // can be in flight while the previous result is still on screen.
+    struct FrameTime {
+        QElapsedTimer submitted;
+        qint64 receivedAge = -1;
+        bool history = false;
+    } pendingTime, displayedTime;
 
     Impl(LocalAIPage *page, VideoPage *v, TofuPage *t) : q(page), video(v), tofu(t) {
         auto *root = new QHBoxLayout(page);
@@ -416,6 +435,7 @@ struct LocalAIPage::Impl {
             paused = !paused;
             pause->setText(paused ? "继续取帧" : "暂停取帧");
             status->setText(paused ? "已暂停取帧，已提交的帧将处理完毕" : "取帧已恢复");
+            updateNotice();
         });
         QObject::connect(tofu, &TofuPage::previewReset, q, [this] {
             if (source->currentIndex() == 1) {
@@ -432,6 +452,8 @@ struct LocalAIPage::Impl {
             }
         });
         QObject::connect(&sampling, &QTimer::timeout, q, [this] { sample(); });
+        freshness.setInterval(250);
+        QObject::connect(&freshness, &QTimer::timeout, q, [this] { updateNotice(); });
         QObject::connect(&worker, &ai::Inference::failed, q, [this](const QString &message) {
             enable(false);
             reset();
@@ -647,6 +669,9 @@ struct LocalAIPage::Impl {
     void reset() {
         previous = 0;
         accepted = 0;
+        freshness.stop();
+        preview->notice->clear();
+        preview->notice->hide();
         preview->frame = {};
         preview->update();
         table->setRowCount(0);
@@ -833,6 +858,39 @@ struct LocalAIPage::Impl {
                      request);
     }
 
+    void updateNotice() {
+        const int idx = source->currentIndex();
+        if (result.isEmpty() || idx == 0)
+            return;
+        const bool en = ui::english();
+        const auto age = displayedTime.submitted.elapsed() + qMax<qint64>(0, displayedTime.receivedAge);
+        QString reason;
+        if (!worker.running())
+            reason = en ? "Stopped · Last result" : "识别已停止 · 最后结果";
+        else if (paused)
+            reason = en ? "Sampling paused" : "已暂停取帧";
+        else if (idx == 1 && (displayedTime.history || !tofu->followingLive()))
+            reason = tofu->connectedPort() ? (en ? "48M history" : "48M 历史回看")
+                                           : (en ? "48M offline preview" : "48M 离线预览");
+        else if (idx == 2)
+            reason = en ? "Playback" : "本地回放";
+        else if (age >= TofuPage::StaleFrameMs)
+            reason = idx == 1 && tofu->previewAgeMs() >= TofuPage::StaleFrameMs
+                         ? (en ? "No new frames" : "画面停更")
+                         : (en ? "Result delayed" : "识别结果滞后");
+        QString message;
+        if (!reason.isEmpty()) {
+            const QString elapsed = displayedTime.receivedAge >= 0
+                ? (en ? "Frame received %1 s ago" : "画面接收于 %1 秒前")
+                : (en ? "Sampled %1 s ago" : "画面取样于 %1 秒前");
+            message = reason + "  ·  " + elapsed.arg(age / 1000);
+        }
+        if (preview->notice->text() != message) {
+            preview->notice->setText(message);
+            preview->notice->setVisible(!message.isEmpty());
+        }
+    }
+
     void sample() {
         if (paused || !worker.ready())
             return;
@@ -865,7 +923,9 @@ struct LocalAIPage::Impl {
         if (!id.isEmpty())
             pendingSource += "  ·  帧 " + id;
         timestamp = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
-        elapsed.restart();
+        pendingTime.submitted.start();
+        pendingTime.receivedAge = idx == 1 ? tofu->previewAgeMs() : -1;
+        pendingTime.history = idx == 1 && !tofu->followingLive();
         if (!accepted)
             status->setText("已提交首帧，等待推理结果…");
     }
@@ -884,6 +944,7 @@ struct LocalAIPage::Impl {
             }
         }
         preview->frame = r;
+        displayedTime = pendingTime;
         preview->update();
         QJsonArray detections;
         table->setRowCount(r.detections.size());
@@ -909,7 +970,7 @@ struct LocalAIPage::Impl {
                   {"width", r.image.width()},
                   {"height", r.image.height()},
                   {"ms", r.ms},
-                  {"elapsed_ms", int(elapsed.elapsed())},
+                  {"elapsed_ms", int(displayedTime.submitted.elapsed())},
                   {"detections", detections},
                   {"model", QFileInfo(config["model"].toString()).fileName()}};
         for (auto key : {"task", "version", "backend", "device", "conf", "iou", "size"})
@@ -935,6 +996,10 @@ struct LocalAIPage::Impl {
             worker.stop();
             enable(false);
             status->setText("单图检测完成，模型已卸载。可选择下一张图片。");
+        } else {
+            if (!freshness.isActive())
+                freshness.start();
+            updateNotice();
         }
     }
 
@@ -1047,6 +1112,7 @@ void LocalAIPage::stop() {
     }
     d->enable(false);
     d->status->setText("本地推理已停止");
+    d->updateNotice();
 }
 QJsonObject LocalAIPage::currentResult() const {
     return d->result;

@@ -2,6 +2,8 @@
 #include "ai/LocalAIPage.h"
 #include "desk/CredentialStore.h"
 #include "desk/Startup.h"
+#include "desk/MonitorKeys.h"
+#include "device/MonitorPanel.h"
 #include "desk/Workbench.h"
 #include "device/DevicePage.h"
 #include "device/DeviceWire.h"
@@ -139,6 +141,79 @@ int main(int argc, char **argv) {
     CHECK(!trap.hasPendingConnections() && tofu->connectedPort() == d && rows("逐帧") > 0);
     CHECK(store.profiles().size() == 1 && store.profiles().first().control == c);
     capture(&window, "practice.png");
+    bool configured = false;
+    QTimer::singleShot(50, &window, [&] {
+        auto *popup = QApplication::activeModalWidget();
+        if (!popup)
+            return;
+        auto *j = popup->findChild<QKeySequenceEdit *>("monitorKey_lampon");
+        auto *k = popup->findChild<QKeySequenceEdit *>("monitorKey_lampoff");
+        auto *arm = popup->findChild<QCheckBox *>("monitorKeysArmed");
+        auto *save = popup->findChild<QPushButton *>("keysSave");
+        if (!j || !k || !save || !arm || j->keySequence() != QKeySequence("J") ||
+            k->keySequence() != QKeySequence("K") || arm->isChecked()) {
+            popup->close();
+            return;
+        }
+        capture(popup, "practice-shortcuts.png");
+        arm->click();
+        k->setKeySequence(QKeySequence("H"));
+        save->click();
+        configured = !popup->isVisible();
+        if (!configured)
+            popup->close();
+    });
+    button("shortcutSettings");
+    CHECK(configured && QSettings().value("desktop/monitorKey/lampoff").toString() == "H");
+    auto *monitor = window.findChild<QAbstractButton *>("goto视频监控");
+    CHECK(monitor);
+    monitor->click();
+    auto *panel = window.findChild<MonitorPanel *>();
+    CHECK(panel && panel->isVisible() && MonitorKeys::bindings().size() == 23);
+    auto *indicator = panel->findChild<QLabel *>("practiceSpotStatus");
+    CHECK(indicator && indicator->text() == "仅演练");
+    int outputs = 0;
+    const auto lens = QObject::connect(panel, &MonitorPanel::moveLens, [&] { ++outputs; });
+    const auto modify = QObject::connect(panel, &MonitorPanel::modify, [&] { ++outputs; });
+    const auto tx = QObject::connect(panel, &MonitorPanel::transmissionRequested, [&] { ++outputs; });
+    for (const auto &name : {"btnPtzApertureIn", "btnPtzApertureOut"}) {
+        auto *key = panel->findChild<QPushButton *>(name);
+        CHECK(key && key->isVisible() && key->isEnabled());
+        panel->ensureWidgetVisible(key);
+        bool pressed = false;
+        const auto held = QObject::connect(key, &QPushButton::pressed, [&] {
+            pressed = indicator->text().contains("按住 " + key->text());
+        });
+        key->click();
+        QObject::disconnect(held);
+        CHECK(pressed && indicator->text() == "仅演练");
+    }
+    window.activateWindow();
+    panel->setFocus();
+    CHECK(waitFor([&] { return window.isActiveWindow(); }));
+    auto keyEvent = [panel](int key, QEvent::Type type) {
+        QKeyEvent event(type, key, Qt::NoModifier);
+        QApplication::sendEvent(panel, &event);
+    };
+    keyEvent(Qt::Key_K, QEvent::KeyPress);
+    CHECK(indicator->text() == "仅演练");
+    keyEvent(Qt::Key_K, QEvent::KeyRelease);
+    keyEvent(Qt::Key_J, QEvent::KeyPress);
+    CHECK(indicator->text().contains("按住 +"));
+    capture(&window, "practice-keys.png");
+    keyEvent(Qt::Key_J, QEvent::KeyRelease);
+    CHECK(indicator->text() == "仅演练");
+    keyEvent(Qt::Key_H, QEvent::KeyPress);
+    CHECK(indicator->text().contains("按住 −"));
+    QEvent away(QEvent::WindowDeactivate);
+    QApplication::sendEvent(panel, &away);
+    CHECK(indicator->text() == "仅演练");
+    keyEvent(Qt::Key_H, QEvent::KeyRelease);
+    CHECK(outputs == 0);
+    QObject::disconnect(lens);
+    QObject::disconnect(modify);
+    QObject::disconnect(tx);
+    button("practicePreview");
     button("practiceLog");
     CHECK(log->isVisible() && log->toPlainText().contains("8888") && log->toPlainText().contains("8089"));
     button("practiceLog");
@@ -153,11 +228,23 @@ int main(int argc, char **argv) {
     button("readOnlyStart");
     CHECK(waitFor([&] { return view->findChild<QLabel *>("readOnlyValue6")->text().startsWith("0x"); }));
     capture(view, "inspection.png");
-    view->close();
+    // WA_DeleteOnClose queues destruction. Flush this window's close before
+    // the next inspection, so findChild cannot return its hidden controls.
+    CHECK(view->close());
+    QCoreApplication::sendPostedEvents(view, QEvent::DeferredDelete);
+    CHECK(!window.findChild<ReadOnlyWindow *>());
     button("practiceAlarm");
     CHECK(waitFor([&] { return alarms == 1 && rows("告警") == 1; }));
     QDirIterator photos(tmp.filePath("media"), {"*.jpg", "*.jpeg"}, QDir::Files, QDirIterator::Subdirectories);
     CHECK(photos.hasNext() && QImage(photos.next()).size() == QSize(480, 270));
+    button("practiceAlarm");
+    CHECK(waitFor([&] { return alarms == 2 && rows("告警") == 2; }));
+    {
+        QSqlQuery last(store.db);
+        CHECK(last.exec("SELECT data FROM event WHERE kind='告警' ORDER BY id DESC LIMIT 1") && last.next());
+        const auto event = QJsonDocument::fromJson(last.value(0).toByteArray()).object();
+        CHECK(event["SnapshotSkipped"] == "interval" && event["SnapshotGapSeconds"] == 2);
+    }
     button("practiceEvents");
     CHECK(!tofu->isVisible());
     button("practicePreview");
@@ -211,6 +298,14 @@ int main(int argc, char **argv) {
     auto *model = tofu->findChild<QLabel *>("protocolModel");
     CHECK(model && write(6) && state->text().contains("值一致") && model->text().contains("鸟类"));
     capture(&window, "model-readback.png");
+    button("practiceInspect");
+    auto *bird = window.findChild<ReadOnlyWindow *>();
+    CHECK(bird && bird->isVisible());
+    button("readOnlyStart");
+    CHECK(waitFor([&] { return bird->findChild<QLabel *>("readOnlyValue6")->text() == "0x27"; }));
+    CHECK(bird->findChild<QLabel *>("readOnlyValue4")->text().contains("鸟"));
+    capture(bird, "bird-inspection.png");
+    bird->close();
     tabs->setCurrentIndex(0);
     button("practiceAI");
     auto *ai = window.findChild<LocalAIPage *>();
@@ -251,6 +346,13 @@ int main(int argc, char **argv) {
     CHECK(fault->currentIndex() == 0 && !trap.hasPendingConnections());
     tabs->setCurrentIndex(5);
     CHECK(refresh() && model->text().contains("鸟类"));
+    button("stopAll");
+    auto *summary = window.findChild<QLabel *>("practiceState");
+    CHECK(!tofu->connectedPort() && summary && summary->text() == "数据已断开");
+    for (int mode : {3, 1, 0}) {
+        fault->setCurrentIndex(mode);
+        CHECK(summary->text() == "数据已断开");
+    }
     window.close();
     CHECK(!tofu->connectedPort());
     qInfo() << "PASS startup, isolation, dual login, frames, alarm archive, read-only window and recovery";

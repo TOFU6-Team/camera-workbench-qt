@@ -251,8 +251,25 @@ bool run(const QString &tmp, const QString &screens) {
     CHECK(write(json, report) && file("Import", json));
     CHECK(distance->text() == "LaserRange 42.8" && status->text().contains("单位未标明"));
     CHECK(!log->toPlainText().contains("never-log-this"));
+    const auto journal = tmp + "/inspector.txt";
+    auto recv = [](const QByteArray &frame) {
+        return "recv# 23:59:01.123------" + frame.toHex(' ').toUpper() + "\r\n";
+    };
+    const auto firstReading = tofu::request(1, QJsonDocument::fromJson(report).object());
+    const auto lastReading = tofu::request(5, {{"ControlType", "ZoomInfo"}, {"LaserRange", 1.05}});
+    const auto invalidReading = tofu::request(1, {{"ControlType", "ZoomInfo"}, {"LaserRange", 663}, {"Error", 1}});
+    const auto sentOnly = "send# 23:59:09.321------" + firstReading.toHex(' ') + "\n";
+    CHECK(write(journal, QByteArray("\xef\xbb\xbf") + recv(firstReading) + recv(invalidReading) +
+                         recv(lastReading) + recv(tofu::request(17)) + sentOnly) && file("Import", journal));
+    CHECK(status->text().contains("有效 2 条，无效 1 条") && distance->text() == "LaserRange 1.1");
+    CHECK(log->toPlainText().contains("recv# 23:59:01.123  ZoomInfo  LaserRange 42.8") &&
+          !log->toPlainText().contains("never-log-this") && !log->toPlainText().contains("LaserRange 663"));
+    CHECK(write(journal, recv(firstReading) + recv(lastReading.chopped(1))) && file("Import", journal));
+    CHECK(status->text().contains("无效 1 条") && distance->text() == "—");
+    CHECK(write(journal, sentOnly) && file("Import", journal) && distance->text() == "—" &&
+          status->text().contains("有效 0 条") && !server.hasPendingConnections());
     for (const auto &invalid :
-         {R"({"LaserRange":12})", R"({"ControlType":"Other","LaserRange":12})",
+         {R"({"ControlType":"ZoomInfo","LaserRange":5,"Error":1})", R"({"LaserRange":12})", R"({"ControlType":"Other","LaserRange":12})",
           R"({"ControlType":"ZoomInfo","foo":{"LaserRange":1}})",
           R"({"ControlType":"ZoomInfo","LaserRange":-2})", R"({"ControlType":"ZoomInfo","LaserRange":"0"})",
           R"({"ControlType":"ZoomInfo","LaserRange":true})", "{"}) {

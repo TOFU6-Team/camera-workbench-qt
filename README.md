@@ -2,7 +2,7 @@
 
 用同一套 C++17 和 Qt 6 源码完成视频监控、48M 图像接入、设备管理与本地识别。支持 Windows x64、Ubuntu 和 macOS。仓库保持私有，获得授权的同事可以克隆、修改和提交合并请求。
 
-[安装与首次使用](docs/start.md) · [接入自己的模型](docs/extensions.md) · [离线演练与只读检查](docs/phase1.md) · [原版差异](docs/phase1-matrix.md) · [持续集成](https://github.com/tbw121/camera-workbench-qt/actions/workflows/build.yml) · [版本记录](CHANGELOG.md) · [MIT 许可](LICENSE)
+[安装与首次使用](docs/start.md) · [接入自己的模型](docs/extensions.md) · [离线演练与只读检查](docs/phase1.md) · [原版差异](docs/phase1-matrix.md) · [本地测试](CONTRIBUTING.md#自动化验证) · [版本记录](CHANGELOG.md) · [MIT 许可](LICENSE)
 
 ## 从源码启动
 

@@ -1291,9 +1291,14 @@ class TileCanvas final : public QWidget {
     double scale() const { return 256. * (1 << zoom); }
     QPointF offset() const { return QPointF(width() * .5, height() * .5) - center * scale(); }
     QImage snapshot() {
-        QImage image = grab().toImage();
+        // Draw the canvas and its map annotations at native resolution, without
+        // baking interactive child widgets (the zoom controls) into an export.
+        QImage image(size() * devicePixelRatioF(), QImage::Format_RGB32);
         if (image.isNull())
             return {};
+        image.setDevicePixelRatio(devicePixelRatioF());
+        image.fill(Qt::black);
+        render(&image, {}, {}, QWidget::DrawWindowBackground);
         // Keep the original getBounds information with the image. West > east
         // identifies a view across the date line. Clip repeated worlds to one.
         auto corner = [this](QPointF pixel) {
@@ -1669,7 +1674,13 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     credit->setTextFormat(Qt::PlainText);
     credit->setStyleSheet("font-size:12px");
     v->addWidget(credit);
-    canvas->coverage = [layer, credit](const QString &title, const QString &note) {
+    canvas->coverage = [layer, credit, level](const QString &title, const QString &note) {
+        // Keep the source visible at the zoom field, even if the attribution
+        // is below the fold on a small display.
+        const auto hint = ui::english()
+                              ? QString("Overview only. Import local XYZ tiles for more detail.")
+                              : QString("当前仅有全球概览。查看街道和建筑细节请导入当地 XYZ 瓦片。");
+        level->setToolTip(title == ui::text("全球概览") ? hint : title);
         layer->setText(title);
         credit->setText(note);
     };
@@ -1880,13 +1891,15 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     updateList();
     connect(devices, &QPushButton::clicked, this, [=] {
         devices->setEnabled(false);
-        updateButtons();
+        // Refresh before accepting the next search. Only the button cooldown
+        // should be delayed, otherwise it erases the new nearest-device result.
+        const int located = updateList();
+        report(list->count()
+                   ? ui::text("已加载 %1 台设备，其中 %2 台已定位。").arg(list->count()).arg(located)
+                   : QString("没有可用的设备档案。"));
         QTimer::singleShot(200, this, [=] {
             devices->setEnabled(true);
-            const int located = updateList();
-            report(list->count()
-                       ? ui::text("已加载 %1 台设备，其中 %2 台已定位。").arg(list->count()).arg(located)
-                       : QString("没有可用的设备档案。"));
+            updateButtons();
         });
     });
     auto editPosition = [this](double x, double y, tofu::LocationOptions &draft, bool remote) {

@@ -69,6 +69,28 @@ QString zoomDetails(const QJsonObject &o) {
                                   : QStringLiteral("\n经度 %1 · 纬度 %2\n高度 %3 · 北向偏移 %4"))
                        .arg(coordinate(o["Longitude"], 180), coordinate(o["Latitude"], 90),
                             number(o["Height"]), number(o["NorthOffset"], 2));
+    // The 48M application reports the paired TOFU6 separately. Do not
+    // substitute the main sensor's zoom, size or angles for a missing field.
+    if (o.contains("PTZInfoHTofu6") || o.contains("PTZInfoVTofu6"))
+        details += (ui::english() ? QStringLiteral("\nTOFU6 · Pan %1 · Tilt %2")
+                                  : QStringLiteral("\nTOFU6 · 水平 %1 · 俯仰 %2"))
+                       .arg(number(o["PTZInfoHTofu6"]), number(o["PTZInfoVTofu6"]));
+    const auto dimension = [](const QJsonValue &v) {
+        return v.toInt() > 0 ? QString::number(v.toInt()) : QStringLiteral("—");
+    };
+    for (const bool ir : {false, true}) {
+        const QString suffix = ir ? "Tofu6IR" : "Tofu6";
+        const auto zoom = o.value("ZoomInfo" + suffix);
+        const auto w = o.value("ImageWidth" + suffix), h = o.value("ImageHeight" + suffix);
+        if (zoom.isUndefined() && w.isUndefined() && h.isUndefined())
+            continue;
+        const auto band = ir ? text("红外") : text("可见光");
+        details += QStringLiteral("\nTOFU6 · %1 %2× · %3 × %4").arg(band, scalar(zoom), dimension(w), dimension(h));
+    }
+    if (o.contains("VisOrIr")) {
+        const auto code = o["VisOrIr"].toInt(-1);
+        details += QStringLiteral("\nVisOrIr · %1").arg(code < 0 ? QStringLiteral("—") : QString::number(code));
+    }
     return details;
 }
 } // namespace
@@ -102,7 +124,7 @@ ProtocolPanel::ProtocolPanel(std::function<Session()> session,
     live->addWidget(vendor);
     layout->addWidget(stream);
 
-    image = new ImageControls(current, [this](int type, const QJsonObject &value) {
+    image = new ImageControls(model, current, [this](int type, const QJsonObject &value) {
         stopLoop();
         if (pending.isActive() || !transmit(type, value))
             return false;
@@ -160,7 +182,7 @@ ProtocolPanel::ProtocolPanel(std::function<Session()> session,
     interval->setRange(100, 60000);
     interval->setSuffix(" ms");
     interval->setValue(500);
-    auto *local = action("protocolLocal", "本机循环");
+    local = action("protocolLocal", "本机循环");
     auto *stop = action("protocolStop", "停止演练");
     auto *options = new QHBoxLayout;
     options->addWidget(times);
@@ -172,8 +194,13 @@ ProtocolPanel::ProtocolPanel(std::function<Session()> session,
     connect(local, &QPushButton::clicked, this, [=] {
         if (serial().isEmpty() || !isVisible())
             return;
+        if (loop.isActive()) {
+            stopLoop();
+            return;
+        }
         iterations = 0;
         loop.start(interval->value());
+        local->setText(ui::english() ? "Stop" : "停止循环");
         status->setText(text("正在本机演练，不向设备发送"));
     });
     connect(stop, &QPushButton::clicked, this, &ProtocolPanel::stopLoop);
@@ -190,14 +217,34 @@ ProtocolPanel::ProtocolPanel(std::function<Session()> session,
             stopLoop();
             return;
         }
+        recordSerial(ui::english() ? "Local" : "本机回读", value);
         ++iterations;
         if (iterations >= times->value())
-            loop.stop();
+            stopLoop();
         status->setText(text("本机分片回读 %1 / %2 · 未外发").arg(iterations).arg(times->value()));
     });
     layout->addWidget(editor);
     status = result("protocolStatus");
     layout->addWidget(status);
+    auto *tools = new QHBoxLayout;
+    hideZoom = new QCheckBox(ui::english() ? "Hide ZoomInfo in log" : "记录中隐藏倍率与测距");
+    hideZoom->setObjectName("protocolHideZoom");
+    hideZoom->setChecked(true);
+    tools->addWidget(hideZoom, 1);
+    auto *clear = action("protocolClearLog", ui::english() ? "Clear log" : "清空记录");
+    tools->addWidget(clear);
+    layout->addLayout(tools);
+    history = new QPlainTextEdit;
+    history->setObjectName("protocolHistory");
+    history->setPlaceholderText(ui::english() ? "Serial, loopback and channel ACK · last 200 entries"
+                                               : "透传收发、本机回读和通道应答 · 最近 200 条");
+    history->setReadOnly(true);
+    history->setMaximumBlockCount(200);
+    history->setFixedHeight(104);
+    history->setTabChangesFocus(true);
+    history->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    layout->addWidget(history);
+    connect(clear, &QPushButton::clicked, history, &QPlainTextEdit::clear);
     auto *lens = new QGroupBox(text("最小焦距 · 0x21 / 0x22"));
     auto *rows = new QGridLayout(lens);
     visible = new QLineEdit;
@@ -239,12 +286,14 @@ void ProtocolPanel::stopLoop() {
     if (!loop.isActive())
         return;
     loop.stop();
+    local->setText(text("本机循环"));
     status->setText(text("已停止演练，共回读 %1 次").arg(iterations));
 }
 
 void ProtocolPanel::reset() {
     stopLoop();
     expiry.stop();
+    history->clear();
     image->reset();
     model->setText(text("未收到设备模型编号"));
     setPending(false);
@@ -288,6 +337,28 @@ void ProtocolPanel::refresh() {
                           QString::fromLatin1(frame.toHex(' ').toUpper()));
 }
 
+void ProtocolPanel::record(const QString &entry) {
+    history->appendPlainText(QTime::currentTime().toString("HH:mm:ss.zzz") + "  " + entry);
+}
+void ProtocolPanel::recordSerial(const QString &source, const QJsonObject &value) {
+    const auto kind = value["SerialType"].toString();
+    const auto bytes = value["SerialData"].toObject();
+    const int size = bytes["Lens"].toInt();
+    const auto hex = bytes["Data"].toString();
+    // Never display an unrelated JSON field, an invalid length or an untrusted route name.
+    if ((kind != "PELCO_D" && kind != "VISCA" && kind != "VISCAIR") || size < 1 || size > 256 ||
+        hex.size() != size * 2 || value.contains("Error")) {
+        record(source + (ui::english() ? " · Invalid serial data" : " · 串口数据无效"));
+        return;
+    }
+    const auto raw = QByteArray::fromHex(hex.toLatin1());
+    if (raw.size() != size) {
+        record(source + (ui::english() ? " · Invalid serial bytes" : " · 串口字节无效"));
+        return;
+    }
+    record(QString("%1  %2 · %3 B  %4").arg(source, kind).arg(size).arg(QString::fromLatin1(raw.toHex(' ').toUpper())));
+}
+
 void ProtocolPanel::sendOnce(int type, const QJsonObject &value) {
     stopLoop();
     auto *label = type == 3 ? status : readout;
@@ -312,6 +383,7 @@ void ProtocolPanel::sendOnce(int type, const QJsonObject &value) {
     }
     ack->setText(text("暂无通道应答"));
     if (type == 3) {
+        recordSerial(ui::english() ? "Sent" : "已发送", value);
         status->setText(text("查询已发出。通道应答不能确认串口执行结果。"));
     } else {
         requested = value;
@@ -379,11 +451,17 @@ void ProtocolPanel::onAck(int status) {
                          : status == 2 ? "协议内容错误"
                                        : "未知状态码";
     ack->setText(text("通道 ACK %1 · %2").arg(status).arg(text(meaning)));
+    record(ack->text());
 }
 
 void ProtocolPanel::onReport(int type, const QJsonObject &obj, quint64 packet) {
+    if (type == 3 && obj["ControlType"] == "SerialControl") {
+        recordSerial(ui::english() ? "Received" : "收到报文", obj);
+        return;
+    }
     if ((type == 1 || type == 5) && obj["ControlType"] == "ImageSetting") {
-        image->observe(obj, packet);
+        if (!image->observe(obj, packet))
+            return;
         // The category in a report is the units digit, not the complete
         // selection index of the separate write command.
         const int code = obj.value("Model").toInt(-1);
@@ -410,7 +488,12 @@ void ProtocolPanel::onReport(int type, const QJsonObject &obj, quint64 packet) {
             range->setText(text("回报已过期"));
             return;
         }
-        auto distance = RangeReport::laserRange(obj);
+        const auto distance = RangeReport::laserRange(obj);
+        if (!hideZoom->isChecked()) {
+            record(QString("ZoomInfo %1 · IR %2 · LaserRange %3")
+                       .arg(scalar(obj["ZoomInfo"]), scalar(obj["ZoomInfoIR"]),
+                            distance.isEmpty() ? QStringLiteral("—") : distance));
+        }
         range->setText(text("可见光 %1  ·  红外 %2  ·  测距原值 %3")
                            .arg(scalar(obj["ZoomInfo"]), scalar(obj["ZoomInfoIR"]),
                                 distance.isEmpty() ? QStringLiteral("—") : distance) + zoomDetails(obj));

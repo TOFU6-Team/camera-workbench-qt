@@ -8,6 +8,13 @@
 
 账号和登录验证仍使用本机默认库。直接选用另一个 SQLite 文件后，「备份当前库」会快照当前选中的文件。确认前请核查源和目标路径。选「使用本机库」可回到默认库。连接服务器或经 ODBC 选用数据源时，SQLite 备份仅覆盖本机默认库，需另行备份服务器或数据源。
 
+### 从安装包 1.0.9.5 转存原有设备档案
+
+1. 在数据库设置中选「Sqlite → SQLite · 其他文件」，选择原来的 `video_system.db`，点「连接测试」。程序只读检查版本 4、7 张表和 83 列。若原库为空，会显示无需转存。
+2. 识别到可转存档案后，在「新工作库」一行点「另存到…」，选择一个尚不存在的文件。点「初始化数据」，核对两条路径和数量后确认。确认时会重新读取档案，档案变动、存在无效或重名记录、超过 2000 条或目标文件存在时不会覆盖。
+3. 新文件中的摄像机、录像机和广域光电搜索器全部停用。转存名称、地址、型号及适用的端口、厂商、录像机关联和无凭据的 ONVIF 地址。账号、口令、流地址、历史、点位及自动接入设置不迁移。原文件不会作为新版工作库打开。
+4. 需要查看时，在启动选择工作库窗口核验新文件后使用。选用成功后记住路径，下次仍需重新测试。「使用本机库」清除这个选择。离线演练使用临时库，不导入已有档案。
+
 ## 接入服务器或数据源
 
 1. 在数据库服务器上准备一个专用空库，或使用已由本版本初始化的工作库。PostgreSQL 使用 public，MySql 使用 InnoDB 和 utf8mb4。不要把原厂数据库或其他业务数据库当成空库。
@@ -43,7 +50,7 @@
 
 从源码构建时只要求 Qt SQLite 驱动。额外驱动须与正在运行的 Qt 版本和架构匹配。用 `build/bin/camera --check-sql` 查看本机可加载的驱动。Mac 交付包内可运行 `Contents/MacOS/camera --check-sql`。此命令只核对 Qt 驱动加载，不尝试登录任何服务器。QMYSQL 和 QMARIADB 可以来自同一插件。
 
-Mac 打包脚本支持 `--sql-plugins /path/to/sqldrivers`，该目录应有配套的 libqsqlmysql.dylib、libqsqlpsql.dylib 和 libqsqlodbc.dylib。打包时按依赖查找 Homebrew 的 MariaDB Connector/C、libpq、unixODBC 及所需动态库。可多次指定 `--sql-root` 增加查找目录。未提供额外驱动时仍可正常使用 SQLite。
+Mac 打包脚本支持 `--sql-plugins /path/to/sqldrivers`，该目录应有配套的 libqsqlmysql.dylib、libqsqlpsql.dylib 和 libqsqlodbc.dylib。打包时按依赖查找 Homebrew 的 MariaDB Connector/C、libpq、unixODBC 及所需动态库。可多次指定 `--sql-root` 增加查找目录。也可将 `--sql-plugins` 指向已核验的同架构、同 Qt 版本应用中的 `Contents/PlugIns/sqldrivers`，脚本同时复用配套的动态库和许可说明。未提供额外驱动时仍可正常使用 SQLite。
 
 默认的 `ctest --test-dir build -R '^sql_workspace$' --output-on-failure` 使用临时目录检查七项顺序、三类可切换的连接方式、地址构造、无效输入、密码清空、确认时改动目标、不可达服务、使用本机库及退出。表单测试不代表 SQL Server、Oracle 或 KingbaseES 的服务端已通过联调。
 

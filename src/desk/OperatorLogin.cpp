@@ -1,4 +1,5 @@
 #include "Operators.h"
+#include "Language.h"
 
 namespace {
 QString loginKey(const Store &store) {
@@ -108,13 +109,13 @@ bool Operators::login(Store &store, KeyStore credentials) {
     auto selected = [&] {
         const bool same = account->text() == last && !savedSecret.isEmpty();
         secret->clear();
-        secret->setPlaceholderText(same ? "已记住，直接登录或输入新密码" : "请输入本机密码");
+        secret->setPlaceholderText(ui::text(same ? "已记住，直接登录或输入新密码" : "请输入本机密码"));
         remember->setEnabled(canRemember);
         remember->setChecked(same);
         autoLogin->setEnabled(same);
         autoLogin->setChecked(false);
-        info->setText(canRemember ? "登录后可使用已授权的功能。按住 Shift 启动可跳过自动登录。"
-                                  : "系统凭据库不可用，本次请手动登录。");
+        info->setText(ui::text(canRemember ? "登录后可使用已授权的功能。按住 Shift 启动可跳过自动登录。"
+                                           : "系统凭据库不可用，本次请手动登录。"));
     };
     connect(account, &QLineEdit::textChanged, &box, selected);
     connect(remember, &QCheckBox::toggled, &box, [&](bool on) {
@@ -124,9 +125,9 @@ bool Operators::login(Store &store, KeyStore credentials) {
     });
     connect(autoLogin, &QCheckBox::toggled, &box, [&](bool on) {
         if (on)
-            info->setText("此系统账号下次可直接进入指挥系统。仅在个人电脑上启用。");
+            info->setText(ui::text("此系统账号下次可直接进入指挥系统。仅在个人电脑上启用。"));
         else if (canRemember)
-            info->setText("按住 Shift 启动可跳过自动登录。");
+            info->setText(ui::text("按住 Shift 启动可跳过自动登录。"));
     });
     connect(back, &QPushButton::clicked, &box, &QDialog::reject);
     connect(go, &QPushButton::clicked, &box, [&] {
@@ -135,10 +136,10 @@ bool Operators::login(Store &store, KeyStore credentials) {
         if (pass.isEmpty() && name == last)
             pass = savedSecret;
         if (!authenticate(store, name, pass)) {
-            info->setText("账号或密码不正确，或账号尚未启用。");
+            info->setText(ui::text("账号或密码不正确，或账号尚未启用。"));
             savedSecret.clear();
             secret->clear();
-            secret->setPlaceholderText("请重新输入本机密码");
+            secret->setPlaceholderText(ui::text("请重新输入本机密码"));
             secret->setFocus();
             go->setEnabled(false);
             QTimer::singleShot(1000, go, [go] { go->setEnabled(true); });
@@ -166,7 +167,7 @@ bool Operators::login(Store &store, KeyStore credentials) {
     });
     selected();
     if (saved && !manual && savedSecret.isEmpty())
-        info->setText("未能使用已保存的登录信息，请重新输入密码。");
+        info->setText(ui::text("未能使用已保存的登录信息，请重新输入密码。"));
     secret->setFocus();
     return box.exec() == QDialog::Accepted;
 }

@@ -216,6 +216,10 @@ QByteArray Source::manifest() const {
 }
 
 QStringList Source::arguments(bool record, int segmentSeconds) const {
+    const bool still = mode == Local && singleFrame && !record;
+    // Near the end the requested time can fall after the last video timestamp.
+    // Decode a short lead-in so the last frame is still available in that case.
+    const qint64 lead = still ? qMin<qint64>(offsetMs, 1000) : 0;
     QStringList args{"-nostdin", "-hide_banner",    "-loglevel", "error", "-threads",
                      "2",        "-filter_threads", "1"};
     if (!record && mode != Demo && !hardware.isEmpty() && hardware != "none")
@@ -234,13 +238,15 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
              << QString("testsrc2=size=640x360:rate=25,hue=h=%1")
                     .arg(((demoPattern ? demoPattern : channel) - 1) * 73 % 360);
     } else if (mode == Local) {
-        if (rate == 1.0)
-            args << "-re";
-        else
-            args << "-readrate" << QString::number(rate);
+        if (!still) {
+            if (rate == 1.0)
+                args << "-re";
+            else
+                args << "-readrate" << QString::number(rate);
+        }
         args << "-protocol_whitelist"
              << "file"
-             << "-ss" << QString::number(offsetMs / 1000., 'f', 3) << "-i" << location;
+             << "-ss" << QString::number((offsetMs - lead) / 1000., 'f', 3) << "-i" << location;
     } else {
         // Legacy RTSP uses a credential-free URL only. All other network inputs use a pipe.
         QString protocols = mode == Http ? "pipe,http,https,tcp,tls" : "pipe,rtsp,rtsps,tcp,tls";
@@ -315,12 +321,18 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
         // Bound AVI interleaving when the optional live audio track goes quiet.
         if (direct && audio)
             args << "-max_interleave_delta" << "100000";
-        args << "-vf"
-             << QString("scale=w=min(1280\\,iw):h=min(720\\,ih):force_original_aspect_ratio=decrease:"
-                        "force_divisible_by=2:flags=%1")
-                    .arg(imageFlag == 1   ? "bicubic"
-                         : imageFlag == 2 ? "bilinear"
-                                          : "fast_bilinear");
+        if (still)
+            args << "-frames:v" << "1";
+        QString filters;
+        if (lead)
+            filters = "tpad=stop_mode=clone:stop_duration=1,trim=start=" +
+                      QString::number(lead / 1000., 'f', 3) + ",setpts=PTS-STARTPTS,";
+        filters += QString("scale=w=min(1280\\,iw):h=min(720\\,ih):force_original_aspect_ratio=decrease:"
+                           "force_divisible_by=2:flags=%1")
+                       .arg(imageFlag == 1   ? "bicubic"
+                            : imageFlag == 2 ? "bilinear"
+                                             : "fast_bilinear");
+        args << "-vf" << filters;
         if (rgbPreview()) {
             args << "-c:v" << "ppm" << "-threads" << "1" << "-pix_fmt" << "rgb24"
                  << "-flush_packets" << "1" << "-f" << "image2pipe" << "pipe:1";

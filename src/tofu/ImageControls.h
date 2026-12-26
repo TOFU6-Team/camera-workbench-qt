@@ -10,8 +10,9 @@ namespace tofu {
 class ImageControls final : public QGroupBox {
   public:
     using Session = ProtocolPanel::Session;
-    ImageControls(std::function<Session()> session, std::function<bool(int, const QJsonObject &)> send);
-    void observe(const QJsonObject &report, quint64 packet);
+    ImageControls(QLabel *modelLabel, std::function<Session()> session,
+                  std::function<bool(int, const QJsonObject &)> send);
+    bool observe(const QJsonObject &report, quint64 packet);
     void reset();
     void cancelRead();
     bool busy() const { return timeout.isActive() || confirming; }
@@ -21,7 +22,9 @@ class ImageControls final : public QGroupBox {
     const std::function<bool(int, const QJsonObject &)> transmit;
     QTimer timeout, fresh;
     QComboBox *setting, *choice;
-    QLabel *details, *status;
+    QLabel *modelLabel, *details, *status;
+    QString lastReportTime;
+    void clearReadback();
     QPlainTextEdit *preview;
     QPushButton *read, *apply;
     Session source{};

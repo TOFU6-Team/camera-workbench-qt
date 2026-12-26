@@ -1,4 +1,5 @@
 #pragma once
+#include <QJsonArray>
 #include <QSqlDatabase>
 #include <QStringList>
 
@@ -30,6 +31,7 @@ struct Result {
     bool connected = false;
     bool ready = false;
 };
+QString legacyProfiles(QSqlDatabase db, QJsonArray &out);
 bool compatibleFile(QSqlDatabase db);
 QString attachFile(Store &store, const QString &file);
 QString displayName(const Store &store);

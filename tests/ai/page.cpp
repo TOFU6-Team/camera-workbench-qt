@@ -1,5 +1,7 @@
 #include "ai/LocalAIPage.h"
 #include "desk/ConsoleStyle.h"
+#include "simulation/Isolation.h"
+#include "simulation/SimDevice.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
 #include <QtWidgets>
@@ -28,6 +30,9 @@ int main(int argc, char **argv) {
     QStandardPaths::setTestModeEnabled(true);
     console::theme();
     QDir input(app.arguments().at(2)), output(app.arguments().at(3));
+    SimDevice server;
+    if (!server.start() || !isolation::enterSimulation(server.devicePort(), server.tofuPort()))
+        return 74;
     VideoPage video;
     TofuPage tofu;
     LocalAIPage page(&video, &tofu);
@@ -43,8 +48,9 @@ int main(int argc, char **argv) {
     };
     // Space remaining after the window header, navigation and status bar at 1024 × 640.
     auto *status = page.findChild<QLabel *>("aiStatus");
+    auto *notice = page.findChild<QLabel *>("aiFrameNotice");
     auto *save = page.findChild<QPushButton *>("aiSave");
-    if (!save || !status || !status->text().contains("48M") ||
+    if (!save || !notice || !notice->isHidden() || !status || !status->text().contains("48M") ||
         source->count() != VideoPage::ChannelCount + 3 || save->isEnabled() || halt->isEnabled())
         return 20;
     for (auto size : {QSize(891, 534), QSize(1147, 614)}) {
@@ -245,7 +251,8 @@ int main(int argc, char **argv) {
         return error(5);
     // A static gallery image should be processed only once.
     until([] { return false; }, 550);
-    if (page.currentResult().value("id").toInt() != 1)
+    if (page.currentResult().value("id").toInt() != 1 || !notice->isVisible() ||
+        !notice->text().contains("离线预览"))
         return error(6);
     halt->click();
     if (halt->isEnabled() || pause->isEnabled() || !start->isEnabled() || !source->isEnabled() ||
@@ -281,7 +288,8 @@ int main(int argc, char **argv) {
             backend->isEnabled() || preset->isEnabled() || start->isEnabled())
             return error(30);
         pause->click();
-        if (pause->text() != "继续取帧" || !status->text().contains("已暂停"))
+        if (pause->text() != "继续取帧" || !status->text().contains("已暂停") ||
+            !notice->isVisible() || !notice->text().contains("已暂停"))
             return error(31);
         // Allow any frame already submitted to complete before checking the pause.
         until([] { return false; }, 350);
@@ -291,7 +299,7 @@ int main(int argc, char **argv) {
             return error(32);
         pause->click();
         if (pause->text() != "暂停取帧" || !until([&] {
-                return page.currentResult().value("id").toInt() > frozen;
+                return page.currentResult().value("id").toInt() > frozen && notice->isHidden();
             }, 4000))
             return error(33);
         halt->click();
@@ -413,7 +421,7 @@ int main(int argc, char **argv) {
     invalid.close();
     adapter->setText(broken);
     start->click();
-    if (!until([&] { return start->isEnabled(); }) || !page.currentResult().isEmpty())
+    if (!until([&] { return start->isEnabled(); }) || !page.currentResult().isEmpty() || !notice->isHidden())
         return error(72);
     restore->trigger();
     if (adapter->text() != localScript)
@@ -437,5 +445,55 @@ int main(int argc, char **argv) {
         !page.grab().save(output.filePath("missing-preset.png")))
         return error(58);
     qInfo() << "PASS offline preset isolation, model revisions, label order, aliases and model replacement";
+
+    // No heartbeat failure or disconnect is needed to expose a frozen input.
+    // Restarting the detector must preserve the age of the last camera image.
+    page.prepareSimulation();
+    tofu.connectDevice("127.0.0.1", server.tofuPort());
+    start->click();
+    const auto fresh = [&] {
+        return tofu.followingLive() && page.currentResult()["id"].toInt() >= 2 && notice->isHidden();
+    };
+    if (!until(fresh))
+        return error(75);
+    server.setStreaming(false);
+    const auto stalled = [&] {
+        return notice->isVisible() && notice->text().contains("画面停更") &&
+               notice->text().contains("秒前");
+    };
+    if (!until(stalled, 6000) || tofu.previewAgeMs() < TofuPage::StaleFrameMs)
+        return error(76);
+    const auto frozen = page.currentResult();
+    const auto message = notice->text();
+    if (!until([&] { return notice->text() != message; }, 2500) || page.currentResult() != frozen ||
+        !page.grab().save(output.filePath("stalled.png")))
+        return error(77);
+    halt->click();
+    if (!notice->text().contains("识别已停止") || !page.grab().save(output.filePath("stopped.png")))
+        return error(78);
+    start->click();
+    if (!until([&] { return !page.currentResult().isEmpty(); }) || !stalled())
+        return error(79);
+    server.setStreaming(true);
+    if (!until(fresh, 5000))
+        return error(80);
+    QCheckBox *follow = nullptr;
+    for (auto *box : tofu.findChildren<QCheckBox *>())
+        if (box->text() == "跟随最新帧")
+            follow = box;
+    if (!follow || !follow->isChecked())
+        return error(81);
+    follow->click();
+    if (!until([&] { return notice->isVisible() && notice->text().contains("历史回看"); }, 2000) ||
+        !page.grab().save(output.filePath("history.png")))
+        return error(82);
+    follow->click();
+    if (!until(fresh, 5000))
+        return error(83);
+    tofu.stopAll();
+    if (!page.currentResult().isEmpty() || !notice->isHidden() || save->isEnabled())
+        return error(84);
+    halt->click();
+    qInfo() << "PASS frozen 48M input, result age across restart, history, recovery and disconnect";
     return 0;
 }

@@ -36,7 +36,9 @@ class Review final : public QWidget {
 
   private:
     void open(const QString &path);
-    void play(qint64 ms);
+    void play(qint64 ms, bool singleFrame = false);
+    bool playing() const { return channel.active() && !channel.source().singleFrame; }
+    void setNotice(const QString &message);
     void pause();
     void changeRow(int increment);
     void updateTime();
@@ -67,7 +69,7 @@ class Review final : public QWidget {
     QHash<QString, ListedFile> listedFiles;
     quint64 queryRevision = 0;
     QList<QPair<QString, QString>> moved;
-    QString folder, preferred, location;
+    QString folder, preferred, location, fullNotice;
     QImage current;
     qint64 duration = 0, position = 0;
     bool video = false, exporting = false, configuredFolders = false;

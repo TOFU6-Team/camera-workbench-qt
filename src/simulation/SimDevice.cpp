@@ -194,6 +194,7 @@ struct SimDevice::Impl : QObject {
                 writes.insert(code, cmd.code);
         }
         writes.insert(0x0B16, 0x0B17);
+        mirrorPreset();
         for (QString suffix : QStringList{"", "_IR"})
             for (QString side : QStringList{"Min", "Max"})
                 for (QString axis : QStringList{"X", "Y"})
@@ -225,7 +226,16 @@ struct SimDevice::Impl : QObject {
         data[0x0E0E][7] = 8;
         return data;
     }();
-    QJsonObject image{{"ControlType", "ImageSetting"}, {"WorkMode", 1}, {"Model", 4}, {"PipShow", 4},
+    // Virtual dual-camera profile only. Translate the named presets here,
+    // never infer a live camera's code on one protocol from the other.
+    void mirrorPreset() {
+        const auto value = quint8(values.value(0x0B1E).at(1));
+        const int category = value & 15;
+        const int thermal = (value >> 4) == 1 ? 10 : 0;
+        // 8888 custom has no verified 8089 category. Show only the band.
+        image["Model"] = thermal + (category >= 3 && category <= 7 ? category - 1 : 0);
+    }
+    QJsonObject image{{"ControlType", "ImageSetting"}, {"WorkMode", 1}, {"PipShow", 4},
                       {"ImageBit", 2048}, {"ImageSize", 0}, {"ImageCode", 0}, {"MaxVisFL", 120}, {"MaxIRFL", 60}};
     QJsonObject settings{{"ControlType", "48MTofu7Getting"}, {"ControlDoubleTofu6", 1},
                          {"ControlOneTofu6Dual", 0}, {"HavePtAngle", true}, {"PtBaudRate", 1},
@@ -235,7 +245,10 @@ struct SimDevice::Impl : QObject {
                          {"Tofu6IPAddr_IR", "127.0.0.1"}};
     QJsonObject zoom{{"ControlType", "ZoomInfo"}, {"ZoomInfoIR", 1},
                      {"PTZInfoHTofu6", 6}, {"PTZInfoVTofu6", -2},
-                     {"LaserRange", 123.4}};
+                     {"ZoomInfoTofu6", 2.0}, {"ZoomInfoTofu6IR", 1.5},
+                     {"ImageWidthTofu6", 1920}, {"ImageHeightTofu6", 1080},
+                     {"ImageWidthTofu6IR", 640}, {"ImageHeightTofu6IR", 512},
+                     {"VisOrIr", 1}, {"LaserRange", 123.4}};
     QJsonObject focal{{"ControlType", "GetMinFocalLength"}, {"MinVisFL", 4.5}, {"MinIRFL", 6.0}};
     QJsonArray zones;
 
@@ -320,6 +333,8 @@ struct SimDevice::Impl : QObject {
         if (query != 0x0B17 && !CameraWire::decode(query, next, 5).writable())
             return false;
         values[query] = next;
+        if (query == 0x0B1E)
+            mirrorPreset();
         if (query == 0x0B09)
             image["WorkMode"] = QList<int>{0, 0, 1, 2, 3, 4, 3}.at(quint8(next.at(1)));
         if (query == 0x0B20)
@@ -392,10 +407,13 @@ struct SimDevice::Impl : QObject {
             image["PipShow"] = pip == 16 ? 4 : pip;
             values[0x0B20][1] = char(pip);
         } else if (type == 8 && kind == "ModelSetting") {
-            const int n = obj.value("Model").toInt(-1), current = image.value("Model").toInt();
+            const int n = obj.value("Model").toInt(-1);
             if (n < 0 || n > 6)
                 return false;
-            image["Model"] = n < 2 ? n * 10 + current % 10 : current / 10 * 10 + n;
+            auto &selection = values[0x0B1E];
+            const auto old = quint8(selection.at(1));
+            selection[1] = char(n < 2 ? ((n == 0 ? 0x20 : 0x10) | (old & 15)) : ((old & 0xf0) | (n + 1)));
+            mirrorPreset();
         } else if (type == 15 && kind == "SetIgnoreArea") {
             const auto area = obj.value("IgnoreArea");
             if (area.isArray() && area.toArray().size() <= 128)
@@ -428,6 +446,35 @@ struct SimDevice::Impl : QObject {
         return true;
     }
 
+    // Fixtures for the inquiry examples in ProtocolPanel. Responses stay
+    // on the requesting loopback peer. A channel ACK alone is not a reply.
+    QByteArray demoSerial(const QJsonObject &obj) const {
+        if (obj.size() != 3 || obj.value("ControlType") != "SerialControl")
+            return {};
+        const auto kind = obj.value("SerialType").toString();
+        const auto serial = obj.value("SerialData").toObject();
+        const auto hex = serial.value("Data").toString().toUpper();
+        if (serial.size() != 2 || serial.value("Lens").toInt(-1) * 2LL != hex.size())
+            return {};
+        QByteArray reply;
+        if (kind == "PELCO_D" && (hex == "FF010051000052" || hex == "FF010053000054")) {
+            const bool pan = hex == "FF010051000052";
+            reply = QByteArray::fromHex(pan ? "ff010059" : "ff01005b");
+            reply += CameraWire::be16(pan ? pose.heading : (36000 - pose.pitch) % 36000);
+            quint8 sum = 0;
+            for (int i = 1; i < reply.size(); ++i)
+                sum += quint8(reply[i]);
+            reply.append(char(sum));
+        } else if ((kind == "VISCA" || kind == "VISCAIR") && hex == "81090447FF") {
+            // Distinguishable synthetic lens positions, not calibrated zoom values.
+            reply = QByteArray::fromHex(kind == "VISCA" ? "905001020304ff" : "905000050607ff");
+        } else {
+            return {};
+        }
+        const QJsonObject bytes{{"Lens", int(reply.size())}, {"Data", QString::fromLatin1(reply.toHex().toUpper())}};
+        return request(3, {{"ControlType", "SerialControl"}, {"SerialType", kind}, {"SerialData", bytes}});
+    }
+
     QByteArray data(Peer *peer, int type, const QJsonObject &obj) {
         if (type == 17 && obj.isEmpty())
             return request(18);
@@ -447,6 +494,13 @@ struct SimDevice::Impl : QObject {
                 return request(type, focal);
             default:
                 return ack(false);
+            }
+        }
+        if (type == 3) {
+            const auto reply = demoSerial(obj);
+            if (!reply.isEmpty()) {
+                emit q->message("8089 · 串口只读查询 · 模拟回报");
+                return ack(true) + reply;
             }
         }
         const bool accepted = !reject && change(peer, type, obj);

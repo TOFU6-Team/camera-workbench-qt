@@ -12,6 +12,18 @@ def bundle(contents, plugins, extra_roots=()):
     notices.mkdir(exist_ok=True, parents=True)
     roots = [Path(d).resolve() for d in extra_roots] + [Path("/opt/homebrew/opt")]
     known = {}
+    # A previously packaged, matching build can also supply the drivers.
+    # Resolve only direct children of its Frameworks directory. Never search
+    # application data or use a path supplied by a database connection.
+    plugins = plugins.resolve(strict=True)
+    packaged = plugins.parent.name == "PlugIns" and plugins.parent.parent.name == "Contents"
+    if packaged:
+        previous = plugins.parent.parent
+        sql_notices = previous / "Resources/Notices/SQL"
+        if sql_notices.is_dir():
+            for item in sql_notices.iterdir():
+                if item.is_file() and not item.is_symlink():
+                    shutil.copyfile(item, notices / item.name)
 
     def dependency(path):
         # Homebrew uses a prefix placeholder in newly extracted bottles.
@@ -50,21 +62,28 @@ def bundle(contents, plugins, extra_roots=()):
         shutil.copyfile(src, dst)
         dst.chmod(0o755)
         refs = subprocess.check_output(["otool", "-L", src], text=True).splitlines()[1:]
-        edits = [] if driver else ["-id", "@loader_path/" + dst.name]
+        edits = [] if driver or packaged else ["-id", "@loader_path/" + dst.name]
         for index, line in enumerate(refs):
             path = line.strip().split(" (compatibility", 1)[0]
             if (index == 0 and not driver) or path.startswith(("/usr/lib/", "/System/Library/")):
                 continue
             prefix = "@loader_path/../../Frameworks/" if driver else "@loader_path/"
             if ".framework/" in path:
-                rest = path.rsplit("/lib/", 1)[-1].removeprefix("@rpath/")
+                rest = path.rsplit("/lib/", 1)[-1].removeprefix("@rpath/").removeprefix(prefix)
                 if not rest.startswith(("QtSql.framework/", "QtCore.framework/")):
                     raise ValueError(path)
             else:
                 rest = Path(path).name
                 if fw / rest in known or not (fw / rest).exists():
-                    stage(dependency(path), fw / rest)
-            edits += ["-change", path, prefix + rest]
+                    if packaged and path == prefix + rest:
+                        lib = previous / "Frameworks" / rest
+                        if not rest.endswith(".dylib") or lib.resolve(strict=True).parent != previous / "Frameworks":
+                            raise ValueError(path)
+                        stage(lib, fw / rest)
+                    else:
+                        stage(dependency(path), fw / rest)
+            if path != prefix + rest:
+                edits += ["-change", path, prefix + rest]
         if edits:
             subprocess.run(["install_name_tool", *edits, dst], check=True)
 

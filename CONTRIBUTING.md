@@ -8,7 +8,7 @@
 
 - 想试自研检测器或调试 C++ 图像算法，可从[两个完整示例](docs/extensions.md)开始。私有脚本放在忽略目录 `local/`。团队可复用的示例请放在 `adapters/` 或 `extensions/`，并提交不依赖现场数据的测试。
 - 修改设备行为前先写回环测试，覆盖旧包、超时、权限变化和读回不一致。将发送成功、设备回报和人工观察的物理效果分开记录。
-- GitHub Actions 执行源码检查、NumPy 适配器、直接启动和各平台 CTest。Windows 任务不包含 FFmpeg 回归，完整 PyTorch、ONNX 与多路压力测试还需本地执行。
+- 推送前先在本地构建并运行[自动化验证](#自动化验证)。提交时注明系统、测试结果和未验证项。交叉编译、兼容层运行和原生系统测试分别记录。
 
 ## 仓库与分支
 
@@ -50,6 +50,8 @@ git push -u origin HEAD
 新增文件使用 `git add 文件名`。Windows 可用 `python` 或 `py -3`。分支推送后在团队平台创建合并请求，列明复现步骤、设备和固件适用范围、测试命令及未验证项。合并后检出 main 并快进拉取。若仓库只在共享磁盘上，维护者可拉取分支、本地审查和合并，再将 main 推回裸仓库。
 
 ## 自动化验证
+
+默认在本地测试。推送代码、创建拉取请求和合并都不会自动启动本项目的 GitHub Actions。需要云端补测时，先和仓库所有者确认用量，再在 [Qt build](https://github.com/tbw121/camera-workbench-qt/actions/workflows/build.yml) 手动选择一个系统。每次只运行所选系统，会使用账户额度。Windows 云端任务不含 FFmpeg 回归，完整 PyTorch、ONNX 与多路压力测试请在本地执行。准备测试新版本时请勿重跑旧记录，旧记录仍使用当时的工作流。
 
 基础测试使用 Qt 及其 SQLite、图像和 offscreen 插件。安装 Python 3.9 或更高版本后，CMake 将自动纳入命令行及本机设备回环。开启 `CAMERA_MEDIA_TESTS` 还需要 FFmpeg 与 ffprobe。第一次运行启动脚本后若仅编译了某个入口，执行测试前请先编译完整项目。CTest 使用回环端口，TCP 8888 必须可用，不会访问实体设备。
 
