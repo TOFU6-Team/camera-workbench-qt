@@ -1,5 +1,6 @@
 #include "AccountDialog.h"
 #include "DeviceWire.h"
+#include "desk/Language.h"
 #include <QtWidgets>
 
 QByteArray confirmDevicePassword(QWidget *parent, const QString &ip, int port, const QString &account,
@@ -19,7 +20,9 @@ QByteArray confirmDevicePassword(QWidget *parent, const QString &ip, int port, c
         return view;
     };
     form->addRow("设备", label(ip + ":" + QString::number(port)));
-    form->addRow("当前设备账号", label(account));
+    auto *accountLabel = label(account);
+    accountLabel->setProperty("rawDisplayText", true);
+    form->addRow("当前设备账号", accountLabel);
     auto input = [&](const QString &name, const QString &title, int limit) {
         auto *edit = new QLineEdit;
         edit->setMinimumWidth(228);
@@ -61,24 +64,25 @@ QByteArray confirmDevicePassword(QWidget *parent, const QString &ip, int port, c
         if (!verifyCurrent(current->text())) {
             current->clear();
             current->setFocus();
-            return problem->setText("原密码与当前登录不一致。");
+            return problem->setText(ui::text("原密码与当前登录不一致。"));
         }
         const QString fresh = next->text();
         if (fresh.isEmpty() || fresh.size() > 255 || fresh != fresh.trimmed() ||
             fresh.contains(QRegularExpression("[\\x00-\\x1f\\x7f-\\x9f]")) ||
             QString::fromLatin1(fresh.toLatin1()) != fresh)
-            return problem->setText("请输入 1 至 255 个可打印的 Latin-1 字符，首尾不能留空。");
+            return problem->setText(ui::text("请输入 1 至 255 个可打印的 Latin-1 字符，首尾不能留空。"));
         if (fresh != again->text())
-            return problem->setText("两次输入的新密码不一致。");
+            return problem->setText(ui::text("两次输入的新密码不一致。"));
         if (fresh == current->text())
-            return problem->setText("新密码不能与原密码相同。");
+            return problem->setText(ui::text("新密码不能与原密码相同。"));
         problem->clear();
         QMessageBox question(QMessageBox::Warning, "修改设备密码", {}, QMessageBox::Yes | QMessageBox::No,
                              &box);
         question.setTextFormat(Qt::PlainText);
         question.setObjectName("devicePasswordConsent");
         question.setDefaultButton(QMessageBox::No);
-        question.setText(QString("确认修改 %1:%2 上账号 %3 的密码？").arg(ip).arg(port).arg(account));
+        question.setText(
+            ui::text("确认修改 %1:%2 上账号 %3 的密码？").arg(ip, QString::number(port), account));
         question.setInformativeText("新密码将明文发送一次。即使未收到应答，设备也可能已更改密码。需要重新登录"
                                     "，将取消匹配的自动接入，并尝试删除对应的系统凭据。");
         if (question.exec() != QMessageBox::Yes)

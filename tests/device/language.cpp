@@ -3,7 +3,11 @@
 #include "desk/FleetCsv.h"
 #include "desk/Language.h"
 #include "desk/Workbench.h"
+#include "device/AccountDialog.h"
+#include "device/DevicePage.h"
 #include "device/DeviceWire.h"
+#include "tofu/TofuPage.h"
+#include "video/MediaReview.h"
 #include "device/MonitorPanel.h"
 #include "desk/MonitorKeys.h"
 #include "restart.h"
@@ -58,10 +62,34 @@ int main(int argc, char **argv) {
         loop.exec();
     };
     wait();
+    const QRegularExpression chinese("[\\x{4e00}-\\x{9fff}]");
+    // Exercise connection-state transitions directly, without opening a socket.
+    auto *control = w.findChild<DevicePage *>();
+    auto *data = w.findChild<TofuPage *>();
+    auto *controlState = w.findChild<QLabel *>("controlState");
+    auto *dataState = w.findChild<QLabel *>("dataState");
+    auto *consoleLog = w.findChild<QTableWidget *>("monitorMessages");
+    EXPECT(control && data && controlState && dataState && consoleLog);
+    for (const auto &state :
+         QStringList{"连接中", "登录中", "已登录", "匿名会话", "查询中", "查询成功", "部分读数", "查询失败",
+                     "会话失败", "已取消", "连接中断", "已断开"}) {
+        control->controlStatus(profile.ip, 8888, state);
+        const auto tip = controlState->toolTip();
+        EXPECT(tip.startsWith("Control  127.0.0.1:8888") && tip.endsWith(ui::text(state)) &&
+               !tip.contains(chinese) && consoleLog->item(0, 1)->text().endsWith(ui::text(state)));
+    }
+    for (const auto &state :
+         QStringList{"连接中…", "TCP 已连接 · 等待协议数据", "已收协议帧 · 等待参数或图像",
+                     "已收业务帧 · 等待图像", "已收到图像", "已断开"}) {
+        data->dataStatus(profile.ip, 8089, state);
+        const auto tip = dataState->toolTip();
+        EXPECT(tip.startsWith("Data  127.0.0.1:8089") && tip.endsWith(ui::text(state)) &&
+               !tip.contains(chinese) && consoleLog->item(0, 1)->text().endsWith(ui::text(state)));
+    }
+    qInfo() << "PASS 18 control and data transitions and console";
     auto *tree = w.findChild<QTreeWidget *>("deviceTree");
     EXPECT(tree && !tree->findItems("视频监控", Qt::MatchContains | Qt::MatchRecursive).isEmpty());
     auto snap = [&](const QString &file) { return w.grab().save(app.arguments()[1] + "/" + file + ".png"); };
-    const QRegularExpression chinese("[\\x{4e00}-\\x{9fff}]");
     const auto *camera = tree->findItems(profile.name, Qt::MatchContains | Qt::MatchRecursive).first();
     EXPECT(camera->toolTip(0).contains("Double-click") && !camera->toolTip(0).contains(chinese));
     auto button = [&](const QString &id) { return w.findChild<QAbstractButton *>(id); };
@@ -155,9 +183,39 @@ int main(int argc, char **argv) {
         EXPECT(snap("home-" + QString::number(width)));
     }
     w.resize(1440, 880);
+    auto *deviceSearch = w.findChild<QLineEdit *>("deviceSearch");
+    EXPECT(deviceSearch && button("quickAccess"));
+    deviceSearch->setText("未配置设备");
+    button("quickAccess")->click();
+    EXPECT(consoleLog->item(0, 1)->text().startsWith("No matching profile") &&
+           deviceSearch->text() == "未配置设备");
+    deviceSearch->clear();
     EXPECT(go("电子地图") && snap("map"));
     store.log("设备控制", "原始操作记录", profile.ip, 1);
-    EXPECT(go("视频回放") && go("日志查询") && button("goto日志查询")->text() == "Message");
+    EXPECT(go("视频回放"));
+    {
+        QTemporaryDir samples;
+        const auto fileName = "CH01-" + profile.name + ".mp4";
+        QFile sample(samples.filePath(fileName));
+        EXPECT(samples.isValid() && sample.open(QIODevice::WriteOnly));
+        sample.close();
+        auto *review = w.findChild<media::Review *>();
+        EXPECT(review);
+        review->setFolder(samples.path());
+        review->refresh();
+        auto *files = review->findChild<QTableWidget *>();
+        EXPECT(files && files->rowCount() == 1 && files->item(0, 0)->text() == fileName &&
+               files->item(0, 0)->toolTip().startsWith("Click to select") &&
+               files->item(0, 0)->toolTip().contains(fileName));
+        bool countFound = false;
+        for (auto *label : review->findChildren<QLabel *>())
+            countFound |= label->text() == "Found 1";
+        EXPECT(countFound);
+        checkCaptions("playback results");
+        EXPECT(snap("playback-results"));
+    }
+    qInfo() << "PASS profile lookup, playback count and unchanged input and file name";
+    EXPECT(go("日志查询") && button("goto日志查询")->text() == "Message");
     auto *logs = w.findChild<Journal *>("journalLogs");
     auto *types = logs->findChild<QComboBox *>("cboxLogType");
     auto *diary = logs->findChild<QTableWidget *>("journalTable");
@@ -587,9 +645,35 @@ int main(int argc, char **argv) {
     wait();
     EXPECT(!ack->isEnabled() && rows->item(0, 4)->text() == "Acknowledged" &&
            !rows->item(0, 4)->data(Qt::UserRole).toBool() && snap("alarm-ack"));
+    EXPECT(store.ingest(profile.ip,
+                        {{"ControlType", "AIInfo"},
+                         {"WorkMode", 1},
+                         {"ObjectCount", 1},
+                         {"Object", QJsonObject{{"0", QJsonObject{{"Class", 161}, {"Count", 6}}}}}}));
     events->showStatistics();
     EXPECT(category->currentData() == "统计" && button("statisticsDelete")->isVisible());
     EXPECT(button("eventCsv")->text() == "Raw messages CSV");
+    EXPECT(cancelQuestion("statisticsDelete", "1 local statistics"));
+    EXPECT(cancelQuestion("statisticsClear", "1 local statistics"));
+    events->refresh();
+    EXPECT(rows->rowCount() == 1 && rows->item(0, 1)->text() == profile.ip);
+    QSettings().setValue("desktop/dashboard", true);
+    QSettings().setValue("stats/label161", profile.name);
+    events->refresh();
+    wait();
+    auto *dashboard = events->findChild<QWidget *>("targetDashboard");
+    EXPECT(dashboard && dashboard->isVisible() && dashboard->accessibleName() == "Target dashboard" &&
+           dashboard->accessibleDescription().contains("161 " + profile.name + " × 6") &&
+           snap("target-dashboard"));
+    checkCaptions("target dashboard");
+    EXPECT(button("statisticsDeviceCache") && button("statisticsDeviceCache")->isVisible());
+    button("statisticsDeviceCache")->click();
+    wait();
+    checkCaptions("empty device history");
+    EXPECT(!events->findChild<QDialog *>("statisticsHistoryDialog"));
+    QSettings().remove("desktop/dashboard");
+    QSettings().remove("stats/label161");
+    qInfo() << "PASS two cancelled statistics deletions, dashboard counts and original custom label";
     category->setCurrentIndex(2);
     events->refresh();
     EXPECT(category->currentData() == "告警" && button("eventCsv")->text() == "Export CSV");
@@ -617,6 +701,42 @@ int main(int argc, char **argv) {
     EXPECT(untranslated == 0);
     qInfo() << "PASS English parameter catalog, two local samples, six readings, 60 preset controls,"
                " user roles and permissions, four cancelled questions and unchanged records";
+    {
+        bool preserved = false, warning = false, consent = false;
+        QTimer service;
+        QObject::connect(&service, &QTimer::timeout, &w, [&] {
+            auto *dialog = qobject_cast<QDialog *>(app.activeModalWidget());
+            if (!dialog)
+                return;
+            if (auto *box = qobject_cast<QMessageBox *>(dialog)) {
+                consent = box->defaultButton() == box->button(QMessageBox::No) &&
+                          box->text().contains("account " + profile.name) &&
+                          box->text().contains("127.0.0.1:8888") &&
+                          box->informativeText().contains("plain text");
+                return box->reject();
+            }
+            if (preserved || dialog->objectName() != "devicePasswordChange")
+                return dialog->reject();
+            for (auto *label : dialog->findChildren<QLabel *>()) {
+                preserved |= label->text() == profile.name;
+                warning |= label->text().contains("plain text");
+            }
+            if (!preserved)
+                return dialog->reject();
+            dialog->findChild<QLineEdit *>("deviceOldPassword")->setText("dummy");
+            dialog->findChild<QLineEdit *>("deviceNewPassword")->setText("test-only");
+            dialog->findChild<QLineEdit *>("deviceRepeatPassword")->setText("test-only");
+            QTimer::singleShot(0, dialog->findChild<QPushButton *>("devicePasswordApply"),
+                               &QPushButton::click);
+        });
+        service.start(40);
+        const auto cancelled = confirmDevicePassword(
+            &w, profile.ip, 8888, profile.name, [] { return true; }, [](const QString &) { return true; });
+        EXPECT(preserved && warning && consent && cancelled.isEmpty());
+    }
+    control->activity(profile.name);
+    EXPECT(consoleLog->item(0, 1)->text() == profile.name);
+    qInfo() << "PASS password warnings, cancel, original account and console payload";
     lang->setCurrentIndex(0);
     EXPECT(!QSettings().value("desktop/language").toInt());
     w.close();

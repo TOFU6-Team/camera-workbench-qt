@@ -97,7 +97,7 @@ void Review::syncMediaActions() {
     progress->setRange(0, images ? qMax(0, files->rowCount() - 1) : 10000);
     progress->setEnabled(images ? files->rowCount() > 1 : duration > 0);
     toggle->setEnabled(images ? files->rowCount() > 0 : video);
-    toggle->setText((slides.isActive() || channel.active()) ? "暂停" : "播放");
+    toggle->setText(ui::text((slides.isActive() || channel.active()) ? "暂停" : "播放"));
     updateTime();
 }
 

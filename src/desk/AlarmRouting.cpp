@@ -1,5 +1,6 @@
 #include "Workbench.h"
 #include "AlarmQueue.h"
+#include "Language.h"
 #include "device/DevicePage.h"
 #include "onvif/OnvifPage.h"
 #include "tofu/Stream.h"
@@ -74,7 +75,7 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
             return;
         thumb = tofu::preview(frame);
         if (thumb.isNull()) {
-            report("设备告警图无法解码，未保存");
+            report(ui::text("设备告警图无法解码，未保存"));
             return;
         }
         const bool save = video->findChild<QCheckBox *>("videoAlarmPhoto")->isChecked();
@@ -92,14 +93,14 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
                      lastUpload.elapsed() >= gap)) {
             const auto file = video->saveAlarmUpload(channel, jpeg);
             if (file.isEmpty()) {
-                report("设备告警图保存失败，请检查告警图片目录");
+                report(ui::text("设备告警图保存失败，请检查告警图片目录"));
                 info.insert("Saved", false);
             } else {
                 lastUploadSource = source;
                 lastUpload.start();
                 info.insert("Saved", true);
                 info.insert("File", QFileInfo(file).fileName());
-                report("已保存设备告警图  ·  " + QFileInfo(file).fileName());
+                report(ui::text("已保存设备告警图  ·  ") + QFileInfo(file).fileName());
             }
         }
         if (store.ingest(ip, info, &id, channel))

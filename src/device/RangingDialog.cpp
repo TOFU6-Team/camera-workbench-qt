@@ -1,5 +1,6 @@
 #include "RangingDialog.h"
 #include "DeviceWire.h"
+#include "RangeReport.h"
 #include "desk/Language.h"
 #include <QtNetwork>
 #include <QtWidgets>
@@ -49,8 +50,11 @@ struct RangingDialog::Impl {
     QLabel *status = new QLabel;
     QLabel *reading = new QLabel;
     QLabel *notice = new QLabel;
+    QWidget *samples = new QWidget;
+    QComboBox *example = new QComboBox;
+    QLineEdit *reportInput = new QLineEdit;
     QTcpSocket socket;
-    QTimer timeout, freshness;
+    QTimer timeout, freshness, fragmentTimeout;
     QByteArray partial;
     bool listening = false;
     enum Kind { All, Input, Local, State };
@@ -96,11 +100,19 @@ struct RangingDialog::Impl {
         top->addWidget(new QLabel("端口号"));
         top->addWidget(port);
         top->addWidget(osd);
+        auto *saveLog = action("导出日志…", "rangingExportLog");
+        top->addWidget(saveLog);
         top->addWidget(clear);
+        QObject::connect(saveLog, &QPushButton::clicked, window, [this] { exportLog(); });
         auto *controls = new QHBoxLayout;
         root->addLayout(controls);
         mode->setObjectName("rangingMode");
         mode->addItems({"设备只读", "本机模拟"});
+        if (boundAddress.isEmpty()) {
+            mode->setCurrentIndex(1);
+            mode->setEnabled(false);
+            address->setPlaceholderText(ui::text("离线"));
+        }
         controls->addWidget(mode);
         controls->addWidget(receive);
         controls->addWidget(importData);
@@ -115,6 +127,39 @@ struct RangingDialog::Impl {
         notice->setWordWrap(true);
         notice->setTextFormat(Qt::PlainText);
         root->addWidget(notice);
+        auto *sampleBar = new QHBoxLayout(samples);
+        sampleBar->setContentsMargins(0, 0, 0, 0);
+        root->addWidget(samples);
+        example->setObjectName("rangingExample");
+        reportInput->setObjectName("rangingInput");
+        reportInput->setClearButtonEnabled(true);
+        reportInput->setPlaceholderText(ui::text("粘贴十六进制响应或 ZoomInfo JSON"));
+        // Incoming test vectors only. These are never routed to the command table or a socket.
+        example->addItem(ui::text("有效距离"), "55 AA 88 01 00 04 D2 5E");
+        example->addItem(ui::text("无有效距离"), "55 AA 89 00 00 00 00 88");
+        example->addItem(ui::text("校验错误"), "55 AA 88 01 00 04 D2 00");
+        example->addItem(ui::text("连续两帧"), "55 AA 88 01 00 04 D2 5E 55 AA 89 01 00 00 4A D3");
+        example->addItem("ZoomInfo", R"({"ControlType":"ZoomInfo","LaserRange":123.45})");
+        example->addItem(ui::text("自定义输入"), "");
+        reportInput->setText(example->currentData().toString());
+        auto *preview = action("解析回报", "rangingPreview");
+        sampleBar->addWidget(example);
+        sampleBar->addWidget(reportInput, 1);
+        sampleBar->addWidget(preview);
+        QObject::connect(example, &QComboBox::currentIndexChanged, window,
+                         [this] { reportInput->setText(example->currentData().toString()); });
+        QObject::connect(reportInput, &QLineEdit::textEdited, window, [this] {
+            QSignalBlocker block(example);
+            example->setCurrentIndex(example->count() - 1);
+        });
+        QObject::connect(reportInput, &QLineEdit::textChanged, window, [this] {
+            if (local()) {
+                reading->setText("—");
+                status->setText(ui::text("本机模拟，未联网"));
+            }
+        });
+        QObject::connect(preview, &QPushButton::clicked, window, [this] { previewInput(); });
+        QObject::connect(reportInput, &QLineEdit::returnPressed, window, [this] { previewInput(); });
         auto *body = new QHBoxLayout;
         root->addLayout(body, 1);
         auto *left = new QVBoxLayout;
@@ -167,6 +212,7 @@ struct RangingDialog::Impl {
         logTools->addWidget(filter);
         reading->setObjectName("rangingReading");
         reading->setTextFormat(Qt::PlainText);
+        reading->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         reading->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         reading->setStyleSheet("background:#152630;color:#94efc4;font-weight:bold;padding:4px;");
         reading->setVisible(false);
@@ -182,18 +228,27 @@ struct RangingDialog::Impl {
         freshness.setParent(window);
         timeout.setObjectName("rangingTimeout");
         freshness.setObjectName("rangingFreshness");
+        fragmentTimeout.setParent(window);
+        fragmentTimeout.setObjectName("rangingFragmentTimeout");
+        fragmentTimeout.setSingleShot(true);
+        QObject::connect(&fragmentTimeout, &QTimer::timeout, window, [this] {
+            if (!listening || partial.isEmpty())
+                return;
+            partial.clear();
+            setState("响应不完整，已丢弃超时片段");
+        });
         timeout.setSingleShot(true);
         freshness.setSingleShot(true);
         QObject::connect(&timeout, &QTimer::timeout, window, [this] { stop("只读连接超时"); });
         QObject::connect(&freshness, &QTimer::timeout, window, [this] {
             if (listening) {
-                partial.clear();
                 reading->setText("—");
                 setState("已连接，等待新数据");
             }
         });
         QObject::connect(&socket, &QTcpSocket::connected, window, [this] {
             timeout.stop();
+            freshness.start(10000);
             setState("已连接到服务器");
         });
         QObject::connect(&socket, &QTcpSocket::readyRead, window, [this] {
@@ -234,7 +289,7 @@ struct RangingDialog::Impl {
         showHistory();
     }
 
-    bool local() const { return mode->currentIndex() == 1; }
+    bool local() const { return boundAddress.isEmpty() || mode->currentIndex() == 1; }
     void refresh() {
         address->setEnabled(!local() && !listening);
         port->setEnabled(!local() && !listening);
@@ -248,10 +303,13 @@ struct RangingDialog::Impl {
     }
     void resetMode() {
         partial.clear();
+        samples->setVisible(local());
+        if (local())
+            osd->setChecked(true);
         reading->setText("—");
         status->setText(ui::text(local() ? "本机模拟，未联网" : "未连接"));
         notice->setText(
-            ui::text(local() ? "模拟发送仅记录本机字节。导入接收数据可检查离线读数。"
+            ui::text(local() ? "选择示例或粘贴回报。模拟发送仅在本机记录字节。"
                              : "仅接收设备主动上报的数据，不发送测距命令。要试填命令，请切到本机模拟。"));
         refresh();
     }
@@ -298,6 +356,7 @@ struct RangingDialog::Impl {
         listening = false;
         timeout.stop();
         freshness.stop();
+        fragmentTimeout.stop();
         socket.abort();
         partial.clear();
         reading->setText("—");
@@ -378,6 +437,12 @@ struct RangingDialog::Impl {
                 flushReadings();
         }
         partial.remove(0, pos);
+        if (listening) {
+            if (partial.isEmpty())
+                fragmentTimeout.stop();
+            else if (pos || !fragmentTimeout.isActive())
+                fragmentTimeout.start(10000);
+        }
         flushReadings();
         if (result.isEmpty())
             return;
@@ -387,24 +452,79 @@ struct RangingDialog::Impl {
             status->setText(ui::text("已连接到服务器"));
         }
     }
+    void parseJson(const QByteArray &bytes) {
+        const auto obj = QJsonDocument::fromJson(bytes).object();
+        if (obj.value("ControlType").toString() != "ZoomInfo")
+            return setState("需要一条完整的 ZoomInfo JSON 回报");
+        const auto range = RangeReport::laserRange(obj);
+        if (range.isEmpty())
+            return setState("LaserRange 缺失或无效");
+        // Avoid logging other device fields from a pasted or imported report.
+        reading->setText("LaserRange " + range);
+        record(Input, "ZoomInfo  " + reading->text());
+        setState("设备回报值，单位未标明");
+    }
+    void parseBinary(const QByteArray &bytes, bool fromFile) {
+        ingest(bytes);
+        const bool incomplete = !partial.isEmpty();
+        partial.clear();
+        if (reading->text() == "—")
+            return setState(fromFile ? "文件中没有完整测距响应" : "没有完整测距响应");
+        if (incomplete)
+            return setState("已解析完整响应，末尾片段已丢弃");
+        setState(fromFile ? "已读取本机文件，未联网" : "已解析本机输入，未联网");
+    }
+    void previewInput() {
+        if (!local() || listening)
+            return;
+        reading->setText("—");
+        partial.clear();
+        const auto raw = reportInput->text().trimmed();
+        if (raw.startsWith('{'))
+            return parseJson(raw.toUtf8());
+        const auto hex = compactHex(raw);
+        if (hex.isEmpty())
+            return setState("请输入 1 至 512 字节的十六进制响应或 ZoomInfo JSON");
+        parseBinary(QByteArray::fromHex(hex.toLatin1()), false);
+    }
+    void exportLog() {
+        const auto bytes = (log->toPlainText() + "\n").toUtf8();
+        auto path =
+            QFileDialog::getSaveFileName(window, ui::text("导出当前筛选日志"), "ranging.txt", "*.txt");
+        if (path.isEmpty())
+            return;
+        if (QFileInfo(path).suffix().isEmpty()) {
+            path += ".txt";
+            if (QFileInfo::exists(path))
+                return record(State, ui::text("导出日志失败"));
+        }
+        QSaveFile output(path);
+        if (QFileInfo(path).isSymLink() || !output.open(QIODevice::WriteOnly) ||
+            output.write(bytes) != bytes.size() || !output.commit())
+            return record(State, ui::text("导出日志失败"));
+        record(State, ui::text("已导出当前筛选日志"));
+    }
     void loadCapture() {
         if (!local())
             return;
-        const auto path = QFileDialog::getOpenFileName(window, ui::text("导入接收数据"), {}, "*.bin *.dat");
+        const auto path =
+            QFileDialog::getOpenFileName(window, ui::text("导入接收数据"), {}, "*.bin *.dat *.json");
         if (path.isEmpty() || !local())
             return;
         reading->setText("—");
         partial.clear();
+        example->setCurrentIndex(example->count() - 1);
+        reportInput->clear();
         QFile input(path);
         if (!QFileInfo(path).isFile() || !input.open(QIODevice::ReadOnly) || input.size() < 1 ||
             input.size() > maxFile)
-            return setState("请选择 1 至 65536 字节的原始二进制数据。");
+            return setState("请选择 1 至 65536 字节的二进制或 JSON 文件。");
         const auto bytes = input.read(maxFile + 1);
         if (bytes.size() != input.size() || bytes.size() > maxFile)
             return setState("读取文件失败");
-        ingest(bytes);
-        setState(reading->text() == "—" ? "文件中没有完整测距响应" : "已读取本机文件，未联网");
-        partial.clear();
+        if (QFileInfo(path).suffix().compare("json", Qt::CaseInsensitive) == 0)
+            return parseJson(bytes);
+        parseBinary(bytes, true);
     }
     void loadTemplate() {
         const auto path = QFileDialog::getOpenFileName(window, ui::text("载入模板"), {}, "*.ini");

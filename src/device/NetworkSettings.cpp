@@ -200,6 +200,13 @@ NetworkSettings::NetworkSettings(QWidget *parent) : QWidget(parent) {
     openRanging = new QPushButton("激光测距…");
     openRanging->setObjectName("btnAILaserRangingTest");
     openRanging->setToolTip("使用设备读回的地址查看测距数据。打开窗口不会自动连接。");
+    auto *offline = new QPushButton(ui::text("测距离线演练…"));
+    offline->setObjectName("rangingOffline");
+    fields->addWidget(offline, 1, 4);
+    connect(offline, &QPushButton::clicked, this, [this] {
+        RangingDialog dialog({}, {}, this);
+        dialog.exec();
+    });
     fields->addWidget(openRanging, 1, 3);
     fields->setColumnStretch(1, 1);
     connect(openRanging, &QPushButton::clicked, this, [this] {

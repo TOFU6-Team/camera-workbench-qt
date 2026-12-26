@@ -179,6 +179,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     device = new DevicePage;
     device->setMaintenanceAdmin(store.permissions == 127);
     tofu = new TofuPage;
+    tofu->setTransmissionPermission([this] { return store.permissions == 127 && page == 2; });
     localAI = new LocalAIPage(video, tofu);
     onvif = new OnvifPage;
     fleet = new Fleet(s);
@@ -345,7 +346,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         };
         if (page != 0 || video->selectedHost() != ip ||
             !video->toggleAcquisition(device->captureSetup(channel, current)))
-            report("请先打开该设备的视频，等待画面显示后再采集。");
+            report(ui::text("请先打开该设备的视频，等待画面显示后再采集。"));
     });
     connect(device, &DevicePage::modeConfirmed, this, [this](const QString &ip) {
         if (video->selectedHost() == ip)
@@ -353,6 +354,16 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     });
     connect(device, &DevicePage::parametersRequested, this, [this] { setPage(1); });
     connect(tofu, &TofuPage::deviceDetailsRequested, this, [this] { setPage(1); });
+    connect(device, &DevicePage::transmissionRequested, this,
+            [this](int target, const QString &hex, const QString &ip) {
+                if (!ip.isEmpty() && tofu->connectedPort() && tofu->currentHost() != ip) {
+                    report(ui::text("数据通道与当前设备不一致"));
+                    return;
+                }
+                setPage(2);
+                if (page == 2)
+                    tofu->showTransmission(target, hex);
+            });
     connect(device, &DevicePage::regionsRequested, this, [this] {
         setPage(2);
         tofu->showShieldControls();
@@ -397,11 +408,11 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
                 device->stopAll();
                 tofu->stopAll();
                 current = {};
-                session->setText("未连接设备");
+                session->setText(ui::text("未连接设备"));
                 displayTarget();
-                report(profile.enabled
-                           ? "接入参数已变更。原控制与数据会话已断开，请核对后重新接入。"
-                           : "档案停用，已断开控制及数据会话。正在播放的视频可在通道内单独停止。");
+                report(ui::text(profile.enabled
+                                    ? "接入参数已变更。原控制与数据会话已断开，请核对后重新接入。"
+                                    : "档案停用，已断开控制及数据会话。正在播放的视频可在通道内单独停止。"));
             }
         }
     });
@@ -420,8 +431,8 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             device->stopAll();
             tofu->stopAll();
             current = {};
-            session->setText("未连接设备");
-            report("档案已移除，已停止相关控制与图像会话");
+            session->setText(ui::text("未连接设备"));
+            report(ui::text("档案已移除，已停止相关控制与图像会话"));
         }
     });
     connect(&s, &Store::errorOccurred, this, [this](const QString &msg) { report(msg); });
@@ -464,13 +475,16 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         if (auto *ports = findChild<SerialBridge *>())
             ports->closePorts();
         stop();
-        report("已停止取流、设备连接、重连与本地识别");
+        report(ui::text("已停止取流、设备连接、重连与本地识别"));
     });
     auto display = [this](QLabel *label, QString channel, const QString &ip, int port, const QString &state) {
-        auto text = QString("%1  %2:%3  ·  %4").arg(channel, ip, QString::number(port), state);
+        // Keep the original status signal for the connection state machine.
+        const auto caption = ui::text(channel);
+        const auto status = ui::text(state);
+        const auto text = QString("%1  %2:%3  ·  %4").arg(caption, ip, QString::number(port), status);
         label->setToolTip(text);
         label->setText(label->fontMetrics().elidedText(text, Qt::ElideRight, 310));
-        report(QString("%1 %2:%3  %4").arg(channel, ip, QString::number(port), state));
+        report(QString("%1 %2:%3  %4").arg(caption, ip, QString::number(port), status));
     };
     connect(device, &DevicePage::controlStatus, this,
             [this, control, display](auto ip, int port, auto state) {
@@ -557,10 +571,10 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         if (again && active.retry && attempts < 4) {
             const int wait = 2 << attempts++;
             retry.start(wait * 1000);
-            report(QString("%1 秒后重连控制通道").arg(wait));
+            report(ui::text("%1 秒后重连控制通道").arg(wait));
         } else {
             if (again && active.retry)
-                report("控制重连已达上限，请检查设备");
+                report(ui::text("控制重连已达上限，请检查设备"));
             linkedChannels.remove(pairedChannel);
             cancelAccess();
         }
@@ -618,12 +632,12 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         if (video->playStream(url, {}, {}, true))
             store.log("ONVIF", "已提交预览请求", ip);
         else
-            report("ONVIF 预览未能启动，请检查当前通道与码流设置");
+            report(ui::text("ONVIF 预览未能启动，请检查当前通道与码流设置"));
     });
     connect(localAI, &LocalAIPage::streamAnalysis, this, [this](int ch, const QString &msg) {
         QSignalBlocker guard(analyze);
         analyze->setChecked(ch != 0);
-        analyze->setText(ch ? "停止识别" : "本地识别");
+        analyze->setText(ui::text(ch ? "停止识别" : "本地识别"));
         report(msg);
     });
     if (!Operators::allowed(store.permissions, initial) || (initial == 13 && sections[13]->isHidden()))
@@ -644,7 +658,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             if (Access::restore(store, a))
                 connectPlan(a);
             else
-                report("启动设备或凭据已变化，请重新接入");
+                report(ui::text("启动设备或凭据已变化，请重新接入"));
         }
     }
 }
@@ -686,8 +700,8 @@ QWidget *Workbench::buildDevices() {
         if (store.permissions != 127)
             return;
         if (!checking && !Access::forgetStartup(store))
-            return report("已取消自动接入。系统凭据库删除失败，请手动检查。");
-        report("已取消下次启动自动接入");
+            return report(ui::text("已取消自动接入。系统凭据库删除失败，请手动检查。"));
+        report(ui::text("已取消下次启动自动接入"));
     });
     connect(menu, &QMenu::aboutToShow, this,
             [this, clear] { clear->setEnabled(store.permissions == 127 && Access::hasStartup(store)); });
@@ -811,7 +825,7 @@ QWidget *Workbench::buildDevices() {
         const auto channel = video->selectedChannel();
         if (video->previewFrame(channel).isNull()) {
             analyze->setChecked(false);
-            report("请先在当前通道打开视频");
+            report(ui::text("请先在当前通道打开视频"));
             return;
         }
         if (!localAI->analyzeChannel(channel)) {
@@ -819,7 +833,7 @@ QWidget *Workbench::buildDevices() {
             if (Operators::allowed(store.permissions, 8))
                 setPage(8);
             else
-                report("未能启动本地识别，请管理员核对通道模型和运行环境。");
+                report(ui::text("未能启动本地识别，请管理员核对通道模型和运行环境。"));
         }
     });
     auto *caption = heading("窗口信息");
@@ -857,7 +871,7 @@ void Workbench::openAlarmRow(int row) {
         return;
     const auto id = alerts->item(row, 0)->data(Qt::UserRole).toLongLong();
     if (!id) {
-        report("该警情未成功保存");
+        report(ui::text("该警情未成功保存"));
         return;
     }
     setPage(5);
@@ -944,15 +958,15 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
         else if (matches.size() > 1 || (!keyword.isEmpty() && p.ip.isEmpty())) {
             const QString hint = matches.isEmpty() ? "未找到匹配档案，请输入设备 IPv4 地址或点击 ＋ 新增设备"
                                                    : "匹配到多个档案，请在设备列表中选择一项后接入";
-            report(hint);
+            report(ui::text(hint));
             if (tipMs >= 0)
-                statusBar()->showMessage(hint, tipMs);
+                statusBar()->showMessage(ui::text(hint), tipMs);
             search->setFocus();
             return;
         }
     }
     if (!p.enabled) {
-        report("该档案已停用，请先在系统设置中启用");
+        report(ui::text("该档案已停用，请先在系统设置中启用"));
         return;
     }
     auto a = Access::from(store, p);
@@ -995,12 +1009,12 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
             video->selectChannel(idx);
         } else if (policy == 2 && !video->channelIdle(video->selectedChannel())) {
             if (!video->replaceable() || !device->canDragVideo() || restart)
-                return report("当前正在录像或执行操作，请结束后再替换");
+                return report(ui::text("当前正在录像或执行操作，请结束后再替换"));
             const int channel = video->selectedChannel();
             const auto generation = video->selectedGeneration();
             if (QMessageBox::warning(
                     this, "切换当前通道",
-                    QString("停止通道 %1 的预览，改为接入 %2？").arg(channel).arg(a.device.ip),
+                    ui::text("停止通道 %1 的预览，改为接入 %2？").arg(channel).arg(a.device.ip),
                     QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes ||
                 video->selectedChannel() != channel || video->selectedGeneration() != generation ||
                 !video->replaceable() || !device->canDragVideo() || restart)
@@ -1009,7 +1023,7 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
             if (std::none_of(records.begin(), records.end(), [&](const auto &record) {
                     return record.enabled && record.id == p.id && record.toJson() == p.toJson();
                 }))
-                return report("设备档案已变化，未切换通道");
+                return report(ui::text("设备档案已变化，未切换通道"));
             // playStream validates the source and waits for the previous decoder before launching.
             // A separate asynchronous stop here would require a second double-click.
         }
@@ -1019,11 +1033,11 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
 
 void Workbench::connectPlan(const Access &a) {
     if (!a.device.validate().isEmpty()) {
-        report(a.device.validate());
+        report(ui::text(a.device.validate()));
         return;
     }
     if (a.video && QUrl(a.url()).host() != a.device.ip) {
-        report("该档案的码流来自其他主机，请在视频源设置中单独打开");
+        report(ui::text("该档案的码流来自其他主机，请在视频源设置中单独打开"));
         setPage(0);
         video->openSource(a.url());
         return;
@@ -1032,7 +1046,7 @@ void Workbench::connectPlan(const Access &a) {
     if (a.video) {
         const bool use = a.shared && QUrl(a.url()).scheme().startsWith("rtsp");
         if (!video->playStream(a.url(), use ? a.user : QString(), use ? a.secret : QString(), a.retry)) {
-            report("视频通道正在使用或地址无效，请检查视频设置");
+            report(ui::text("视频通道正在使用或地址无效，请检查视频设置"));
             if ((!a.control && !a.data) || !video->channelIdle(video->selectedChannel()))
                 return;
         }
@@ -1068,7 +1082,7 @@ void Workbench::bindServices(const Access &a) {
         QSignalBlocker guard(link);
         link->setChecked(a.data && a.control);
     }
-    report(QString("通道 %1  接入 %2").arg(pairedChannel).arg(current.ip));
+    report(ui::text("通道 %1  接入 %2").arg(pairedChannel).arg(current.ip));
     displayTarget();
     if (a.control)
         dial();
@@ -1084,7 +1098,7 @@ void Workbench::dial() {
         return;
     const QScopedValueRollback<bool> dialGuard(viaMonitor, true);
     if (!device->connectFromMonitor(active.device.ip, active.device.control, active.user, active.secret))
-        report("控制连接未启动，请检查设备与登录设置");
+        report(ui::text("控制连接未启动，请检查设备与登录设置"));
 }
 void Workbench::openData(const QString &ip, bool authorized) {
     if (ip.isEmpty() || joined)
@@ -1143,7 +1157,7 @@ void Workbench::displayTarget() {
 void Workbench::route(const Profile &p, int action) {
     constexpr int destinations[]{1, 2, 0, 0, 6, 4};
     if (action < 0 || action >= 6 || !Operators::allowed(store.permissions, destinations[action])) {
-        report("当前操作员无此页面权限");
+        report(ui::text("当前操作员无此页面权限"));
         statusBar()->showMessage(ui::text("当前操作员无此页面权限"), tipMs < 0 ? 3000 : tipMs);
         return;
     }
@@ -1187,7 +1201,7 @@ void Workbench::setPage(int i) {
     if (i < 0 || i >= pages.size())
         return;
     if (!Operators::allowed(store.permissions, i) || (i == 13 && sections[13]->isHidden())) {
-        report("当前操作员无此页面权限");
+        report(ui::text("当前操作员无此页面权限"));
         statusBar()->showMessage(ui::text("当前操作员无此页面权限"), tipMs < 0 ? 3000 : tipMs);
         return;
     }
@@ -1255,7 +1269,7 @@ void Workbench::stop() {
     tofu->stopAll();
     onvif->stopAll();
     video->stopAll();
-    session->setText("未连接设备");
+    session->setText(ui::text("未连接设备"));
     displayTarget();
 }
 Workbench::~Workbench() {

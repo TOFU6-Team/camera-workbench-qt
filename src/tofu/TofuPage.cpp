@@ -1,6 +1,7 @@
 #include "TofuPage.h"
 #include "desk/Language.h"
 #include "Stream.h"
+#include "ProtocolPanel.h"
 #include "BandSchedule.h"
 #include "MaintenancePanel.h"
 #include "Alignment.h"
@@ -586,6 +587,8 @@ class TofuPage::Impl : public QObject {
     QTableWidget *guidance = new QTableWidget(0, 2);
     quint64 guideCount = 0;
     MaintenancePanel *maintenance = nullptr;
+    ProtocolPanel *protocol = nullptr;
+    std::function<bool()> protocolAllowed;
     TargetHistory *deviceHistory = nullptr;
     QLabel *position = new QLabel;
     QWidget *shield = nullptr;
@@ -695,7 +698,7 @@ class TofuPage::Impl : public QObject {
             QWidget#tofu48 QHeaderView::section {padding:3px;color:white;background:#448db7;
                 border:none;border-right:1px solid #343f49;}
             QWidget#tofu48 QTableWidget::item {padding:0px 4px;}
-            QWidget#tofu48 QTabBar::tab {padding:6px 9px;min-width:0px;}
+            QWidget#tofu48 QTabBar::tab {padding:6px 4px;min-width:0px;}
             QWidget#tofu48 QTabBar::tab:selected {color:white;background:#448db7;}
             QWidget#tofu48 QPushButton {padding:3px 7px;min-width:0px;min-height:17px;}
             QWidget#tofu48 QGroupBox {margin-top:7px; padding:6px 3px 2px 3px;}
@@ -924,6 +927,24 @@ class TofuPage::Impl : public QObject {
         tabs->addTab(gallery, "目标");
         tabs->addTab(bandControls(), "波段切换");
         tabs->addTab(parameters(), "明细");
+        protocol = new ProtocolPanel(
+            [this] {
+                const auto ip = pairedHost();
+                const bool ready = !ip.isEmpty() && !maintenance->busy() && !moving && !schedule.pending() &&
+                                   !schedule.active() && !positionTimeout.isActive();
+                return ProtocolPanel::Session{ready ? ip + ":" + QString::number(activePort) : QString(),
+                                              generation, bandEpoch, parser.nextFreshPacket(),
+                                              protocolAllowed && protocolAllowed()};
+            },
+            [this](int type, const QJsonObject &value) { return send(type, value); });
+        tabs->addTab(protocol, ui::text("透传"));
+        if (ui::english()) {
+            const QStringList compact{"Control", "Version", "Targets", "Band", "Details", "Serial"};
+            for (int i = 0; i < tabs->count(); ++i) {
+                tabs->setTabToolTip(i, ui::text(tabs->tabText(i)));
+                tabs->setTabText(i, compact.at(i));
+            }
+        }
         connect(tabs, &QTabWidget::currentChanged, this, [this] { release(); });
         refreshBand();
         auto *right = new QWidget;
@@ -932,7 +953,7 @@ class TofuPage::Impl : public QObject {
         rightLayout->setSpacing(5);
         rightLayout->addWidget(tabs, 1);
         rightLayout->addWidget(position);
-        position->setStyleSheet("color:#e3ecf3;padding:2px 3px;");
+        position->setStyleSheet("color:#edf4fb;background:#283846;padding:3px 5px;");
         position->setTextFormat(Qt::PlainText);
         position->setObjectName("tofuConnectionState");
         position->setWordWrap(true);
@@ -1050,26 +1071,26 @@ class TofuPage::Impl : public QObject {
         return {};
     }
     bool bandReady() const { return dual && !pairedHost().isEmpty(); }
+    bool locationExtra = false;
     void endPositionCheck(const QString &text) {
         positionTimeout.stop();
         emit q->positionResult(hostName, activePort, text, false);
     }
-    void setPosition(const QString &ip, int port, double lon, double lat) {
+    void setPosition(const QString &ip, int port, double lon, double lat, const LocationOptions &options) {
         if (positionTimeout.isActive())
             return;
-        if (ip.isEmpty() || ip != pairedHost() || port != activePort || !std::isfinite(lon) ||
-            !std::isfinite(lat) || std::abs(lon) > 180 || std::abs(lat) > 85.051128 ||
+        if (!options.valid() || ip.isEmpty() || ip != pairedHost() || port != activePort ||
+            !std::isfinite(lon) || !std::isfinite(lat) || std::abs(lon) > 180 || std::abs(lat) > 85.051128 ||
             moving || schedule.pending() || schedule.active() || QApplication::activeModalWidget()) {
             emit q->positionResult(ip, port, "会话、设备状态或坐标无效，未发送。", false);
             return;
         }
-        const auto longitude = QString::number(std::abs(lon), 'f', 7) + (lon < 0 ? 'W' : 'E');
-        const auto latitude = QString::number(std::abs(lat), 'f', 7) + (lat < 0 ? 'S' : 'N');
+        const auto body = options.message(lon, lat);
+        locationExtra = !options.empty();
         const auto epoch = bandEpoch;
         freshPositionPacket = parser.nextFreshPacket();
         expectedLocation = {lon, lat};
-        if (!send(0x20, {{"ControlType", "SetLatlng"}, {"Latitude", latitude}, {"Longitude", longitude}}) ||
-            epoch != bandEpoch || ip != pairedHost()) {
+        if (!send(0x20, body) || epoch != bandEpoch || ip != pairedHost()) {
             emit q->positionResult(ip, port, "发送异常，设备状态未核实。", false);
             return;
         }
@@ -1098,7 +1119,8 @@ class TofuPage::Impl : public QObject {
         };
         if (matches(obj.value("Longitude"), expectedLocation.x(), true) &&
             matches(obj.value("Latitude"), expectedLocation.y(), false))
-            endPositionCheck("设备上报坐标相同，永久保存未核实。");
+            endPositionCheck(locationExtra ? ui::text("设备上报坐标相同，附加字段及永久保存未核实。")
+                                           : ui::text("设备上报坐标相同，永久保存未核实。"));
     }
     void refreshBand() {
         const bool enabled = schedule.active();
@@ -1121,6 +1143,8 @@ class TofuPage::Impl : public QObject {
         refreshBand();
     }
     void resetBand() {
+        if (protocol)
+            protocol->reset();
         if (positionTimeout.isActive())
             endPositionCheck("会话中断，设备坐标未核实。");
         emit q->positionSession({}, 0);
@@ -1494,6 +1518,12 @@ class TofuPage::Impl : public QObject {
         local->addWidget(count, 0, 2);
         local->addWidget(hint, 1, 0, 1, 3);
         local->addWidget(pixels, 2, 0, 1, 3);
+        auto *draft = new QPlainTextEdit;
+        draft->setObjectName("tofuFenceMessage");
+        draft->setReadOnly(true);
+        draft->setFixedHeight(84);
+        draft->setToolTip(ui::text("检测区从 (1,1) 起算。仅预览 0x06，不写入设备。"));
+        local->addWidget(draft, 3, 0, 1, 3);
         body->addWidget(fence);
         fence->hide();
         connect(toggleFence, &QPushButton::toggled, this, [this, fence](bool open) {
@@ -1504,7 +1534,7 @@ class TofuPage::Impl : public QObject {
                 QTimer::singleShot(0, fence, [this, fence] { controlScroll->ensureWidgetVisible(fence); });
         });
         canvas->drawingChanged = [this, draw, drawFence, clearFence, clearMask, cancelMask, writeMask, count,
-                                  hint, pixels] {
+                                  hint, pixels, draft] {
             const bool localOnly = canvas->hasFence();
             const bool active = canvas->drawMode == Canvas::Fence;
             draw->setText(canvas->drawMode == Canvas::Mask ? "结束绘制区域" : "开始绘制区域");
@@ -1522,6 +1552,21 @@ class TofuPage::Impl : public QObject {
                               .arg(int(point.y()));
             pixels->setText(ui::text("原图坐标  %1").arg(points.join("   ")));
             pixels->setVisible(!points.isEmpty());
+            draft->clear();
+            const auto &shape = canvas->localFence;
+            const bool complete =
+                active && !canvas->choosingVertex() && shape.size() >= 3 && shape.size() <= 6 &&
+                std::all_of(shape.cbegin(), shape.cend(),
+                            [this](const QPointF &point) { return canvas->imagePoint(point); });
+            if (complete) {
+                QJsonArray vertices;
+                for (auto point : shape)
+                    vertices.append(QJsonObject{{"X", int(point.x()) + 1}, {"Y", int(point.y()) + 1}});
+                const QJsonObject zone{{"AreaItem", 1}, {"AreaPoint", vertices}};
+                const QJsonObject body{{"ControlType", "SetAreaDot"}, {"WarnArea", zone}};
+                draft->setPlainText(QString::fromUtf8(QJsonDocument(body).toJson(QJsonDocument::Compact)));
+            }
+            draft->setVisible(complete);
             if (!active)
                 hint->setText("切换绘制模式、切换画面或收起检测区会清除草稿。");
             else if (canvas->incompleteFence)
@@ -2097,11 +2142,13 @@ class TofuPage::Impl : public QObject {
                 lost("连接错误 · " + socket.errorString());
         });
         connect(&clock, &QTimer::timeout, this, [this] {
-            if (lastRx.elapsed() >= 11000) {
+            const bool modern = protocol->vendorTiming() && socket.state() == QAbstractSocket::ConnectedState;
+            if (!modern && lastRx.elapsed() >= 11000) {
                 lost("设备超时");
                 return;
             }
-            if (socket.state() == QAbstractSocket::ConnectedState && lastPulse.elapsed() >= 6000) {
+            if (socket.state() == QAbstractSocket::ConnectedState &&
+                lastPulse.elapsed() >= (modern ? 5000 : 6000)) {
                 send(17);
                 lastPulse.restart();
             }
@@ -2201,10 +2248,15 @@ class TofuPage::Impl : public QObject {
                 socket.state() == QAbstractSocket::ConnectedState)
                 emit q->alarmImage(hostName, activePort, jpeg);
         };
+        parser.ack = [this](int status) { protocol->onAck(status); };
+        parser.control = [this](int type, const QJsonObject &obj) {
+            protocol->onReport(type, obj, parser.packets);
+        };
         parser.message = [this](const QString &id, const QJsonObject &obj) { receiveInfo(id, obj); };
         channel("连接中…");
         lastRx.start();
-        clock.start(2000);
+        clock.setTimerType(Qt::PreciseTimer);
+        clock.start(500);
         socket.connectToHost(QHostAddress(hostName), quint16(activePort));
     }
 
@@ -2718,6 +2770,13 @@ void TofuPage::setAutoReconnect(bool enabled) {
 void TofuPage::setAlarmUpload(bool enabled) {
     d->setAlarmUpload(enabled);
 }
+void TofuPage::setTransmissionPermission(std::function<bool()> allowed) {
+    d->protocolAllowed = std::move(allowed);
+}
+void TofuPage::showTransmission(int target, const QString &hex) {
+    d->tabs->setCurrentWidget(d->protocol);
+    d->protocol->edit(target, hex);
+}
 void TofuPage::showShieldControls() {
     d->tabs->setCurrentIndex(0);
     if (d->shield)
@@ -2793,8 +2852,9 @@ void TofuPage::connectDevice(const QString &ip, int port) {
 void TofuPage::setBandSession(const QString &ip, bool ready) {
     d->bindBand(ip, ready);
 }
-void TofuPage::requestPosition(const QString &ip, int port, double longitude, double latitude) {
-    d->setPosition(ip, port, longitude, latitude);
+void TofuPage::requestPosition(const QString &ip, int port, double longitude, double latitude,
+                               const LocationOptions &options) {
+    d->setPosition(ip, port, longitude, latitude, options);
 }
 void TofuPage::bandResult(const QString &ip, int band, bool ok) {
     d->finishBand(ip, band, ok);

@@ -444,6 +444,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     view->setSpacing(4);
     mosaic = new QLabel("尚未加载拼接图");
     tools = new CameraTools(this, bottom, view, mosaic, zoomSpeed, zoomValue);
+    connect(tools, &CameraTools::transmissionRequested, this, &MonitorPanel::transmissionRequested);
     connect(wiperOn, &QPushButton::clicked, this, [this] { tools->setWiper(true); });
     connect(wiperOff, &QPushButton::clicked, this, [this] { tools->setWiper(false); });
     view->addWidget(new QLabel("会话记录 · 保存在本地"));

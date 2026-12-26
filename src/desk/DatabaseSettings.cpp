@@ -87,7 +87,10 @@ class DatabaseDialog final : public QDialog {
 };
 
 QString prefix(const Backend &backend) {
-    return "workspace/profiles/" + backend.label + "/";
+    QString base = "workspace/profiles/" + backend.label + "/";
+    if (backend.route != Route::Default)
+        base += QString::number(int(backend.route)) + "/";
+    return base;
 }
 void remember(const Connection &server) {
     QSettings cfg;
@@ -97,6 +100,7 @@ void remember(const Connection &server) {
     cfg.setValue(base + "port", server.port);
     cfg.setValue(base + "user", server.user);
     cfg.setValue("workspace/last", server.backend.label);
+    cfg.setValue("workspace/routes/" + server.backend.label, int(server.backend.route));
     // Never store passwords in settings or in account exports.
 }
 
@@ -153,6 +157,10 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         edit->setMaxLength(edit == password ? 512 : 255);
     auto *driverInfo = new QLabel, *nameLabel = new QLabel, *hostLabel = new QLabel("主机与端口");
     driverInfo->setObjectName("databaseDriver");
+    auto *route = new QComboBox;
+    route->setObjectName("databaseRoute");
+    auto *routeLabel = new QLabel(ui::text("连接方式"));
+    server->addRow(routeLabel, route);
     server->addRow("数据库驱动", driverInfo);
     server->addRow(nameLabel, name);
     auto *endpoint = new QWidget;
@@ -207,7 +215,8 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
     local->setVisible(startup);
     auto *close = add("databaseClose", startup ? "退出" : "关闭");
     auto activeFile = [&] { return fileMode->currentIndex() == 0; };
-    auto backend = [&] { return backends().at(type->currentIndex()); };
+    QList<Backend> choices;
+    auto backend = [&] { return choices.at(route->currentIndex()); };
     auto isFile = [&] { return backend().driver == "QSQLITE"; };
     auto config = [&] {
         return Connection{
@@ -256,7 +265,9 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         }
         QSettings cfg;
         const auto base = prefix(b);
-        nameLabel->setText(ui::text(b.dsn() ? "数据源名称" : "数据库名"));
+        nameLabel->setText(ui::text(b.dsn()                           ? "数据源名称"
+                                    : b.route == Route::OracleService ? "服务名"
+                                                                      : "数据库名"));
         name->setText(cfg.value(base + "name").toString());
         host->setText(cfg.value(base + "host").toString());
         port->setValue(cfg.value(base + "port", b.port).toInt());
@@ -267,19 +278,43 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
         driverInfo->setText(installed ? b.driver + "  " + ui::text("已安装")
                                       : ui::text("未安装数据库驱动 %1。").arg(b.driver));
         stack->setFixedHeight(network->sizeHint().height() + 10);
-        note->setText(
-            ui::text(b.label == "ODBC"
-                         ? "选择已配置的数据源。SQLite 和 PostgreSQL 支持初始化及使用，其他类型仅测试连接。"
-                     : b.native() ? "只初始化已创建的空数据库。连接成功后记住地址和用户名，不保存密码。"
-                     : b.dsn()    ? "请先在系统中配置 ODBC 数据源。仅测试连接，不切换工作库。"
-                                  : "请安装厂商提供的 Qt 驱动。此类型仅测试连接。"));
+        note->setText(ui::text(
+            b.route == Route::SqlServer18     ? "需安装 SQL Server ODBC 18 驱动。加密并校验证书，仅测试连接。"
+            : b.route == Route::OracleService ? "需安装 Qt Oracle 插件及客户端。使用服务名，仅测试连接。"
+            : b.route == Route::KingBasePg
+                ? "仅适用于启用 PostgreSQL 兼容模式的 KingbaseES。请先在授权的专用测试库验证。"
+            : b.label == "ODBC"
+                ? "选择已配置的数据源。SQLite 和 PostgreSQL 支持初始化及使用，其他类型仅测试连接。"
+            : b.native() ? "只初始化已创建的空数据库。连接成功后记住地址和用户名，不保存密码。"
+            : b.dsn()    ? "请先在系统中配置 ODBC 数据源。仅测试连接，不切换工作库。"
+                         : "请安装厂商提供的 Qt 驱动。此类型仅测试连接。"));
     };
     for (auto *field : {name, host, user, password})
         QObject::connect(field, &QLineEdit::textChanged, &dialog, clear);
     QObject::connect(port, &QSpinBox::valueChanged, &dialog, clear);
-    QObject::connect(type, &QComboBox::currentIndexChanged, &dialog, change);
+    auto changeType = [&] {
+        const QSignalBlocker blocker(route);
+        const auto base = backends().at(type->currentIndex());
+        choices = routes(base);
+        route->clear();
+        for (const auto &b : choices) {
+            const auto label = b.route == Route::SqlServer18     ? ui::text("主机与端口 · ODBC 18")
+                               : b.route == Route::OracleService ? ui::text("服务名 · QOCI")
+                               : b.route == Route::KingBasePg    ? ui::text("PostgreSQL 兼容 · QPSQL")
+                               : b.dsn()                         ? ui::text("系统数据源 · DSN")
+                                                                 : b.driver;
+            route->addItem(label, int(b.route));
+        }
+        const int saved = QSettings().value("workspace/routes/" + base.label, 0).toInt();
+        route->setCurrentIndex(qMax(0, route->findData(saved)));
+        route->setVisible(choices.size() > 1);
+        routeLabel->setVisible(choices.size() > 1);
+        change();
+    };
+    QObject::connect(type, &QComboBox::currentIndexChanged, &dialog, changeType);
+    QObject::connect(route, &QComboBox::currentIndexChanged, &dialog, change);
     QObject::connect(fileMode, &QComboBox::currentIndexChanged, &dialog, fileChange);
-    change();
+    changeType();
     auto allowUse = [&](bool ready) {
         if (ready && startup && !use) {
             use = new QPushButton(ui::text("使用此工作库"));
@@ -306,10 +341,13 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
                 use->show();
         }
     };
+    Connection pending{};
+    QString pendingOperator;
     auto start = [&](bool create) {
         if (store.permissions != 127 || dialog.busy)
             return;
         const auto request = config();
+        const auto actor = store.operatorName;
         auto problem = request.validate();
         if (!problem.isEmpty()) {
             status->setText(problem);
@@ -327,19 +365,28 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
                                             : request.backend.label + "   " + request.host + ":" +
                                                   QString::number(request.port) + " / " + request.name);
             question.setDefaultButton(QMessageBox::No);
-            if (question.exec() != QMessageBox::Yes || store.permissions != 127 || !dialog.isVisible())
+            if (question.exec() != QMessageBox::Yes || store.permissions != 127 || !dialog.isVisible() ||
+                !request.sameAs(config()) || actor != store.operatorName || dialog.busy)
                 return;
         }
+        pending = request;
+        pendingOperator = actor;
         busy(true);
         status->setText(ui::text(create ? "正在核对并初始化…" : "正在测试数据库连接…"));
         watcher->setFuture(QtConcurrent::run([request, create] { return inspect(request, create); }));
     };
     QObject::connect(watcher, &QFutureWatcher<Result>::finished, &dialog, [&] {
         const auto result = watcher->result();
+        const bool current = pending.sameAs(config());
+        pending = {};
         busy(false);
-        if (store.permissions != 127) {
+        if (store.permissions != 127 || store.operatorName != pendingOperator) {
             password->clear();
             dialog.reject();
+            return;
+        }
+        if (!current) {
+            clear();
             return;
         }
         if (result.connected)
@@ -374,6 +421,7 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
                 start(true);
             return;
         }
+        const auto actor = store.operatorName;
         const bool active = activeFile();
         const auto file = active ? currentPath : QDir::fromNativeSeparators(path->text());
         if (store.permissions != 127 || (active && copy) || dialog.busy)
@@ -396,7 +444,9 @@ bool editDatabase(Store &store, QWidget *parent, bool startup) {
                                                QDir::toNativeSeparators(file)
                                          : QDir::toNativeSeparators(file));
         question.setDefaultButton(QMessageBox::No);
-        if (question.exec() != QMessageBox::Yes || store.permissions != 127)
+        if (question.exec() != QMessageBox::Yes || store.permissions != 127 || !dialog.isVisible() ||
+            actor != store.operatorName || !isFile() || active != activeFile() ||
+            file != QDir::fromNativeSeparators(path->text()) || dialog.busy)
             return;
         const QString error = active ? Store::initializeSchema(fileDb) : createFile(file, fileDb, copy);
         if (!error.isEmpty()) {

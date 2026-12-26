@@ -33,6 +33,7 @@ class CameraTools final : public QObject {
     void setWiper(bool on);
 
   signals:
+    void transmissionRequested(int target, const QString &hex, const QString &host);
     void stateChanged();
     void activity(const QString &message);
 

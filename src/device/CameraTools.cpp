@@ -267,7 +267,16 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     dialog->setObjectName("cameraQueries");
     dialog->setWindowTitle("云台和镜头透传");
     auto *layout = new QVBoxLayout(dialog);
-    layout->addWidget(querySimulator());
+    auto *simulation = querySimulator();
+    layout->addWidget(simulation);
+    auto *transfer = key(ui::text("转到 48M 透传预览…"), "cameraToProtocol");
+    layout->addWidget(transfer);
+    connect(transfer, &QPushButton::clicked, this, [this, dialog, simulation] {
+        const auto route = simulation->findChild<QComboBox *>("cameraSimulationTarget")->currentIndex();
+        const auto input = simulation->findChild<QLineEdit *>("cameraSimulationInput")->text();
+        dialog->accept();
+        emit transmissionRequested(route, input, address);
+    });
     layout->addWidget(new QLabel(ui::text("设备指令 · 登录后可用")));
     auto *table = queryTable = new QTableWidget(4, 4);
     table->setObjectName("cameraFixedQueries");

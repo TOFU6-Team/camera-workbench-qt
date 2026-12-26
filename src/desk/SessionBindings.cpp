@@ -1,3 +1,4 @@
+#include "Language.h"
 #include "Workbench.h"
 #include "Operators.h"
 #include "ai/LocalAIPage.h"
@@ -51,14 +52,14 @@ void Workbench::bindDeviceActions() {
                 pairedChannel = from;
         }
         displayTarget();
-        report(QString("通道 %1 与 %2 已交换").arg(from).arg(to));
+        report(ui::text("通道 %1 与 %2 已交换").arg(from).arg(to));
     });
     connect(video, &VideoPage::dragStopped, this, &Workbench::detachChannel);
     connect(video, &VideoPage::deviceDropped, this, [this](int channel, qint64 id) {
         if (channel < 1 || channel > 64 || page != 0 || id <= 0 || !device->canDragVideo() || restart)
             return;
         if (!video->channelIdle(channel))
-            return report("该通道已占用，请先停止或选择空闲通道");
+            return report(ui::text("该通道已占用，请先停止或选择空闲通道"));
         for (const auto &profile : store.profiles()) {
             if (!profile.enabled || profile.id != id)
                 continue;
@@ -67,7 +68,7 @@ void Workbench::bindDeviceActions() {
             if (!Access::edit(this, store, plan, checking))
                 return;
             if (!video->channelIdle(channel))
-                return report("目标通道已被占用");
+                return report(ui::text("目标通道已被占用"));
             video->selectChannel(channel);
             if (video->selectedChannel() == channel)
                 connectPlan(plan);
@@ -76,10 +77,10 @@ void Workbench::bindDeviceActions() {
     });
     connect(tofu, &TofuPage::thresholdDetailsRequested, this, [this](const QString &ip) {
         if (page != 2 || !Operators::allowed(store.permissions, 1))
-            return report("当前操作员没有设备参数页面权限");
+            return report(ui::text("当前操作员没有设备参数页面权限"));
         if (ip.isEmpty() || ip != current.ip || ip != tofu->currentHost() || ip != authenticatedHost ||
             !device->showThresholdDetails(ip))
-            return report("请先登录同一设备的控制通道，并等待当前操作结束");
+            return report(ui::text("请先登录同一设备的控制通道，并等待当前操作结束"));
         setPage(1);
     });
     auto stopAddress = [this](const QString &ip, bool maintenance, int changedPort = 0) {
@@ -108,15 +109,16 @@ void Workbench::bindDeviceActions() {
                 if (profile.ip == ip && profile.control == changedPort &&
                     Access::from(store, profile).startup) {
                     if (!Access::forgetStartup(store))
-                        return report("改密已提交。已取消自动接入。系统凭据库删除失败，请手动检查。");
+                        return report(
+                            ui::text("改密已提交。已取消自动接入。系统凭据库删除失败，请手动检查。"));
                     break;
                 }
             }
-            report("改密已提交。已停止该地址的预览和自动接入，请等待设备应答。");
+            report(ui::text("改密已提交。已停止该地址的预览和自动接入，请等待设备应答。"));
             return;
         }
-        report(ip + (maintenance ? " 已确认维护操作，已停止该地址的预览，请核实设备状态后重新连接"
-                                 : " 的网络配置已提交，已停止该地址的预览，请重新核对连接"));
+        report(ip + ui::text(maintenance ? " 已确认维护操作，已停止该地址的预览，请核实设备状态后重新连接"
+                                         : " 的网络配置已提交，已停止该地址的预览，请重新核对连接"));
     };
     connect(device, &DevicePage::changingPassword, this,
             [stopAddress](const QString &ip, int port) { stopAddress(ip, false, port); });

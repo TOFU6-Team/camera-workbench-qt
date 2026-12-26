@@ -32,6 +32,7 @@ class DevicePage final : public QWidget {
     void stopMotion();
     void stopAll();
   signals:
+    void transmissionRequested(int target, const QString &hex, const QString &host);
     void proportionalSpeedChanged(bool enabled);
     void parametersRequested();
     void regionsRequested();

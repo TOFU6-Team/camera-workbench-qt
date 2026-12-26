@@ -61,8 +61,12 @@ inline bool checkQuerySimulation(QWidget *panel, bool online) {
     clear->click();
     CHECK_ECHO(result->text().isEmpty() && input->text() == "01 fE" && target->currentIndex() == 1);
     CHECK_ECHO(actual->text() == before && label->text() == "模拟接收");
-    if (!online)
-        dialog->close();
+    if (!online) {
+        auto *preview = dialog->findChild<QPushButton *>("cameraToProtocol");
+        CHECK_ECHO(preview && preview->isVisible());
+        preview->click();
+        CHECK_ECHO(!dialog->isVisible() && result->text().isEmpty());
+    }
     qInfo() << "PASS local PTZ/camera echo, validation and clear. Logged in" << online;
     return true;
 #undef CHECK_ECHO

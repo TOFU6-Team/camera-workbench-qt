@@ -1,4 +1,5 @@
 #pragma once
+#include "tofu/Location.h"
 #include <QtWidgets>
 #include "Store.h"
 
@@ -62,7 +63,8 @@ class Atlas final : public QWidget {
     static QPointF unproject(QPointF world);
   signals:
     void selected(const Profile &profile, int action);
-    void positionRequested(const QString &ip, int port, double longitude, double latitude);
+    void positionRequested(const QString &ip, int port, double longitude, double latitude,
+                           const tofu::LocationOptions &options = {});
     void mapCoreChanged(int core);
 
   private:

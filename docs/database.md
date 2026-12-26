@@ -22,9 +22,13 @@
 | Sqlite | QSQLITE，当前本机库或其他文件 | 支持切换兼容文件、只读检查、补建本机表、新建空文件和单独备份，详见[文件操作](navigation.md) |
 | MySql | QMYSQL，默认 3306 | 测试、初始化、启动时使用。Ubuntu 以 MariaDB 10.6.23 验证，独立 MySQL 服务未测 |
 | PostgreSQL | QPSQL，默认 5432 | 测试、初始化、启动时使用。macOS PostgreSQL 18.7、Ubuntu PostgreSQL 14.25 已验证 |
-| SqlServer | QODBC，已配置的数据源名 | 仅测试连接，需对应 ODBC 驱动，未测真实服务 |
-| Oracle | QODBC，已配置的数据源名 | 仅测试连接，需对应 ODBC 驱动，未测真实服务 |
-| KingBase | QKINGBASE，默认 54321 | 仅测试连接，需兼容的厂商 Qt 插件。交付包未含该插件，未测真实服务 |
+| SqlServer | 系统 DSN 或 ODBC Driver 18 for SQL Server 直连，默认 1433 | 测试连接并查询服务器返回的库名。直连要求加密及证书校验。未测真实服务 |
+| Oracle | 系统 DSN 或 QOCI，默认 1521 | 测试连接并查询服务名。QOCI 另需 Oracle 客户端，填写服务名，不填完整连接串。未测真实服务 |
+| KingBase | QKINGBASE 或手动选择 PostgreSQL 兼容方式 QPSQL，默认 54321 | 厂商插件仅测试连接，包内不含。兼容方式可尝试初始化及使用工作库，须通过服务识别、结构和权限核验。未测真实 KingbaseES |
+
+同一类型的不同连接方式各自记住最近成功连接的地址和账号。切换时清空密码。界面「已安装」仅指 Qt 驱动，还需安装相应的系统驱动和客户端。更改地址、端口、库名或账号后需重新测试。确认框打开期间若更换目标或操作员，本次操作会取消。
+
+**KingBase 的兼容方式仅供授权测试。** 使用前由管理员确认服务器已开启 PostgreSQL 兼容模式。程序检查服务端版本是否以 `KingbaseES ` 开头并核对实际库名。普通 PostgreSQL 服务会被拒绝，切换到 PostgreSQL 类型后才能作为 PostgreSQL 使用。版本识别无法证明所有语法和行为兼容。请先在单独授权的空测试库验证建表、写入和重连。此方式不会自动替代厂商驱动。
 
 ## 哪些数据跟着工作库走
 
@@ -33,7 +37,7 @@
 - 在服务器会话中选择「Sqlite → 其他文件 → 备份本机 SQLite」仅备份本机库。服务器端需单独备份。数据库记录中的路径仍指向采集端文件，在另一台电脑上可能无法直接打开。
 - 只连接可信、已授权的工作库。档案可能包含设备地址和流地址。部署时应限制服务器和数据库账号权限，使用受保护的网络。应用未提供证书校验配置，连接成功不代表传输已加密。
 - 初次建表需要创建权限。日常使用需要各业务表相应的读写权限，PostgreSQL 还需自增序列使用权。预检通过后权限仍可能变化，网络中断时不会自动把失败写入转到本地。不要依赖客户端自动补传。
-- 服务器工作库为本项目定义的表结构，不导入原厂初始化脚本，不提供一键重置或清库。MySQL 系列的建表操作若中途失败，可能留有部分表。请保留现状检查错误或改用新的专用空库。
+- 服务器工作库为本项目定义的表结构，不导入原厂初始化脚本，不提供一键重置或清库。PostgreSQL 连接会检查 public 下的数据表、视图及序列，包括信息架构中未列出的对象。PostgreSQL 和 SQLite 数据源在初始化事务提交前核对结构和权限，检查失败时尝试回滚。MySQL 系列的建表操作若中途失败，可能留有部分表。请保留现状检查错误或改用新的专用空库。
 
 ## 构建和复测
 
@@ -41,7 +45,7 @@
 
 Mac 打包脚本支持 `--sql-plugins /path/to/sqldrivers`，该目录应有配套的 libqsqlmysql.dylib、libqsqlpsql.dylib 和 libqsqlodbc.dylib。打包时按依赖查找 Homebrew 的 MariaDB Connector/C、libpq、unixODBC 及所需动态库。可多次指定 `--sql-root` 增加查找目录。未提供额外驱动时仍可正常使用 SQLite。
 
-默认的 `ctest --test-dir build -R '^sql_workspace$' --output-on-failure` 使用临时目录检查七项顺序、表单、无效输入、密码清空、不可达服务、使用本机库及退出。
+默认的 `ctest --test-dir build -R '^sql_workspace$' --output-on-failure` 使用临时目录检查七项顺序、三类可切换的连接方式、地址构造、无效输入、密码清空、确认时改动目标、不可达服务、使用本机库及退出。表单测试不代表 SQL Server、Oracle 或 KingbaseES 的服务端已通过联调。
 
 在装有 PostgreSQL 服务端工具和 Qt QPSQL 的 macOS 或 Linux 上，可用普通用户执行下面的命令。每次选择一个新的输出目录。若 PostgreSQL 工具不在 PATH，用 `--bin` 指定该版本的 bin 目录。
 
@@ -49,6 +53,6 @@ Mac 打包脚本支持 `--sql-plugins /path/to/sqldrivers`，该目录应有配�
 python3 scripts/test_postgres.py build/bin/sql_workspace build/pg-check
 ```
 
-脚本只在 127.0.0.1 和私有临时目录中启动新实例，用随机端口、临时账号和密码操作真实窗口。检查取消和确认、重连、档案去重、日志、累计统计、地图二进制和点位级联删除。脚本还在临时库内模拟只读会话、丢失地图状态和初始化中断，结束时关闭临时实例。导出和截图留在输出目录中。若使用带界面记录的测试构建，可把同一 `TOFU6_UI_TRACE` 变量传给脚本，再运行[操作记录汇总](simulation.md)，这样能把「使用此工作库」成功点击计入。
+脚本只在 127.0.0.1 和私有临时目录中启动新实例，用随机端口、临时账号和密码操作真实窗口。检查取消和确认、重连、档案去重、日志、累计统计、地图二进制和点位级联删除。脚本还验证误选 KingBase 时拒绝 PostgreSQL、已有独立序列时拒绝建表、第三张表建表冲突后回滚、确认或连接期间更改目标、只读会话、丢失地图状态和初始化中断，结束时关闭临时实例。导出和截图留在输出目录中。若使用带界面记录的测试构建，可把同一 `TOFU6_UI_TRACE` 变量传给脚本，再运行[操作记录汇总](simulation.md)，这样能把「使用此工作库」成功点击计入。
 
 Ubuntu 另装 Qt ODBC 和 unixODBC 的 SQLite3 驱动后，可运行 `QT_QPA_PLATFORM=offscreen build/bin/sql_workspace build/odbc-check ODBC`。只创建临时 SQLite 数据源，不改系统配置。ODBC 工作库使用本项目的服务器表结构。不要将使用 QSQLITE 的本机文件直接当作 ODBC 工作库。

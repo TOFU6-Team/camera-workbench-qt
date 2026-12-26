@@ -1,8 +1,10 @@
 #pragma once
+#include "tofu/Location.h"
 
 #include <QJsonObject>
 #include <QWidget>
 #include <memory>
+#include <functional>
 
 namespace tofu {
 class TargetHistory;
@@ -21,6 +23,8 @@ class TofuPage final : public QWidget {
     void setAutoReconnect(bool enabled);
     void setAlarmUpload(bool enabled);
     void showShieldControls();
+    void showTransmission(int target, const QString &hex);
+    void setTransmissionPermission(std::function<bool()> allowed);
     void controlReading(const QString &ip, int code, const QByteArray &payload);
     tofu::TargetHistory *targetHistory();
     QString currentHost() const;
@@ -30,7 +34,8 @@ class TofuPage final : public QWidget {
     void connectDevice(const QString &ip, int port = 8089);
     bool send8089(int type, const QJsonObject &body = {});
     void setBandSession(const QString &ip, bool ready);
-    void requestPosition(const QString &ip, int port, double longitude, double latitude);
+    void requestPosition(const QString &ip, int port, double longitude, double latitude,
+                         const tofu::LocationOptions &options = {});
     void bandResult(const QString &ip, int band, bool ok);
     void stopAll();
     void maintenanceResult(const QString &ip, int code, const QString &issue);

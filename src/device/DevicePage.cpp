@@ -528,6 +528,7 @@ class DevicePanel : public QWidget {
             emit owner->parametersRequested();
         });
         connect(monitor, &MonitorPanel::regions, owner, &DevicePage::regionsRequested);
+        connect(monitor, &MonitorPanel::transmissionRequested, owner, &DevicePage::transmissionRequested);
         connect(monitor, &MonitorPanel::ignoreRequested, this, &DevicePanel::changeIgnore);
         connect(monitor, &MonitorPanel::referenceRequested, this, &DevicePanel::setReference);
         connect(monitor, &MonitorPanel::drawFenceRequested, this, [this] {

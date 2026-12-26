@@ -18,11 +18,42 @@ const QList<Backend> &backends() {
     return list;
 }
 
+QList<Backend> routes(const Backend &base) {
+    QList<Backend> choices{base};
+    if (base.label == "SqlServer")
+        choices.append({base.label, "QODBC", 1433, Route::SqlServer18});
+    if (base.label == "Oracle")
+        choices.append({base.label, "QOCI", 1521, Route::OracleService});
+    if (base.label == "KingBase")
+        choices.append({base.label, "QPSQL", 54321, Route::KingBasePg});
+    return choices;
+}
+bool matchesKingBase(const QString &version) {
+    return version.trimmed().startsWith("KingbaseES ", Qt::CaseInsensitive);
+}
+
+bool Connection::sameAs(const Connection &other) const {
+    return backend.label == other.backend.label && backend.driver == other.backend.driver &&
+           backend.route == other.backend.route && name == other.name && host == other.host &&
+           port == other.port && user == other.user && password == other.password;
+}
+QString Connection::target() const {
+    const auto address = host.contains(':') ? "[" + host + "]" : host;
+    if (backend.route == Route::SqlServer18)
+        return "DRIVER={ODBC Driver 18 for SQL Server};SERVER=tcp:" + address + "," + QString::number(port) +
+               ";DATABASE={" + name + "};Encrypt=yes;TrustServerCertificate=no;";
+    if (backend.route == Route::OracleService)
+        return "//" + address + ":" + QString::number(port) + "/" + name;
+    return name;
+}
 QString Connection::validate() const {
     const auto bad = [](const QString &v) { return v.contains(QRegularExpression("[\\x00-\\x1f\\x7f]")); };
     if (name.isEmpty() || name.size() > 128 || name != name.trimmed() || bad(name) ||
         name.contains(QRegularExpression("[;={}\\\\/]")) || name.endsWith(".dsn", Qt::CaseInsensitive))
         return ui::text("请填写单个数据库名或已配置的数据源名。");
+    if (backend.route == Route::OracleService &&
+        !QRegularExpression("^[A-Za-z0-9_][A-Za-z0-9_.-]*$").match(name).hasMatch())
+        return ui::text("请输入单个 Oracle 服务名。");
     if (!backend.dsn()) {
         QHostAddress ip(host);
         const bool dns = QRegularExpression("^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$").match(host).hasMatch();
@@ -34,8 +65,9 @@ QString Connection::validate() const {
             return ui::text("请输入数据库账号和密码。");
     }
     if (bad(user) || bad(password) ||
-        (backend.dsn() && (user.contains(';') || password.contains(';') || user.contains('{') ||
-                           password.contains('{') || user.contains('}') || password.contains('}'))))
+        (backend.driver == "QODBC" &&
+         (user.contains(';') || password.contains(';') || user.contains('{') || password.contains('{') ||
+          user.contains('}') || password.contains('}'))))
         return ui::text("账号或密码包含此驱动不支持的字符。");
     if (!QSqlDatabase::isDriverAvailable(backend.driver))
         return ui::text("未安装数据库驱动 %1。").arg(backend.driver);
@@ -49,8 +81,9 @@ bool isSqliteDsn(const QSqlDatabase &db) {
     return db.driverName() == "QODBC" && db.driver()->property("workspaceSQLite").toBool();
 }
 QString connectTo(QSqlDatabase &db, const Connection &server) {
-    db.setDatabaseName(server.name);
-    if (!server.backend.dsn()) {
+    db.setDatabaseName(server.target());
+    if (!server.backend.dsn() && server.backend.route != Route::SqlServer18 &&
+        server.backend.route != Route::OracleService) {
         db.setHostName(server.host);
         db.setPort(server.port);
     }
@@ -59,11 +92,22 @@ QString connectTo(QSqlDatabase &db, const Connection &server) {
                              "10;CLIENT_FOUND_ROWS");
     else if (server.backend.driver == "QPSQL")
         db.setConnectOptions("connect_timeout=5");
-    else if (server.backend.dsn())
+    else if (server.backend.driver == "QODBC")
         db.setConnectOptions("SQL_ATTR_LOGIN_TIMEOUT=5;SQL_ATTR_CONNECTION_TIMEOUT=10");
     if (!db.open(server.user, server.password))
         return ui::text("连接失败，请核对驱动、地址、数据库名和登录信息。");
     QSqlQuery q(db);
+    if (server.backend.driver == "QPSQL") {
+        // Do not treat any server accepting the wire protocol as the selected product.
+        const bool king = server.backend.route == Route::KingBasePg;
+        if (!q.exec("SELECT pg_catalog.version(),pg_catalog.current_database()") || !q.next() ||
+            q.value(1).toString() != server.name ||
+            !(king ? matchesKingBase(q.value(0).toString())
+                   : q.value(0).toString().startsWith("PostgreSQL ")))
+            return ui::text(king ? "无法确认 KingbaseES 服务及库名，已停止连接。"
+                                 : "无法确认 PostgreSQL 服务及库名，已停止连接。");
+        q.finish();
+    }
     if (server.backend.label == "ODBC") {
         if (q.exec("SELECT sqlite_version()") && q.next() && !q.value(0).toString().isEmpty()) {
             q.finish();
@@ -141,16 +185,16 @@ bool compatible(QSqlDatabase &db) {
             return false;
     return q.exec("SELECT id FROM image_map_state WHERE id=1") && q.next() && !q.next();
 }
-QString accessProblem(QSqlDatabase &db) {
+QString accessProblem(QSqlDatabase &db, bool initializing = false) {
     const auto message = ui::text("无法确认工作库写入权限，请检查账号、表和序列权限或只读设置。");
     const bool pg = isPg(db);
     QSqlQuery q(db);
     if (isSqliteDsn(db)) {
-        if (!db.transaction())
+        if (!initializing && !db.transaction())
             return message;
         const bool writable = q.exec("UPDATE tofu_workspace SET revision=revision WHERE 1=0");
         q.finish();
-        if (!db.rollback() || !writable)
+        if ((!initializing && !db.rollback()) || !writable)
             return message;
         return {};
     }
@@ -204,8 +248,17 @@ Result check(QSqlDatabase &db, const Connection &s, bool create) {
     const bool pg = isPg(db), sqlite = isSqliteDsn(db);
     if (!s.backend.native() && !pg && !sqlite) {
         QSqlQuery q(db);
-        if (!q.exec(s.backend.label == "Oracle" ? "SELECT 1 FROM dual" : "SELECT 1") || !q.next() ||
-            q.value(0).toInt() != 1)
+        if (s.backend.label == "Oracle" || s.backend.label == "SqlServer") {
+            const auto sql = s.backend.label == "Oracle"
+                                 ? "SELECT SYS_CONTEXT('USERENV','SERVICE_NAME') FROM dual"
+                                 : "SELECT DB_NAME()";
+            if (!q.exec(sql) || !q.next() || q.value(0).toString().trimmed().isEmpty())
+                return {ui::text("已连接，但测试查询失败。")};
+            return {
+                ui::text("连接成功，服务器返回的库名或服务名为 %1。仅测试连接。").arg(q.value(0).toString()),
+                true};
+        }
+        if (!q.exec("SELECT 1") || !q.next() || q.value(0).toInt() != 1)
             return {ui::text("已连接，但测试查询失败。")};
         return {ui::text("连接成功。此驱动只支持连接测试。"), true};
     }
@@ -213,7 +266,10 @@ Result check(QSqlDatabase &db, const Connection &s, bool create) {
     if (!query.exec(
             sqlite
                 ? "SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'"
-            : pg ? "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
+            // information_schema.tables hides relations on which the user has no privileges.
+            : pg ? "SELECT c.relname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n "
+                   "ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN "
+                   "('r','p','f','v','m','S')"
                  : "SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE()"))
         return {ui::text("已连接，但测试查询失败。")};
     QStringList tables;
@@ -229,7 +285,9 @@ Result check(QSqlDatabase &db, const Connection &s, bool create) {
         return {ui::text("连接成功，工作库结构完整，已有数据保持不变。"), true, true};
     }
     if (!tables.isEmpty())
-        return {ui::text("连接成功，已有 %1 张表。非空或结构不兼容，未执行初始化。").arg(tables.size()),
+        return {ui::text(pg ? "连接成功，已有 %1 个数据表、视图或序列。非空或结构不兼容，未执行初始化。"
+                            : "连接成功，已有 %1 张表。非空或结构不兼容，未执行初始化。")
+                    .arg(tables.size()),
                 true};
     if (!create)
         return {ui::text("连接成功，数据库为空。请确认后初始化。"), true};
@@ -243,11 +301,19 @@ Result check(QSqlDatabase &db, const Connection &s, bool create) {
             return {ui::text("初始化失败，请检查建表权限和剩余表。未删除已有数据。"), true};
         }
     }
-    if (((pg || sqlite) && !db.commit()) || !compatible(db))
-        return {ui::text("初始化结果未确认，请重新测试连接。"), true};
-    const auto denied = accessProblem(db);
-    if (!denied.isEmpty())
+    // Verify in the same transaction. On transactional backends no failed probe should leave tables.
+    query.finish();
+    const auto denied =
+        compatible(db) ? accessProblem(db, true) : ui::text("初始化结果未确认，请重新测试连接。");
+    if (!denied.isEmpty()) {
+        if (pg || sqlite)
+            db.rollback();
         return {denied, true};
+    }
+    if ((pg || sqlite) && !db.commit()) {
+        db.rollback();
+        return {ui::text("初始化结果未确认，请重新测试连接。"), true};
+    }
     return {ui::text("初始化完成。已核对工作库表和字段。"), true, true};
 }
 } // namespace

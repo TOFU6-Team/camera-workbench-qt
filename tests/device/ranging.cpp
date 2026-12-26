@@ -1,5 +1,7 @@
 #include "desk/ConsoleStyle.h"
 #include "device/RangingDialog.h"
+#include "device/NetworkSettings.h"
+#include "device/RangeReport.h"
 #include <QtNetwork>
 #include <QtWidgets>
 
@@ -43,6 +45,30 @@ bool run(const QString &tmp, const QString &screens) {
     server.setProxy(QNetworkProxy::NoProxy);
     CHECK(server.listen(QHostAddress::LocalHost, 0));
     const QString ip = "127.0.0.1";
+    NetworkSettings settings;
+    settings.show();
+    spin();
+    auto *offline = settings.findChild<QPushButton *>("rangingOffline");
+    auto *readOnly = settings.findChild<QPushButton *>("btnAILaserRangingTest");
+    CHECK(offline && offline->isVisible() && offline->isEnabled() && readOnly && !readOnly->isEnabled());
+    bool isolated = false;
+    QTimer::singleShot(40, &settings, [&] {
+        auto *local = settings.findChild<RangingDialog *>();
+        if (!local)
+            return;
+        auto *selector = local->findChild<QComboBox *>("rangingMode");
+        auto *receive = local->findChild<QPushButton *>("rangingReceive");
+        auto *osd = local->findChild<QLabel *>("rangingReading");
+        auto *preview = local->findChild<QPushButton *>("rangingPreview");
+        if (preview && preview->isVisible())
+            preview->click();
+        isolated = selector && !selector->isEnabled() && selector->currentIndex() == 1 && receive &&
+                   !receive->isEnabled() && osd && osd->isVisible() && osd->text() == "123.4 m";
+        local->reject();
+    });
+    offline->click();
+    settings.hide();
+    CHECK(isolated && !server.hasPendingConnections());
     RangingDialog dialog(ip, ip);
     dialog.resize(850, 530);
     dialog.show();
@@ -110,9 +136,18 @@ bool run(const QString &tmp, const QString &screens) {
     auto *freshness = dialog.findChild<QTimer *>("rangingFreshness");
     CHECK(distance->text() == "7.4 m" && freshness && freshness->isActive() &&
           freshness->interval() == 10000);
+    auto *fragment = dialog.findChild<QTimer *>("rangingFragmentTimeout");
+    CHECK(fragment && !fragment->isActive());
+    CHECK(sendReply(a.left(3)) && until([&] { return fragment->isActive(); }));
+    CHECK(fragment->interval() == 10000);
     freshness->start(15);
     CHECK(until([&] { return distance->text() == "—" && status->text().contains("等待新数据"); }));
-    CHECK(sendReply(a) && until([&] { return distance->text() == "123.4 m"; }));
+    CHECK(sendReply(a.mid(3)) && until([&] { return distance->text() == "123.4 m"; }));
+    CHECK(!fragment->isActive() && sendReply(b.left(3)) && until([&] { return fragment->isActive(); }));
+    fragment->start(15);
+    CHECK(until([&] { return status->text().contains("超时片段"); }));
+    CHECK(sendReply(b.mid(3)) && until([&] { return log->toPlainText().contains("RX  01 00 00 4A"); }));
+    CHECK(distance->text() == "123.4 m" && !fragment->isActive());
     CHECK(!peer->bytesAvailable() && click("Receive"));
     CHECK(until([&] { return peer->state() == QAbstractSocket::UnconnectedState; }));
     CHECK(!peer->bytesAvailable() && distance->text() == "—" && status->text() == "已停止接收");
@@ -194,7 +229,65 @@ bool run(const QString &tmp, const QString &screens) {
     CHECK(write(capture, a + b) && file("Import", capture));
     CHECK(distance->text() == "7.4 m" && status->text().contains("本机文件"));
     CHECK(file("Import", {}) && distance->text() == "7.4 m" && !server.hasPendingConnections());
+    auto *example = dialog.findChild<QComboBox *>("rangingExample");
+    auto *input = dialog.findChild<QLineEdit *>("rangingInput");
+    CHECK(input && example && example->isVisible() && example->count() == 6 && input->text().isEmpty());
+    const QStringList expected{"123.4 m", "Err", "CR", "7.4 m", "LaserRange 123.5", "—"};
+    for (int i = 0; i < expected.size(); ++i) {
+        example->setCurrentIndex(i);
+        CHECK(click("Preview") && distance->text() == expected.at(i));
+    }
+    input->setText("55 ZZ");
+    CHECK(click("Preview") && distance->text() == "—" && status->text().contains("十六进制"));
+    input->setText((a + b.left(4)).toHex());
+    CHECK(click("Preview") && distance->text() == "123.4 m" && status->text().contains("末尾"));
+    input->setText(b.mid(4).toHex());
+    CHECK(click("Preview") && distance->text() == "—" && status->text().contains("没有完整"));
+    const auto json = tmp + "/zoom.json";
+    const QByteArray report = R"({"ControlType":"ZoomInfo","LaserRange":42.77,"private":"never-log-this"})";
+    CHECK(write(json, report) && file("Import", json));
+    CHECK(distance->text() == "LaserRange 42.8" && status->text().contains("单位未标明"));
+    CHECK(!log->toPlainText().contains("never-log-this"));
+    for (const auto &invalid :
+         {R"({"LaserRange":12})", R"({"ControlType":"Other","LaserRange":12})",
+          R"({"ControlType":"ZoomInfo","foo":{"LaserRange":1}})",
+          R"({"ControlType":"ZoomInfo","LaserRange":-2})", R"({"ControlType":"ZoomInfo","LaserRange":"0"})",
+          R"({"ControlType":"ZoomInfo","LaserRange":true})", "{"}) {
+        input->setText(invalid);
+        CHECK(click("Preview") && distance->text() == "—" &&
+              (status->text().contains("ZoomInfo") || status->text().contains("LaserRange")));
+    }
+    CHECK(RangeReport::laserRange({{"LaserRange", 0}}) == "0.0");
+    CHECK(RangeReport::laserRange({{"LaserRange", qInf()}}).isEmpty());
+    CHECK(write(json, QByteArray(65537, ' ')) && file("Import", json) && status->text().contains("65536"));
+    CHECK(click("ClearLog") && click("Simulate1"));
+    example->setCurrentIndex(4);
+    CHECK(click("Preview") && distance->text() == "LaserRange 123.5");
+    filter->setCurrentIndex(1);
+    QFile out(tmp + "/reports.txt");
+    const auto snapshot = log->toPlainText() + "\n";
+    CHECK(file("ExportLog", out.fileName()) && out.open(QIODevice::ReadOnly));
+    CHECK(snapshot.contains("LaserRange 123.5") && !snapshot.contains("模拟行") &&
+          out.readAll() == snapshot.toUtf8());
+    CHECK(file("ExportLog", {}) && !server.hasPendingConnections());
+    filter->setCurrentIndex(0);
+    CHECK(log->toPlainText().contains("已导出当前筛选日志"));
+    example->setCurrentIndex(3);
+    CHECK(click("Preview") && distance->text() == "7.4 m");
+    CHECK(!scroll->horizontalScrollBar()->maximum() && !scroll->verticalScrollBar()->maximum());
     CHECK(dialog.grab().save(screens + "/ranging-offline.png"));
+    CHECK(click("ClearLog"));
+    filter->setCurrentIndex(2);
+    for (int i = 0; i < 2002; ++i) {
+        const auto text = QString("item-%1;").arg(i);
+        table->item(0, 0)->setText(text);
+        CHECK(click("Simulate1"));
+    }
+    CHECK(log->document()->blockCount() == 2000 && log->toPlainText().startsWith("数据日志") &&
+          !log->toPlainText().contains("item-2;") && log->toPlainText().contains("item-3;") &&
+          log->toPlainText().contains("item-2001;"));
+    table->item(0, 0)->setText("模拟行");
+    CHECK(click("ClearLog") && click("Simulate1"));
     dialog.resize(570, 335);
     spin();
     CHECK(dialog.width() <= 570 && dialog.height() <= 335);
@@ -246,6 +339,7 @@ int main(int argc, char **argv) {
     if (!run(dir.path(), app.arguments()[1]))
         return 1;
     qInfo() << "PASS ranging read-only loopback, split and combined inputs, status and OSD, log controls, "
-               "offline templates, ten local rows, import, stop and close with zero outgoing device bytes";
+               "offline entry, examples, ZoomInfo, partial-frame timeout, filtered export, templates, ten "
+               "local rows, import, stop and close with zero outgoing device bytes";
     return 0;
 }

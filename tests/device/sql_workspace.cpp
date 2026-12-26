@@ -29,6 +29,7 @@ bool settle(std::function<bool()> ready) {
 struct Form {
     QDialog &d;
     QComboBox *type = d.findChild<QComboBox *>("databaseType");
+    QComboBox *route = d.findChild<QComboBox *>("databaseRoute");
     QSpinBox *port = d.findChild<QSpinBox *>("databasePort");
     QLabel *status = d.findChild<QLabel *>("databaseStatus");
     QLineEdit *edit(const char *key) {
@@ -50,7 +51,7 @@ struct Form {
             qInfo() << "database result" << status->text();
         return true;
     }
-    bool confirm(bool submit) {
+    bool confirm(bool submit, const std::function<void()> &beforeAnswer = {}) {
         bool confirmed = false;
         QTimer::singleShot(10, &d, [&] {
             auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
@@ -63,6 +64,8 @@ struct Form {
                                                                                         : "127.0.0.1") &&
                         (edit("Password")->text().isEmpty() ||
                          !box->informativeText().contains(edit("Password")->text()));
+            if (beforeAnswer)
+                beforeAnswer();
             box->button(submit ? QMessageBox::Yes : QMessageBox::No)->click();
         });
         VERIFY(click("Initialize") && confirmed && done());
@@ -115,7 +118,46 @@ bool local(Store &s, const QDir &out) {
                     VERIFY(f.click("Test") && f.status->text().contains("端口"));
                 }
             }
+            VERIFY(f.route);
+            for (int i : {4, 5, 6}) {
+                f.type->setCurrentIndex(i);
+                VERIFY(f.route->isVisible() && f.route->count() == 2);
+                f.edit("Password")->setText(QUuid::createUuid().toString());
+                f.route->setCurrentIndex(1);
+                VERIFY(f.edit("Password")->text().isEmpty() && f.edit("Host")->isVisible());
+                const auto b = workspace::routes(workspace::backends().at(i)).at(1);
+                VERIFY(f.button("Initialize")->isVisible() == (i == 6));
+                VERIFY(f.port->value() == b.port);
+                workspace::Connection sample{b,
+                                             "fixture",
+                                             "127.0.0.1",
+                                             "tester",
+                                             QUuid::createUuid().toString(QUuid::WithoutBraces),
+                                             b.port};
+                VERIFY(sample.validate().isEmpty() || sample.validate().contains("未安装"));
+                VERIFY(!sample.target().contains(sample.password) && !sample.target().contains(sample.user));
+                if (i == 4) {
+                    VERIFY(sample.target().contains("SERVER=tcp:127.0.0.1,1433;DATABASE={fixture};"));
+                    VERIFY(sample.target().endsWith("Encrypt=yes;TrustServerCertificate=no;"));
+                    sample.password.append(";injected");
+                    VERIFY(sample.validate().contains("不支持"));
+                } else if (i == 5) {
+                    VERIFY(sample.target() == "//127.0.0.1:1521/fixture");
+                    sample.name = "service?option";
+                    VERIFY(sample.validate().contains("服务名"));
+                } else {
+                    VERIFY(b.driver == "QPSQL" && sample.target() == "fixture");
+                    VERIFY(workspace::matchesKingBase("KingbaseES V8 test"));
+                    VERIFY(!workspace::matchesKingBase("PostgreSQL 18") &&
+                           !workspace::matchesKingBase("KingbaseESother"));
+                }
+                f.edit("Name")->setText("test;options");
+                VERIFY(f.click("Test") && f.status->text().contains("单个"));
+                f.route->setCurrentIndex(0);
+                VERIFY(f.edit("Name")->text().isEmpty() && !f.canUse());
+            }
             f.type->setCurrentIndex(3);
+            VERIFY(!f.route->isVisible());
             VERIFY(f.edit("Password")->text().isEmpty());
             VERIFY(f.d.grab().save(out.filePath("database-types.png")));
             f.edit("Name")->setText("tofu_qa");
@@ -159,6 +201,9 @@ bool fileWorkspace(Store &s, const QDir &out) {
             path->setText(file);
             VERIFY(f.click("Test") && !f.canUse() && !QFileInfo::exists(file));
             VERIFY(f.confirm(false) && !QFileInfo::exists(file));
+            VERIFY(f.confirm(true, [&] { path->setText(file + ".changed"); }));
+            VERIFY(!f.canUse() && !QFileInfo::exists(file) && !QFileInfo::exists(file + ".changed"));
+            path->setText(file);
             VERIFY(f.confirm(true) && f.canUse() && QFileInfo::exists(file));
             VERIFY(f.d.grab().save(out.filePath("database-file.png")));
             path->setText(file + ".other");
@@ -267,6 +312,39 @@ bool external(Store &s, const QDir &out, QString kind) {
         VERIFY(qputenv("ODBCINI", ini.fileName().toUtf8()));
     }
     QSettings().setValue("workspace/ask", true);
+    if (kind == "PostgreSQL") {
+        // Only on the disposable loopback instance initialized by test_postgres.py.
+        workspace::Connection cfg{workspace::routes(workspace::backends().at(6)).at(1),
+                                  name,
+                                  "127.0.0.1",
+                                  "tofu_fixture",
+                                  secret,
+                                  port};
+        const auto mismatch = workspace::inspect(cfg, true);
+        VERIFY(!mismatch.connected && !mismatch.ready && mismatch.message.contains("KingbaseES"));
+        cfg.backend = workspace::backends().at(3);
+        const auto connection = QUuid::createUuid().toString();
+        {
+            auto fixture = QSqlDatabase::addDatabase("QPSQL", connection);
+            fixture.setHostName(cfg.host);
+            fixture.setPort(cfg.port);
+            fixture.setDatabaseName(name);
+            VERIFY(fixture.open(cfg.user, secret));
+            QSqlQuery q(fixture);
+            VERIFY(q.exec("CREATE SEQUENCE public.tofu_sentinel"));
+            const auto occupied = workspace::inspect(cfg, true);
+            VERIFY(occupied.connected && !occupied.ready && occupied.message.contains("未执行初始化"));
+            VERIFY(q.exec("DROP SEQUENCE public.tofu_sentinel"));
+            // An existing type collides with the third table, after two successful CREATEs.
+            VERIFY(q.exec("CREATE TYPE public.event AS ENUM ('temporary')"));
+            const auto interrupted = workspace::inspect(cfg, true);
+            VERIFY(interrupted.connected && !interrupted.ready && interrupted.message.contains("初始化失败"));
+            VERIFY(q.exec("SELECT to_regclass('public.device') IS NULL") && q.next() && q.value(0).toBool());
+            VERIFY(q.exec("DROP TYPE public.event"));
+        }
+        QSqlDatabase::removeDatabase(connection);
+        qInfo() << "PASS wrong KingBase endpoint, existing sequence, transactional DDL rollback";
+    }
     QString file = s.db.databaseName();
     const auto connections = QSqlDatabase::connectionNames().size();
     VERIFY(startup(
@@ -288,8 +366,15 @@ bool external(Store &s, const QDir &out, QString kind) {
             f.edit("Password")->setText(secret);
             VERIFY(f.click("Test") && f.done() && f.status->text().contains("数据库为空"));
             VERIFY(!f.canUse() && f.confirm(false));
+            VERIFY(f.confirm(true, [&] { f.edit("Name")->setText(name + "_changed"); }));
+            VERIFY(!f.canUse());
+            f.edit("Name")->setText(name);
             VERIFY(f.click("Test") && f.done() && f.status->text().contains("数据库为空"));
             VERIFY(f.confirm(true) && f.status->text().contains("初始化完成") && f.canUse());
+            VERIFY(f.click("Test"));
+            f.edit("Name")->setText(name + "_changed");
+            VERIFY(f.done() && !f.canUse() && f.status->text().isEmpty());
+            f.edit("Name")->setText(name);
             VERIFY(f.click("Test") && f.done() && f.status->text().contains("结构完整"));
             VERIFY(f.d.grab().save(out.filePath("database-" + kind + ".png")));
             if (byDsn)

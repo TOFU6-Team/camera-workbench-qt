@@ -41,6 +41,7 @@ QByteArray read(const QString &path) {
 }
 
 #include "pairing.h"
+#include "protocol_check.h"
 
 int checkAlarmImages(const QByteArray &jpg) {
     QTcpServer server;
@@ -206,6 +207,7 @@ int main(int argc, char **argv) {
     QStandardPaths::setTestModeEnabled(true);
     console::theme();
     VERIFY(checkPairedEntry() == 0);
+    VERIFY(checkTransmission() == 0);
     TofuPage page;
     page.resize(1320, 800);
     page.show();
@@ -542,7 +544,17 @@ int main(int argc, char **argv) {
     twice({55, 100});
     VERIFY(vertices->text() == "3 / 6" && !writeMask->isEnabled() && !click("清空区域") &&
            pixels->text().contains(vertex(3, {55, 100})) && capture("fence-loopback"));
+    auto *draftArea = page.findChild<QPlainTextEdit *>("tofuFenceMessage");
+    VERIFY(draftArea && draftArea->isVisible() && !peer->bytesAvailable());
+    const auto areaMessage = QJsonDocument::fromJson(draftArea->toPlainText().toUtf8()).object();
+    const auto areaPoints = areaMessage["WarnArea"].toObject()["AreaPoint"].toArray();
+    // The viewport quantizes synthetic mouse positions on scaled displays.
+    const auto lastPixel = view->mapToScene(view->mapFromScene(QPointF(55, 100)));
+    VERIFY(areaMessage["ControlType"] == "SetAreaDot" && areaPoints.size() == 3 &&
+           areaPoints.last().toObject()["X"] == int(lastPixel.x()) + 1 &&
+           areaPoints.last().toObject()["Y"] == int(lastPixel.y()) + 1);
     VERIFY(click("结束绘制围栏") && !pixels->isVisible() && writeMask->isEnabled());
+    VERIFY(!draftArea->isVisible() && draftArea->toPlainText().isEmpty());
     VERIFY(click("开始绘制围栏"));
     twice({19, 23});
     single({18, 22});
@@ -965,7 +977,46 @@ int main(int argc, char **argv) {
         VERIFY(!write->isEnabled() && login() && write->isVisible() && write->isEnabled());
         lon->setValue(-72.1234567);
         lat->setValue(-23.7654321);
-        auto act = [&](bool first, bool second, bool replaceSession = false) {
+        auto editor = [&](QDialog *dialog, bool remote) {
+            if (!dialog || dialog->objectName() != "mapPositionEditor")
+                return false;
+            auto *north = dialog->findChild<QLineEdit *>("mapNorthOffset");
+            auto *height = dialog->findChild<QLineEdit *>("mapInstallationHeight");
+            auto *clock = dialog->findChild<QCheckBox *>("mapClock");
+            auto *preview = dialog->findChild<QPlainTextEdit *>("mapPositionPacket");
+            auto *next = dialog->findChild<QPushButton *>("mapOptionsNext");
+            bool ok = north && height && clock && preview && (remote == (next != nullptr));
+            if (ok) {
+                north->setText("-181.99");
+                ok &= !preview->toPlainText().contains("SetLatlng") && (!next || !next->isEnabled());
+                north->setText("-12.34");
+                height->setText("81.2");
+                clock->click();
+                const auto json = QJsonDocument::fromJson(preview->toPlainText().toUtf8()).object();
+                ok &= json["NorthOffset"].toDouble() == -12.34 && json["Height"].toDouble() == 81.2 &&
+                      QDateTime::fromString(json["CurrentTime"].toString(), Qt::ISODateWithMs).isValid();
+                if (!remote) {
+                    const auto dir = qEnvironmentVariable("TOFU6_FENCE_CAPTURE");
+                    if (!dir.isEmpty())
+                        ok &= dialog->grab().save(QDir(dir).filePath("position-2036.png"));
+                } else
+                    clock->click();
+            }
+            if (next && next->isEnabled())
+                next->click();
+            else
+                dialog->reject();
+            return ok;
+        };
+        auto *draft = atlas.findChild<QPushButton *>("mapPreviewPosition");
+        VERIFY(draft);
+        bool checkedPreview = false;
+        QTimer::singleShot(30, &atlas, [&] {
+            checkedPreview = editor(qobject_cast<QDialog *>(QApplication::activeModalWidget()), false);
+        });
+        draft->click();
+        VERIFY(checkedPreview && !stream->bytesAvailable());
+        auto act = [&](bool first, bool second, bool replaceSession = false, bool extended = false) {
             if (!write->isEnabled() || !write->isVisible())
                 return false;
             int prompts = 0;
@@ -973,9 +1024,16 @@ int main(int argc, char **argv) {
             QTimer timer;
             QObject::connect(&timer, &QTimer::timeout, [&] {
                 auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
-                if (!box)
+                if (!box) {
+                    if (extended && QApplication::activeModalWidget())
+                        valid &= editor(qobject_cast<QDialog *>(QApplication::activeModalWidget()), true);
                     return;
+                }
                 ++prompts;
+                if (extended && prompts == 1 && box->checkBox())
+                    box->checkBox()->click();
+                if (extended && prompts == 2)
+                    valid &= box->text().contains("-12.34") && box->text().contains("81.2");
                 valid &= box->defaultButton() == box->button(QMessageBox::Cancel) &&
                          box->text().contains(ip) && box->text().contains(place.name) &&
                          box->text().contains("-72.1234567") && box->text().contains("-23.7654321") &&
@@ -1014,6 +1072,14 @@ int main(int argc, char **argv) {
         stream->write(echo.mid(17));
         VERIFY(until([&] { return write->isEnabled(); }) && note->text().contains("上报坐标相同") &&
                !timeout->isActive() && !locations.profiles().first().located);
+        auto withFields = QJsonDocument::fromJson(body).object();
+        withFields["Height"] = 81.2;
+        withFields["NorthOffset"] = -12.34;
+        VERIFY(act(true, true, false, true) && take(stream, tofu::request(0x20, withFields)));
+        stream->write(echo);
+        VERIFY(until([&] { return write->isEnabled() && note->text().contains("附加字段"); }));
+        qInfo() << "PASS map optional 0x20 fields and offline preview, time zone, range checks, unchanged "
+                   "defaults";
         VERIFY(act(true, true) && take(stream, packet) && timeout->interval() == 8000);
         // Let the real timeout span both keepalives. Any replay of SetLatlng
         // would remain in the mock server's input queue.

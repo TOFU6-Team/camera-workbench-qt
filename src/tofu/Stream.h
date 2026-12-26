@@ -44,6 +44,8 @@ class Decoder {
     std::function<void(const QString &, const QByteArray &)> picture;
     std::function<void(const QString &, const QJsonObject &)> message;
     std::function<void(const QByteArray &)> snapshot;
+    std::function<void(int)> ack;
+    std::function<void(int, const QJsonObject &)> control;
     bool feed(const QByteArray &chunk);
     bool complete() const { return buffer.isEmpty() && pictures.isEmpty(); }
     // Ignore a frame already in progress when the user issued a new request.
@@ -63,6 +65,7 @@ class Decoder {
         qint64 actual = 0;
     };
     QMap<quint64, Assembly> pictures;
+    QList<QPair<quint64, QByteArray>> recentImages;
     QByteArray buffer;
     qint64 held = 0;
     int heldPieces = 0;

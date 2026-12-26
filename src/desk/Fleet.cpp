@@ -1645,6 +1645,8 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     display->setObjectName("mapCenter");
     auto *position = new QPushButton("更新本机档案坐标…");
     position->setObjectName("mapUpdatePosition");
+    auto *draftPosition = new QPushButton(ui::text("预览坐标报文…"));
+    draftPosition->setObjectName("mapPreviewPosition");
     auto *write = new QPushButton("写入设备坐标…");
     write->setObjectName("mapWritePosition");
     auto *open = new QPushButton("查看设备参数");
@@ -1657,7 +1659,7 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     reset->setObjectName("mapHome");
     auto *reload = new QPushButton("重新刷新地图");
     reload->setObjectName("mapRefresh");
-    for (auto *b : {go, display, position, write, open, feed, find, reset, reload})
+    for (auto *b : {go, display, position, draftPosition, write, open, feed, find, reset, reload})
         v->addWidget(b);
     v->addStretch();
     v->addWidget(layer);
@@ -1678,7 +1680,7 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
     failure->hide();
     v->addWidget(failure);
     auto report = [failure](const QString &text) {
-        failure->setText(text);
+        failure->setText(ui::text(text));
         failure->show();
     };
     auto *where = new QLabel;
@@ -1882,9 +1884,72 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
         QTimer::singleShot(200, this, [=] {
             devices->setEnabled(true);
             const int located = updateList();
-            report(list->count() ? QString("已加载 %1 台设备，其中 %2 台已定位。").arg(list->count()).arg(located)
-                                 : QString("没有可用的设备档案。"));
+            report(list->count()
+                       ? ui::text("已加载 %1 台设备，其中 %2 台已定位。").arg(list->count()).arg(located)
+                       : QString("没有可用的设备档案。"));
         });
+    });
+    auto editPosition = [this](double x, double y, tofu::LocationOptions &draft, bool remote) {
+        QDialog dialog(this);
+        dialog.setObjectName("mapPositionEditor");
+        dialog.setWindowTitle(ui::text(remote ? "核对附加字段" : "坐标报文预览 · 不向设备发送"));
+        auto *form = new QFormLayout(&dialog);
+        auto *north = new QLineEdit;
+        north->setObjectName("mapNorthOffset");
+        north->setPlaceholderText(ui::text("可选，−180 至 180，最多两位小数"));
+        auto *height = new QLineEdit;
+        height->setObjectName("mapInstallationHeight");
+        height->setPlaceholderText(ui::text("可选，最多一位小数"));
+        auto *clock = new QCheckBox(ui::text("附带本机时间及时区"));
+        clock->setObjectName("mapClock");
+        auto *packet = new QPlainTextEdit;
+        packet->setObjectName("mapPositionPacket");
+        packet->setReadOnly(true);
+        packet->setMinimumSize(340, 190);
+        form->addRow(ui::text("北偏角"), north);
+        form->addRow(ui::text("安装高度"), height);
+        form->addRow("", clock);
+        form->addRow("0x20", packet);
+        auto *footer = new QDialogButtonBox(QDialogButtonBox::Cancel);
+        auto *proceed =
+            remote ? footer->addButton(ui::text("继续核对"), QDialogButtonBox::AcceptRole) : nullptr;
+        if (proceed)
+            proceed->setObjectName("mapOptionsNext");
+        footer->button(QDialogButtonBox::Cancel)->setText(ui::text(remote ? "取消" : "关闭"));
+        form->addRow(footer);
+        connect(footer, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(footer, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        auto update = [=, &draft] {
+            auto read = [](QLineEdit *field, int decimals, std::optional<double> &out) {
+                const auto s = field->text().trimmed();
+                out.reset();
+                if (s.isEmpty())
+                    return true;
+                bool ok = false;
+                const double value = s.toDouble(&ok);
+                if (!ok || !QRegularExpression(QString("\\A[+-]?[0-9]+(?:\\.[0-9]{1,%1})?\\z").arg(decimals))
+                                .match(s)
+                                .hasMatch())
+                    return false;
+                out = value;
+                return true;
+            };
+            draft.syncClock = clock->isChecked();
+            const bool valid = read(north, 2, draft.north) && read(height, 1, draft.height) && draft.valid();
+            if (proceed)
+                proceed->setEnabled(valid);
+            packet->setPlainText(valid ? QString::fromUtf8(QJsonDocument(draft.message(x, y)).toJson())
+                                       : ui::text("请核对北偏角、高度和小数位数"));
+        };
+        for (auto *edit : {north, height})
+            connect(edit, &QLineEdit::textChanged, &dialog, update);
+        connect(clock, &QCheckBox::toggled, &dialog, update);
+        update();
+        return dialog.exec() == QDialog::Accepted;
+    };
+    connect(draftPosition, &QPushButton::clicked, this, [=] {
+        tofu::LocationOptions draft;
+        editPosition(lon->value(), lat->value(), draft, false);
     });
     auto setLocation = [=, &s](bool remote) {
         const int index = list->currentIndex();
@@ -1905,9 +1970,10 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
         auto coordinates = [](double x, double y) {
             return QString("经度 %1，纬度 %2").arg(x, 0, 'f', 7).arg(y, 0, 'f', 7);
         };
-        const QString summary = QString("设备 %1（%2）\n本机档案  %3\n目标位置  %4")
-                                    .arg(p.name, p.ip, p.located ? coordinates(p.lon, p.lat) : QString("未定位"),
-                                         coordinates(x, y));
+        tofu::LocationOptions extra;
+        QString summary = QString("设备 %1（%2）\n本机档案  %3\n目标位置  %4")
+                              .arg(p.name, p.ip, p.located ? coordinates(p.lon, p.lat) : QString("未定位"),
+                                   coordinates(x, y));
         for (int step = 0; step < (remote ? 2 : 1); ++step) {
             const QString title = !remote ? "更新本机档案坐标" : step ? "确认写入设备坐标" : "核对写入设备";
             const QString hint = !remote ? "仅修改本机档案，不向设备发送坐标。"
@@ -1919,12 +1985,28 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
             confirm.setDefaultButton(QMessageBox::Cancel);
             confirm.button(QMessageBox::Save)->setText(!remote ? "保存到本机" : step ? "发送一次" : "继续核对");
             confirm.button(QMessageBox::Cancel)->setText("取消");
+            if (remote && step == 0 && s.permissions == 127) {
+                auto *extras = new QCheckBox(ui::text("附加北偏角、高度或校时…"));
+                extras->setObjectName("mapWriteExtras");
+                confirm.setCheckBox(extras);
+            }
             if (confirm.exec() != QMessageBox::Save)
                 return;
+            if (confirm.checkBox() && confirm.checkBox()->isChecked()) {
+                if (!editPosition(x, y, extra, true))
+                    return;
+                if (extra.north)
+                    summary += "\n" + ui::text("北偏角") + "  " + QString::number(*extra.north, 'f', 2);
+                if (extra.height)
+                    summary += "\n" + ui::text("安装高度") + "  " + QString::number(*extra.height, 'f', 1);
+                if (extra.syncClock)
+                    summary += "\n" + ui::text("将以发送时的本机时间和时区校时");
+            }
             // The nested event loop may have changed either session, the selection or the profile.
             const auto current = s.profiles();
-            if (!Operators::allowed(s.permissions, 3) || list->currentData().toInt() != p.id ||
-                (remote && !intendedDevice()) || lon->value() != x || lat->value() != y ||
+            if ((!extra.empty() && s.permissions != 127) || !Operators::allowed(s.permissions, 3) ||
+                list->currentData().toInt() != p.id || (remote && !intendedDevice()) || lon->value() != x ||
+                lat->value() != y ||
                 std::none_of(current.cbegin(), current.cend(), [&p](const Profile &other) {
                     return p.id == other.id && p.toJson() == other.toJson();
                 })) {
@@ -1933,7 +2015,7 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
             }
         }
         if (remote)
-            return emit positionRequested(p.ip, p.data, x, y);
+            return emit positionRequested(p.ip, p.data, x, y, extra);
         p.lon = x;
         p.lat = y;
         p.located = true;

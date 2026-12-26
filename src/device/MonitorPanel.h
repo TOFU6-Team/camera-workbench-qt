@@ -26,6 +26,7 @@ class MonitorPanel final : public QScrollArea {
     CameraTools *tools;
 
   signals:
+    void transmissionRequested(int target, const QString &hex, const QString &host);
     void refresh();
     void acquisitionRequested();
     void modify(int code, const QList<int> &values);

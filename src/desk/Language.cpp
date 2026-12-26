@@ -21,6 +21,9 @@ const QHash<QString, QString> &dictionary() {
 class Labels final : public QObject {
     bool updating = false;
     void updateWidget(QWidget *widget, bool firstShow) {
+        // User-provided display text can equal a caption in the dictionary.
+        if (widget->property("rawDisplayText").toBool())
+            return;
         if (auto *button = qobject_cast<QAbstractButton *>(widget)) {
             auto label = text(button->text());
             if (label != button->text()) {

@@ -1,6 +1,7 @@
 #include "Stream.h"
 #include "TofuPage.h"
 #include <QBuffer>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QImageReader>
@@ -69,8 +70,14 @@ bool inside(const QSize &size, const QList<Target> &targets) {
 }
 
 bool Decoder::consumeJson(int type, const QByteArray &body) {
-    if (body.isEmpty() || (type == 0x12 && body.size() == 2))
+    // Legacy streams can carry an empty pulse response. It is never a positive ACK.
+    if (body.isEmpty() || type == 0x11)
         return true;
+    if (type == 0x12) {
+        if (ack)
+            ack(qFromBigEndian<quint16>(body.constData()));
+        return true;
+    }
     const auto doc = QJsonDocument::fromJson(body);
     auto obj = doc.object();
     const auto kind = obj.value("ControlType").toString().trimmed();
@@ -78,6 +85,8 @@ bool Decoder::consumeJson(int type, const QByteArray &body) {
         obj.insert("ControlType", kind);
     if (kind.isEmpty())
         return fail("8089 消息缺少 ControlType 或 JSON 不完整");
+    if (control)
+        control(type, obj);
     QString id;
     if (kind == "AIInfo") {
         // The monitoring client also uses AIInfo for aggregate counts without geometry.
@@ -167,6 +176,14 @@ bool Decoder::consumePart(const char *p, int m) {
     held -= image.actual;
     heldPieces -= count;
     pictures.remove(id);
+    // Several devices interleave images. Discard only exact retransmissions,
+    // without suppressing an out-of-order image or a reused ID with new bytes.
+    const auto identity = qMakePair(id, QCryptographicHash::hash(jpeg, QCryptographicHash::Sha256));
+    if (recentImages.contains(identity))
+        return true;
+    recentImages.append(identity);
+    if (recentImages.size() > 8)
+        recentImages.removeFirst();
     if (picture)
         picture(QString::number(id), jpeg);
     return true;
@@ -196,6 +213,8 @@ bool Decoder::feed(const QByteArray &chunk) {
         } else if (magic == 0xec91 || magic == 0xeb92) {
             const quint32 n = qFromBigEndian<quint32>(p + 3);
             const bool isJson = magic == 0xec91;
+            if (isJson && type == 0x12 && n != 0 && n != 2)
+                return fail("8089 ACK 长度无效");
             if (n > (isJson ? 4u : 20u) * 1024 * 1024)
                 return fail("8089 消息超过大小限制");
             const qsizetype size = n + (isJson ? 7 : 18);

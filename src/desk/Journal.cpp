@@ -713,7 +713,7 @@ void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, i
             return false;
         };
         if (!valid()) {
-            summary->setText("请连接已绑定的设备，并选择对应通道和完整 IP，或清除筛选。");
+            summary->setText(ui::text("请连接已绑定的设备，并选择对应通道和完整 IP，或清除筛选。"));
             return;
         }
         tofu::TargetHistory::Apply submit;
@@ -747,7 +747,8 @@ void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, i
         }
         if (!device->targetHistory()->openChannel(ip, port, ch, qMin(from->date(), until->date()),
                                                   qMax(from->date(), until->date()), valid, persist, submit))
-            summary->setText("请确认同一设备已登录并接通数据通道。查询进行中请稍候，中断后请重连。");
+            summary->setText(
+                ui::text("请确认同一设备已登录并接通数据通道。查询进行中请稍候，中断后请重连。"));
     });
 }
 
@@ -756,7 +757,7 @@ void Journal::viewDeviceHistory() {
         return;
     const QString ip = source->text().trimmed();
     const int ch = selectedChannel();
-    const QString empty = "所选日期、来源和通道没有已存设备记录。";
+    const QString empty = ui::text("所选日期、来源和通道没有已存设备记录。");
     if (!store.db.tables().contains("device_hourly")) {
         summary->setText(empty);
         return;
@@ -792,7 +793,7 @@ void Journal::viewDeviceHistory() {
     if (results.isEmpty())
         return summary->setText(empty);
     if (results.size() > 8784)
-        return summary->setText("超过 8784 行，请缩短日期范围或指定来源和通道。");
+        return summary->setText(ui::text("超过 8784 行，请缩短日期范围或指定来源和通道。"));
     auto *dialog = new QDialog(this);
     dialog->setObjectName("statisticsHistoryDialog");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -815,8 +816,8 @@ void Journal::viewDeviceHistory() {
     save->setObjectName("statisticsHistoryExport");
     body->addWidget(save, 0, Qt::AlignRight);
     connect(save, &QPushButton::clicked, dialog, [this, dialog, bytes, user = store.operatorName] {
-        const auto path =
-            QFileDialog::getSaveFileName(dialog, "导出设备小时统计", "device-hourly.csv", "CSV (*.csv)");
+        const auto path = QFileDialog::getSaveFileName(dialog, ui::text("导出设备小时统计"),
+                                                       "device-hourly.csv", "CSV (*.csv)");
         if (!path.isEmpty() && user == store.operatorName && Operators::allowed(store.permissions, 5) &&
             !tofu::writeFile(path, bytes, false))
             QMessageBox::warning(dialog, "导出失败", "设备记录导出失败。");
@@ -860,7 +861,7 @@ void Journal::showAlarm(qint64 id) {
             one.addBindValue(id);
             if (!one.exec() || !one.next()) {
                 refresh();
-                summary->setText("找不到该告警记录");
+                summary->setText(ui::text("找不到该告警记录"));
                 return;
             }
             auto date = QDate::fromString(one.value(0).toString(), Qt::ISODate);
@@ -884,7 +885,7 @@ void Journal::showAlarm(qint64 id) {
         showEvent();
         return;
     }
-    summary->setText("告警位置已更新，请重试");
+    summary->setText(ui::text("告警位置已更新，请重试"));
 }
 bool Journal::validRange() const {
     return (logs && (!fromEnabled->isChecked() || !untilEnabled->isChecked())) ||
@@ -1106,19 +1107,29 @@ void Journal::deleteStatistics(bool all) {
     };
     const auto before = snapshot();
     if (before.first <= 0) {
-        summary->setText(before.first < 0 ? "读取本机统计失败。"
-                         : all || address.isEmpty() ? "没有可删除的本机统计。"
-                                                   : "没有匹配的本机统计，请填写完整来源地址。");
+        summary->setText(ui::text(before.first < 0           ? "读取本机统计失败。"
+                                  : all || address.isEmpty() ? "没有可删除的本机统计。"
+                                                             : "没有匹配的本机统计，请填写完整来源地址。"));
         return;
     }
-    const QString scope =
-        all ? "所有日期、所有通道和所有来源，忽略当前筛选条件"
-            : QString(split ? "仅 %1 和 %2 两日，%3，%4" : "%1 至 %2，%3，%4")
-                  .arg(begin.toString(Qt::ISODate), end.toString(Qt::ISODate), channelLabel(bound),
-                       address.isEmpty() ? "所有来源" : "来源完全匹配 " + address);
-    QMessageBox confirm(QMessageBox::Warning, all ? "清空全部本机统计" : "按条件删除本机统计",
-                        QString("将永久删除 %1 条本机统计报文及对应的小时汇总。\n%2\n"
-                                "告警和逐帧识别记录会保留。是否继续？").arg(before.first).arg(scope),
+    const auto scopeText = [&](bool display) {
+        const auto caption = [display](const QString &s) { return display ? ui::text(s) : s; };
+        if (all)
+            return caption("所有日期、所有通道和所有来源，忽略当前筛选条件");
+        const auto channelName = display     ? channelLabel(bound)
+                                 : bound < 0 ? QString("全部通道")
+                                 : bound     ? QString("通道 %1").arg(bound)
+                                             : QString("未绑定通道");
+        return caption(split ? "仅 %1 和 %2 两日，%3，%4" : "%1 至 %2，%3，%4")
+            .arg(begin.toString(Qt::ISODate), end.toString(Qt::ISODate), channelName,
+                 address.isEmpty() ? caption("所有来源") : caption("来源完全匹配 ") + address);
+    };
+    const QString scope = scopeText(false); // Audit records retain their original language.
+    QMessageBox confirm(QMessageBox::Warning, ui::text(all ? "清空全部本机统计" : "按条件删除本机统计"),
+                        ui::text("将永久删除 %1 条本机统计报文及对应的小时汇总。\n%2\n"
+                                 "告警和逐帧识别记录会保留。是否继续？")
+                            .arg(before.first)
+                            .arg(scopeText(true)),
                         QMessageBox::Yes | QMessageBox::No, this);
     confirm.setTextFormat(Qt::PlainText);
     confirm.setDefaultButton(QMessageBox::No);
@@ -1134,14 +1145,14 @@ void Journal::deleteStatistics(bool all) {
     if (snapshot() != before) {
         store.db.rollback();
         refresh();
-        summary->setText("统计记录已变化，未删除。请重新确认。");
+        summary->setText(ui::text("统计记录已变化，未删除。请重新确认。"));
         return;
     }
     auto removed = run("DELETE FROM event", "stamp");
     if (!removed.isActive() || removed.numRowsAffected() != before.first ||
         !run("DELETE FROM hourly", "hour").isActive() || !store.db.commit()) {
         store.db.rollback();
-        summary->setText("删除失败，统计数据未更改。");
+        summary->setText(ui::text("删除失败，统计数据未更改。"));
         return;
     }
     store.log("用户操作", QString("删除本机统计 %1 条，%2").arg(before.first).arg(scope), {},
@@ -1196,7 +1207,7 @@ void Journal::refresh() {
         for (auto *b : {first, last, next, prev, jump})
             b->setEnabled(false);
         position->clear();
-        summary->setText("开始日期不能晚于结束日期");
+        summary->setText(ui::text("开始日期不能晚于结束日期"));
         if (chart)
             chart->hide();
         if (ack)
@@ -1447,7 +1458,7 @@ void Journal::deleteLogs(bool filtered) {
         refresh();
     auto *selected = rows->item(rows->currentRow(), 0);
     if (!filtered && (!selected || !selected->isSelected())) {
-        summary->setText("请先选择一条日志");
+        summary->setText(ui::text("请先选择一条日志"));
         return;
     }
     auto scope = [&]() {
@@ -1469,7 +1480,7 @@ void Journal::deleteLogs(bool filtered) {
     } else
         ids << selected->data(Qt::UserRole).toLongLong();
     if (ids.isEmpty()) {
-        summary->setText("没有符合筛选条件的日志");
+        summary->setText(ui::text("没有符合筛选条件的日志"));
         return;
     }
     const auto title = ui::text(filtered ? "清空筛选结果" : "删除所选日志");
@@ -1502,7 +1513,7 @@ void Journal::deleteLogs(bool filtered) {
     }
     if (!store.db.commit()) {
         store.db.rollback();
-        summary->setText("日志删除失败");
+        summary->setText(ui::text("日志删除失败"));
         return;
     }
     refresh();

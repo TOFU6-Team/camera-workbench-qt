@@ -426,7 +426,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     });
     connect(halt, &QPushButton::clicked, this, [this] {
         clearMedia();
-        notice->setText("已停止回放");
+        notice->setText(ui::text("已停止回放"));
     });
     connect(remove, &QPushButton::clicked, this, [this] { moveToBin(false); });
     connect(clearList, &QPushButton::clicked, this, [this] { moveToBin(true); });
@@ -462,7 +462,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         const auto revision = queryRevision;
         const auto action = QStringLiteral("下载") + mediaType();
         const int selectedChannel = channelNumber->currentIndex();
-        const QString directory = QFileDialog::getExistingDirectory(this, "选择本地下载目录");
+        const QString directory = QFileDialog::getExistingDirectory(this, ui::text("选择本地下载目录"));
         if (directory.isEmpty() || !stillSelected(revision, paths))
             return;
         exporting = true;
@@ -475,7 +475,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
                     exporting = false;
                     syncMediaActions();
                     notice->setText(
-                        QString("已复制 %1 / %2 个，跳过同名或不可用文件").arg(copied).arg(total));
+                        ui::text("已复制 %1 / %2 个，跳过同名或不可用文件").arg(copied).arg(total));
                     notice->setToolTip(notice->text());
                     if (copied)
                         emit userAction(action + QString("，已复制 %1 / %2 个").arg(copied).arg(total),
@@ -497,7 +497,7 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         }));
     });
     connect(choose, &QPushButton::clicked, this, [this] {
-        const QString dir = QFileDialog::getExistingDirectory(this, "选择媒体目录", folder);
+        const QString dir = QFileDialog::getExistingDirectory(this, ui::text("选择媒体目录"), folder);
         if (!dir.isEmpty()) {
             setFolder(dir);
             refresh();
@@ -505,8 +505,9 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     });
     connect(browse, &QPushButton::clicked, this, [this] {
         const QString file = QFileDialog::getOpenFileName(
-            this, "打开本地媒体", folder,
-            "媒体 (*.mp4 *.mkv *.mov *.avi *.ts *.flv *.m4v *.h264 *.h265 *.jpg *.jpeg *.png *.bmp)");
+            this, ui::text("打开本地媒体"), folder,
+            ui::text(
+                "媒体 (*.mp4 *.mkv *.mov *.avi *.ts *.flv *.m4v *.h264 *.h265 *.jpg *.jpeg *.png *.bmp)"));
         if (!file.isEmpty())
             open(file);
     });
@@ -587,14 +588,14 @@ Review::Review(QWidget *parent) : QWidget(parent) {
             play(qMin(duration - 1, duration * progress->value() / 10000));
     });
     connect(progress, &QSlider::sliderMoved, this, [this](int value) {
-        clock->setText(photosOnly() && !video ? QString("第 %1 张").arg(value + 1)
+        clock->setText(photosOnly() && !video ? ui::text("第 %1 张").arg(value + 1)
                                               : clockText(duration * value / 10000));
     });
     connect(&channel, &Channel::frame, this, &Review::draw);
     connect(&channel, &Channel::ended, this, [this](bool natural) {
         if (natural)
             position = duration;
-        toggle->setText("播放");
+        toggle->setText(ui::text("播放"));
         updateTime();
     });
     connect(&channel, &Channel::status, this,
@@ -658,7 +659,7 @@ void Review::refresh() {
     QSignalBlocker block(files);
     listedFiles.clear();
     files->setRowCount(0);
-    total->setText("共找到 0 个");
+    total->setText(ui::text("共找到 0 个"));
     if (folder.isEmpty()) {
         clearMedia();
         return;
@@ -805,14 +806,14 @@ void Review::refresh() {
         auto *cell = new QTableWidgetItem(info.fileName());
         cell->setData(Qt::UserRole, info.absoluteFilePath());
         cell->setCheckState(Qt::Unchecked);
-        cell->setToolTip(QString("单击勾选，双击打开\n") + info.fileName().toHtmlEscaped() + "\n" +
+        cell->setToolTip(ui::text("单击勾选，双击打开\n") + info.fileName().toHtmlEscaped() + "\n" +
                          info.lastModified().toString("yyyy-MM-dd HH:mm:ss"));
         files->setItem(row, 0, cell);
         if (location == info.absoluteFilePath())
             files->setCurrentCell(row, 0);
     }
-    total->setText(files->rowCount() == 5000 ? "最近 5000 个"
-                                             : QString("共找到 %1 个").arg(files->rowCount()));
+    total->setText(files->rowCount() == 5000 ? ui::text("最近 5000 个")
+                                             : ui::text("共找到 %1 个").arg(files->rowCount()));
     if (files->currentRow() < 0 && !location.isEmpty())
         clearMedia();
     syncMediaActions();
@@ -826,7 +827,7 @@ void Review::changeRow(int increment) {
 
 void Review::stop() {
     slides.stop();
-    toggle->setText("播放");
+    toggle->setText(ui::text("播放"));
     channel.stop();
     channel.waitForStop(0);
     if (probe.state() != QProcess::NotRunning) {
@@ -850,7 +851,7 @@ void Review::clearMedia() {
     save->setEnabled(false);
     progress->setEnabled(false);
     syncMediaActions();
-    notice->setText("选择录像或图片开始回放");
+    notice->setText(ui::text("选择录像或图片开始回放"));
 }
 
 void Review::open(const QString &file) {
@@ -879,7 +880,7 @@ void Review::open(const QString &file) {
             reader.setAutoTransform(true);
             draw(reader.read());
         }
-        notice->setText(current.isNull() ? QString("图片过大或无法读取")
+        notice->setText(current.isNull() ? ui::text("图片过大或无法读取")
                                          : QString("%1 × %2    %3")
                                                .arg(size.width())
                                                .arg(size.height())
@@ -912,14 +913,14 @@ void Review::play(qint64 ms) {
     source.audio = true;
     source.hardware = selectedDecoder();
     if (channel.start(source, tool("ffmpeg", preferred)))
-        toggle->setText("暂停");
+        toggle->setText(ui::text("暂停"));
 }
 
 void Review::pause() {
     position = channel.playbackMs();
     channel.stop();
     channel.waitForStop(0);
-    notice->setText("已暂停    " + QFileInfo(location).fileName());
+    notice->setText(ui::text("已暂停    ") + QFileInfo(location).fileName());
 }
 
 void Review::updateTime() {
@@ -927,8 +928,8 @@ void Review::updateTime() {
         return;
     if (photosOnly() && !video) {
         const int row = files->currentRow();
-        clock->setText(QString("第 %1 张").arg(row + 1));
-        end->setText(QString("共 %1 张").arg(files->rowCount()));
+        clock->setText(ui::text("第 %1 张").arg(row + 1));
+        end->setText(ui::text("共 %1 张").arg(files->rowCount()));
         progress->setValue(qMax(0, row));
         return;
     }
