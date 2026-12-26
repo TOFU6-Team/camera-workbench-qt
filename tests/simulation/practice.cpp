@@ -161,6 +161,57 @@ int main(int argc, char **argv) {
     button("practiceEvents");
     CHECK(!tofu->isVisible());
     button("practicePreview");
+    // Exercise the original 48M form through the wire, including a rejected
+    // change. The dialog must name exactly this session's simulated endpoint.
+    auto *tabs = tofu->findChild<QTabWidget *>("tofuPages");
+    CHECK(tabs);
+    tabs->setCurrentIndex(5);
+    auto *read = tofu->findChild<QPushButton *>("protocolImageRead");
+    auto *apply = tofu->findChild<QPushButton *>("protocolImageApply");
+    auto *info = tofu->findChild<QLabel *>("protocolImageInfo");
+    auto *state = tofu->findChild<QLabel *>("protocolImageStatus");
+    auto *field = tofu->findChild<QComboBox *>("protocolImageField");
+    auto *value = tofu->findChild<QComboBox *>("protocolImageValue");
+    CHECK(read && apply && info && field && value && state);
+    auto refresh = [&] {
+        read->click();
+        return waitFor([&] { return read->isEnabled() && !state->text().contains("正在读取"); });
+    };
+    auto write = [&](int wanted) {
+        value->setCurrentIndex(wanted);
+        if (!apply->isEnabled()) {
+            qCritical() << "write blocked" << info->text() << state->text();
+            return false;
+        }
+        QTimer review;
+        QObject::connect(&review, &QTimer::timeout, &review, [&] {
+            auto *confirm = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+            if (!confirm || !confirm->isVisible())
+                return;
+            review.stop();
+            if (!confirm->text().contains(QString("127.0.0.1:%1").arg(d)) ||
+                confirm->defaultButton() != confirm->button(QMessageBox::Cancel))
+                qFatal("Unexpected destination or confirmation default");
+            confirm->button(QMessageBox::Yes)->click();
+        });
+        review.start(10);
+        apply->click();
+        if (review.isActive())
+            return false;
+        const bool ok = refresh();
+        qInfo() << "field" << field->currentText() << value->currentText() << state->text() << info->text();
+        return ok;
+    };
+    CHECK(refresh());
+    CHECK(write(1) && state->text().contains("值一致"));
+    fault->setCurrentIndex(2);
+    CHECK(write(2) && state->text().contains("不同") && info->text().contains("红外"));
+    fault->setCurrentIndex(0);
+    field->setCurrentIndex(1);
+    auto *model = tofu->findChild<QLabel *>("protocolModel");
+    CHECK(model && write(6) && state->text().contains("值一致") && model->text().contains("鸟类"));
+    capture(&window, "model-readback.png");
+    tabs->setCurrentIndex(0);
     button("practiceAI");
     auto *ai = window.findChild<LocalAIPage *>();
     CHECK(ai->isVisible() && ai->findChild<QComboBox *>("aiSource")->currentIndex() == 1);
@@ -198,6 +249,8 @@ int main(int argc, char **argv) {
     button("practiceReconnect");
     CHECK(waitFor([&] { return logins >= 2 && frames > old + 1 && tofu->hasPreview(); }));
     CHECK(fault->currentIndex() == 0 && !trap.hasPendingConnections());
+    tabs->setCurrentIndex(5);
+    CHECK(refresh() && model->text().contains("鸟类"));
     window.close();
     CHECK(!tofu->connectedPort());
     qInfo() << "PASS startup, isolation, dual login, frames, alarm archive, read-only window and recovery";
