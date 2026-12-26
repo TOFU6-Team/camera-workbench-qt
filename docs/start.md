@@ -132,6 +132,26 @@ build/bin/camera unpack ./local/session.bin ./local/frames --json
 
 上例 IP 仅用于展示语法。登录脚本可使用 `query IP --user NAME --password-stdin --json`，通过管道传入一行密码。查询退出码为 0 表示两帧均有效，1 表示无读数，2 表示输入错误，3 表示部分读数，130 表示取消。Windows 下可使用 `build\bin\camera.exe`。
 
+### 让外部脚本取消查询
+
+脚本需要随时取消查询时，可在 IP 后加 `--cancel-on-eof`。父进程在查询期间保持标准输入管道的写端打开，取消时关闭写端。正在等待应答的查询会断开连接，退出码为 130，不输出部分结果。此方式也适用于没有控制台的 Windows 脚本。
+
+```python
+import subprocess
+
+# program 是本地 camera 可执行文件的路径，ip 是已授权的单台设备地址。
+def start_query(program, ip):
+    return subprocess.Popen(
+        [program, "query", ip, "--cancel-on-eof", "--json"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+
+# 调用方需要取消时执行 process.stdin.close()。
+# 正常查询可先读取 process.stdout.read()，再 process.wait() 并关闭管道。
+```
+
+如需登录，在选项后加 `--user NAME --password-stdin`，写入一行密码后调用 `flush()`，保持写端打开。Python 的 `communicate()` 会关闭标准输入，请勿在等待正常结果时提前调用。启动时管道已关闭会直接返回 130，终端或普通文件会返回 2。不加此选项时，原有密码输入和键盘中断方式保持不变。
+
 ## 进一步阅读
 
 - [设备查询与参数协议](device.md) · [48M、图像导入与波段调度](tofu.md)

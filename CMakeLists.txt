@@ -210,6 +210,8 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
            "${CMAKE_CURRENT_SOURCE_DIR}/tests/device/${TEST_SCRIPT}.py" ${params} "$<TARGET_FILE:camera>")
       endif()
     endforeach()
+    cw_test(verify_pipe "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/device/verify.py"
+       --binary "$<TARGET_FILE:camera>" --cancel-on-eof)
   endif()
   option(CAMERA_MEDIA_TESTS "Test FFmpeg, generated scenes and loopback RTSP" OFF)
   option(CAMERA_VIDEO16_TEST "Preview, capture and decode recordings from 16 synthetic sources" OFF)

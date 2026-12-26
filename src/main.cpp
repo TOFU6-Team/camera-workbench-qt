@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
             print("TOFU6指挥系统 " WORKBENCH_VERSION "\n"
                   "camera [--simulate | --read-only | --video | --device | --tofu | --ai | --lab]\n"
                   "camera --map LONGITUDE LATITUDE ZOOM\n"
-                  "camera query IP [--user NAME --password-stdin] [--json]\n"
+                  "camera query IP [--cancel-on-eof] [--user NAME --password-stdin] [--json]\n"
                   "camera demo [--json]\ncamera inspect [HEX] [--json]\n"
                   "camera unpack STREAM NEW_DIRECTORY [--json]");
             return 0;
