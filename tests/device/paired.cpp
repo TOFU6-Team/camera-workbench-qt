@@ -1,6 +1,7 @@
 // Exercise the real Workbench signal bindings against two loopback TCP peers.
 #include "../callback_guard.h"
 #include "desk/ConsoleStyle.h"
+#include "desk/AlarmDefaults.h"
 #include "desk/Fleet.h"
 #include "desk/Workbench.h"
 #include "control_peer.h"
@@ -333,6 +334,22 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, scratch.path());
     app.setOrganizationName("CameraWorkbenchTests");
     app.setApplicationName("PairedSession");
+    {
+        QSettings previous(scratch.filePath("previous.ini"), QSettings::IniFormat);
+        clientDefaults::initializeAlarmSource(previous, false);
+        if (!previous.allKeys().isEmpty())
+            return 1;
+        previous.setValue("video/alarmPhoto", true);
+        clientDefaults::initializeAlarmSource(previous, true);
+        if (previous.contains("desktop/imageAlarmStyle"))
+            return 1;
+        previous.setValue("desktop/imageAlarmStyle", 0);
+        clientDefaults::initializeAlarmSource(previous, true);
+        if (previous.value("desktop/imageAlarmStyle").toInt() != 0)
+            return 1;
+        QSettings fresh;
+        clientDefaults::initializeAlarmSource(fresh, true);
+    }
     app.setStyle(QStyleFactory::create("Fusion"));
     console::theme();
     if (!checkControlInterleaving()) {
@@ -457,8 +474,17 @@ int main(int argc, char **argv) {
         const QString folder = scratch.filePath("alarms");
         QSettings().setValue("media/alarmPhoto", folder);
         auto *photoGap = window.findChild<QSpinBox *>("desktop/alarmPhotoGap");
-        if (!style || !save || !alerts || !photoGap || style->currentIndex() != 0 || save->isChecked())
+        auto *movie = window.findChild<QCheckBox *>("videoAlarmMovie");
+#ifdef Q_OS_WIN
+        constexpr int expectedStyle = 1;
+#else
+        constexpr int expectedStyle = 0;
+#endif
+        if (!style || !save || !movie || !alerts || !photoGap || style->currentIndex() != expectedStyle ||
+            save->isChecked() || movie->isChecked())
             return fail("alarm defaults");
+        style->setCurrentIndex(0);
+        qInfo() << "PASS alarm source defaults, existing settings preserved and capture disabled";
         photoGap->setValue(5);
         int count = alerts->rowCount();
         auto *controller = window.findChild<DevicePage *>();

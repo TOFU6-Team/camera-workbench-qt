@@ -64,6 +64,55 @@ bool imageControls(const QString &screens) {
         return sent.size() == 1 && sent.takeFirst() == query && decoder.feed(tofu::request(5, o)) &&
                read->isEnabled();
     };
+    {
+        QTcpServer server;
+        CHECK(server.listen(QHostAddress::LocalHost, 0));
+        QTcpSocket client;
+        client.connectToHost(QHostAddress::LocalHost, server.serverPort());
+        CHECK(until([&] { return server.hasPendingConnections() &&
+                                client.state() == QAbstractSocket::ConnectedState; }));
+        auto *peer = server.nextPendingConnection();
+        CHECK(peer);
+        auto lenses = [&](const QJsonValue &visible, const QJsonValue &infrared) {
+            read->click();
+            CHECK(!read->isEnabled() && !info->text().contains("可见光上限") && sent.size() == 1);
+            CHECK(client.write(sent.takeFirst()) == query.size());
+            CHECK(until([&] { return peer->bytesAvailable() >= query.size(); }) && peer->readAll() == query);
+            const auto frame = tofu::request(5, {{"ControlType", "ImageSetting"}, {"MaxVisFL", visible},
+                                                 {"MaxIRFL", infrared}});
+            for (const auto &chunk : {frame.left(5), frame.mid(5)}) {
+                CHECK(!read->isEnabled() && peer->write(chunk) == chunk.size());
+                CHECK(until([&] { return client.bytesAvailable() >= chunk.size(); }));
+                CHECK(decoder.feed(client.readAll()));
+            }
+            return read->isEnabled() && !write->isEnabled() && sent.isEmpty() && decoder.complete();
+        };
+        CHECK(lenses("30x2M+120", "5xU100"));
+        CHECK(info->text().contains("30x2M+120（比值 4.0）") && info->text().contains("5xU100（比值 20.0）"));
+        // The reply arrives between event-loop iterations. Wait for the scroll
+        // area's layout to fit the wrapped lens information before capturing it.
+        CHECK(until([&] { return info->isVisible() && info->heightForWidth(info->width()) > 0 &&
+                                 info->height() >= info->heightForWidth(info->width()); }));
+        CHECK(page.grab().save(QDir(screens).filePath("lens-models.png")));
+        CHECK(lenses("20x4M43", "3xS20"));
+        CHECK(info->text().contains("20x4M43（比值 2.2）") && info->text().contains("3xS20（比值 6.7）") &&
+              !info->text().contains("30x2M+120") && !info->text().contains("5xU100"));
+        CHECK(lenses("0x2M+120", "5xU100"));
+        CHECK(info->text().contains("可见光上限 —") && info->text().contains("5xU100（比值 20.0）"));
+        for (const auto &bad : QList<QPair<QString, QString>>{{"5xU100", "30x2M+120"},
+                                                              {"a30x2M+120", "5xS100\n"},
+                                                              {"30x2M++120", "00xU100"},
+                                                              {"4294967296x2M120", "5xU4294967296"},
+                                                              {QString(33, '1') + "x2M3", "5xX100"}}) {
+            CHECK(lenses(bad.first, bad.second));
+            CHECK(info->text().endsWith("可见光上限 — · 红外上限 —"));
+        }
+        CHECK(lenses("75.3", 50) && info->text().endsWith("可见光上限 75.3 · 红外上限 50"));
+        CHECK(lenses("30x2M+120", "5xU100"));
+        CHECK(refresh({{"ControlType", "ImageSetting"}, {"ImageCode", 1}}) &&
+              info->text().endsWith("可见光上限 — · 红外上限 —") && !write->isEnabled());
+        qInfo() << "PASS loopback lens identifiers, ratios, invalid values and stale field clearing";
+    }
     auto respond = [&](bool yes, std::function<void()> before = {}) {
         QTimer::singleShot(15, &page, [=] {
             auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());

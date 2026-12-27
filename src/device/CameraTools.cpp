@@ -19,6 +19,30 @@ QPushButton *key(const QString &text, const QString &id) {
 QString rootKey(const QString &address) {
     return "camera/" + address + "/";
 }
+// Old installations saved only edited cells and acknowledgements. Choose one
+// default order for the entire table before the first write (or last removal).
+bool sequentialPresets(QSettings &settings, const QString &address, bool remember = false) {
+#ifdef Q_OS_WIN
+    if (address.isEmpty())
+        return true;
+    settings.beginGroup(rootKey(address));
+    const auto order = settings.value("presetOrder");
+    bool sequential = order.toString() == "1-20";
+    if (!order.isValid()) {
+        const auto groups = settings.childGroups();
+        sequential = !groups.contains("preset") && !groups.contains("presetAck");
+        if (remember)
+            settings.setValue("presetOrder", sequential ? "1-20" : "legacy");
+    }
+    settings.endGroup();
+    return sequential;
+#else
+    Q_UNUSED(settings)
+    Q_UNUSED(address)
+    Q_UNUSED(remember)
+    return false;
+#endif
+}
 // This editor models a local loopback only. It has no reference to CameraTools or its transport.
 QGroupBox *querySimulator() {
     auto *box = new QGroupBox(ui::text("本机模拟 · 不向设备发送"));
@@ -198,8 +222,10 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
         item->setData(Qt::UserRole, value);
         item->setText(value);
         item->setToolTip(value);
-        QSettings().setValue(rootKey(address) + QString("preset/%1/%2").arg(item->row()).arg(item->column()),
-                             value);
+        QSettings settings;
+        sequentialPresets(settings, address, true);
+        settings.setValue(rootKey(address) + QString("preset/%1/%2").arg(item->row()).arg(item->column()),
+                          value);
         showPresetMark(item->row());
     });
 
@@ -378,10 +404,13 @@ void CameraTools::showPresetMark(int row) {
 void CameraTools::restoreRows() {
     const QSignalBlocker guard(presets);
     QSettings settings;
+    const bool sequential = sequentialPresets(settings, address);
     for (int row = 0; row < 20; ++row) {
         const auto key = rootKey(address) + QString("preset/%1/").arg(row);
-        const QString id = QString::number(row < 2 ? 100 + row : row);
-        const QString name = row == 0 ? "Reset position" : row == 1 ? "Focus Calibration" : "Preset" + id;
+        const QString id = QString::number(sequential ? row + 1 : row < 2 ? 100 + row : row);
+        const QString name = !sequential && row == 0 ? "Reset position"
+                             : !sequential && row == 1 ? "Focus Calibration"
+                                                       : "Preset" + id;
         for (int col = 0; col < 2; ++col) {
             auto text = settings.value(key + QString::number(col), col == 0 ? id : name).toString();
             auto *item = new QTableWidgetItem(text);
@@ -531,10 +560,12 @@ bool CameraTools::receive(int code, const QByteArray &data, const QString &error
         if (active == Preset && presetColumn != 2 && !data.isEmpty() && data.front() == 0 && presetRow >= 0 &&
             presets->item(presetRow, 0)->text().toInt() == presetNumber) {
             const auto key = presetMark(presetNumber);
+            QSettings settings;
+            sequentialPresets(settings, address, true);
             if (presetColumn == 3)
-                QSettings().setValue(key, true);
+                settings.setValue(key, true);
             else
-                QSettings().remove(key);
+                settings.remove(key);
             showPresetMark(presetRow);
         }
         if (active == Speed) {

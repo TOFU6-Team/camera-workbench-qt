@@ -5,6 +5,7 @@
 #include <QCryptographicHash>
 #include "CameraTools.h"
 #include "DeviceSettings.h"
+#include "ParameterFile.h"
 #include "DeviceWire.h"
 #include "FenceEditor.h"
 #include "AcquisitionSetup.h"
@@ -25,6 +26,7 @@
 #include <QComboBox>
 #include <QDateTime>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -38,11 +40,13 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScreen>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <algorithm>
 
 using namespace CameraWire;
 
@@ -449,6 +453,7 @@ class DevicePanel : public QWidget {
                 reportStatus(wasOnline ? "连接中断" : "会话失败");
             status->setText(userStopped ? (wasOnline ? "已断开" : "已取消")
                                         : message + (lastError.isEmpty() ? QString() : "    ·    " + lastError));
+            discardDrafts();
             enableTools(false);
             lockHost(false);
             loggedIn = false;
@@ -580,6 +585,7 @@ class DevicePanel : public QWidget {
             return;
         stopMotion();
         ++generation;
+        discardDrafts();
         monitorTarget = dest;
         resetAreaSelection();
         syncMonitor();
@@ -762,6 +768,7 @@ class DevicePanel : public QWidget {
 
     void interruptMotion() {
         ++generation;
+        discardDrafts();
         if (monitor)
             monitor->tools->cancelConfirmation();
         stopMotion();
@@ -817,6 +824,10 @@ class DevicePanel : public QWidget {
     QList<QLabel *> values;
     QMap<int, QByteArray> cache, queryFrames;
     QListWidget *catalogList = new QListWidget;
+    ParameterFile::Groups drafts;
+    QPushButton *saveGroups = button(ui::english() ? "Save settings…" : "保存配置…");
+    QPushButton *loadGroups = button(ui::english() ? "Load settings…" : "载入配置…");
+    QPushButton *discard = button(ui::english() ? "Discard drafts" : "清除待确认项");
     QPushButton *read = button("读取此项"), *readAll = button("读取全部"), *apply = button("确认修改…");
     QLabel *note = caption(""), *raw = caption(""), *settingTitle = caption("");
     QMap<int, QToolButton *> parameterGroups;
@@ -929,7 +940,21 @@ class DevicePanel : public QWidget {
         catalogList->setMinimumWidth(ui::english() ? 240 : 178);
         catalogList->setMaximumWidth(ui::english() ? 280 : 230);
         catalogList->setCurrentRow(0);
-        h->addWidget(catalogList);
+        auto *side = new QVBoxLayout;
+        auto *actions = new QHBoxLayout;
+        saveGroups->setObjectName("deviceSaveGroups");
+        loadGroups->setObjectName("deviceLoadGroups");
+        discard->setObjectName("deviceDiscardGroups");
+        discard->hide();
+        actions->addWidget(saveGroups);
+        actions->addWidget(loadGroups);
+        side->addLayout(actions);
+        side->addWidget(discard);
+        side->addWidget(catalogList, 1);
+        h->addLayout(side);
+        connect(saveGroups, &QPushButton::clicked, this, [this] { parameterFile(true); });
+        connect(loadGroups, &QPushButton::clicked, this, [this] { parameterFile(false); });
+        connect(discard, &QPushButton::clicked, this, [this] { discardDrafts(); });
         auto *v = new QVBoxLayout;
         auto *groups = new QHBoxLayout;
         auto addGroup = [this, groups](int code, const QString &name, const QString &title) {
@@ -1005,6 +1030,106 @@ class DevicePanel : public QWidget {
     }
 
     int selected() const { return catalogList->currentItem()->data(Qt::UserRole).toInt(); }
+
+    void markDrafts() {
+        discard->setVisible(!drafts.isEmpty());
+        for (int i = 0; i < catalogList->count(); ++i) {
+            auto *item = catalogList->item(i);
+            const auto code = item->data(Qt::UserRole).toInt();
+            const bool staged = drafts.contains(code);
+            item->setData(Qt::BackgroundRole, staged ? QVariant(QColor("#ffe3a2")) : QVariant());
+            item->setData(Qt::ForegroundRole, staged ? QVariant(QColor("#42300b")) : QVariant());
+            auto font = item->font();
+            font.setBold(staged);
+            item->setFont(font);
+            item->setToolTip(ui::text(commandName(code)) +
+                             (staged ? (ui::english() ? " · Pending" : " · 待确认") : ""));
+        }
+    }
+
+    void discardDrafts(int code = 0) {
+        if (drafts.isEmpty() || (code && !drafts.contains(code)))
+            return;
+        if (code)
+            drafts.remove(code);
+        else
+            drafts.clear();
+        markDrafts();
+        if (!code || code == selected())
+            showSetting();
+    }
+
+    void parameterFile(bool saving) {
+        const bool en = ui::english();
+        const auto revision = generation;
+        auto available = [&] {
+            return revision == generation && connected && !queryOnly && loggedIn && announced &&
+                   !userStopped && session.idle() && !pendingMaintenance && !pendingQuery &&
+                   !moving && !cameraBusy() && !firmware && !editingFence;
+        };
+        if (!available()) {
+            status->setText(en ? "Log in and wait for the current operation to finish." :
+                                 "请登录设备，等待当前操作完成。");
+            return;
+        }
+        const auto before = cache;
+        auto groups = ParameterFile::snapshot(before);
+        if (groups.isEmpty()) {
+            status->setText(en ? "Read device settings first." : "请先读取需要保存或比对的参数。");
+            return;
+        }
+        auto choose = [&] {
+            QFileDialog file(this, saving ? saveGroups->text() : loadGroups->text());
+            file.setOption(QFileDialog::DontUseNativeDialog);
+            file.setAcceptMode(saving ? QFileDialog::AcceptSave : QFileDialog::AcceptOpen);
+            file.setFileMode(saving ? QFileDialog::AnyFile : QFileDialog::ExistingFile);
+            file.setNameFilter("TOFU6 (*.json)");
+            file.setDefaultSuffix("json");
+            const auto area = file.screen()->availableGeometry().size();
+            file.resize(file.size().boundedTo(area - QSize(38, 56)));
+            if (saving)
+                file.selectFile("TOFU6-parameters.json");
+            return file.exec() == QDialog::Accepted ? file.selectedFiles().value(0) : QString();
+        };
+        if (!saving) {
+            const auto path = choose();
+            if (path.isEmpty())
+                return;
+            groups = ParameterFile::load(path);
+            if (groups.isEmpty()) {
+                status->setText(en ? "Unable to read a TOFU6 configuration file." :
+                                     "无法读取配置。请使用 TOFU6 导出的 JSON 文件。");
+                return;
+            }
+        }
+        auto unchanged = [&] {
+            if (available() && std::all_of(groups.keyBegin(), groups.keyEnd(), [&](int code) {
+                    return before.value(code) == cache.value(code);
+                }))
+                return true;
+            status->setText(en ? "Session or readings changed. Read again." : "会话或读数已变化，请重新读取。");
+            return false;
+        };
+        if (!unchanged())
+            return;
+        const auto selection = ParameterFile::select(this, before, groups, saving);
+        if (selection.isEmpty() || !unchanged())
+            return;
+        if (saving) {
+            const auto path = choose();
+            if (!path.isEmpty() && unchanged())
+                status->setText(ParameterFile::save(path, selection)
+                    ? (en ? QString("Saved %1 groups. ") : QString("已保存 %1 组参数。")).arg(selection.size()) + path
+                    : (en ? "Could not save the file." : "保存失败，请检查文件路径和写入权限。"));
+            return;
+        }
+        drafts = selection;
+        markDrafts();
+        openParameter(drafts.firstKey());
+        showSetting();
+        status->setText((en ? QString("%1 drafts. Confirm each highlighted group and check the readback.")
+                            : QString("已载入 %1 组草稿，请逐组确认高亮项并核对读回。")).arg(drafts.size()));
+    }
 
     bool openParameter(int code) {
         for (int row = 0; row < catalogList->count(); ++row) {
@@ -1148,6 +1273,10 @@ class DevicePanel : public QWidget {
                               : "固件较旧或版本未知。更新后请手动恢复预览和录像。");
         if (code == 0x0B44 && !loggedIn)
             note->setText("请登录设备后修改雨刷模式。");
+        const auto staged = drafts.value(code);
+        if (!staged.isEmpty())
+            note->setText((ui::english() ? QString("Draft from file. Reading again discards it.\n")
+                                         : QString("文件草稿，尚未写入。重新读取将清除此项。\n")) + note->text());
         raw->setText("载荷    " + QString::fromLatin1(p.toHex(' ').toUpper()));
         for (const auto &f : current.fields) {
             QWidget *widget = nullptr;
@@ -1179,6 +1308,13 @@ class DevicePanel : public QWidget {
                     combo->addItem("未知值 " + QString::number(f.value), f.value);
                 combo->setCurrentIndex(combo->findData(f.value));
                 widget = combo;
+            }
+            if (!staged.isEmpty()) {
+                const int n = staged.at(editors.size());
+                if (auto *combo = qobject_cast<QComboBox *>(widget))
+                    combo->setCurrentIndex(combo->findData(n));
+                else
+                    qobject_cast<QSpinBox *>(widget)->setValue(n);
             }
             widget->setEnabled(editable);
             editors << widget;
@@ -1801,6 +1937,8 @@ class DevicePanel : public QWidget {
     }
 
     void enableTools(bool yes) {
+        saveGroups->setEnabled(yes && !pendingQuery && !queryOnly);
+        loadGroups->setEnabled(saveGroups->isEnabled());
         read->setEnabled(yes && !pendingQuery);
         readAll->setEnabled(yes && !pendingQuery);
         pad->setEnabled(yes);
@@ -1814,6 +1952,7 @@ class DevicePanel : public QWidget {
         mixRequested = false;
         zoomAge.invalidate();
         setFormat(false);
+        discardDrafts();
         cache.clear();
         queryFrames.clear();
         lastError.clear();
@@ -1879,6 +2018,7 @@ class DevicePanel : public QWidget {
     }
 
     void clearReading(int code) {
+        discardDrafts(code);
         cache.remove(code);
         queryFrames.remove(code);
         for (int i = 0; i < catalogList->count(); ++i) {
@@ -1934,6 +2074,7 @@ class DevicePanel : public QWidget {
             return;
         }
         if (mainDispatch && code == pendingMaintenance) {
+            discardDrafts(code);
             if (maintenance->factoryActive()) {
                 if (err.isEmpty() && factory::validValue(code, p)) {
                     cache[code] = p;
@@ -2059,6 +2200,7 @@ class DevicePanel : public QWidget {
             if (code == warningCode)
                 warn(0, {});
             const int previousAlgorithm = algorithm;
+            discardDrafts(code);
             cache[code] = p;
             if (code == 0x0E05 || code == 0x0B1E)
                 queryFrames[code] = frame;

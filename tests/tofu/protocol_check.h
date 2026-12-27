@@ -189,10 +189,15 @@ int checkTransmission() {
         tofu::request(0x22, {{"ControlType", "GetMinFocalLength"}, {"MinIRFL", ""}, {"MinVisFL", 9}}));
     VERIFY(until([&] { return out->text().contains("不同"); }) && ir->text().isEmpty() &&
            vis->text() == "9.0");
+    // The 3 s request timer and a separate coarse single-shot can fire in
+    // either order on Windows. Wait for the actual timeout transition.
+    QElapsedTimer timeout;
+    timeout.start();
     query->click();
-    VERIFY(expect(ask));
-    wait(3300);
-    VERIFY(out->text().contains("超时") && query->isEnabled());
+    VERIFY(!query->isEnabled() && expect(ask));
+    while (!query->isEnabled() && timeout.elapsed() < 4500)
+        wait(20);
+    VERIFY(timeout.elapsed() >= 2700 && out->text().contains("超时") && query->isEnabled());
     peer->write(reply);
     wait(40);
     VERIFY(vis->text() == "9.0");

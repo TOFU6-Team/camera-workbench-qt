@@ -6,6 +6,7 @@
 #include "device/DevicePage.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/Language.h"
+#include "desk/MonitorKeys.h"
 #include "desk/Fleet.h"
 #include <QNetworkProxy>
 #include <QtWidgets>
@@ -23,6 +24,17 @@ template<class F> bool until(F done) {
     for (int i = 0; i < 250 && !done(); ++i)
         wait(10);
     return done();
+}
+bool cropAligned(const QLabel *crop, const QGraphicsView *view) {
+    const auto area = view->viewport()->rect();
+    const auto box = crop->geometry();
+    if (!crop->isVisible() || !area.contains(box) || box.bottom() != area.bottom())
+        return false;
+#ifdef Q_OS_WIN
+    return box.right() == area.right();
+#else
+    return box.left() == (area.width() - box.width()) / 2;
+#endif
 }
 // A loopback peer may receive a heartbeat while returning a deliberately
 // fragmented frame. Queue its replies on that socket until the frame is whole.
@@ -63,6 +75,173 @@ QByteArray read(const QString &path) {
 
 #include "pairing.h"
 #include "protocol_check.h"
+
+int checkDirectionKeys() {
+    QTcpServer server;
+    VERIFY(server.listen(QHostAddress::LocalHost, 0));
+    const QString ip = "127.0.0.1";
+    QWidget monitor; // The monitor is hidden while the 48M control page is active.
+    MonitorKeys keys(&monitor, &monitor, [] { return false; }, [] { return false; });
+    keys.reload({});
+    bool allowed = true;
+    TofuPage page;
+    page.setTransmissionPermission([&] { return allowed; });
+    page.setMotionKeys(&keys);
+    page.resize(1320, 800);
+    page.show();
+    auto *tabs = page.findChild<QTabWidget *>("tofuPages");
+    auto *arm = page.findChild<QCheckBox *>("tofuArm");
+    auto *speed = page.findChild<QSpinBox *>("tofuSpeed");
+    auto *up = page.findChild<QPushButton *>("tofuMove8");
+    auto *view = page.findChild<QGraphicsView *>();
+    VERIFY(tabs && arm && speed && up && view && !arm->isChecked() && !keys.armed);
+    auto focus = [&] {
+        page.activateWindow();
+        view->setFocus();
+        return until([&] { return page.isActiveWindow() && view->hasFocus(); });
+    };
+    page.connectDevice(ip, server.serverPort());
+    VERIFY(until([&] { return server.hasPendingConnections() && arm->isEnabled(); }));
+    auto *peer = server.nextPendingConnection();
+    QByteArray received;
+    auto collect = [&] {
+        received += peer->readAll();
+        received.replace(tofu::request(17), QByteArray());
+    };
+    auto take = [&](const QByteArray &expected) {
+        if (!until([&] { collect(); return received.size() >= expected.size(); }) || received != expected)
+            return false;
+        received.clear();
+        return true;
+    };
+    auto quiet = [&] { wait(35); collect(); return received.isEmpty() && !up->isDown(); };
+    auto key = [&](int code, QEvent::Type type = QEvent::KeyPress, bool repeat = false,
+                   Qt::KeyboardModifiers mods = Qt::NoModifier) {
+        QKeyEvent event(type, code, mods, QString(), repeat);
+        QApplication::sendEvent(view, &event);
+    };
+    auto motion = [](QString bytes) {
+        return tofu::request(3, {{"ControlType", "SerialControl"}, {"SerialType", "PELCO_D"},
+                                 {"SerialData", QJsonObject{{"Data", bytes}, {"Lens", 7}}}});
+    };
+    const auto stop = motion("FF010000000001");
+    const auto north = motion("FF010008000D16");
+    VERIFY(take(tofu::request(5) + tofu::request(12) + tofu::request(14)) && focus());
+    speed->setValue(13);
+    arm->click();
+    keys.armed = true;
+    key(Qt::Key_W); // A data connection alone is insufficient.
+    VERIFY(quiet());
+    page.setBandSession(ip, true);
+    keys.armed = false;
+    key(Qt::Key_W);
+    keys.armed = true;
+    arm->click();
+    key(Qt::Key_W);
+    arm->click();
+    allowed = false;
+    key(Qt::Key_W);
+    allowed = true;
+    key(Qt::Key_W, QEvent::KeyPress, false, Qt::ControlModifier);
+    key(Qt::Key_W, QEvent::KeyPress, true);
+    key(Qt::Key_Q); // The monitor's lens shortcut must never move this PTZ.
+    speed->setFocus();
+    key(Qt::Key_W);
+    VERIFY(quiet() && focus());
+    const QList<QPair<int, QString>> directions{{Qt::Key_W, "FF010008000D16"}, {Qt::Key_S, "FF010010000D1E"},
+                                                {Qt::Key_A, "FF0100040D0012"}, {Qt::Key_D, "FF0100020D0010"}};
+    for (const auto &direction : directions) {
+        key(direction.first);
+        key(direction.first, QEvent::KeyRelease, true);
+        key(direction.first, QEvent::KeyPress, true);
+        key(direction.first, QEvent::KeyRelease);
+        VERIFY(take(motion(direction.second) + stop));
+    }
+    auto begin = [&] {
+        if (!focus())
+            return false;
+        key(Qt::Key_W);
+        return up->isDown() && take(north);
+    };
+    auto stopped = [&] {
+        if (!take(stop) || up->isDown())
+            return false;
+        key(Qt::Key_W, QEvent::KeyRelease);
+        return quiet();
+    };
+    VERIFY(begin());
+    key(Qt::Key_A);
+    VERIFY(stopped());
+    VERIFY(begin());
+    speed->setFocus();
+    VERIFY(stopped());
+    VERIFY(begin());
+    tabs->setCurrentIndex(1);
+    VERIFY(stopped());
+    key(Qt::Key_W);
+    VERIFY(quiet());
+    tabs->setCurrentIndex(0);
+    VERIFY(begin());
+    QDialog dialog(&page);
+    dialog.setModal(true);
+    dialog.show();
+    VERIFY(stopped());
+    key(Qt::Key_W);
+    VERIFY(quiet());
+    dialog.close();
+    VERIFY(begin());
+    QEvent away(QEvent::WindowDeactivate);
+    QApplication::sendEvent(&page, &away);
+    VERIFY(stopped());
+    VERIFY(begin());
+    up->setEnabled(false);
+    VERIFY(stopped());
+    key(Qt::Key_W);
+    VERIFY(quiet());
+    up->setEnabled(true);
+    VERIFY(begin());
+    allowed = false;
+    VERIFY(stopped());
+    allowed = true;
+    VERIFY(begin());
+    keys.armed = false;
+    VERIFY(stopped());
+    keys.armed = true;
+    VERIFY(begin());
+    page.setBandSession(ip, false);
+    VERIFY(stopped());
+    page.setBandSession(ip, true);
+    VERIFY(begin());
+    arm->click();
+    VERIFY(stopped());
+    arm->click();
+    VERIFY(begin());
+    VERIFY(stopped()); // No release event until the existing two-second limit fires.
+    QSettings settings;
+    const QString action = "desktop/monitorKey/top";
+    settings.setValue(action, "Y");
+    keys.reload({});
+    key(Qt::Key_W);
+    VERIFY(quiet() && focus());
+    key(Qt::Key_Y);
+    key(Qt::Key_Y, QEvent::KeyRelease);
+    VERIFY(take(north + stop));
+    settings.setValue(action, "");
+    keys.reload({});
+    key(0);
+    key(Qt::Key_W);
+    key(Qt::Key_Y);
+    VERIFY(quiet());
+    settings.setValue(action, "F9");
+    QShortcut navigation(QKeySequence(Qt::Key_F9), &monitor);
+    keys.reload({&navigation});
+    key(Qt::Key_F9);
+    VERIFY(quiet());
+    settings.remove(action);
+    page.stopAll();
+    qInfo() << "PASS 48M shared direction bindings, authorization, cancellation and two-second stop";
+    return 0;
+}
 
 int checkAlarmImages(const QByteArray &jpg) {
     QTcpServer server;
@@ -259,6 +438,7 @@ int main(int argc, char **argv) {
         VERIFY(buffer.open(QIODevice::WriteOnly) && source.save(&buffer, "JPEG") && jpg.size() <= 4096);
         return checkAlarmImages(jpg);
     }
+    VERIFY(checkDirectionKeys() == 0);
     VERIFY(checkPairedEntry() == 0);
     VERIFY(checkTransmission() == 0);
     TofuPage page;
@@ -357,9 +537,14 @@ int main(int argc, char **argv) {
     pointEvent(QEvent::MouseButtonPress, {720, 405});
     VERIFY(!crop->isVisible() && until([&] { return crop->isVisible(); }));
     pointEvent(QEvent::MouseButtonRelease, {720, 405});
-    VERIFY(crop->pixmap().size() == QSize(512, 512) && crop->height() <= 260 &&
-           crop->geometry().bottom() == view->viewport()->height() - 1 &&
+    VERIFY(crop->pixmap().size() == QSize(512, 512) && crop->height() <= 260 && cropAligned(crop, view) &&
            crop->pixmap().toImage().pixelColor(256, 256) == page.previewFrame().pixelColor(720, 405));
+    const auto originalPage = page.size();
+    const auto originalViewport = view->viewport()->size();
+    page.resize(1040, 640);
+    VERIFY(until([&] { return view->viewport()->size() != originalViewport && cropAligned(crop, view); }));
+    page.resize(originalPage);
+    VERIFY(until([&] { return view->viewport()->size() == originalViewport && cropAligned(crop, view); }));
     expiry->start(25);
     VERIFY(until([&] { return !crop->isVisible(); }));
     expiry->setInterval(10000);
@@ -1740,7 +1925,7 @@ int main(int argc, char **argv) {
     go->click();
     VERIFY(dialogs == beforePosition + 1 && !stream->bytesAvailable());
     auto *nativeCrop = service.findChild<QLabel *>("tofuPressImage");
-    VERIFY(nativeCrop && until([&] { return nativeCrop->isVisible() &&
+    VERIFY(nativeCrop && until([&] { return cropAligned(nativeCrop, nativeView) &&
                                              nativeCrop->pixmap().size() == QSize(512, 512); }) &&
            !stream->bytesAvailable());
     confirm(true);

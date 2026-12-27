@@ -95,7 +95,12 @@ class PressImage final : public QLabel {
     void place() {
         const QSize area = parentWidget()->size();
         const int side = std::min({260, area.height() / 2, area.width() / 2});
-        setGeometry((area.width() - side) / 2, area.height() - side, side, side);
+#ifdef Q_OS_WIN
+        const int left = area.width() - side;
+#else
+        const int left = (area.width() - side) / 2;
+#endif
+        setGeometry(left, area.height() - side, side, side);
     }
     void select(const QPoint &pixel) {
         dismiss();

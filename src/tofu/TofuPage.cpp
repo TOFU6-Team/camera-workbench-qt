@@ -1,6 +1,7 @@
 #include "simulation/Isolation.h"
 #include "TofuPage.h"
 #include "desk/Language.h"
+#include "desk/MonitorKeys.h"
 #include "Stream.h"
 #include "ProtocolPanel.h"
 #include "BandSchedule.h"
@@ -616,6 +617,17 @@ class TofuPage::Impl : public QObject {
     BandSchedule schedule;
     QTimer bandTimer, ackTimer;
     QTimer clock, retry, hold;
+    QPointer<MonitorKeys> motionKeys;
+    QPointer<QPushButton> heldButton;
+    int heldKey = 0;
+    QTimer keyGuard{this};
+    struct MotionFilter final : QObject {
+        Impl &owner;
+        explicit MotionFilter(Impl &page) : owner(page) {}
+        bool eventFilter(QObject *target, QEvent *event) override {
+            return owner.motionEvent(target, event);
+        }
+    } motionFilter{*this};
     QTimer alarmSubscription{this};
     bool alarmUpload = false, uploadStopped = false;
     QElapsedTimer lastRx, lastPulse, poseAt, peerPoseAt, selectedAt;
@@ -670,6 +682,87 @@ class TofuPage::Impl : public QObject {
         }
     }
 
+    // Use the monitor's effective bindings, including explicit unbinds and
+    // conflicts with page shortcuts. Only its four directions apply here.
+    QPushButton *directionButton(int code) const {
+        if (!motionKeys || !motionKeys->armed)
+            return nullptr;
+        const auto &bindings = MonitorKeys::bindings();
+        for (int i = 0; i < bindings.size(); ++i) {
+            const auto &b = bindings.at(i);
+            if (b.action != MonitorKeys::Hold || !b.button.startsWith("motion"))
+                continue;
+            const auto key = motionKeys->key(i);
+            if (!key.isEmpty() && key[0].key() == code)
+                return q->findChild<QPushButton *>("tofuMove" + b.button.mid(6));
+        }
+        return nullptr;
+    }
+    bool directionFocus(QWidget *widget) const {
+        if (!widget || widget->window() != q->window())
+            return false;
+        for (auto *w = widget; w; w = w->parentWidget()) {
+            if (w == q)
+                return true;
+            if (qobject_cast<QLineEdit *>(w) || qobject_cast<QAbstractSpinBox *>(w) ||
+                qobject_cast<QComboBox *>(w) || qobject_cast<QTextEdit *>(w) ||
+                qobject_cast<QPlainTextEdit *>(w) || qobject_cast<QKeySequenceEdit *>(w) ||
+                qobject_cast<QAbstractItemView *>(w))
+                return false;
+        }
+        return false;
+    }
+    bool canHold(QPushButton *button) const {
+        return button && foreground() && tabs->currentIndex() == 0 && arm->isEnabled() && arm->isChecked() &&
+               protocolAllowed && protocolAllowed() && !pairedHost().isEmpty() && !maintenance->busy() &&
+               !schedule.pending() && !schedule.active() && !delayedTilt.isActive() &&
+               !positionTimeout.isActive() && !canvas->drawMode && !QApplication::activeModalWidget() &&
+               !QApplication::activePopupWidget() && directionFocus(QApplication::focusWidget()) &&
+               button->isEnabled() && button->isVisible() && !button->visibleRegion().isEmpty();
+    }
+    bool motionEvent(QObject *target, QEvent *event) {
+        const auto type = event->type();
+        if (heldKey && (type == QEvent::FocusOut || type == QEvent::WindowDeactivate ||
+                        type == QEvent::WindowBlocked || type == QEvent::MouseButtonPress ||
+                        (target == heldButton && (type == QEvent::Hide || type == QEvent::EnabledChange))))
+            release();
+        if (type != QEvent::KeyPress && type != QEvent::KeyRelease)
+            return false;
+        const auto *ev = static_cast<QKeyEvent *>(event);
+        if (type == QEvent::KeyRelease) {
+            if (!heldKey || heldKey != ev->key())
+                return false;
+            if (!ev->isAutoRepeat())
+                release();
+            return true;
+        }
+        if (heldKey) {
+            if (ev->key() == heldKey)
+                return true;
+            if (!ev->isAutoRepeat()) {
+                release();
+                return ev->modifiers() == Qt::NoModifier && directionButton(ev->key());
+            }
+            return false;
+        }
+        if (ev->isAutoRepeat() || ev->modifiers() != Qt::NoModifier || moving ||
+            QApplication::mouseButtons() != Qt::NoButton || !directionFocus(qobject_cast<QWidget *>(target)))
+            return false;
+        auto *button = directionButton(ev->key());
+        if (!canHold(button) || button->isDown())
+            return false;
+        // The button owns the existing movement, stop and two-second limit.
+        button->setDown(true);
+        emit button->pressed();
+        if (moving) {
+            heldKey = ev->key();
+            heldButton = button;
+            keyGuard.start();
+        } else {
+            button->setDown(false);
+        }
+        return true;
+    }
     bool eventFilter(QObject *watched, QEvent *event) override {
         if (watched == left && event->type() == QEvent::Resize)
             arrangeTools(static_cast<QResizeEvent *>(event)->size().width());
@@ -1154,6 +1247,8 @@ class TofuPage::Impl : public QObject {
         refreshBand();
     }
     void resetBand() {
+        if (heldKey)
+            release();
         if (protocol)
             protocol->reset();
         if (positionTimeout.isActive())
@@ -2048,6 +2143,13 @@ class TofuPage::Impl : public QObject {
         }
     }
     void release(bool force = false) {
+        if (heldKey) {
+            keyGuard.stop();
+            heldKey = 0;
+            if (heldButton)
+                heldButton->setDown(false);
+            heldButton.clear();
+        }
         if (force || moving) {
             ++motionRevision;
             delayedTilt.stop();
@@ -2099,6 +2201,11 @@ class TofuPage::Impl : public QObject {
             endPositionCheck("未收到同值坐标上报，未自动重试。");
         });
         hold.setSingleShot(true);
+        keyGuard.setInterval(50);
+        connect(&keyGuard, &QTimer::timeout, this, [this] {
+            if (heldKey && (!canHold(heldButton) || directionButton(heldKey) != heldButton))
+                release();
+        });
         retry.setSingleShot(true);
         connect(&hold, &QTimer::timeout, this, [this] { release(); });
         connect(&retry, &QTimer::timeout, this, [this] {
@@ -2820,7 +2927,17 @@ void TofuPage::setAlarmUpload(bool enabled) {
     d->setAlarmUpload(enabled);
 }
 void TofuPage::setTransmissionPermission(std::function<bool()> allowed) {
+    if (d->heldKey)
+        d->release();
     d->protocolAllowed = std::move(allowed);
+}
+void TofuPage::setMotionKeys(MonitorKeys *keys) {
+    if (d->heldKey)
+        d->release();
+    qApp->removeEventFilter(&d->motionFilter);
+    d->motionKeys = keys;
+    if (keys)
+        qApp->installEventFilter(&d->motionFilter);
 }
 void TofuPage::showTransmission(int target, const QString &hex) {
     d->tabs->setCurrentWidget(d->protocol);

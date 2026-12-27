@@ -22,6 +22,8 @@ static constexpr int initialHandSpeed = 13;
 #include <QElapsedTimer>
 #include <QDialogButtonBox>
 #include <QFileDialog>
+#include <QTreeWidget>
+#include "device/ParameterFile.h"
 #include <QTemporaryDir>
 #include <QPlainTextEdit>
 #include <QLabel>
@@ -1226,14 +1228,21 @@ bool cameraActionChecks() {
     button("monitorPanorama")->click();
     auto *table = panel->findChild<QTableWidget *>("monitorPresets");
     snapshot(panel, "presets");
-    CHECK_CAMERA(table && table->rowCount() == 20 && table->item(0, 0)->text() == "100");
-    table->item(2, 0)->setText("100");
-    CHECK_CAMERA(table->item(2, 0)->text() == "2");
+    auto initialPreset = [](int row) {
+#ifdef Q_OS_WIN
+        return row + 1;
+#else
+        return row < 2 ? row + 100 : row;
+#endif
+    };
+    CHECK_CAMERA(table && table->rowCount() == 20 && table->item(0, 0)->text().toInt() == initialPreset(0));
+    table->item(2, 0)->setText(QString::number(initialPreset(0)));
+    CHECK_CAMERA(table->item(2, 0)->text().toInt() == initialPreset(2));
     table->item(2, 0)->setText("513");
     table->item(2, 1)->setText("West");
     CHECK_CAMERA(confirm(ready, false) && commands.isEmpty());
     for (int row = 0; row < 20; ++row) {
-        const int value = row < 2 ? row + 100 : row == 2 ? 513 : row;
+        const int value = row == 2 ? 513 : initialPreset(row);
         for (int col : {1, 0, 2}) {
             auto *b = button(QString("cameraPreset%1Row%2").arg(col).arg(row));
             table->scrollToItem(table->item(row, 0));
@@ -1498,6 +1507,7 @@ struct SettingTrial {
     bool combo;
     QByteArray initial, request, result;
 };
+#include "parameter_files.h"
 bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogList,
                          std::function<void(int, const QByteArray &, QTcpSocket *)> &respond) {
     const QList<SettingTrial> cases{
@@ -1679,7 +1689,9 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
             apply->click();
             return accepted;
         };
-        if (field(true) != c.value || !submit(false) || step != 1)
+        if (query == 0x0B23 && !parameterFiles(tab, catalogList, [&] { return field(false); }))
+            return fail("parameter file");
+        if (field(query != 0x0B23) != c.value || !submit(false) || step != 1)
             return fail("edit or cancel");
         if (!submit(true))
             return fail("first confirmation");
@@ -1703,6 +1715,8 @@ bool checkSettingEditors(DevicePage &page, QWidget *tab, QListWidget *catalogLis
         };
         if (!settled(3, "读回与发送值不同") || saw("读回一致") || field(false) != before)
             return fail("mismatched readback");
+        if (query == 0x0B23 && tab->findChild<QPushButton *>("deviceDiscardGroups")->isVisible())
+            return fail("stale file draft survived readback");
         events.clear();
         if (field(true) != c.value || !submit(true))
             return fail("second confirmation");

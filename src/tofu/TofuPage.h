@@ -25,6 +25,7 @@ class TofuPage final : public QWidget {
     void showShieldControls();
     void showTransmission(int target, const QString &hex);
     void setTransmissionPermission(std::function<bool()> allowed);
+    void setMotionKeys(class MonitorKeys *keys);
     void controlReading(const QString &ip, int code, const QByteArray &payload);
     tofu::TargetHistory *targetHistory();
     QString currentHost() const;

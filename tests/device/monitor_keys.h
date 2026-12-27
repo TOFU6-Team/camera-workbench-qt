@@ -110,6 +110,12 @@ static bool monitorKeyChecks(const QDir &out) {
     run(Qt::Key_W);
     KEY_CHECK(motion.size() == 9);
     for (int row = 0; row < 4; ++row) {
+#ifdef Q_OS_WIN
+        const int number = row + 1;
+#else
+        const int number = row < 2 ? 100 + row : row;
+#endif
+        KEY_CHECK(table->item(row, 0)->text().toInt() == number);
         window.activateWindow();
         receiver.setFocus();
         QApplication::processEvents();
@@ -117,7 +123,8 @@ static bool monitorKeyChecks(const QDir &out) {
         QObject scope;
         QTimer::singleShot(30, &scope, [&] {
             if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
-                asked = box->text().contains("127.0.0.1");
+                asked = box->text().contains("127.0.0.1") &&
+                        box->text().contains(QString("调用预置位 %1 ·").arg(number));
                 box->button(QMessageBox::Cancel)->click();
             }
         });

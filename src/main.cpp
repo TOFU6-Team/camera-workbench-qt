@@ -1,4 +1,5 @@
 #include "desk/Startup.h"
+#include "desk/AlarmDefaults.h"
 #include "inspection/ReadOnlyWindow.h"
 #include "simulation/Isolation.h"
 #include "simulation/SimDevice.h"
@@ -17,6 +18,7 @@
 #include "video/VideoPage.h"
 #include "onvif/OnvifPage.h"
 #include <QApplication>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QStyleFactory>
 #include <cstdio>
@@ -280,7 +282,9 @@ int main(int argc, char **argv) {
     if (!QDir().mkpath(location))
         return directoryError(QStringLiteral("无法创建本机数据目录。请检查写入权限及磁盘空间。\n%1")
                                   .arg(QDir::toNativeSeparators(location)));
-    Store store(QDir(location).filePath("workbench.sqlite"));
+    const auto database = QDir(location).filePath("workbench.sqlite");
+    const bool newDatabase = !QFileInfo::exists(database);
+    Store store(database);
     if (!store.error.isEmpty()) {
         if (!checking)
             QMessageBox::critical(nullptr, "本机数据库不可用",
@@ -288,6 +292,8 @@ int main(int argc, char **argv) {
         qWarning() << store.error;
         return 1;
     }
+    QSettings preferences;
+    clientDefaults::initializeAlarmSource(preferences, newDatabase);
     if (!checking && !Operators::login(store))
         return 0;
     if (!checking && !workspace::chooseOnStartup(store))

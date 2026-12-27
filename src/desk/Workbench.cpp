@@ -292,6 +292,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
                     (!active.video && video->channelIdle(pairedChannel)));
         });
     monitorKeys->reload(navigation);
+#ifdef Q_OS_WIN
+    tofu->setMotionKeys(monitorKeys);
+#endif
     auto *navStyle = findChild<QComboBox *>("desktop/navStyle");
     auto place = [=](int index) {
         const bool primaryLeft = index < 2, secondaryTop = (index & 1) != 0;

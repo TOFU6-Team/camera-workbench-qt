@@ -35,11 +35,31 @@ QString enumText(const QJsonValue &v, const QStringList &labels) {
     auto code = v.toInt(-1);
     return code < 0 ? QStringLiteral("—") : labels.value(code, QString("#%1").arg(code));
 }
-QString maxFocal(const QJsonValue &value) {
-    const QString s = value.toVariant().toString().trimmed();
+QString maxFocal(const QJsonValue &value, bool infrared) {
+    const QString raw = value.toVariant().toString();
+    const QString s = raw.trimmed();
+    if (s.isEmpty() || s.size() > 32)
+        return QStringLiteral("—");
     bool ok = false;
     const auto n = s.toDouble(&ok);
-    return s.size() <= 32 && ok && qIsFinite(n) && n >= 0 ? s : QStringLiteral("—");
+    if (ok && qIsFinite(n) && n >= 0)
+        return s;
+    if (!value.isString() || raw != s)
+        return QStringLiteral("—");
+    static const QRegularExpression visible(R"(\A([0-9]+)x([0-9]+M\+?)([0-9]+)\z)");
+    static const QRegularExpression thermal(R"(\A([0-9]+)x([SU])([0-9]+)\z)");
+    const auto match = (infrared ? thermal : visible).match(s);
+    if (!match.hasMatch())
+        return QStringLiteral("—");
+    const auto divisor = match.captured(1).toUInt(&ok);
+    if (!ok || !divisor)
+        return QStringLiteral("—");
+    const auto numerator = match.captured(3).toUInt(&ok);
+    if (!ok)
+        return QStringLiteral("—");
+    // Round the two integer fields to tenths without binary floating-point ties.
+    const quint64 tenths = (quint64(numerator) * 10 + divisor / 2) / divisor;
+    return lang("%1（比值 %2.%3）", "%1 (ratio %2.%3)").arg(s).arg(tenths / 10).arg(tenths % 10);
 }
 QString describe(const QJsonObject &o) {
     const auto size = enumText(o["ImageSize"], {"1080P", "720P", "D1", "1440P"});
@@ -51,7 +71,8 @@ QString describe(const QJsonObject &o) {
     return lang("%1 · %2 · 码率原值 %3\n%4 · %5\n可见光上限 %6 · 红外上限 %7",
                 "%1 · %2 · ImageBit %3\n%4 · %5\nMaxVisFL %6 · MaxIRFL %7")
         .arg(size, codec, rate >= 0 ? QString::number(rate) : QStringLiteral("—"), mode,
-             enumText(o["PipShow"], pipLabels()), maxFocal(o["MaxVisFL"]), maxFocal(o["MaxIRFL"]));
+             enumText(o["PipShow"], pipLabels()), maxFocal(o["MaxVisFL"], false),
+             maxFocal(o["MaxIRFL"], true));
 }
 } // namespace
 
