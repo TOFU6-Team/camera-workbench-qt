@@ -16,6 +16,7 @@
 #include "device/MonitorPanel.h"
 #include "desk/MonitorKeys.h"
 #include "restart.h"
+#include <QTreeWidget>
 
 #define EXPECT(x)                                                                                            \
     do {                                                                                                     \
@@ -24,6 +25,8 @@
             return 1;                                                                                        \
         }                                                                                                    \
     } while (false)
+
+#include "english_parameters.h"
 
 int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -819,6 +822,7 @@ int main(int argc, char **argv) {
         wait(100);
     EXPECT(received() && training.windowTitle().contains("Simulation"));
     EXPECT(training.grab().save(app.arguments()[1] + "/simulation.png"));
+    EXPECT(englishParameters(training, app.arguments()[1]) == 0);
     for (auto *b : training.findChild<QToolBar *>("practiceBar")->findChildren<QPushButton *>())
         EXPECT(!b->text().contains(chinese));
     fault->setCurrentIndex(3);

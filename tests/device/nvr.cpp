@@ -198,6 +198,58 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     return 0;
 }
 
+int vendorSelection(const Profile &base) {
+    struct Example {
+        QString vendor, model;
+        int index;
+    };
+    const QList<Example> examples{
+        {"DaHuA", {}, 1}, {"TaIjIe", {}, 4}, {"HIKVISION", {}, 0}, {"shenguang", {}, 3},
+        {"大华", {}, 1}, {"OTHER", {}, 5}, {"UniView", {}, 2}, {"海康", {}, 0},
+        {"未知厂家", "Dahua", 5}, {"宇视", {}, 2}, {"深广", {}, 3}, {"泰杰", {}, 4}, {"其他", {}, 5},
+        {{}, "DaHua", 1}, {{}, "Hikvision NVR-1", 5}, {{}, "海康", 0}, {{}, {}, 5},
+        {"Hikvision", "大华", 0}, {"Unknown", {}, 5}};
+    QList<Profile> profiles;
+    for (const auto &e : examples) {
+        auto p = base;
+        p.ip = QString("127.0.0.%1").arg(profiles.size() + 1);
+        p.vendor = e.vendor;
+        p.model = e.model;
+        profiles << p;
+    }
+    QSettings settings;
+    settings.remove("nvr");
+    Nvr view(profiles);
+    auto *host = view.findChild<QComboBox *>("nvrHost");
+    auto *vendor = view.findChild<QComboBox *>("nvrVendor");
+    auto *mode = view.findChild<QComboBox *>("nvrType");
+    auto *stream = view.findChild<QComboBox *>("nvrStream");
+    auto *url = view.findChild<QLineEdit *>("nvrUrl");
+    CHECK(host && vendor && mode && stream && url && host->count() == examples.size());
+    for (int i = 0; i < examples.size(); ++i) {
+        host->setCurrentIndex(i);
+        const int expected = examples.at(i).index;
+        CHECK(vendor->currentIndex() == expected);
+        for (int replay : {0, 1}) {
+            mode->setCurrentIndex(replay);
+            const auto path = expected == 0 ? (replay ? "/Streaming/tracks/102" : "/Streaming/Channels/102")
+                              : expected == 1 ? (replay ? "/cam/playback" : "/cam/realmonitor")
+                                              : (replay ? "/file" : "/live");
+            const QUrl address(url->text());
+            CHECK(address.host() == profiles.at(i).ip && address.path() == path);
+            CHECK(stream->isEnabled() == (!replay || expected < 2));
+        }
+    }
+    vendor->setCurrentIndex(1);
+    // Reconfirming the same host must keep a manually chosen template.
+    Q_EMIT host->activated(host->currentIndex());
+    CHECK(vendor->currentIndex() == 1 && QUrl(url->text()).path() == "/cam/playback");
+    Nvr reopened(profiles);
+    CHECK(reopened.findChild<QComboBox *>("nvrVendor")->currentIndex() == 1);
+    CHECK(reopened.findChild<QComboBox *>("nvrHost")->currentIndex() == host->currentIndex());
+    settings.remove("nvr");
+    return 0;
+}
 int preferences(const Profile &enabled, const Profile &disabled) {
     Profile second = enabled;
     second.ip = "127.0.0.3";
@@ -273,6 +325,7 @@ int main(int argc, char **argv) {
     profile.ip = "127.0.0.2";
     profile.enabled = false;
     CHECK(store.save(profile));
+    CHECK(!vendorSelection(active));
     CHECK(!preferences(active, profile));
     QSettings().setValue("VideoConfig4/OpenNvrPolicy", 0);
     QSettings().setValue("desktop/showNvr", true);

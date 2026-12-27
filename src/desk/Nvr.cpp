@@ -38,6 +38,27 @@ QString NvrRequest::address() const {
 }
 
 namespace {
+struct VendorName {
+    const char *zh, *en;
+};
+constexpr std::array<VendorName, 6> vendorNames{{
+    {"海康", "Hikvision"}, {"大华", "Dahua"}, {"宇视", "Uniview"},
+    {"深广", "Shenguang"}, {"泰杰", "Taijie"}, {"其他", "Other"},
+}};
+int profileVendor(const Profile &p) {
+    // The original NVR CSV and SQL importers store Device Type in model, not vendor.
+    const auto vendor = p.vendor.trimmed();
+    const auto model = p.model.trimmed();
+    for (int i = 0; i < int(vendorNames.size()); ++i) {
+        const auto &name = vendorNames[i];
+        if (vendor.isEmpty()) {
+            if (model == name.zh || model.compare(name.en, Qt::CaseInsensitive) == 0)
+                return i;
+        } else if (vendor.contains(name.zh) || vendor.contains(name.en, Qt::CaseInsensitive))
+            return i;
+    }
+    return int(vendorNames.size()) - 1; // Other uses the generic template.
+}
 class Pane : public QLabel {
   public:
     std::function<void()> activate, expand;
@@ -203,9 +224,8 @@ struct Nvr::Ui {
         };
         QSettings settings;
         vendor = control(new QComboBox, "Vendor", "设备厂家");
-        vendor->addItems({"海康", "大华", "宇视", "深广", "泰杰", "其他"});
-        for (int i = 0; i < vendor->count(); ++i)
-            vendor->setItemData(i, vendor->itemText(i));
+        for (const auto &name : vendorNames)
+            vendor->addItem(name.zh, QString::fromUtf8(name.zh));
         vendor->setCurrentIndex(qBound(0, settings.value("nvr/vendor", 0).toInt(), 5));
         kind = control(new QComboBox, "Type", "视频类型");
         kind->addItems({"实时视频", "回放视频"});
@@ -215,7 +235,7 @@ struct Nvr::Ui {
         ip->setInsertPolicy(QComboBox::NoInsert);
         for (const auto &p : profiles)
             if (p.kind == "NVR" && p.enabled) {
-                ip->addItem(p.ip, p.vendor);
+                ip->addItem(p.ip, profileVendor(p));
                 ip->setItemData(ip->count() - 1, p.name, Qt::ToolTipRole);
             }
         const auto last = settings.value("nvr/ip", ip->currentText()).toString();
@@ -294,22 +314,17 @@ struct Nvr::Ui {
         status->setFixedHeight(qMax(44, 2 * status->fontMetrics().lineSpacing() + 4));
         outer->addWidget(status);
         QObject::connect(reset, &QPushButton::clicked, owner, [this] { updateUrl(); });
-        auto applyVendor = [this](int idx) {
-            if (idx < 0)
-                return;
-            const QString v = ip->itemData(idx).toString();
-            for (int i = 0; i < vendor->count(); ++i)
-                if (v.contains(vendor->itemData(i).toString()) ||
-                    (i == 0 && v.contains("hikvision", Qt::CaseInsensitive)) ||
-                    (i == 1 && v.contains("dahua", Qt::CaseInsensitive)) ||
-                    (i == 2 && v.contains("uniview", Qt::CaseInsensitive))) {
-                    vendor->setCurrentIndex(i);
-                    break;
-                }
+        auto applyVendor = [this] {
+            int idx = ip->currentIndex();
+            if (idx < 0 || ip->itemText(idx) != ip->currentText())
+                idx = ip->findText(ip->currentText());
+            if (idx >= 0)
+                vendor->setCurrentIndex(ip->itemData(idx).toInt());
         };
         if (!restoreHost || !settings.contains("nvr/vendor") || !settings.contains("nvr/ip"))
-            applyVendor(ip->findText(ip->currentText()));
-        QObject::connect(ip, &QComboBox::activated, owner, applyVendor);
+            applyVendor();
+        // activated also fires on reselecting the same address. Keep its manual override.
+        QObject::connect(ip, &QComboBox::currentIndexChanged, owner, applyVendor);
         auto endpointChanged = [this] {
             user->clear();
             pwd->clear();
@@ -317,8 +332,7 @@ struct Nvr::Ui {
         };
         QObject::connect(ip, &QComboBox::currentTextChanged, owner, endpointChanged);
         QObject::connect(port, &QSpinBox::valueChanged, owner, endpointChanged);
-        QObject::connect(ip, &QComboBox::currentTextChanged, owner,
-                         [this, applyVendor] { applyVendor(ip->findText(ip->currentText())); });
+        QObject::connect(ip, &QComboBox::currentTextChanged, owner, applyVendor);
         auto remember = [this] {
             const auto host = ip->currentText().trimmed();
             if (host.isEmpty() || CameraWire::canonical(host) != host)

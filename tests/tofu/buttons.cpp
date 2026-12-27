@@ -129,10 +129,57 @@ int checkDirectionKeys() {
     VERIFY(take(tofu::request(5) + tofu::request(12) + tofu::request(14)) && focus());
     speed->setValue(13);
     arm->click();
+    auto mouse = [](QPushButton *button, QEvent::Type type) {
+        const auto pos = button->rect().center();
+        QMouseEvent event(type, pos, button->mapToGlobal(pos),
+                          type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                          type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                          Qt::NoModifier);
+        QApplication::sendEvent(button, &event);
+    };
+    // A click may give a QPushButton keyboard focus even when hold keys
+    // are disarmed. Send Space to the actual focus widget, not to the view.
+    const QMap<QString, QByteArray> mouseMoves{{"tofuMove8", north}, {"tofuMove16", motion("FF010010000D1E")},
+                                              {"tofuMove4", motion("FF0100040D0012")},
+                                              {"tofuMove2", motion("FF0100020D0010")},
+                                              {"tofuMoveStop", QByteArray()}};
+    for (auto it = mouseMoves.cbegin(); it != mouseMoves.cend(); ++it) {
+        auto *button = page.findChild<QPushButton *>(it.key());
+        VERIFY(button && button->isEnabled() && !keys.armed && focus());
+        // Offscreen sendEvent bypasses the platform's click-to-focus step.
+        if (button->focusPolicy() & Qt::ClickFocus)
+            button->setFocus(Qt::MouseFocusReason);
+        mouse(button, QEvent::MouseButtonPress);
+        mouse(button, QEvent::MouseButtonRelease);
+        VERIFY(take(it.value() + stop));
+        auto *focused = QApplication::focusWidget();
+        VERIFY(focused);
+        for (const auto type : {QEvent::KeyPress, QEvent::KeyRelease}) {
+            QKeyEvent space(type, Qt::Key_Space, Qt::NoModifier, " ");
+            QApplication::sendEvent(focused, &space);
+        }
+        if (!quiet())
+            qCritical() << "Unexpected 48M Space traffic after mouse click" << it.key() << received;
+        VERIFY(received.isEmpty() && !button->isDown());
+        VERIFY(button->focusPolicy() == Qt::NoFocus && !button->autoRepeat());
+    }
+    qInfo() << "PASS 48M mouse movement and stop only, no extra Space traffic while keys are disarmed";
     keys.armed = true;
     key(Qt::Key_W); // A data connection alone is insufficient.
     VERIFY(quiet());
     page.setBandSession(ip, true);
+    mouse(up, QEvent::MouseButtonPress);
+    VERIFY(up->isDown() && take(north));
+    page.setBandSession(ip, false);
+    VERIFY(!up->isDown() && take(stop));
+    page.setBandSession(ip, true);
+    mouse(up, QEvent::MouseMove);
+    mouse(up, QEvent::MouseButtonRelease);
+    VERIFY(quiet());
+    mouse(up, QEvent::MouseButtonPress);
+    mouse(up, QEvent::MouseButtonRelease);
+    VERIFY(take(north + stop));
+    qInfo() << "PASS 48M session loss stops a mouse hold and suppresses stale drag until a new press";
     keys.armed = false;
     key(Qt::Key_W);
     keys.armed = true;
@@ -1912,12 +1959,14 @@ int main(int argc, char **argv) {
     VERIFY(freshSample(171));
     auto *go = service.findChild<QPushButton *>("tofuPointPosition");
     VERIFY(go && go->isEnabled());
+    auto centerMouseEvent = [&](QEvent::Type event) {
+        QMouseEvent e(event, center, center, Qt::LeftButton,
+                      event == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(nativeView->viewport(), &e);
+    };
     auto selectCenter = [&] {
-        for (auto event : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
-            QMouseEvent e(event, center, center, Qt::LeftButton,
-                          event == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, Qt::NoModifier);
-            QApplication::sendEvent(nativeView->viewport(), &e);
-        }
+        centerMouseEvent(QEvent::MouseButtonPress);
+        centerMouseEvent(QEvent::MouseButtonRelease);
     };
     selectCenter();
     const int beforePosition = dialogs;
@@ -1936,6 +1985,41 @@ int main(int argc, char **argv) {
                                  {"SerialData", QJsonObject{{"Data", bytes}, {"Lens", 7}}}});
     };
     VERIFY(take(stream, motion("FF01004B01F441") + motion("FF01004D0064B2")));
+    auto rebind = [&] {
+        service.setBandSession(ip, false);
+        service.setBandSession(ip, true);
+    };
+    auto positionBlocked = [&] {
+        const auto previous = dialogs;
+        confirm(false); // Dismiss an unexpected modal without issuing a command.
+        go->click();
+        wait(50);
+        return previous == dialogs && !stream->bytesAvailable() && arm->isChecked() && go->isEnabled();
+    };
+    selectCenter();
+    rebind();
+    VERIFY(positionBlocked()); // Same host, same image, different control session.
+    selectCenter();
+    VERIFY(positionBlocked()); // No new pose has arrived yet.
+    stream->write(pose);
+    wait(50);
+    VERIFY(positionBlocked()); // New pose alone must not resurrect the old selection.
+    centerMouseEvent(QEvent::MouseButtonPress);
+    rebind();
+    stream->write(pose);
+    wait(50);
+    centerMouseEvent(QEvent::MouseButtonRelease);
+    VERIFY(!nativeCrop->isVisible() && positionBlocked());
+    qInfo() << "PASS 48M old mouse press cannot select a point after rebind and fresh pose";
+    selectCenter();
+    confirm(true);
+    go->click();
+    rebind(); // Invalidate the second axis before its 100 ms delay elapses.
+    VERIFY(take(stream, motion("FF01004B01F441")));
+    stream->write(pose);
+    wait(170);
+    VERIFY(!stream->bytesAvailable());
+    qInfo() << "PASS 48M same-host session replacement clears selected point, pose and delayed tilt";
     selectCenter();
     confirm(true);
     go->click();

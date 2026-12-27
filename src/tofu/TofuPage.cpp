@@ -618,7 +618,7 @@ class TofuPage::Impl : public QObject {
     QTimer bandTimer, ackTimer;
     QTimer clock, retry, hold;
     QPointer<MonitorKeys> motionKeys;
-    QPointer<QPushButton> heldButton;
+    QPointer<QPushButton> heldButton, cancelledMouseButton;
     int heldKey = 0;
     QTimer keyGuard{this};
     struct MotionFilter final : QObject {
@@ -756,7 +756,6 @@ class TofuPage::Impl : public QObject {
         emit button->pressed();
         if (moving) {
             heldKey = ev->key();
-            heldButton = button;
             keyGuard.start();
         } else {
             button->setDown(false);
@@ -764,6 +763,14 @@ class TofuPage::Impl : public QObject {
         return true;
     }
     bool eventFilter(QObject *watched, QEvent *event) override {
+        // A mouse drag back into a button can otherwise emit pressed() again
+        // after the session ended or the two-second hold expired.
+        if (watched == cancelledMouseButton) {
+            if (event->type() == QEvent::MouseMove)
+                return true;
+            if (event->type() == QEvent::MouseButtonRelease || event->type() == QEvent::MouseButtonPress)
+                cancelledMouseButton.clear();
+        }
         if (watched == left && event->type() == QEvent::Resize)
             arrangeTools(static_cast<QResizeEvent *>(event)->size().width());
         if (event->type() == QEvent::Hide || event->type() == QEvent::WindowDeactivate ||
@@ -1246,9 +1253,19 @@ class TofuPage::Impl : public QObject {
         bandNote->setText(reason);
         refreshBand();
     }
+    void resetMotionSession() {
+        release();
+        delayedTilt.stop();
+        selectedAt.invalidate();
+        // Position picking starts on press but commits on release.
+        canvas->pressed = {-1, -1};
+        canvas->pressImage->dismiss();
+        canvas->clearPoint();
+        poseAt.invalidate();
+        peerPoseAt.invalidate();
+    }
     void resetBand() {
-        if (heldKey)
-            release();
+        resetMotionSession();
         if (protocol)
             protocol->reset();
         if (positionTimeout.isActive())
@@ -1463,24 +1480,35 @@ class TofuPage::Impl : public QObject {
         horizontal->setContentsMargins(0, 0, 0, 0);
         auto *buttons = new QGridLayout;
         buttons->setSpacing(3);
+        auto configurePadButton = [](QPushButton *b) {
+            // Keyboard control must go through the authorized motion filter.
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setAutoRepeat(false);
+            b->setProperty("moveKey", true);
+            b->setFixedSize(35, 27);
+        };
         auto direction = [&](QString name, int row, int col, int code) {
             auto *b = new QPushButton(name);
-            b->setProperty("moveKey", true);
+            configurePadButton(b);
             b->setObjectName("tofuMove" + QString::number(code));
             b->setAccessibleName(code == 8 ? "上" : code == 16 ? "下" : code == 4 ? "左" : "右");
-            b->setFixedSize(35, 27);
             b->setToolTip("按住移动，松开停止，单次最多 2 秒");
             b->installEventFilter(this);
-            connect(b, &QPushButton::pressed, this, [this, code] {
+            connect(b, &QPushButton::pressed, this, [this, b, code] {
                 delayedTilt.stop();
                 canvas->clearPoint();
                 release();
                 const int v = speed->value();
                 moving = send(3, pelco(code, code < 8 ? v : 0, code < 8 ? 0 : v));
-                if (moving)
+                if (moving) {
+                    heldButton = b;
                     hold.start(2000);
+                }
             });
-            connect(b, &QPushButton::released, this, [this] { release(); });
+            connect(b, &QPushButton::released, this, [this, b] {
+                if (heldButton == b)
+                    release();
+            });
             buttons->addWidget(b, row, col);
         };
         direction("▲", 0, 1, 8);
@@ -1488,9 +1516,9 @@ class TofuPage::Impl : public QObject {
         direction("◀", 1, 0, 4);
         direction("▶", 1, 2, 2);
         auto *stop = button("■", [this] { release(true); });
-        stop->setProperty("moveKey", true);
+        configurePadButton(stop);
+        stop->setObjectName("tofuMoveStop");
         stop->setToolTip("停止");
-        stop->setFixedSize(35, 27);
         buttons->addWidget(stop, 1, 1);
         horizontal->addLayout(buttons);
         horizontal->addSpacing(8);
@@ -2146,8 +2174,10 @@ class TofuPage::Impl : public QObject {
         if (heldKey) {
             keyGuard.stop();
             heldKey = 0;
-            if (heldButton)
-                heldButton->setDown(false);
+        } else if (heldButton && heldButton->isDown())
+            cancelledMouseButton = heldButton;
+        if (heldButton) {
+            heldButton->setDown(false);
             heldButton.clear();
         }
         if (force || moving) {
@@ -2303,9 +2333,6 @@ class TofuPage::Impl : public QObject {
         alarmSubscription.stop();
         const bool hadSession = requested;
         requested = false;
-        poseAt.invalidate();
-        peerPoseAt.invalidate();
-        delayedTilt.stop();
         dual = false;
         resetBand();
         retry.stop();
@@ -2486,10 +2513,6 @@ class TofuPage::Impl : public QObject {
             }
             canvas->viewport()->update();
         } else if (kind == "ImageSetting" || kind == "48MTofu7Getting" || kind == "ZoomInfo") {
-            if (obj.value("PTZInfoH").isDouble() && obj.value("PTZInfoV").isDouble())
-                poseAt.start();
-            if (obj.value("PTZInfoHTofu6").isDouble() && obj.value("PTZInfoVTofu6").isDouble())
-                peerPoseAt.start();
             if (kind == "48MTofu7Getting")
                 maintenance->settingsReading(obj);
             if (kind == "48MTofu7Getting" && obj.contains("ControlDoubleTofu6")) {
@@ -2497,6 +2520,7 @@ class TofuPage::Impl : public QObject {
                 if (dual != nowDual) {
                     dual = nowDual;
                     ++bandEpoch;
+                    resetMotionSession();
                     if (!dual) {
                         haltBand("设备已退出双机模式");
                         if (schedule.pending())
@@ -2506,6 +2530,10 @@ class TofuPage::Impl : public QObject {
                     refreshBand();
                 }
             }
+            if (obj.value("PTZInfoH").isDouble() && obj.value("PTZInfoV").isDouble())
+                poseAt.start();
+            if (obj.value("PTZInfoHTofu6").isDouble() && obj.value("PTZInfoVTofu6").isDouble())
+                peerPoseAt.start();
             for (auto it = obj.begin(); it != obj.end(); ++it) {
                 if (kind != "48MTofu7Getting" &&
                     (it.key() == "HavePtAngle" || it.key() == "PtBaudRate" ||

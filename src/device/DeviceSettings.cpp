@@ -1,5 +1,6 @@
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
+#include "desk/Language.h"
 #include <QDateTime>
 #include <QtEndian>
 
@@ -39,8 +40,8 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
         for (int i = 1; i <= 8; ++i)
             options.insert(i, model(i));
         choice("当前模型", byte(1) & 15, options);
-        r.detail = "波段  " + band(byte(1) >> 4) +
-                   "\n写入只发送所选算法的低位编号。部分双机固件会把 01 和 02 解释为波段切换。";
+        r.detail = ui::text("波段  ") + ui::codedCaption(band(byte(1) >> 4)) +
+                   ui::text("\n写入只发送所选算法的低位编号。部分双机固件会把 01 和 02 解释为波段切换。");
         break;
     }
     case 0x0B09:
@@ -60,11 +61,11 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
         r.writeCode = 0x0B06;
         const auto names = labels(algorithm);
         for (int i = 0; i < 4; ++i)
-            choice(QString("第 %1 项  %2").arg(i + 1).arg(names.value(i)), (byte(1) >> i) & 1, onOff);
+            choice(ui::text("第 %1 项  %2").arg(i + 1).arg(ui::text(names.value(i))), (byte(1) >> i) & 1, onOff);
         if (byte(1) & 0xf0)
             r.writeCode = 0;
-        r.detail = "掩码  0x" + hex(byte(1)) +
-                   "    ·    名称按最近一次查询到的模型显示，与 8089 的 Class 不直接对应。";
+        r.detail = ui::text("掩码  0x") + hex(byte(1)) +
+                   ui::text("    ·    名称按最近一次查询到的模型显示，与 8089 的 Class 不直接对应。");
         break;
     }
     case 0x0B34: {
@@ -90,7 +91,7 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
         QStringList lines;
         for (int i = 0; i < p.size() && n < 4;) {
             const int count = byte(i);
-            lines << names.at(n++) + "    " + QString::fromLatin1(p.mid(i + 1, count)).trimmed();
+            lines << ui::text(names.at(n++)) + "    " + QString::fromLatin1(p.mid(i + 1, count)).trimmed();
             if (query != 0x0B13)
                 break;
             i += 1 + count;
@@ -112,7 +113,8 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
         r.writeCode = 0x0B0F;
         value("同步到本地时间", 0, 0, 1);
         r.detail =
-            "设备时间  " + QString::fromLatin1(p.mid(1, 14)) + "\n将值改为 1 并确认，按本机时区设置时间。";
+            ui::text("设备时间  ") + QString::fromLatin1(p.mid(1, 14)) +
+            ui::text("\n将值改为 1 并确认，按本机时区设置时间。");
         break;
     case 0x0B11: {
         r.writeCode = 0x0B12;
@@ -131,8 +133,8 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
                 for (int j = base + 4; j < base + 76 && le(j) > 0; j += 12)
                     points << QString("(%1, %2)").arg(le(j + 4)).arg(le(j + 8));
             }
-            zones << QString("区域 %1    ").arg(z + 1) +
-                         (points.size() >= 3 ? points.join("  ") : "无有效多边形");
+            zones << ui::text("区域 %1    ").arg(z + 1) +
+                         (points.size() >= 3 ? points.join("  ") : ui::text("无有效多边形"));
         }
         r.detail = zones.join('\n');
         break;
@@ -151,7 +153,7 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
         const QStringList names{"左上 X", "左上 Y", "右下 X", "右下 Y"};
         for (int i = 0; i < 4; ++i)
             value(names.at(i), qint16(u16(17 + i * 2)), -32768, 32767);
-        r.detail = QString("当前倍率  %1 × %2，两个未解释字段原样保留。")
+        r.detail = ui::text("当前倍率  %1 × %2，两个未解释字段原样保留。")
                        .arg(i32(9) / 10000., 0, 'f', 4)
                        .arg(i32(13) / 10000., 0, 'f', 4);
         break;
@@ -166,13 +168,13 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
     case 0x0B27:
     case 0x0B44:
         r.writeCode = query + 1;
-        value(commandName(query) + "原值", byte(1), 0, 255);
+        value(ui::text(commandName(query)) + (ui::english() ? " · " : "") + ui::text("原值"), byte(1), 0, 255);
         r.detail = "设备专用原始数值，含义按对应固件确认。";
         break;
     case 0x0D08:
         r.writeCode = 0x0D09;
         for (int i = 0; i < 3; ++i)
-            value(QString("串口参数 %1").arg(i + 1), byte(i + 2), 0, 255);
+            value(ui::text("串口参数 %1").arg(i + 1), byte(i + 2), 0, 255);
         value("云台 ID", byte(5) & 15, 0, 15);
         value("相机 ID", byte(5) >> 4, 0, 15);
         break;
@@ -184,14 +186,14 @@ Setting decode(int query, const QByteArray &p, int algorithm) {
         r.detail = "修改可能导致视频断开。前十字节内未知项沿用设备回包。";
         break;
     case 0x0C08:
-        r.detail = QString("变倍 %1 倍，水平 %2°，俯仰 %3°")
+        r.detail = ui::text("变倍 %1 倍，水平 %2°，俯仰 %3°")
                        .arg(u16(0) / 100.)
                        .arg(i32(2) / 100.)
                        .arg(i32(6) / 100.);
         break;
     case 0x0C02:
         if (byte(5) == 0)
-            r.detail = QString("斜距 %1 米").arg(quint32(i32(14)) / 10.);
+            r.detail = ui::text("斜距 %1 米").arg(quint32(i32(14)) / 10.);
         break;
     default:
         break;

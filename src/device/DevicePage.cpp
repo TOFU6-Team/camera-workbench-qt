@@ -352,7 +352,9 @@ class DevicePanel : public QWidget {
                     start(false);
             });
         connect(&session, &Session::status, this, [this](int code, const QString &text) {
-            status->setText(text);
+            status->setText(ui::english() && text == "发送 " + commandName(code)
+                                ? ui::text("发送 ") + ui::text(commandName(code))
+                                : ui::text(text));
             if (!wasOnline && !userStopped)
                 reportStatus(code == 0x0A01 ? "登录中" : "查询中");
         });
@@ -1265,19 +1267,19 @@ class DevicePanel : public QWidget {
         const auto p = cache.value(code);
         current = decode(code, p, algorithm);
         const bool editable = editableSetting();
-        note->setText(current.detail);
+        note->setText(code == 0x0E05 && ui::english() ? inspectorText(encode(code, p)) : ui::text(current.detail));
         if (code == 0x0E0E)
-            note->setText(!loggedIn ? "请登录设备后修改视频编码。"
+            note->setText(ui::text(!loggedIn ? "请登录设备后修改视频编码。"
                           : supports2139(cache.value(0x0E05))
                               ? "更新将结束预览和录像。读回一致时约 10 秒后尝试恢复原预览，录像需手动恢复。"
-                              : "固件较旧或版本未知。更新后请手动恢复预览和录像。");
+                              : "固件较旧或版本未知。更新后请手动恢复预览和录像。"));
         if (code == 0x0B44 && !loggedIn)
             note->setText("请登录设备后修改雨刷模式。");
         const auto staged = drafts.value(code);
         if (!staged.isEmpty())
             note->setText((ui::english() ? QString("Draft from file. Reading again discards it.\n")
                                          : QString("文件草稿，尚未写入。重新读取将清除此项。\n")) + note->text());
-        raw->setText("载荷    " + QString::fromLatin1(p.toHex(' ').toUpper()));
+        raw->setText(ui::text("载荷    ") + QString::fromLatin1(p.toHex(' ').toUpper()));
         for (const auto &f : current.fields) {
             QWidget *widget = nullptr;
             if (code == 0x0E0E) {
@@ -1295,7 +1297,7 @@ class DevicePanel : public QWidget {
                         combo->addItem(f.choices.value(key), key);
                 }
                 if (combo->findData(f.value) < 0)
-                    combo->addItem("设备原值 " + QString::number(f.value), f.value);
+                    combo->addItem(ui::text("设备原值 ") + QString::number(f.value), f.value);
                 combo->setCurrentIndex(combo->findData(f.value));
                 widget = combo;
             } else if (f.choices.isEmpty())
@@ -1305,7 +1307,7 @@ class DevicePanel : public QWidget {
                 for (auto it = f.choices.constBegin(); it != f.choices.constEnd(); ++it)
                     combo->addItem(code == 0x0B1E ? ui::codedCaption(it.value()) : it.value(), it.key());
                 if (combo->findData(f.value) < 0)
-                    combo->addItem("未知值 " + QString::number(f.value), f.value);
+                    combo->addItem(ui::text("未知值 ") + QString::number(f.value), f.value);
                 combo->setCurrentIndex(combo->findData(f.value));
                 widget = combo;
             }
@@ -1318,7 +1320,7 @@ class DevicePanel : public QWidget {
             }
             widget->setEnabled(editable);
             editors << widget;
-            fields->addRow(f.title, widget);
+            fields->addRow(ui::text(f.title), widget);
         }
         updateGroup();
     }
@@ -1417,8 +1419,10 @@ class DevicePanel : public QWidget {
             if (n < field.low || n > field.high || (!field.choices.isEmpty() && !field.choices.contains(n)))
                 return;
             if (n != field.value || selecting) {
-                const auto text = [&](int v) { return field.choices.value(v, QString::number(v)); };
-                changes << field.title + "    " + text(field.value) + " → " + text(n);
+                const auto text = [&](int v) {
+                    return ui::codedCaption(field.choices.value(v, QString::number(v)));
+                };
+                changes << ui::text(field.title) + "    " + text(field.value) + " → " + text(n);
             }
         }
         if (changes.isEmpty()) {
@@ -1598,7 +1602,7 @@ class DevicePanel : public QWidget {
             const auto &f = current.fields.at(i);
             if (n != f.value) {
                 const auto before = c ? c->itemText(c->findData(f.value)) : QString::number(f.value);
-                changes << f.title + "    " + before + " → " + (c ? c->currentText() : QString::number(n));
+                changes << ui::text(f.title) + "    " + before + " → " + (c ? c->currentText() : QString::number(n));
             }
         }
         if (changes.isEmpty()) {
@@ -1624,15 +1628,16 @@ class DevicePanel : public QWidget {
         const auto modelId = algorithm;
         QString impact;
         if (code == 0x0E0E) {
-            impact = "\n\n更新应答后将结束该地址的预览并停止录像，录像需要手动恢复。"
-                     "设备参数将锁定约 13 秒。";
-            impact += supports2139(cache.value(0x0E05)) ? "读回一致时约 10 秒后尝试恢复原预览。"
-                                                        : "固件较旧或版本未知，预览也需要手动恢复。";
+            const auto gap = ui::english() ? QString(" ") : QString();
+            impact = ui::text("\n\n更新应答后将结束该地址的预览并停止录像，录像需要手动恢复。") + gap +
+                     ui::text("设备参数将锁定约 13 秒。") + gap;
+            impact += ui::text(supports2139(cache.value(0x0E05)) ? "读回一致时约 10 秒后尝试恢复原预览。"
+                                                               : "固件较旧或版本未知，预览也需要手动恢复。");
         }
         if (QMessageBox::question(
-                front ? static_cast<QWidget *>(monitor.data()) : this, "确认修改设备参数",
-                QString("%1  ·  %2\n\n%3\n\n将写入设备并请求读回。请确认设备型号与参数含义。")
-                        .arg(connectedHost, commandName(code), changes.join('\n')) +
+                front ? static_cast<QWidget *>(monitor.data()) : this, ui::text("确认修改设备参数"),
+                ui::text("%1  ·  %2\n\n%3\n\n将写入设备并请求读回。请确认设备型号与参数含义。")
+                        .arg(connectedHost, ui::text(commandName(code)), changes.join('\n')) +
                     impact,
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
             return;
@@ -1998,7 +2003,7 @@ class DevicePanel : public QWidget {
         lockHost(true);
         emit owner->hostChanged(connectedHost);
         reportStatus("连接中");
-        status->setText("正在连接 " + connectedHost);
+        status->setText(ui::text("正在连接 ") + connectedHost);
         session.start(connectedHost, quint16(port->value()), login, keep);
     }
 
@@ -2096,7 +2101,7 @@ class DevicePanel : public QWidget {
         }
         if (code == 0x0E0F && err.isEmpty() && p.size() != 1)
             err = "视频编码应答长度不符";
-        const auto name = commandName(code);
+        const auto name = ui::text(commandName(code));
         if (code == 0x0B13 || code == 0x0B29 || code == 0x0B31 || code == 0x0B38)
             network->updateReading(code, err.isEmpty() ? p : QByteArray());
         if (networkWrite && code == pendingMaintenance && code == networkWrite) {
@@ -2191,7 +2196,7 @@ class DevicePanel : public QWidget {
             if (pendingBand)
                 logLine("波段切换已应答，正在复核设备波段与模型。");
             else
-                logLine(name + " 已应答，准备读回");
+                logLine(name + ui::text(" 已应答，准备读回"));
             if (code == 0x0E0F)
                 pauseEncoding();
             else
@@ -2247,19 +2252,19 @@ class DevicePanel : public QWidget {
                 const bool equal = code == 0x0B09   ? p.at(1) == expected.at(0)
                                    : (code == 0x0B10 || code == 0x0B17) ? p.mid(1) == expected
                                                     : pack(code, p, now) == expected;
-                logLine(name + (equal ? " 读回一致" : " 读回与发送值不同，请核实"));
+                logLine(name + ui::text(equal ? " 读回一致" : " 读回与发送值不同，请核实"));
                 verified = equal;
                 if (equal && code == 0x0B09 && matches())
                     emit owner->modeConfirmed(connectedHost);
                 if (!equal)
-                    warn(code, name + "读回与发送值不同，已显示实际读数，请核实。");
+                    warn(code, name + (ui::english() ? " · " : "") + ui::text("读回与发送值不同，已显示实际读数，请核实。"));
                 if (code == 0x0E0E && !encodingHost.isEmpty())
                     encodingConfirmed = equal;
                 else
                     pendingQuery = 0;
                 enableTools(session.ready());
             } else
-                logLine(name + " 已读取");
+                logLine(name + ui::text(" 已读取"));
             if (selected() == code)
                 showSetting();
         }
