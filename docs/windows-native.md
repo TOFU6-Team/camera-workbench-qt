@@ -17,7 +17,7 @@ ctest --test-dir build-win -C Release --output-on-failure
 
 ## 复测便携版
 
-在已核对过清单的开发包副本中，用构建目录 bin 内的三个程序替换 `01_Windows` 中的对应文件。将同一编译器 bin 内的 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll` 一同部署。使用与构建匹配的 Qt 库、Windows 和 offscreen 平台、SQLite、JPEG 与 TLS 插件。保留程序旁的地图、适配器和样图，以及平级的 `03_Resources`。更新许可说明及交付清单。勿把二进制或现场文件纳入仓库。
+在已核对过清单的开发包副本中，用构建目录 bin 内的三个程序替换 `01_Windows` 中的对应文件。将同一编译器 bin 内的 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll` 一同部署。使用与构建匹配的 Qt 库、Windows 和 offscreen 平台、SQLite、ODBC、JPEG 与 TLS 插件。保留程序旁的地图、适配器和样图，以及平级的 `03_Resources`。更新许可说明及交付清单。勿把二进制或现场文件纳入仓库。
 
 使用本仓库的 `tests/windows/portable.py` 复测解压后的实际交付目录。第一个参数为包含 `01_Windows` 的根目录，第二个参数为尚未创建的输出目录。
 
@@ -25,7 +25,18 @@ ctest --test-dir build-win -C Release --output-on-failure
 python -B tests/windows/portable.py D:\TOFU6 D:\TOFU6-checks
 ```
 
-脚本使用临时工作目录，把子进程 PATH 限制到系统目录，检查三个入口、SQLite、两条应答、15 个页面、临时库清理、ONNX 样图、合成预览和切换通道停止识别。另执行根目录的 `Check-Queries.cmd`。双击监控或 48M 入口仍须选择模式。演练时使用虚拟相机，不依赖常规工作台内的设备和登录资料。
+脚本使用临时工作目录，把子进程 PATH 限制到系统目录，检查三个入口、SQLite 与 ODBC 插件、两条应答、15 个页面、临时库清理、NumPy 样图的矩形坐标、ONNX 样图、旧安装路径失效后的解释器选择、合成预览和切换通道停止识别。另执行根目录的 `Check-Queries.cmd`。双击监控或 48M 程序仍须选择模式。演练时使用虚拟相机，不依赖常规工作台内的设备和登录资料。
+
+系统需要满足 ONNX Runtime 的运行库依赖。如报缺少 MSVCP140 系列 DLL，请核对微软提供的 [Visual C++ x64 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)。QODBC 插件可加载只说明接口可用。具体数据库仍需匹配的 64 位驱动、数据源以及测试账号。
+
+## Windows 补充测试
+
+开发测试可按[模拟测试说明](simulation.md)配置独立的 CPU 推理环境，启用 `CAMERA_AI_TESTS` 和 `CAMERA_UI_TRACE`。运行前把环境变量 `TOFU6_UI_TRACE` 设为新的绝对路径，运行后用 `scripts/ui_report.py` 统计记录。交付程序关闭跟踪。便携版的示例按钮调用随包的 NumPy 适配器。开发环境保留 PyTorch 固定卷积示例，完整的 PyTorch 开发依赖不随便携包分发。
+
+- `serial_loopback` 使用内存模拟的四个串口收发端，检查实际界面、转发确认、部分写入、分片解析、积压保护、断线和关闭。未打开物理 COM 口。手输小写端口名会转换为大写，保存时检查重名与格式。
+- `windows_diagnostic` 把子进程的临时目录指向一个普通文件，确认错误消息包含路径，退出后不留临时数据库。
+- `desktop_review` 检查小窗口切换页面、回放进度条与全部断开按钮。高缩放下监控及回放内容可滚动。启动页缩小间距，自动接入的表单可滚动，确认和取消保留在底部。
+- 可用 `TOFU6_V4_REFERENCE` 指向本机授权使用的原厂 v4 样例库副本，运行 `sql_workspace`。只读检查 7 张表与 83 列、导出档案计数、停用状态及空码流。用完清除该变量，避免常规回归依赖外部文件。
 
 ## 验收范围
 

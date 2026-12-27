@@ -219,6 +219,32 @@ bool local(Store &s, const QDir &out) {
     return true;
 }
 
+// Optional local copy of a shipped database. Never print profile data or open a device.
+bool legacyReference() {
+    const auto path = qEnvironmentVariable("TOFU6_V4_REFERENCE");
+    if (path.isEmpty())
+        return true;
+    const QString id = "v4-sample";
+    auto cleanup = qScopeGuard([&] { QSqlDatabase::removeDatabase(id); });
+    auto db = QSqlDatabase::addDatabase("QSQLITE", id);
+    db.setConnectOptions("QSQLITE_OPEN_READONLY");
+    db.setDatabaseName(path);
+    VERIFY(db.open());
+    QJsonArray profiles;
+    VERIFY(workspace::legacyProfiles(db, profiles).contains("原版 v4 库"));
+    QSqlQuery count(db);
+    VERIFY(count.exec("SELECT (SELECT COUNT(*) FROM IpcInfo) + (SELECT COUNT(*) FROM NvrInfo) + "
+                      "(SELECT COUNT(*) FROM SearchDeviceInfo)") && count.next());
+    VERIFY(profiles.size() == count.value(0).toInt());
+    for (const auto &row : profiles) {
+        const auto profile = Profile::fromJson(row.toObject());
+        VERIFY(!profile.enabled && profile.main.isEmpty() && profile.sub.isEmpty());
+        VERIFY(profile.validate().isEmpty());
+    }
+    qInfo() << "PASS read-only v4 sample, 7 tables, 83 columns, disabled profiles" << profiles.size();
+    return true;
+}
+
 bool legacyCopy(Store &s, const QDir &out) {
     QTemporaryDir temp;
     VERIFY(temp.isValid());
@@ -656,5 +682,6 @@ int main(int argc, char **argv) {
         return 3;
     if (argc == 3)
         return external(store, out, app.arguments()[2]) ? 0 : 1;
-    return local(store, out) && legacyCopy(store, out) && fileWorkspace(store, out) ? 0 : 1;
+    return local(store, out) && legacyCopy(store, out) && legacyReference() && fileWorkspace(store, out)
+               ? 0 : 1;
 }

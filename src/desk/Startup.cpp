@@ -17,8 +17,9 @@ startup::Mode startup::choose() {
         QPushButton:focus {border-color:#92efdc}
     )");
     auto *box = new QVBoxLayout(&dialog);
-    box->setContentsMargins(28, 24, 28, 23);
-    box->setSpacing(7);
+    const bool compact = dialog.screen()->availableGeometry().height() < 420;
+    box->setContentsMargins(28, compact ? 10 : 24, 28, compact ? 10 : 23);
+    box->setSpacing(compact ? 4 : 7);
     auto *header = new QHBoxLayout;
     auto *logo = new QLabel;
     logo->setPixmap(console::brand(42));
@@ -30,7 +31,7 @@ startup::Mode startup::choose() {
     header->addWidget(new QLabel("v" WORKBENCH_VERSION));
     box->addLayout(header);
     auto option = [&](Mode mode, const QString &id, const QString &name, const QString &hint) {
-        box->addSpacing(10);
+        box->addSpacing(compact ? 3 : 10);
         auto *action = new QPushButton(name);
         action->setObjectName(id);
         action->setCursor(Qt::PointingHandCursor);

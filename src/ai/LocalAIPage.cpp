@@ -84,6 +84,16 @@ class Preview final : public QWidget {
     }
 };
 
+#ifdef Q_OS_WIN
+QString portablePython() {
+    const QDir bin(QCoreApplication::applicationDirPath());
+    if (bin.dirName().compare("01_Windows", Qt::CaseInsensitive) != 0)
+        return {};
+    const auto path = QDir::cleanPath(bin.filePath("../03_Resources/Python312/python.exe"));
+    return QFileInfo(path).isExecutable() ? path : QString();
+}
+#endif
+
 QString defaultPython() {
 #ifdef Q_OS_WIN
     const QString relative = ".venv/Scripts/python.exe";
@@ -94,11 +104,9 @@ QString defaultPython() {
 #endif
     const QDir bin(QCoreApplication::applicationDirPath());
 #ifdef Q_OS_WIN
-    if (bin.dirName().compare("01_Windows", Qt::CaseInsensitive) == 0) {
-        const auto embedded = QDir::cleanPath(bin.filePath("../03_Resources/Python312/python.exe"));
-        if (QFileInfo(embedded).isExecutable())
-            return embedded;
-    }
+    const auto embedded = portablePython();
+    if (!embedded.isEmpty())
+        return embedded;
 #endif
 #ifdef Q_OS_MACOS
     const auto embedded = QDir::cleanPath(bin.filePath("../Resources/runtime/bin/python3"));
@@ -110,6 +118,20 @@ QString defaultPython() {
         return path; // Preserve the virtual environment symlink.
     const auto found = QStandardPaths::findExecutable(command);
     return found.isEmpty() ? command : found;
+}
+QString restoredPython(const QString &saved) {
+#ifdef Q_OS_WIN
+    // A copied portable folder can leave the previous interpreter in QSettings.
+    // Never replace an existing interpreter or an unrelated custom environment.
+    if (QDir::fromNativeSeparators(saved).endsWith("/03_Resources/Python312/python.exe",
+                                                  Qt::CaseInsensitive) &&
+        !QFileInfo::exists(saved)) {
+        const auto current = portablePython();
+        if (!current.isEmpty())
+            return current;
+    }
+#endif
+    return saved;
 }
 QString absolute(const QLineEdit *edit) {
     const QString path = edit->text().trimmed();
@@ -333,7 +355,7 @@ struct LocalAIPage::Impl {
         QObject::connect(backend, &QComboBox::currentIndexChanged, q, adjust);
         QSettings saved;
         saved.beginGroup("localAI");
-        python->setText(saved.value("python", defaultPython()).toString());
+        python->setText(restoredPython(saved.value("python", defaultPython()).toString()));
         model->setText(saved.value("model").toString());
         plugin->setText(saved.value("plugin").toString());
         labels->setText(saved.value("labels").toString());
@@ -359,7 +381,20 @@ struct LocalAIPage::Impl {
         halt->setObjectName("aiStop");
         demo = new QPushButton("填入示例");
         demo->setObjectName("aiDemo");
+#ifdef Q_OS_WIN
+        if (!portablePython().isEmpty())
+            demo->setText(ui::english() ? "NumPy sample" : "试用 NumPy 示例");
+#endif
         QObject::connect(demo, &QPushButton::clicked, q, [this] {
+#ifdef Q_OS_WIN
+            // The portable runtime has NumPy and ONNX Runtime, but no PyTorch.
+            const auto embedded = portablePython();
+            if (!embedded.isEmpty()) {
+                python->setText(embedded);
+                loadNumpyDemo();
+                return;
+            }
+#endif
             QDir dir(QDir::current().filePath("local/ai-demo"));
             if (!dir.exists("demo.pth") || !dir.exists("input.png"))
                 dir = QDir(QCoreApplication::applicationDirPath() + "/../../local/ai-demo");
@@ -547,7 +582,7 @@ struct LocalAIPage::Impl {
         backend->setCurrentIndex(backend->findData("custom"));
         model->setText(saved.value("model").toString());
         plugin->setText(saved.value("plugin").toString());
-        python->setText(saved.value("python").toString());
+        python->setText(restoredPython(saved.value("python").toString()));
         modelStamp = saved.value("stamp").toString();
         scriptStamp = saved.value("plugin_sha256").toString();
         version->setText(saved.value("version").toString());
@@ -763,7 +798,7 @@ struct LocalAIPage::Impl {
         confidence->setValue(value("conf", 0.25).toDouble());
         iou->setValue(value("iou", 0.45).toDouble());
         if (known)
-            python->setText(value("python", defaultPython()).toString());
+            python->setText(restoredPython(value("python", defaultPython()).toString()));
         reset();
         if (!file.isFile() || !file.isReadable()) {
             status->setText("通道模型不可读，请重新选择模型文件。");

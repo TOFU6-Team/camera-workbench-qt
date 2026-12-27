@@ -20,6 +20,17 @@
 #include "device/DeviceWire.h"
 
 namespace {
+// Keep navigation and the clock visible when there is no room for the title.
+class HeaderText final : public QLabel {
+  public:
+    using QLabel::QLabel;
+    QSize minimumSizeHint() const override { return {0, QLabel::minimumSizeHint().height()}; }
+    void paintEvent(QPaintEvent *event) override {
+        if (width() >= sizeHint().width())
+            QLabel::paintEvent(event);
+    }
+};
+
 const QStringList pages = {"视频监控",   "设备参数",   "48M 管理",       "摄像机管理", "ONVIF",
                            "目标与告警", "电子地图",   "日志查询",       "本地识别",   "视频回放",
                            "基本设置",   "录像机管理", "广域光电搜索器", "用户管理",   "其他设置"};
@@ -86,9 +97,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     auto *name = new QVBoxLayout;
     name->setSpacing(2);
     name->setContentsMargins(0, 4, 0, 4);
-    auto *title = new QLabel("TOFU6指挥系统");
+    auto *title = new HeaderText("TOFU6指挥系统");
     title->setStyleSheet("font-size:24px;font-weight:550;color:white");
-    auto *second = new QLabel("TOFU6 Video Management Platform");
+    auto *second = new HeaderText("TOFU6 Video Management Platform");
     second->setStyleSheet("font-size:12px;color:#d0d7df");
     name->addWidget(title);
     name->addWidget(second);
@@ -242,10 +253,10 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     layout->addWidget(devices, 19);
     layout->addWidget(video, 60);
     layout->addWidget(controls, 21);
-    stack->addWidget(monitor);
+    // Scroll monitor and playback content instead of growing the window on small screens.
     // Keep navigation indices stable. A direct 48M launch need not query history,
     // enumerate serial devices or construct the operator editor before first use.
-    for (QWidget *w : QList<QWidget *>{device, tofu, fleet, onvif, nullptr, atlas, nullptr, localAI,
+    for (QWidget *w : QList<QWidget *>{monitor, device, tofu, fleet, onvif, nullptr, atlas, nullptr, localAI,
                                       buildPreferences(), nullptr, nullptr}) {
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(true);

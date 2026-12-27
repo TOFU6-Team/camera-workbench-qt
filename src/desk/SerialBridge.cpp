@@ -36,8 +36,7 @@ speed_t baudCode(int rate) {
     }
 }
 #endif
-struct Port {
-    QString path;
+struct Port final : SerialBridge::Transport {
 #ifdef Q_OS_WIN
     HANDLE fd = INVALID_HANDLE_VALUE;
     bool open() const { return fd != INVALID_HANDLE_VALUE; }
@@ -45,7 +44,6 @@ struct Port {
         if (open())
             CloseHandle(fd);
         fd = INVALID_HANDLE_VALUE;
-        path.clear();
     }
     bool connect(const QString &name, int baud) {
         if (isolation::simulated())
@@ -80,14 +78,13 @@ struct Port {
             close();
             return false;
         }
-        path = name;
         return true;
     }
-    int read(char *p, int length) {
+    int read(char *p, int length) override {
         DWORD count = 0;
         return ReadFile(fd, p, DWORD(length), &count, nullptr) ? int(count) : -1;
     }
-    int write(const QByteArray &b) {
+    int write(const QByteArray &b) override {
         DWORD count = 0;
         return WriteFile(fd, b.constData(), DWORD(b.size()), &count, nullptr) ? int(count) : -1;
     }
@@ -103,7 +100,6 @@ struct Port {
             ::close(fd);
         }
         fd = -1;
-        path.clear();
         configured = false;
     }
     bool connect(const QString &name, int baud) {
@@ -152,23 +148,29 @@ struct Port {
             }
         }
 #endif
-        path = name;
         return true;
     }
-    int read(char *p, int length) {
+    int read(char *p, int length) override {
         pollfd desc{fd, POLLIN, 0};
         if (::poll(&desc, 1, 0) > 0 && (desc.revents & (POLLNVAL | POLLHUP | POLLERR)))
             return -1;
         int n = int(::read(fd, p, size_t(length)));
         return n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : n;
     }
-    int write(const QByteArray &b) {
+    int write(const QByteArray &b) override {
         int n = int(::write(fd, b.constData(), size_t(b.size())));
         return n < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : n;
     }
 #endif
-    ~Port() { close(); }
+    ~Port() override { close(); }
 };
+
+std::unique_ptr<SerialBridge::Transport> openNative(const QString &name, int rate) {
+    auto port = std::make_unique<Port>();
+    if (!port->connect(name, rate))
+        return {};
+    return port;
+}
 QStringList decodeC(QByteArray &buf) {
     QStringList out;
     while (!buf.isEmpty()) {
@@ -210,8 +212,19 @@ QStringList decodeC(QByteArray &buf) {
 }
 } // namespace
 
+QString SerialBridge::portName(const QString &input) {
+    auto name = input.trimmed();
+#ifdef Q_OS_WIN
+    if (name.startsWith("COM", Qt::CaseInsensitive))
+        name = name.toUpper();
+#endif
+    return name;
+}
+
 struct SerialBridge::Impl {
-    std::array<Port, 4> handles;
+    std::array<std::unique_ptr<Transport>, 4> handles;
+    std::array<QString, 4> names;
+    OpenPort openPort;
     std::array<QPushButton *, 4> toggle{};
     std::array<QLabel *, 4> states{};
     std::array<qint64, 4> totals{};
@@ -223,8 +236,9 @@ struct SerialBridge::Impl {
     QByteArray pending, partial;
     Store &store;
     static QString key(int i) { return QString(QChar('A' + i)); }
-    Impl(SerialBridge *view, const QList<QComboBox *> &p, const QList<QComboBox *> &b, Store &db)
-        : ports(p), rates(b), store(db) {
+    Impl(SerialBridge *view, const QList<QComboBox *> &p, const QList<QComboBox *> &b, Store &db,
+         OpenPort opener)
+        : openPort(opener ? std::move(opener) : OpenPort(openNative)), ports(p), rates(b), store(db) {
         auto *layout = new QVBoxLayout(view);
         layout->setContentsMargins(0, 0, 0, 0);
         auto *grid = new QGridLayout;
@@ -237,24 +251,26 @@ struct SerialBridge::Impl {
             grid->addWidget(button, i / 2, 2 * (i % 2));
             grid->addWidget(states[i], i / 2, 2 * (i % 2) + 1);
             QObject::connect(button, &QPushButton::clicked, view, [this, i] {
-                if (handles[i].open()) {
+                if (handles[i]) {
                     close(i);
                     return;
                 }
-                const auto port = ports[i]->currentText().trimmed();
+                const auto port = portName(ports[i]->currentText());
                 if (port.isEmpty()) {
                     states[i]->setText("请先选择端口");
                     return;
                 }
-                for (auto &h : handles)
-                    if (h.open() && h.path == port) {
+                for (const auto &name : names)
+                    if (name == port) {
                         states[i]->setText("该端口已打开");
                         return;
                     }
-                if (!handles[i].connect(port, rates[i]->currentText().toInt())) {
+                handles[i] = openPort(port, rates[i]->currentText().toInt());
+                if (!handles[i]) {
                     states[i]->setText("打开失败，请检查权限或波特率");
                     return;
                 }
+                names[i] = port;
                 if (i != 2)
                     relay->setChecked(false);
                 ports[i]->setEnabled(false);
@@ -303,7 +319,7 @@ struct SerialBridge::Impl {
                     view, "打开串口转发",
                     "将 A、B 当前接收的数据原样写入 D 口。请确认外设、波特率及接线正确。继续？",
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
-            if (!confirmed || !handles[3].open() || (!handles[0].open() && !handles[1].open()))
+            if (!confirmed || !handles[3] || (!handles[0] && !handles[1]))
                 relay->setChecked(false);
             update();
             forwarding = confirmed && relay->isChecked();
@@ -315,18 +331,19 @@ struct SerialBridge::Impl {
     void update() {
         bool any = false;
         for (auto &h : handles)
-            any |= h.open();
+            any |= bool(h);
         if (!any)
             timer.stop();
-        const bool possible = handles[3].open() && (handles[0].open() || handles[1].open());
+        const bool possible = handles[3] && (handles[0] || handles[1]);
         if (!possible)
             relay->setChecked(false);
         relay->setEnabled(possible);
     }
     void close(int i, bool error = false) {
-        if (!handles[i].open())
+        if (!handles[i])
             return;
-        handles[i].close();
+        handles[i].reset();
+        names[i].clear();
         ports[i]->setEnabled(true);
         rates[i]->setEnabled(true);
         if (i == 2)
@@ -343,10 +360,10 @@ struct SerialBridge::Impl {
     void pollPorts() {
         QStringList lines;
         for (int i = 0; i < 4; ++i) {
-            if (!handles[i].open())
+            if (!handles[i])
                 continue;
             char bytes[8192];
-            int n = handles[i].read(bytes, sizeof(bytes));
+            int n = handles[i]->read(bytes, sizeof(bytes));
             if (n < 0) {
                 close(i, true);
                 continue;
@@ -371,8 +388,8 @@ struct SerialBridge::Impl {
                 }
             }
         }
-        if (!pending.isEmpty() && handles[3].open() && forwarding) {
-            auto n = handles[3].write(pending);
+        if (!pending.isEmpty() && handles[3] && forwarding) {
+            auto n = handles[3]->write(pending);
             if (n < 0)
                 close(3, true);
             else
@@ -383,8 +400,8 @@ struct SerialBridge::Impl {
     }
 };
 SerialBridge::SerialBridge(const QList<QComboBox *> &ports, const QList<QComboBox *> &rates, Store &db,
-                           QWidget *parent)
-    : QWidget(parent), impl(new Impl(this, ports, rates, db)) {
+                           QWidget *parent, OpenPort openPort)
+    : QWidget(parent), impl(new Impl(this, ports, rates, db, std::move(openPort))) {
 }
 SerialBridge::~SerialBridge() = default;
 void SerialBridge::closePorts() {

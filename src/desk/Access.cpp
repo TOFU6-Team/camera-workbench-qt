@@ -144,10 +144,12 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
     auto *body = new QVBoxLayout(&dialog);
     body->setContentsMargins(20, 18, 20, 15);
     body->setSpacing(12);
-    auto *form = new QFormLayout;
+    auto *fields = new QWidget;
+    auto *form = new QFormLayout(fields);
+    form->setContentsMargins(0, 0, 0, 0);
     form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setVerticalSpacing(9);
-    body->addLayout(form);
+    body->addWidget(fields);
     auto field = [&](QString name, QString label, QString value, QString hint) {
         auto *e = new QLineEdit(value);
         e->setObjectName(name);
@@ -355,6 +357,17 @@ bool Access::edit(QWidget *parent, Store &store, Access &plan, bool test) {
         dialog.accept();
     });
     refresh();
+    // Keep validation messages and both actions outside the scrollable fields.
+    const int available = dialog.screen()->availableGeometry().height() - 56;
+    if (dialog.sizeHint().height() + remember->sizeHint().height() + form->verticalSpacing() > available) {
+        body->removeWidget(fields);
+        auto *area = new QScrollArea;
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        area->setWidget(fields);
+        body->insertWidget(0, area, 1);
+        dialog.resize(500, available);
+    }
     if (!p.ip.isEmpty())
         user->setFocus();
     return dialog.exec() == QDialog::Accepted;

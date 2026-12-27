@@ -243,7 +243,7 @@ QWidget *Workbench::buildSerial() {
         for (auto *e : ports) {
             if (!e->isEnabled())
                 continue;
-            auto selected = e->currentText().trimmed();
+            auto selected = SerialBridge::portName(e->currentText());
             e->clear();
             e->addItem("");
             e->addItems(list);
@@ -268,13 +268,15 @@ QWidget *Workbench::buildSerial() {
     connect(save, &QPushButton::clicked, w, [=] {
         QSet<QString> used;
         for (auto *p : ports) {
-            QString path = p->currentText().trimmed();
+            const auto path = SerialBridge::portName(p->currentText());
             if (path.isEmpty())
                 continue;
-            if (used.contains(path) ||
-                !QRegularExpression(R"(^(COM[1-9][0-9]{0,3}|/dev/(?:[\w.+-]+|pts/[0-9]+))$)")
-                     .match(path)
-                     .hasMatch()) {
+#ifdef Q_OS_WIN
+            static const QRegularExpression valid(R"(^COM[1-9][0-9]{0,3}\z)");
+#else
+            static const QRegularExpression valid(R"(^(COM[1-9][0-9]{0,3}|/dev/(?:[\w.+-]+|pts/[0-9]+))$)");
+#endif
+            if (used.contains(path) || !valid.match(path).hasMatch()) {
                 hint->setText("请检查端口格式，四路不能重复。");
                 p->setFocus();
                 return;
@@ -284,7 +286,7 @@ QWidget *Workbench::buildSerial() {
         QSettings settings;
         for (int i = 0; i < 4; ++i) {
             auto key = QString(QChar('A' + i));
-            settings.setValue("serial/port" + key, ports[i]->currentText().trimmed());
+            settings.setValue("serial/port" + key, SerialBridge::portName(ports[i]->currentText()));
             settings.setValue("serial/rate" + key, rates[i]->currentText());
         }
         settings.sync();

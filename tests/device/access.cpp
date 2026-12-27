@@ -1,5 +1,6 @@
 #include "desk/CredentialStore.h"
 #include "desk/Access.h"
+#include "desk/Startup.h"
 #include <QtWidgets>
 
 namespace {
@@ -144,6 +145,21 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     app.setOrganizationName("TOFU6Tests");
     app.setApplicationName("Access");
+    // Also exercise this on a short offscreen display at high DPI.
+    auto fits = [](QDialog *dialog, const char *id) {
+        auto *action = dialog->findChild<QPushButton *>(id);
+        return action && !action->visibleRegion().isEmpty() &&
+               dialog->height() <= dialog->screen()->availableGeometry().height();
+    };
+    bool launcherFits = false;
+    QTimer::singleShot(30, &app, [&] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            launcherFits = fits(dialog, "startLive");
+            dialog->reject();
+        }
+    });
+    if (startup::choose() != startup::Cancel || !launcherFits)
+        return 14;
     const QByteArray response =
         R"(<Envelope><Header><RelatesTo>urn:uuid:example</RelatesTo></Header><Body><ProbeMatches><ProbeMatch><XAddrs>http://127.0.0.1:8020/onvif/device_service</XAddrs></ProbeMatch></ProbeMatches></Body></Envelope>)";
     auto parse = [](QByteArray packet) {
@@ -164,7 +180,7 @@ int main(int argc, char **argv) {
             auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
             if (!dialog)
                 return;
-            ok = dialog->objectName() == "accessDialog" && dialog->isVisible() &&
+            ok = dialog->objectName() == "accessDialog" && dialog->isVisible() && fits(dialog, "accessConnect") &&
                  (save ? saveAnonymous(dialog) : cancelDraft(dialog));
             if (!ok)
                 dialog->reject();

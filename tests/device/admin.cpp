@@ -325,6 +325,12 @@ int main(int argc, char **argv) {
     combo("serialPortB")->setEditText("COM14");
     CHECK(click("serialSave"));
     CHECK(!QSettings().contains("serial/portA"));
+#ifdef Q_OS_WIN
+    combo("serialPortA")->setEditText(" com14 ");
+    CHECK(click("serialSave") && !QSettings().contains("serial/portA"));
+    combo("serialPortB")->setEditText("/dev/ttyS0");
+    CHECK(click("serialSave") && !QSettings().contains("serial/portA"));
+#endif
     combo("serialPortB")->setEditText("COM15");
     CHECK(click("serialSave"));
     combo("serialPortA")->setEditText("COM25");

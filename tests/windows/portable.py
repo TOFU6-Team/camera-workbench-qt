@@ -42,9 +42,11 @@ def check(root, output):
             require(run(name, "--version", exe=program / (name + ".exe")).stdout.strip() == version,
                     f"inconsistent version for {name}")
         print("PASS three Windows entry points", version.decode("ascii"), flush=True)
-        require(json.loads(run("sqlite", "--check-sql").stdout).get("QSQLITE") is True, "no QSQLITE")
+        drivers = json.loads(run("sqlite", "--check-sql").stdout)
+        require(drivers.get("QSQLITE") is True, "no QSQLITE")
+        require(drivers.get("QODBC") is True, "no QODBC")
         require(len(json.loads(run("demo", "demo", "--json").stdout)["replies"]) == 2, "bad demo")
-        print("PASS SQLite and two replies", flush=True)
+        print("PASS SQLite and ODBC plugins and two replies", flush=True)
         ui = output / "ui"
         result = run("desktop", "--check-ui", str(ui))
         require(b"PASS 15 pages" in result.stderr, "UI check incomplete")
@@ -53,9 +55,18 @@ def check(root, output):
                      "onvif", "events", "local-ai", "nvr", "search", "users", "other"):
             require((ui / (page + ".png")).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), page)
         print("PASS 15 UI pages and temporary database cleanup", flush=True)
+        example = json.loads(run("example", "--check-example").stdout)
+        require(example["backend"] == "custom" and example["origin"] == "local", "bad example backend")
+        box, = example["detections"]
+        require(box["label"] == "red" and box["points"] == [[272, 64], [448, 64], [448, 256], [272, 256]],
+                "NumPy sample did not locate just the red rectangle")
+        print("PASS portable NumPy example and exact red rectangle", flush=True)
         ai = json.loads(run("preset", "--check-preset").stdout)
         require(ai["backend"] == "onnx" and ai["origin"] == "local" and ai["detections"], "bad preset")
         print("PASS bundled ONNX sample", len(ai["detections"]), flush=True)
+        moved = json.loads(run("relocated", "--check-relocated").stdout)
+        require(moved["backend"] == "onnx" and moved["detections"], "stale portable Python path")
+        print("PASS moved portable runtime with stale settings", flush=True)
         result = run("monitor", "--check-monitor")
         require(b"PASS live preview" in result.stderr, "monitor did not reach inference")
         print("PASS synthetic preview, live ONNX and channel switch", flush=True)

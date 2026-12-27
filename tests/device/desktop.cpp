@@ -405,6 +405,26 @@ int main(int argc, char **argv) {
         VERIFY(!button("statisticsPrint")->isVisible() && button("eventCsv")->isEnabled());
         QSettings().remove("stats/label161");
     }
+    // Logical screen bounds at 1366x768 (200%, 150%) and 1920x1080 (200%).
+    for (auto size : {QSize(683, 384), QSize(911, 512), QSize(960, 540)}) {
+        window.resize(size);
+        for (auto name : {"视频监控", "视频回放", "系统设置", "视频监控"}) {
+            VERIFY(open(name));
+            app.processEvents();
+            VERIFY(window.width() <= size.width() && window.height() <= size.height());
+            auto *stop = window.findChild<QPushButton *>("stopAll");
+            VERIFY(stop && stop->isVisible() && !stop->visibleRegion().isEmpty());
+            if (QString(name) == "视频回放") {
+                auto *bar = window.findChild<QWidget *>("playbackProgress");
+                VERIFY(bar && bar->isVisible());
+                for (auto *parent = bar->parentWidget(); parent; parent = parent->parentWidget())
+                    if (auto *area = qobject_cast<QScrollArea *>(parent))
+                        area->ensureWidgetVisible(bar);
+                app.processEvents();
+                VERIFY(!bar->visibleRegion().isEmpty());
+            }
+        }
+    }
     for (auto size : {QSize(1024, 640), QSize(1280, 720), QSize(1440, 822)}) {
         window.resize(size);
         VERIFY(open("视频监控"));

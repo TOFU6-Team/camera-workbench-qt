@@ -91,10 +91,18 @@ int main(int argc, char **argv) {
     const bool inspect = mode == "--read-only";
     if ((simulate || inspect) && args.size() != 1)
         return 2;
+    auto directoryError = [checking](const QString &message) {
+        std::fprintf(stderr, "%s\n", qUtf8Printable(message));
+        if (!checking)
+            QMessageBox::critical(nullptr, "无法创建工作目录", message);
+        return 1;
+    };
     QTemporaryDir sandbox;
     if (checking || simulate || inspect) {
         if (!sandbox.isValid())
-            return 1;
+            return directoryError(
+                QStringLiteral("无法创建临时目录。请检查 TEMP/TMP 路径、写入权限及磁盘空间。\n%1\n%2")
+                    .arg(QDir::toNativeSeparators(QDir::tempPath()), sandbox.errorString()));
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, sandbox.path());
         QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, sandbox.path());
@@ -189,11 +197,14 @@ int main(int argc, char **argv) {
         window.close();
         return ok ? 0 : 1;
     }
-    if (mode == "--check-preset") {
+    if (mode == "--check-preset" || mode == "--check-example" || mode == "--check-relocated") {
+        const bool example = mode == "--check-example";
+        if (mode == "--check-relocated")
+            QSettings().setValue("localAI/python", sandbox.filePath("old/03_Resources/Python312/python.exe"));
         VideoPage video;
         TofuPage tofu;
         LocalAIPage page(&video, &tofu);
-        page.findChild<QPushButton *>("aiThree")->click();
+        page.findChild<QPushButton *>(example ? "aiDemo" : "aiThree")->click();
         auto *start = page.findChild<QPushButton *>("aiStart");
         start->click();
         QElapsedTimer clock;
@@ -205,7 +216,8 @@ int main(int argc, char **argv) {
         }
         const auto result = page.currentResult();
         const auto boxes = result["detections"].toArray();
-        if (result["origin"] != "local" || result["backend"] != "onnx" || boxes.isEmpty()) {
+        if (result["origin"] != "local" || result["backend"] != (example ? "custom" : "onnx") ||
+            boxes.isEmpty()) {
             qWarning() << page.findChild<QLabel *>("aiStatus")->text();
             return 1;
         }
@@ -263,8 +275,11 @@ int main(int argc, char **argv) {
     }
     const QString location =
         checking ? sandbox.path() : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (location.isEmpty() || !QDir().mkpath(location))
-        return 1;
+    if (location.isEmpty())
+        return directoryError("无法确定本机数据目录。请检查当前用户的应用数据目录设置。");
+    if (!QDir().mkpath(location))
+        return directoryError(QStringLiteral("无法创建本机数据目录。请检查写入权限及磁盘空间。\n%1")
+                                  .arg(QDir::toNativeSeparators(location)));
     Store store(QDir(location).filePath("workbench.sqlite"));
     if (!store.error.isEmpty()) {
         if (!checking)
