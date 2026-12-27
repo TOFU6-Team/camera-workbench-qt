@@ -233,6 +233,8 @@ int main(int argc, char **argv) {
     CHECK(view->close());
     QCoreApplication::sendPostedEvents(view, QEvent::DeferredDelete);
     CHECK(!window.findChild<ReadOnlyWindow *>());
+    // Exercise suppression with an explicit two-second interval on every platform.
+    window.findChild<QSpinBox *>("desktop/alarmPhotoGap")->setValue(2);
     button("practiceAlarm");
     CHECK(waitFor([&] { return alarms == 1 && rows("告警") == 1; }));
     QDirIterator photos(tmp.filePath("media"), {"*.jpg", "*.jpeg"}, QDir::Files, QDirIterator::Subdirectories);

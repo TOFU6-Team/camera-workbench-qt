@@ -1,4 +1,5 @@
 #include "MonitorPanel.h"
+#include "desk/ClientDefaults.h"
 #include "CameraTools.h"
 #include "DeviceSettings.h"
 #include "DeviceWire.h"
@@ -314,11 +315,11 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *slider = new QSlider(Qt::Horizontal);
     slider->setObjectName("monitorHandSpeed");
     slider->setRange(1, 63);
-    slider->setValue(13);
+    slider->setValue(clientDefaults::handSpeed);
     velocityRow->addWidget(slider, 1);
     velocity = new QSpinBox;
     velocity->setRange(1, 63);
-    velocity->setValue(13);
+    velocity->setValue(clientDefaults::handSpeed);
     velocity->setFixedWidth(52);
     velocityRow->addWidget(velocity);
     connect(velocity, &QSpinBox::valueChanged, slider, &QSlider::setValue);

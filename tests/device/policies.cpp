@@ -895,7 +895,12 @@ int main(int argc, char **argv) {
         auto *movie = number("desktop/alarmMovieGap");
         auto *style = combo("desktop/imageAlarmStyle");
         REQUIRE(photo && movie && style && photo->isVisible() && photo->isEnabled());
+#ifdef Q_OS_WIN
+        REQUIRE(photo->value() == 0 && number("alarmDuration")->value() == 10 &&
+                number("videoAlarmSeconds")->value() == 10);
+#endif
         const auto initial = style->currentIndex();
+        photo->setValue(2);
         photo->setValue(0);
         movie->setValue(0);
         for (int mode : {0, 1, initial}) {

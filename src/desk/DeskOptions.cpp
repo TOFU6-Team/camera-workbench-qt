@@ -7,6 +7,7 @@
 #include "Fleet.h"
 #include "SerialBridge.h"
 #include "DeskPolicy.h"
+#include "ClientDefaults.h"
 #include "CaptureInput.h"
 #include "ai/LocalAIPage.h"
 #include "video/VideoPage.h"
@@ -439,7 +440,7 @@ QWidget *Workbench::buildPreferences() {
     });
     auto *photos = toggle(common, "图片回放", "desktop/showImages", true,
                           [this](bool on) { video->findChild<media::Review *>()->setImagesEnabled(on); });
-    auto *nvr = toggle(common, "录像机回放", "desktop/showNvr", true,
+    auto *nvr = toggle(common, "录像机回放", "desktop/showNvr", clientDefaults::showNvr,
                        [this](bool on) { video->findChild<QToolButton *>("playbackNvr")->setVisible(on); });
     merge(common, photos, nvr);
     auto *maps = toggle(common, "图片地图", "desktop/showImageMap", false,
@@ -548,7 +549,7 @@ QWidget *Workbench::buildPreferences() {
         time->setRange(5, 300);
         time->setSuffix(" 秒");
         vid->addRow("告警保存时间", time);
-        time->setValue(cfg.value("desktop/alarmSeconds", 15).toInt());
+        time->setValue(cfg.value("desktop/alarmSeconds", clientDefaults::alarmSeconds).toInt());
         duration->setValue(time->value());
         connect(duration, &QSpinBox::valueChanged, time, &QSpinBox::setValue);
         connect(time, &QSpinBox::valueChanged, w, [duration](int value) {
@@ -567,7 +568,7 @@ QWidget *Workbench::buildPreferences() {
                 ui::text("设为 0 时，视频预览抓图至少间隔 200 毫秒，设备上传的有效告警图逐张保存。"
                          "设为正数时，两种来源都按所选秒数保存。此设置不影响警情列表的显示间隔。"));
         gap->setSuffix(" 秒");
-        gap->setValue(cfg.value(key, image ? 2 : 3).toInt());
+        gap->setValue(cfg.value(key, image ? clientDefaults::photoGap : 3).toInt());
         vid->addRow(image ? "告警抓图间隔" : "告警短录间隔", gap);
         connect(gap, &QSpinBox::valueChanged, w, [key](int n) { QSettings().setValue(key, n); });
     }

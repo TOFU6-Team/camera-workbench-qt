@@ -275,6 +275,7 @@ int main(int argc, char **argv) {
     CHECK(store.save(profile));
     CHECK(!preferences(active, profile));
     QSettings().setValue("VideoConfig4/OpenNvrPolicy", 0);
+    QSettings().setValue("desktop/showNvr", true);
     Workbench win(store, 9, true);
     win.resize(1200, 780);
     win.show();

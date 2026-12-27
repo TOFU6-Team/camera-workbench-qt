@@ -255,10 +255,21 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     timeline->addWidget(clock);
     progress = new PlaybackSlider;
     progress->setObjectName("playbackProgress");
+    progress->setMinimumWidth(40);
     progress->setRange(0, 10000);
     progress->setEnabled(false);
     timeline->addWidget(progress, 1);
     end = new QLabel("--:--:--");
+    // Proportional digits must not move the seek track as the time changes.
+    // Keep the size flexible for long picture counts and translated captions.
+    for (auto *label : {clock, end}) {
+        const auto metrics = label->fontMetrics();
+        int digit = 0;
+        for (const auto c : QStringLiteral("0123456789"))
+            digit = qMax(digit, metrics.horizontalAdvance(c));
+        label->setMinimumWidth(qMax(74, 6 * digit + 2 * metrics.horizontalAdvance(':') + 4));
+        label->setAlignment(Qt::AlignCenter);
+    }
     timeline->addWidget(end);
     auto *halt = control("停止回放", 0);
     halt->setObjectName("playbackStop");
@@ -986,7 +997,7 @@ void Review::hideEvent(QHideEvent *event) {
 
 void Review::resizeEvent(QResizeEvent *event) {
     rail->setFixedWidth(width() < 850 ? 104 : 146);
-    controls->setDirection(width() < 850 ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    controls->setDirection(width() < 1040 ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
     QWidget::resizeEvent(event);
 }
 

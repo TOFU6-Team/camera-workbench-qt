@@ -130,6 +130,10 @@ bool verify(Store &store, QDir out) {
         auto *layout = w.findChild<QComboBox *>("videoSplit");
         auto *maps = button("mapImage");
         CHECK(layout && choice && maps && maps->isHidden());
+#ifdef Q_OS_WIN
+        CHECK(!button("desktop/showNvr")->isChecked() && button("playbackNvr")->isHidden());
+        CHECK(click(w, "desktop/showNvr") && !button("playbackNvr")->isHidden());
+#endif
         CHECK(button("desktop/showImages")->isChecked() && button("desktop/showNvr")->isChecked());
         CHECK(button("desktop/showUsers")->isChecked());
         bool checked = false;

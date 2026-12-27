@@ -145,6 +145,19 @@ int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
+    {
+        QTemporaryDir session;
+        VERIFY(session.isValid());
+        QString name;
+        {
+            Store transient(session.filePath("practice.sqlite"));
+            VERIFY(transient.error.isEmpty());
+            name = transient.db.connectionName();
+            VERIFY(QSqlDatabase::contains(name));
+        }
+        VERIFY(!QSqlDatabase::contains(name));
+        VERIFY(session.remove());
+    }
     app.setStyle(QStyleFactory::create("Fusion"));
     QTemporaryDir temp;
     VERIFY(argc == 2 && temp.isValid());
@@ -483,6 +496,20 @@ int main(int argc, char **argv) {
     auto fresh = Access::from(store, store.profiles().first());
     VERIFY(!fresh.startup && !fresh.needsLogin() && !fresh.control && !fresh.data && fresh.video);
     VERIFY(timelineCapacity(window, store, output) == 0);
+#ifdef Q_OS_WIN
+    auto *details = window.findChild<QLabel *>("clockDetails");
+    VERIFY(details);
+    const QRegularExpression usage(R"(^CPU (100|[0-9]{1,2})%   MEM (100|[0-9]{1,2})%$)");
+    QElapsedTimer waitForClock;
+    waitForClock.start();
+    while (!usage.match(details->text()).hasMatch() && waitForClock.elapsed() < 3000) {
+        QEventLoop loop;
+        QTimer::singleShot(50, &loop, &QEventLoop::quit);
+        loop.exec();
+    }
+    VERIFY(usage.match(details->text()).hasMatch());
+    qInfo() << "PASS Windows system usage" << details->text();
+#endif
     window.close();
     qInfo() << "PASS desktop, journal pagination, reports, deletion scope, precise alarm acknowledgement and "
                "profile removal";

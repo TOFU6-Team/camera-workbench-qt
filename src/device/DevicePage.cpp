@@ -1,4 +1,5 @@
 #include "DevicePage.h"
+#include "desk/ClientDefaults.h"
 #include <QSettings>
 #include "AccountDialog.h"
 #include <QCryptographicHash>
@@ -833,7 +834,7 @@ class DevicePanel : public QWidget {
     QWidget *pad = new QWidget;
     QList<QPushButton *> motionKeys;
     QPushButton *readSerial = button("读取串口 ID");
-    QSpinBox *ptzId = spin(0, 15, 0), *speed = spin(1, 63, 13);
+    QSpinBox *ptzId = spin(0, 15, 0), *speed = spin(1, 63, clientDefaults::handSpeed);
     QTimer motionTimer;
     QTimer secondAxis;
     QByteArray secondStart, secondStop;
@@ -1693,7 +1694,7 @@ class DevicePanel : public QWidget {
         limit->setValue(limit->maximum());
         updateVelocity();
         step->setValue(extended ? 500 : 1);
-        speed->setValue(extended ? 1000 : 13);
+        speed->setValue(extended ? 1000 : clientDefaults::handSpeed);
     }
 
     void beginMotion(int direction) {
@@ -1818,7 +1819,6 @@ class DevicePanel : public QWidget {
         lastError.clear();
         fenceRequest = 0;
         warn(0, {});
-        speed->setValue(13);
         algorithm = 0;
         for (auto *l : values)
             l->setText("—");

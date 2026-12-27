@@ -1,4 +1,5 @@
 #include "desk/Language.h"
+#include "desk/ClientDefaults.h"
 #include "VideoPage.h"
 #include "MediaReview.h"
 #include "VideoChannel.h"
@@ -831,7 +832,7 @@ struct VideoPage::Impl {
         alarmMovie->setObjectName("videoAlarmMovie");
         seconds->setObjectName("videoAlarmSeconds");
         seconds->setRange(5, 300);
-        seconds->setValue(15);
+        seconds->setValue(clientDefaults::alarmSeconds);
         seconds->setSuffix(" 秒");
         seconds->setEnabled(false);
         alarmPhoto->setToolTip("私有协议抓取同 IP 预览帧，JSON 协议保存设备原图。可在基本设置中切换。");
@@ -2186,7 +2187,7 @@ void VideoPage::alarm(const QString &ip, bool capturePreview) {
     if (!capture && !seconds)
         return;
     const QSettings settings;
-    const int photoGap = settings.value("desktop/alarmPhotoGap", 2).toInt();
+    const int photoGap = settings.value("desktop/alarmPhotoGap", clientDefaults::photoGap).toInt();
     const int movieGap = settings.value("desktop/alarmMovieGap", 3).toInt();
     for (int i = 0; i < d->tiles.size(); ++i) {
         auto &channel = d->tiles.at(i)->channel;

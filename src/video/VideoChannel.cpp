@@ -110,6 +110,11 @@ QString tool(const QString &name, const QString &preferred) {
             return info.absoluteFilePath();
         dirs << info.absolutePath();
     }
+#ifdef Q_OS_WIN
+    const QDir bin(QCoreApplication::applicationDirPath());
+    if (bin.dirName().compare("01_Windows", Qt::CaseInsensitive) == 0)
+        dirs << QDir::cleanPath(bin.filePath("../03_Resources/video"));
+#endif
 #ifdef Q_OS_MACOS
     dirs << QCoreApplication::applicationDirPath();
 #endif

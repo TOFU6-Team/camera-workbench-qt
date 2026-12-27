@@ -1,5 +1,8 @@
 #include "desk/Language.h"
 #include "ConsoleStyle.h"
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 #ifdef Q_OS_MACOS
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -206,16 +209,43 @@ QWidget *clockPanel() {
     v->setSpacing(0);
     auto *clock = new QLabel;
     auto *details = new QLabel;
+    details->setObjectName("clockDetails");
     clock->setAlignment(Qt::AlignCenter);
     details->setAlignment(Qt::AlignCenter);
     clock->setStyleSheet("font:23px 'Menlo','Consolas',monospace; color:#ffffff");
     details->setStyleSheet("font-size:11px;color:#d7dce4");
     v->addWidget(clock);
     v->addWidget(details);
-    auto update = [clock, details] {
+    auto update = [clock, details
+#ifdef Q_OS_WIN
+                   , previousTotal = quint64(0), previousIdle = quint64(0)
+#endif
+    ]() mutable {
         const auto now = QDateTime::currentDateTime();
         clock->setText(now.toString("HH:mm:ss"));
         details->setText(now.toString("yyyy-MM-dd"));
+#ifdef Q_OS_WIN
+        FILETIME idleTime{}, kernelTime{}, userTime{};
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        if (GetSystemTimes(&idleTime, &kernelTime, &userTime) && GlobalMemoryStatusEx(&memory)) {
+            const auto ticks = [](FILETIME time) {
+                return (quint64(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+            };
+            // Windows includes idle ticks in kernel time. Compare consecutive samples per panel.
+            const quint64 total = ticks(kernelTime) + ticks(userTime);
+            const quint64 idle = ticks(idleTime);
+            if (previousTotal && total > previousTotal && idle >= previousIdle) {
+                const double busy = 1. - double(idle - previousIdle) / double(total - previousTotal);
+                details->setText(QString("CPU %1%   MEM %2%")
+                                     .arg(qBound(0, qRound(100. * busy), 100))
+                                     .arg(memory.dwMemoryLoad));
+                details->setToolTip(now.date().toString("yyyy-MM-dd"));
+            }
+            previousTotal = total;
+            previousIdle = idle;
+        }
+#endif
 #ifdef Q_OS_MACOS
         static quint64 oldTotal = 0, oldIdle = 0;
         host_cpu_load_info_data_t cpu{};
@@ -251,9 +281,9 @@ QWidget *clockPanel() {
 #endif
     };
     auto *timer = new QTimer(widget);
+    update();
     QObject::connect(timer, &QTimer::timeout, widget, update);
     timer->start(1000);
-    update();
     widget->setFixedWidth(144);
     return widget;
 }

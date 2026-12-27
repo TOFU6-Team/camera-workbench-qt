@@ -1,5 +1,6 @@
 #include "Workbench.h"
 #include "AlarmQueue.h"
+#include "ClientDefaults.h"
 #include "Language.h"
 #include "device/DevicePage.h"
 #include "onvif/OnvifPage.h"
@@ -80,7 +81,7 @@ void Workbench::handleAlarm(const QString &ip, int dataPort, const QByteArray &j
         }
         const bool save = video->findChild<QCheckBox *>("videoAlarmPhoto")->isChecked();
         // Uploaded JPEGs have no minimum interval. Only grabbing from live video has a 200 ms floor.
-        const auto gap = 1000 * qBound(0, QSettings().value("desktop/alarmPhotoGap", 2).toInt(), 3600);
+        const auto gap = 1000 * qBound(0, QSettings().value("desktop/alarmPhotoGap", clientDefaults::photoGap).toInt(), 3600);
         const auto source = ip + "/" + QString::number(dataPort);
         QJsonObject info{{"ControlType", "Alarm8089"},
                          {"Command", "EB 92 04"},

@@ -23,6 +23,8 @@ cd camera-workbench-qt
 
 ## 先在本机走一遍
 
+Windows 的便携版使用[原生构建与离线复测](docs/windows-native.md)流程。监控入口进入离线演练时显示四分屏，主入口和 48M 入口先打开虚拟相机图像。
+
 首次打开选 **离线演练**。虚拟设备会在 48M 页面推送带目标的图像。使用顶栏试参数、发告警、切换异常或模拟掉线。演练使用独立临时库。也可直接运行 `./Start.command --simulate` 或 `Start.cmd --simulate`。详见[第一阶段验收指南](docs/phase1.md)。
 
 | 想做什么 | 操作 | 预期结果 |

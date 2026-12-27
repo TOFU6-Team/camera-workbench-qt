@@ -49,7 +49,24 @@ int main(int argc, char **argv) {
     const bool checking = verb.startsWith("--check-");
     if ((checking || verb == "unpack") && !qEnvironmentVariableIsSet("QT_QPA_PLATFORM"))
         qputenv("QT_QPA_PLATFORM", "offscreen");
+#ifdef Q_OS_WIN
+    // The offscreen plugin does not use DirectWrite to discover installed fonts.
+    if (checking && qgetenv("QT_QPA_PLATFORM") == "offscreen" &&
+        !qEnvironmentVariableIsSet("QT_QPA_FONTDIR")) {
+        const auto fonts = QStandardPaths::writableLocation(QStandardPaths::FontsLocation);
+        if (!fonts.isEmpty() && QDir(fonts).exists())
+            qputenv("QT_QPA_FONTDIR", fonts.toLocal8Bit());
+    }
+#endif
     QApplication app(argc, argv);
+#ifdef Q_OS_WIN
+    if (checking && app.platformName() == "offscreen" &&
+        QFontDatabase::families().contains("Microsoft YaHei UI")) {
+        auto font = app.font();
+        font.setFamily("Microsoft YaHei UI");
+        app.setFont(font);
+    }
+#endif
     app.setApplicationName(checking ? "CameraWorkbenchTests" : "CameraWorkbenchQt");
     app.setOrganizationName("CameraWorkbench");
     app.setApplicationVersion(WORKBENCH_VERSION);
@@ -104,7 +121,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         store.operatorName = ui::text("离线演练");
+#if defined(Q_OS_WIN) && defined(VIDEO_START)
+        Workbench window(store, 0);
+#else
         Workbench window(store, 2);
+#endif
         if (!window.attachSimulation(server)) {
             QMessageBox::critical(nullptr, "离线演练", "虚拟设备档案初始化失败。");
             return 1;

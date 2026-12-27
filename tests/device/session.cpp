@@ -1,5 +1,10 @@
 // Offscreen GUI and synthetic local peers. The firmware receiver uses loopback TCP 5555.
 #include "../callback_guard.h"
+#ifdef Q_OS_WIN
+static constexpr int initialHandSpeed = 20;
+#else
+static constexpr int initialHandSpeed = 13;
+#endif
 #include "device/DevicePage.h"
 #include "device/DeviceSettings.h"
 #include "control_peer.h"
@@ -324,6 +329,8 @@ bool monitorChecks() {
         box->click();
     }
     auto *speed = panel->findChild<QSlider *>("monitorHandSpeed");
+    if (!speed || speed->value() != initialHandSpeed)
+        return false;
     speed->setValue(19);
     for (int d : {12, 8, 10, 4, 0, 2, 20, 16, 18}) {
         button(!d ? "motionStop" : d == 64 ? "monitorZoomOut" : "motion" + QString::number(d))->click();
@@ -976,7 +983,7 @@ bool monitorChecks() {
     format->setCurrentIndex(0);
     QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
     page.setProportionalSpeed(true);
-    if (!expect(0x0D0C, pelco(7, 8, 13)) || scale->isChecked() || page.canDragVideo() ||
+    if (!expect(0x0D0C, pelco(7, 8, initialHandSpeed)) || scale->isChecked() || page.canDragVideo() ||
         scalingChanges != QList<bool>{true, false, true} || waitFor([&] { return commandBytes(); }, 120))
         return false;
     QMetaObject::invokeMethod(up, "released", Qt::DirectConnection);
@@ -984,12 +991,12 @@ bool monitorChecks() {
         waitFor([&] { return commandBytes(); }, 120))
         return false;
     page.hide();
-    if (scale->isEnabled() || speed->maximum() != 63 || speed->singleStep() != 1 || speed->value() != 13 ||
+    if (scale->isEnabled() || speed->maximum() != 63 || speed->singleStep() != 1 || speed->value() != initialHandSpeed ||
         !button("monitorScan")->isEnabled())
         return false;
     qInfo() << "PASS extended Pelco-D, 8 directions, stops, zoom scaling and protected LPP";
     QMetaObject::invokeMethod(up, "pressed", Qt::DirectConnection);
-    if (!expect(0x0D0C, pelco(7, 8, 13)))
+    if (!expect(0x0D0C, pelco(7, 8, initialHandSpeed)))
         return false;
     peer->abort();
     if (!waitFor([&] { return !ended.isEmpty(); }) || !ended.first() || up->isEnabled() ||
@@ -2426,7 +2433,7 @@ int main(int argc, char **argv) {
         else if (d == 256 || d == 128)
             motions << lensCommand(0, 0, d == 256 ? Lens::FocusIn : Lens::FocusOut) << lensCommand(0, 0, Lens::FocusStop);
         else {
-            motions << pelco(0, d, 13);
+            motions << pelco(0, d, initialHandSpeed);
             if (d)
                 motions << pelco(0, 0, 0);
         }

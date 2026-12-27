@@ -22,8 +22,10 @@ def run(binary):
             threads.append(worker)
         try:
             env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+            # On Windows the full sequence can exceed 78 s while stopping console
+            # decoders and recorders. Keep all per-action and RTSP assertions.
             subprocess.run([binary, str(feed.server_address[1]), str(denied.server_address[1]), scenario],
-                           check=True, timeout=78, env=env)
+                           check=True, timeout=115 if os.name == "nt" else 78, env=env)
         finally:
             for server in (feed, denied):
                 server.stop.set()

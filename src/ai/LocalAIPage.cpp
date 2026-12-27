@@ -93,6 +93,13 @@ QString defaultPython() {
     const QString command = "python3";
 #endif
     const QDir bin(QCoreApplication::applicationDirPath());
+#ifdef Q_OS_WIN
+    if (bin.dirName().compare("01_Windows", Qt::CaseInsensitive) == 0) {
+        const auto embedded = QDir::cleanPath(bin.filePath("../03_Resources/Python312/python.exe"));
+        if (QFileInfo(embedded).isExecutable())
+            return embedded;
+    }
+#endif
 #ifdef Q_OS_MACOS
     const auto embedded = QDir::cleanPath(bin.filePath("../Resources/runtime/bin/python3"));
     if (QFileInfo(embedded).isExecutable())
@@ -612,6 +619,12 @@ struct LocalAIPage::Impl {
         QDir dir(QDir::current().filePath("local/flight-eval"));
         if (!QFileInfo(dir.filePath(file)).isFile())
             dir = QDir(bin.filePath("../../local/flight-eval"));
+#ifdef Q_OS_WIN
+        const QDir bundled(bin.filePath("local/flight-eval"));
+        if (bin.dirName().compare("01_Windows", Qt::CaseInsensitive) == 0 &&
+            QFileInfo(bundled.filePath(file)).isFile())
+            dir = bundled;
+#endif
 #ifdef Q_OS_MACOS
         const QDir embedded(bin.filePath("../Resources/flight-eval"));
         if (QFileInfo(embedded.filePath(file)).isFile()) {

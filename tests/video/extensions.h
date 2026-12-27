@@ -427,6 +427,8 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
         mouseAt(progress, QEvent::MouseButtonRelease, point);
     };
     const auto before = page.previewFrame(0);
+    const int seekWidth = progress->width();
+    REQUIRE(seekWidth >= 120);
     seek(progress->width() / 2);
     REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull() && page.previewFrame(0) != before; }));
     const auto frozen = page.previewFrame(0);
@@ -435,6 +437,7 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     spin(450);
     REQUIRE(toggle->text() == "播放" && notice->text().startsWith("已暂停"));
     REQUIRE(progress->value() == middle && page.previewFrame(0) == frozen);
+    REQUIRE(progress->width() == seekWidth);
     REQUIRE(page.grab().save(folder + "/paused-seek.png"));
     seek(progress->width() - 1);
     REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull() && page.previewFrame(0) != frozen; }));

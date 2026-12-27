@@ -153,12 +153,18 @@ Store::Store(const QString &path) {
 }
 
 Store::~Store() {
-    if (remote()) {
-        const auto id = db.connectionName();
-        db.close();
-        db = QSqlDatabase();
+    // Qt's registry holds its own reference. Release both the active workspace
+    // and any local account store before Windows removes the session directory.
+    auto release = [](QSqlDatabase &connection) {
+        const auto id = connection.connectionName();
+        if (id.isEmpty())
+            return;
+        connection.close();
+        connection = QSqlDatabase();
         QSqlDatabase::removeDatabase(id);
-    }
+    };
+    release(db);
+    release(local);
 }
 QString Store::initializeSchema(QSqlDatabase db) {
     if (!db.transaction())
