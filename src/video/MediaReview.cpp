@@ -436,8 +436,13 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         side->addWidget(label);
     }
     setNotice(ui::text("选择录像或图片开始回放"));
+#ifdef Q_OS_WIN
+    connect(movies, &QToolButton::clicked, this, [this] { selectView(1); });
+    connect(photos, &QToolButton::clicked, this, [this] { selectView(2); });
+#else
     connect(movies, &QToolButton::clicked, this, [this] { kind->setCurrentIndex(kind->findData(1)); });
     connect(photos, &QToolButton::clicked, this, [this] { kind->setCurrentIndex(2); });
+#endif
     movies->setAutoExclusive(true);
     photos->setAutoExclusive(true);
     connect(stats, &QToolButton::clicked, this, &Review::showStatistics);
@@ -448,17 +453,27 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         QSettings().setValue("playback/view", type == 0 ? 0 : picture ? 2 : 1);
     });
     kind->setCurrentIndex(qBound(0, QSettings().value("playback/view", 0).toInt(), 2));
-    connect(clear, &QPushButton::clicked, this, [this] {
+#ifdef Q_OS_WIN
+    selectedType = kind->currentData().toInt();
+#endif
+    connect(clear, &QPushButton::clicked, this, [this, movies] {
         QSignalBlocker number(channelNumber), dates(byDay), first(day), last(until);
         channelNumber->setCurrentIndex(0);
         const auto today = QDate::currentDate();
         day->setDate(today.addDays(-20));
         until->setDate(today.addDays(1));
         byDay->setChecked(false);
+#ifdef Q_OS_WIN
+        QSignalBlocker type(kind);
+        kind->setCurrentIndex(0);
+        movies->setChecked(true);
+        QSettings().setValue("playback/view", kind->currentData().toInt());
+        savedViews.clear();
+#else
         if (kind->currentIndex())
-            kind->setCurrentIndex(0);
-        else
-            refresh();
+            return kind->setCurrentIndex(0);
+#endif
+        refresh();
     });
     connect(halt, &QPushButton::clicked, this, [this] {
         clearMedia();
@@ -546,23 +561,23 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         if (!file.isEmpty())
             open(file);
     });
-    connect(byDay, &QCheckBox::toggled, this, &Review::refresh);
+    connect(byDay, &QCheckBox::toggled, this, &Review::filtersChanged);
     connect(day, &QDateEdit::dateChanged, this, [this](const QDate &date) {
         QSignalBlocker other(until), enabled(byDay);
         if (date > until->date())
             until->setDate(date);
         byDay->setChecked(true);
-        refresh();
+        filtersChanged();
     });
     connect(until, &QDateEdit::dateChanged, this, [this](const QDate &date) {
         QSignalBlocker other(day), enabled(byDay);
         if (date < day->date())
             day->setDate(date);
         byDay->setChecked(true);
-        refresh();
+        filtersChanged();
     });
-    connect(channelNumber, &QComboBox::currentIndexChanged, this, &Review::refresh);
-    connect(kind, &QComboBox::currentIndexChanged, this, &Review::refresh);
+    connect(channelNumber, &QComboBox::currentIndexChanged, this, &Review::filtersChanged);
+    connect(kind, &QComboBox::currentIndexChanged, this, &Review::filtersChanged);
     connect(reload, &QPushButton::clicked, this, &Review::refresh);
     connect(files, &QTableWidget::currentCellChanged, this, [this](int row) {
         if (row >= 0 && files->item(row, 0))
@@ -664,6 +679,9 @@ void Review::setImagesEnabled(bool on) {
     photos->setEnabled(on);
     if (on == (kind->findData(2) >= 0))
         return;
+#ifdef Q_OS_WIN
+    savedViews.clear();
+#endif
     const int filter = kind->currentData().toInt();
     {
         QSignalBlocker block(kind);
@@ -686,6 +704,10 @@ void Review::setImagesEnabled(bool on) {
 }
 
 void Review::setFolder(const QString &directory, bool configured) {
+#ifdef Q_OS_WIN
+    savedViews.clear();
+    applied = {};
+#endif
     if (configured)
         defaultFolder = directory;
     configuredFolders = configured;
@@ -695,7 +717,101 @@ void Review::setFolder(const QString &directory, bool configured) {
                                                  qMax(0, path->contentsRect().width() - 4)));
 }
 
+#ifdef Q_OS_WIN
+static int playbackPage(int type) {
+    return type == 0 ? 0 : type % 2 ? 1 : 2;
+}
+
+Review::Criteria Review::criteria() const {
+    return {selectedType, channelNumber->currentIndex(), day->date(), until->date(), byDay->isChecked()};
+}
+
+void Review::rememberView() {
+    const int page = playbackPage(selectedType);
+    if (!page || !applied.start.isValid())
+        return;
+    auto &view = savedViews[page];
+    view.edited = criteria();
+    view.applied = applied;
+    view.metadata = listedFiles;
+    view.count = total->text();
+    view.rows.clear();
+    view.rows.reserve(files->rowCount());
+    for (int row = 0; row < files->rowCount(); ++row)
+        view.rows.append(*files->item(row, 0));
+}
+
+void Review::selectView(int page) {
+    if (playbackPage(selectedType) == page)
+        return;
+    rememberView();
+    clearMedia();
+    const auto saved = savedViews.take(page);
+    const auto today = QDate::currentDate();
+    const bool cached = saved.applied.start.isValid();
+    const auto choice = cached ? saved.edited : Criteria{page, 0, today.addDays(-20), today.addDays(1), false};
+    {
+        QSignalBlocker type(kind), number(channelNumber), dates(byDay), first(day), last(until);
+        selectedType = choice.type;
+        kind->setCurrentIndex(kind->findData(choice.type));
+        channelNumber->setCurrentIndex(choice.channel);
+        day->setDate(choice.start);
+        until->setDate(choice.end);
+        byDay->setChecked(choice.dated);
+    }
+    QSettings().setValue("playback/view", page);
+    if (!cached)
+        return refresh();
+    // Do not rescan on a tab change. A new file is visible only after Search.
+    ++queryRevision;
+    QSignalBlocker block(files);
+    files->setRowCount(0);
+    files->setRowCount(saved.rows.size());
+    for (int i = 0; i < saved.rows.size(); ++i)
+        files->setItem(i, 0, new QTableWidgetItem(saved.rows.at(i)));
+    total->setText(saved.count);
+    listedFiles = saved.metadata;
+    applied = saved.applied;
+    filtersChanged();
+}
+#endif
+
+bool Review::pendingSearch() const {
+#ifdef Q_OS_WIN
+    const auto edit = criteria();
+    return applied.start.isValid() &&
+           (edit.type != applied.type || edit.channel != applied.channel || edit.dated != applied.dated ||
+            (edit.dated && (edit.start != applied.start || edit.end != applied.end)));
+#else
+    return false;
+#endif
+}
+
+void Review::filtersChanged() {
+#ifdef Q_OS_WIN
+    const int type = kind->currentData().toInt();
+    // Moving across media classes via the combined selector is an explicit
+    // view change. Within a class, edits only affect the next Search.
+    if (playbackPage(selectedType) != playbackPage(type)) {
+        rememberView();
+        savedViews.remove(playbackPage(type));
+        return refresh();
+    }
+    selectedType = type;
+    ++queryRevision;
+    syncMediaActions();
+    setNotice(fullNotice);
+#else
+    refresh();
+#endif
+}
+
 void Review::refresh() {
+#ifdef Q_OS_WIN
+    selectedType = kind->currentData().toInt();
+    applied = criteria();
+    setNotice(fullNotice);
+#endif
     ++queryRevision;
     slides.stop();
     QSignalBlocker block(files);
@@ -810,6 +926,11 @@ void Review::refresh() {
                     if (file.fileName().startsWith(prefix, Qt::CaseInsensitive) ||
                         file.fileName().startsWith("ALARM-", Qt::CaseInsensitive))
                         add(file, n, false, archiveDay);
+#ifdef Q_OS_WIN
+                // TVMS stores alarm pictures directly in the channel folder.
+                if (tree == "image_alarm")
+                    continue;
+#endif
                 for (const auto &leaf : {"click", "collect"}) {
                     const QFileInfo capture(channelDir.filePath(leaf));
                     if (!usable(capture))
@@ -1061,8 +1182,10 @@ void Review::resizeEvent(QResizeEvent *event) {
 
 void Review::setNotice(const QString &message) {
     fullNotice = message;
-    notice->setToolTip(message.toHtmlEscaped());
-    notice->setText(notice->fontMetrics().elidedText(message, Qt::ElideMiddle,
+    const auto text = pendingSearch() ? (ui::english() ? "Filters changed. Click Search." : "筛选条件已变，请点查询")
+                                      : message;
+    notice->setToolTip(text.toHtmlEscaped());
+    notice->setText(notice->fontMetrics().elidedText(text, Qt::ElideMiddle,
                                                      qMax(0, notice->contentsRect().width() - 4)));
 }
 

@@ -196,16 +196,22 @@ bool verify(Store &store, QDir out) {
         CHECK(blank.open(QIODevice::WriteOnly));
         blank.close();
         review->setFolder(root.path());
-        review->refresh();
+        CHECK(click(w, "playbackSearch"));
         auto *table = review->findChild<QTableWidget *>();
         CHECK(table && table->rowCount() == 1 && table->item(0, 0)->text() == "CH01-demo.mp4");
         kind->setCurrentIndex(1);
+#ifdef Q_OS_WIN
+        CHECK(click(w, "playbackSearch"));
+#endif
         CHECK(table->rowCount() == 1 && table->item(0, 0)->text() == "ALARM-CH01-demo.mp4");
         CHECK(click(w, "playbackReset") && kind->currentData() == 1 && table->rowCount() == 1 &&
               table->item(0, 0)->text() == "CH01-demo.mp4");
         auto *ch = review->findChild<QComboBox *>("playbackChannel");
         CHECK(ch && !button("playbackDelete")->isEnabled() && !button("playbackExport")->isEnabled());
         ch->setCurrentIndex(1);
+#ifdef Q_OS_WIN
+        CHECK(click(w, "playbackSearch"));
+#endif
         CHECK(table->rowCount() == 1);
         table->item(0, 0)->setCheckState(Qt::Checked);
         CHECK(w.grab().save(out.filePath("playback-checked.png")));

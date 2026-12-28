@@ -46,6 +46,7 @@ class AlarmEvents final : public QObject {
 #include "extensions.h"
 #include "sampling.h"
 #include "direct_preview.h"
+#include "playback_views.h"
 
 static int checkMediaSeparation() {
     QTemporaryDir temp;
@@ -219,13 +220,14 @@ static int checkArchiveDates() {
     auto *start = view.findChild<QDateEdit *>("playbackStartDate");
     auto *end = view.findChild<QDateEdit *>("playbackEndDate");
     auto *table = view.findChild<QTableWidget *>();
-    REQUIRE(kind && channel && start && end && table);
+    auto *search = view.findChild<QPushButton *>("playbackSearch");
+    REQUIRE(kind && channel && start && end && table && search && search->isEnabled());
     auto query = [&](QDate first, QDate last, int ch = 0, int type = 0) {
+        kind->setCurrentIndex(kind->findData(type));
         start->setDate(first);
         end->setDate(last);
         channel->setCurrentIndex(ch);
-        kind->setCurrentIndex(kind->findData(type));
-        view.refresh();
+        search->click();
         QStringList paths;
         for (int i = 0; i < table->rowCount(); ++i)
             paths << root.relativeFilePath(table->item(i, 0)->data(Qt::UserRole).toString());
@@ -347,10 +349,11 @@ static int checkArchiveLimit() {
     media::Review view;
     auto *kind = view.findChild<QComboBox *>("playbackKind");
     auto *table = view.findChild<QTableWidget *>();
-    REQUIRE(kind && table);
+    auto *search = view.findChild<QPushButton *>("playbackSearch");
+    REQUIRE(kind && table && search && search->isEnabled());
     kind->setCurrentIndex(kind->findData(1));
     view.setFolder(root.path());
-    view.refresh();
+    search->click();
     REQUIRE(table->rowCount() == 5000);
     for (int i = 0; i < 5000; ++i) {
 #ifdef Q_OS_WIN
@@ -419,6 +422,9 @@ int main(int argc, char **argv) {
     REQUIRE(checkDirectPreview() == 0);
     REQUIRE(checkMediaSeparation() == 0);
     REQUIRE(checkArchiveDates() == 0);
+#ifdef Q_OS_WIN
+    REQUIRE(checkWindowsPlaybackViews() == 0);
+#endif
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--catalog")
         return 0;
     REQUIRE(checkReviewControls() == 0);
@@ -623,10 +629,13 @@ int main(int argc, char **argv) {
     auto *type = page.findChild<QComboBox *>("playbackKind");
     auto *channel = page.findChild<QComboBox *>("playbackChannel");
     type->setCurrentIndex(2);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text().endsWith(".jpg"));
     channel->setCurrentIndex(1);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 0 && page.previewFrame(0).isNull());
     channel->setCurrentIndex(4);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1);
 
     // Exercise inclusive local calendar dates, both filename conventions and exact channel matching.
@@ -640,15 +649,19 @@ int main(int argc, char **argv) {
     REQUIRE(image("ALARM-CH01-after.JPG", QDateTime(today, QTime(0, 0, 3))));
     REQUIRE(image("CH10-other.png", QDateTime(today, QTime(0, 0, 5))));
     channel->setCurrentIndex(1);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "Ch1_before.jpg");
     auto *first = page.findChild<QDateEdit *>("playbackStartDate");
     auto *last = page.findChild<QDateEdit *>("playbackEndDate");
     first->setDate(today.addDays(-1));
     last->setDate(today.addDays(-1));
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "Ch1_before.jpg");
     last->setDate(today);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "Ch1_before.jpg");
     type->setCurrentIndex(4);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text() == "ALARM-CH01-after.JPG");
     table->setCurrentCell(0, 0);
     auto *save = page.findChild<QPushButton *>("playbackExport");
@@ -676,6 +689,7 @@ int main(int argc, char **argv) {
     REQUIRE(first->date() == today.addDays(-20) && last->date() == today.addDays(1) &&
             table->rowCount() == 5);
     type->setCurrentIndex(1);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1);
     table->setCurrentCell(0, 0);
     REQUIRE(waitFor([&] { return !page.previewFrame(0).isNull() && toggle->isEnabled(); }));

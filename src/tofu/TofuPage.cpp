@@ -295,10 +295,11 @@ class Canvas : public QGraphicsView {
                 vertexDelay.stop();
             else if (!drawing.isEmpty())
                 drawing.removeLast();
-        } else if (e->button() == Qt::LeftButton && drawing.size() < 8) {
+        } else if (e->button() == Qt::LeftButton) {
             const auto p = mapToScene(e->pos());
-            if (p.x() >= 0 && p.y() >= 0 && p.x() < sourceSize.width() && p.y() < sourceSize.height())
-                drawing << QPointF(std::floor(p.x()), std::floor(p.y()));
+            // Both mask gestures retain the last eight in-image vertices.
+            if (imagePoint(p))
+                appendVertex(p);
         }
         viewport()->update();
     }

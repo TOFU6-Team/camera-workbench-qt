@@ -220,8 +220,25 @@ int main(int argc, char **argv) {
     CHECK(session.request(0x0B09) && waitFor([&] { return failures.contains(0x0B09); }));
     CHECK(failures.value(0x0B09).contains("超时"));
     server.setSilent(false);
-    server.dropClients();
-    CHECK(waitFor([&] { return !session.ready() && data.state() == QAbstractSocket::UnconnectedState; }));
+    CHECK(session.idle());
+    {
+        bool blocked = false;
+        int errors = 0, ended = 0;
+        QObject observer;
+        QObject::connect(&session, &Session::response, &observer,
+                         [&](int, const QByteArray &, const QString &issue, const QByteArray &) {
+            if (!issue.isEmpty()) {
+                ++errors;
+                blocked = !session.ready() && !session.idle() && !session.request(0x0E05) &&
+                          !session.control(pelco(7, 0, 0));
+            }
+        });
+        QObject::connect(&session, &Session::ended, &observer, [&] { ++ended; });
+        server.dropClients();
+        CHECK(waitFor([&] { return !session.ready() && data.state() == QAbstractSocket::UnconnectedState; }));
+        CHECK(blocked && errors == 1 && ended == 1 && session.retryable());
+        qInfo("PASS disconnected session refuses requests during the error callback");
+    }
     server.setFragmented(false);
     reports.clear();
     data.connectToHost(QHostAddress::LocalHost, aux);

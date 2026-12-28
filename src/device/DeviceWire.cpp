@@ -452,6 +452,9 @@ Session::Session(QObject *parent) : QObject(parent) {
     });
     connect(&socket, &QTcpSocket::readyRead, this, &Session::consume);
     connect(&socket, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError err) {
+        // On Windows a closed peer can still report ConnectedState during
+        // errorOccurred. Prevent response handlers from writing to a dead socket.
+        initialized = false;
         switch (err) {
         case QAbstractSocket::ConnectionRefusedError:
             return fail("连接被拒绝，请核对设备地址、控制端口及设备服务", true);

@@ -106,11 +106,13 @@ static int checkCollectionFiles() {
     auto *kind = review.findChild<QComboBox *>("playbackKind");
     auto *channel = review.findChild<QComboBox *>("playbackChannel");
     auto *table = review.findChild<QTableWidget *>();
-    REQUIRE(kind && channel && table);
+    auto *search = review.findChild<QPushButton *>("playbackSearch");
+    REQUIRE(kind && channel && table && search && search->isEnabled());
     kind->setCurrentIndex(kind->findData(2));
-    review.refresh();
+    search->click();
     REQUIRE(table->rowCount() == images.size());
     channel->setCurrentIndex(12);
+    applyPendingPlaybackFilters(review);
     REQUIRE(table->rowCount() == images.size());
     for (int row = 0; row < table->rowCount(); ++row) {
         REQUIRE(images.contains(table->item(row, 0)->data(Qt::UserRole).toString()));
@@ -118,6 +120,7 @@ static int checkCollectionFiles() {
         REQUIRE(waitFor([&] { return review.previewFrame().size() == QSize(640, 360); }));
     }
     channel->setCurrentIndex(13);
+    applyPendingPlaybackFilters(review);
     REQUIRE(!table->rowCount() && review.previewFrame().isNull());
     kind->setCurrentIndex(kind->findData(0));
     qInfo() << "PASS collect paths, same-second collision, image decode, channel filter and playback";

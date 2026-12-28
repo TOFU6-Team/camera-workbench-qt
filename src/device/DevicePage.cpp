@@ -526,6 +526,30 @@ class DevicePanel : public QWidget {
         connect(tools, &CameraTools::activity, this, &DevicePanel::logLine);
         connect(ptzId, &QSpinBox::valueChanged, tools, [this] { syncMonitor(-1); });
         connect(monitor, &MonitorPanel::parameters, this, [this] {
+#ifdef Q_OS_WIN
+            // The TVMS monitor shortcut needs a selected device. Keep the
+            // standalone parameter page accessible for offline inspection.
+            if (monitorTarget.isEmpty()) {
+                auto *prompt = new QMessageBox(QMessageBox::Information, {},
+                                               ui::english() ? "Select a device before opening its settings."
+                                                             : "请先选择设备再打开参数设置。",
+                                               QMessageBox::Ok, monitor);
+                prompt->setAttribute(Qt::WA_DeleteOnClose);
+                prompt->setObjectName("monitorSelectDevice");
+                auto *timer = new QTimer(prompt);
+                auto tick = [prompt, left = 4]() mutable {
+                    if (left == 0)
+                        return prompt->accept();
+                    prompt->setWindowTitle((ui::english() ? QString("Prompt · %1 s") : QString("提示 · %1 秒"))
+                                               .arg(left--));
+                };
+                tick();
+                connect(timer, &QTimer::timeout, prompt, tick);
+                timer->start(1000);
+                prompt->open();
+                return;
+            }
+#endif
             tabs->setCurrentIndex(1);
             emit owner->parametersRequested();
         });

@@ -3,6 +3,18 @@
 #include "video/MediaReview.h"
 #include "video/VideoChannel.h"
 
+// Windows applies edited filters on Search. Keep testing immediate changes elsewhere.
+static void applyPendingPlaybackFilters(QWidget &scope) {
+#ifdef Q_OS_WIN
+    auto *search = scope.findChild<QPushButton *>("playbackSearch");
+    if (!search || !search->isEnabled())
+        qFatal("Cannot apply playback filters");
+    search->click();
+#else
+    Q_UNUSED(scope);
+#endif
+}
+
 static bool context(QWidget *target, const QString &id) {
     bool triggered = false;
     QTimer::singleShot(40, target, [&] {
@@ -122,6 +134,7 @@ static int checkReviewControls() {
     tool("playbackStats")->click();
     REQUIRE(statistics);
     tool("playbackMovies")->click();
+    applyPendingPlaybackFilters(page);
     auto *table = page.findChild<QTableWidget *>();
     auto *review = page.findChild<media::Review *>();
     REQUIRE(review && !table->rowCount());
@@ -158,12 +171,16 @@ static int checkReviewControls() {
     // These archive timestamps remain fixed even after copying the fixture today.
     page.findChild<QDateEdit *>("playbackStartDate")->setDate(QDate(2026, 12, 23));
     page.findChild<QDateEdit *>("playbackEndDate")->setDate(QDate(2026, 12, 23));
+    applyPendingPlaybackFilters(page);
     REQUIRE(filter->isChecked() && !table->rowCount());
     filter->click();
+    applyPendingPlaybackFilters(page);
     REQUIRE(!filter->isChecked() && table->rowCount() == 3);
     filter->click();
+    applyPendingPlaybackFilters(page);
     REQUIRE(filter->isChecked() && !table->rowCount());
     filter->click();
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 3);
     {
         VideoPage restored;
@@ -377,7 +394,10 @@ static int checkReviewControls() {
     page.setPlayback(true);
     button("playbackReset")->click();
     REQUIRE(table->rowCount() == 7);
-    page.findChild<QComboBox *>("playbackKind")->setCurrentIndex(4);
+    auto *kind = page.findChild<QComboBox *>("playbackKind");
+    REQUIRE(kind && kind->findData(4) >= 0 && kind->findData(2) >= 0);
+    kind->setCurrentIndex(kind->findData(4));
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text().startsWith("ALARM-"));
     const auto day = QDate::currentDate().toString(Qt::ISODate);
     const auto sub = QString("photo/%1/Ch12/click/").arg(day);
@@ -385,7 +405,12 @@ static int checkReviewControls() {
     REQUIRE(original.save(base.filePath(sub + "QR_486_Ch12_2026-12-24-01-02-03.jpg")));
     REQUIRE(original.save(base.filePath(sub + "unrelated.jpg")));
     tool("playbackPhotos")->click();
+#ifdef Q_OS_WIN
+    // Reopening the current page preserves its alarm filter.
+    kind->setCurrentIndex(kind->findData(2));
+#endif
     page.findChild<QComboBox *>("playbackChannel")->setCurrentIndex(12);
+    applyPendingPlaybackFilters(page);
     REQUIRE(table->rowCount() == 1 && table->item(0, 0)->text().startsWith("QR_486_Ch12_"));
     for (const auto &key : keys)
         QSettings().remove("media/" + key);

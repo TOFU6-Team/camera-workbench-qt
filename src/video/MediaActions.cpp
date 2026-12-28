@@ -67,7 +67,7 @@ QString Review::mediaType() const {
 }
 
 bool Review::stillSelected(quint64 revision, const QStringList &paths, bool all) {
-    if (revision == queryRevision && paths == checkedFiles(all))
+    if (!pendingSearch() && revision == queryRevision && paths == checkedFiles(all))
         return true;
     setNotice(ui::text("查询结果或勾选范围已变化，请重新选择。"));
     return false;
@@ -75,11 +75,13 @@ bool Review::stillSelected(quint64 revision, const QStringList &paths, bool all)
 
 void Review::syncMediaActions() {
     const bool images = photosOnly() && !video;
-    const bool selected = !checkedFiles().isEmpty();
+    const bool currentQuery = !pendingSearch();
+    const bool selected = currentQuery && !checkedFiles().isEmpty();
     save->setEnabled(selected && !exporting);
     remove->setEnabled(selected && !exporting);
-    clearList->setEnabled(!exporting && std::any_of(listedFiles.cbegin(), listedFiles.cend(),
-                                                    [](const ListedFile &entry) { return entry.bulk; }));
+    clearList->setEnabled(currentQuery && !exporting &&
+                          std::any_of(listedFiles.cbegin(), listedFiles.cend(),
+                                      [](const ListedFile &entry) { return entry.bulk; }));
     pdf->setVisible(images);
     print->setVisible(images);
     pdf->setEnabled(selected);
@@ -205,6 +207,10 @@ void Review::moveToBin(bool all) {
         if (QFile::rename(entry.canonical, destination))
             currentBatch.append(qMakePair(destination, entry.canonical));
     }
+#ifdef Q_OS_WIN
+    if (!currentBatch.isEmpty())
+        savedViews.clear();
+#endif
     refresh();
     setNotice(ui::text("移入回收站 %1 / %2 个").arg(currentBatch.size()).arg(items.size()));
     if (!currentBatch.isEmpty()) {
@@ -226,6 +232,10 @@ void Review::restore() {
             ++restored;
         }
     }
+#ifdef Q_OS_WIN
+    if (restored)
+        savedViews.clear();
+#endif
     refresh();
     setNotice(QString("已恢复 %1 个，未恢复 %2 个").arg(restored).arg(moved.size()));
 }

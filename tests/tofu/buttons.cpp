@@ -704,19 +704,19 @@ int main(int argc, char **argv) {
                           QEvent::MouseButtonRelease})
             pointEvent(type, p);
     };
-    auto redAt = [&](const QPointF &p) {
+    auto paintedAt = [&](const QPointF &p, auto matches) {
         const auto snapshot = view->viewport()->grab().toImage();
         const auto pos = view->mapFromScene(p) * snapshot.devicePixelRatio();
         for (int dx = -3; dx <= 3; ++dx)
             for (int dy = -3; dy <= 3; ++dy) {
                 const QPoint at = pos + QPoint(dx, dy);
-                if (!snapshot.rect().contains(at))
-                    continue;
-                auto color = snapshot.pixelColor(at);
-                if (color.red() > 216 && color.green() < 23 && color.blue() < 23)
+                if (snapshot.rect().contains(at) && matches(snapshot.pixelColor(at)))
                     return true;
             }
         return false;
+    };
+    auto redAt = [&](const QPointF &p) {
+        return paintedAt(p, [](const QColor &c) { return c.red() > 216 && c.green() < 23 && c.blue() < 23; });
     };
     auto *pixels = page.findChild<QLabel *>("tofuFencePixels");
     auto *delay = page.findChild<QTimer *>("tofuVertexDelay");
@@ -964,6 +964,33 @@ int main(int argc, char **argv) {
     }
     VERIFY(dialogs==8 && !peer->bytesAvailable());
     VERIFY(click("读取区域") && takeData(peer, tofu::request(14)) && !peer->bytesAvailable());
+    {
+        // Sample the orange outline on the rendered dark-blue frame, away from targets and OSD.
+        const auto orangeAt = [&](const QPointF &point) {
+            return paintedAt(point, [](const QColor &c) {
+                return c.red() > 214 && qAbs(c.green() - 133) < 28 && qAbs(c.blue() - 94) < 28;
+            });
+        };
+        const auto triangle = [](int x, int item) {
+            const QJsonArray points{QJsonObject{{"X", x - 12}, {"Y", 90}},
+                                    QJsonObject{{"X", x + 12}, {"Y", 90}},
+                                    QJsonObject{{"X", x}, {"Y", 110}}};
+            return QJsonObject{{"AreaItem", item}, {"AreaPoint", points}};
+        };
+        const auto reply = [&](const QJsonArray &areas) {
+            const auto data = tofu::request(14, {{"ControlType", "GetIgnoreArea"}, {"IgnoreArea", areas}});
+            return peer->write(data) == data.size();
+        };
+        const QPointF edge(126, 90), inactive(36, 90);
+        VERIFY(click("显示区域") && !orangeAt(edge));
+        VERIFY(reply({triangle(126, 1), triangle(36, 0)}));
+        VERIFY(until([&] { return orangeAt(edge); }) && !orangeAt(inactive) && capture("mask-readback"));
+        VERIFY(click("隐藏区域") && !orangeAt(edge) && click("显示区域") && orangeAt(edge));
+        VERIFY(reply({}) && until([&] { return !orangeAt(edge); }));
+        VERIFY(click("隐藏区域") && click("显示区域") && !orangeAt(edge));
+        VERIFY(click("隐藏区域") && !peer->bytesAvailable());
+        qInfo() << "PASS rendered GetIgnoreArea, inactive item, hide, show and empty readback";
+    }
     VERIFY(click("检测区") && click("开始绘制围栏"));
     twice({19, 23});
     single({18, 22});
@@ -1096,6 +1123,48 @@ int main(int argc, char **argv) {
         tofu::request(15, {{"ControlType", "SetIgnoreArea"}, {"IgnoreArea", QJsonObject{{"AreaItem", 0}}}});
     VERIFY(takeWrites(peer, {replace, clear}, tofu::request(14)));
     VERIFY(click("取消绘制"));
+    {
+        const QList<QPointF> outline{{16, 54}, {22, 24}, {58, 14}, {108, 17}, {138, 42},
+                                     {133, 77}, {104, 101}, {57, 107}, {24, 84}};
+        QJsonArray lastEight;
+        for (const auto &point : outline.mid(1)) {
+            const auto pixel = view->mapToScene(view->mapFromScene(point));
+            lastEight.append(QJsonObject{{"X", int(pixel.x())}, {"Y", int(pixel.y())}});
+        }
+        const QJsonObject zone{{"AreaItem", 1}, {"AreaPoint", lastEight}};
+        const auto expected = tofu::request(15, {{"ControlType", "SetIgnoreArea"}, {"AreaCount", 1},
+                                                 {"IgnoreArea", QJsonArray{zone}}});
+        for (bool gesture : {false, true}) {
+            VERIFY(click("开始绘制区域"));
+            if (gesture) {
+                twice({12, 12});
+                VERIFY(!writeMask->isEnabled());
+            }
+            for (int i = 0; i < 8; ++i)
+                single(outline.at(i));
+            if (gesture) {
+                twice(outline.last());
+            } else {
+                single(outline.last());
+                // Undo after overflow removes the most recent point, not an older point.
+                const auto pos = view->mapFromScene(outline.last());
+                QMouseEvent undo(QEvent::MouseButtonPress, pos, view->viewport()->mapToGlobal(pos),
+                                 Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+                QApplication::sendEvent(view->viewport(), &undo);
+                single(outline.last());
+                single({-10, -10});
+                VERIFY(click("结束绘制区域"));
+            }
+            VERIFY(writeMask->isEnabled() && !delay->isActive() && !peer->bytesAvailable());
+            const int before = dialogs;
+            confirm(false);
+            VERIFY(click("写入区域") && dialogs == before + 1 && !peer->bytesAvailable());
+            confirm(true);
+            VERIFY(click("写入区域") && dialogs == before + 2);
+            VERIFY(takeWrites(peer, {expected}, tofu::request(14)) && click("取消绘制"));
+        }
+        qInfo() << "PASS last eight mask vertices, direct clicks and double-click gesture, undo and cancel";
+    }
     auto secondCsv = dir.filePath("menu-all.csv");
     file(secondCsv);
     VERIFY(fileMenu("tofuFileCsv"));

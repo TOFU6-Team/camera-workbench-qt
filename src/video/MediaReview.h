@@ -2,6 +2,10 @@
 
 #include "VideoChannel.h"
 #include <QHash>
+#ifdef Q_OS_WIN
+#include <QDate>
+#include <QTableWidgetItem>
+#endif
 #include <QWidget>
 #include <functional>
 
@@ -67,6 +71,28 @@ class Review final : public QWidget {
         bool unchanged(const QString &path) const;
     };
     QHash<QString, ListedFile> listedFiles;
+    void filtersChanged();
+    bool pendingSearch() const;
+#ifdef Q_OS_WIN
+    struct Criteria {
+        int type = 0, channel = 0;
+        QDate start, end;
+        bool dated = false;
+    };
+    struct PlaybackView {
+        Criteria edited, applied;
+        QList<QTableWidgetItem> rows;
+        QHash<QString, ListedFile> metadata;
+        QString count;
+    };
+    // Local video and image playback retain independent last searches in TVMS.
+    QHash<int, PlaybackView> savedViews;
+    Criteria applied;
+    int selectedType = 0;
+    Criteria criteria() const;
+    void rememberView();
+    void selectView(int page);
+#endif
     quint64 queryRevision = 0;
     QList<QPair<QString, QString>> moved;
     QString folder, preferred, location, fullNotice;

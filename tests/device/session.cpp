@@ -208,6 +208,20 @@ bool monitorChecks() {
     host.resize(panel->size());
     host.show();
     auto button = [&](const QString &id) { return panel->findChild<QPushButton *>(id); };
+#ifdef Q_OS_WIN
+    {
+        int opened = 0;
+        QObject observer;
+        QObject::connect(&page, &DevicePage::parametersRequested, &observer, [&] { ++opened; });
+        button("monitorParameters")->click();
+        auto *prompt = panel->findChild<QMessageBox *>("monitorSelectDevice");
+        if (!prompt || !prompt->isVisible() || !prompt->windowTitle().contains("4") ||
+            !prompt->text().contains("选择设备") || opened || server.hasPendingConnections())
+            return false;
+        prompt->accept();
+        qInfo("PASS Windows monitor parameter shortcut stays on monitor without a selected device");
+    }
+#endif
     auto *up = button("motion8"), *zoom = button("monitorZoomIn"), *apply = button("monitorSetAI");
     auto *mode = panel->findChild<QComboBox *>("monitorAI");
     auto *type = panel->findChild<QCheckBox *>("monitorClass0");
