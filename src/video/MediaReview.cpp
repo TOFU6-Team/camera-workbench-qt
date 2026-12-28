@@ -18,6 +18,7 @@
 #include <QMouseEvent>
 #include <algorithm>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSlider>
 #include <QStyleOptionSlider>
 #include <QTableWidget>
@@ -297,8 +298,21 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     viewer->addWidget(strip);
 
     auto *panel = new QWidget;
+#ifdef Q_OS_WIN
+    // Confine the wrapped hint and the extra photo filters to the sidebar.
+    // Otherwise the outer scroll area uses the list's preferred height and
+    // pushes the player controls below the viewport on high-DPI desktops.
+    auto *sidebar = new QScrollArea;
+    sidebar->setObjectName("playbackSidebar");
+    sidebar->setFrameShape(QFrame::NoFrame);
+    sidebar->setFixedWidth(236);
+    sidebar->setWidgetResizable(true);
+    sidebar->setWidget(panel);
+    layout->addWidget(sidebar);
+#else
     panel->setFixedWidth(236);
     layout->addWidget(panel);
+#endif
     auto *side = new QVBoxLayout(panel);
     side->setContentsMargins(0, 6, 0, 0);
     side->setSpacing(4);

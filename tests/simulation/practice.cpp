@@ -15,6 +15,7 @@
 #include "video/VideoChannel.h"
 #include <QTcpServer>
 #include <QNetworkProxy>
+#include <QStatusBar>
 #include <QtEndian>
 
 #define CHECK(expr) do { if (!(expr)) { qCritical() << "FAIL line" << __LINE__ << #expr; return 1; } } while (0)
@@ -179,6 +180,28 @@ int main(int argc, char **argv) {
     CHECK(configured && QSettings().value("desktop/monitorKey/lampoff").toString() == "H");
     auto *monitor = window.findChild<QAbstractButton *>("goto视频监控");
     CHECK(monitor);
+#ifdef Q_OS_WIN
+    auto *playbackPage = window.findChild<QAbstractButton *>("goto视频回放");
+    auto *strip = window.findChild<QWidget *>("playbackControls");
+    auto *pictures = window.findChild<QAbstractButton *>("playbackPhotos");
+    auto *movies = window.findChild<QAbstractButton *>("playbackMovies");
+    CHECK(playbackPage && strip && pictures && movies);
+    playbackPage->click();
+    for (auto size : {QSize(1404, 785), QSize(1366, 740), QSize(1280, 690), QSize(1024, 595), QSize(956, 530)}) {
+        window.resize(size);
+        for (auto *mode : {pictures, movies}) {
+            mode->click();
+            QApplication::processEvents();
+            CHECK(waitFor([&] {
+                return mode->isChecked() && strip->isVisible() && strip->height() > 0 &&
+                       strip->visibleRegion().boundingRect() == strip->rect() &&
+                       strip->mapTo(&window, QPoint(0, strip->height())).y() <= window.statusBar()->y();
+            }, 1000));
+        }
+    }
+    window.resize(1400, 860);
+    qInfo("PASS Windows playback controls visible (photos and movies)");
+#endif
     monitor->click();
     auto *panel = window.findChild<MonitorPanel *>();
     CHECK(panel && panel->isVisible() && MonitorKeys::bindings().size() == 23);

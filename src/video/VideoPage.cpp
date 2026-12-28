@@ -41,7 +41,16 @@ int gridSide(int n) {
 // Both pages use the top navigation. A hidden full-width player must not constrain the live view.
 class VideoTabs final : public QTabWidget {
   public:
-    QSize minimumSizeHint() const override { return currentIndex() == 1 ? QSize(660, 460) : QSize(394, 255); }
+    QSize minimumSizeHint() const override {
+        if (currentIndex() != 1)
+            return QSize(394, 255);
+#ifdef Q_OS_WIN
+        // The sidebar scrolls independently. Keep space for the four 74 px rail buttons.
+        return QSize(660, 320);
+#else
+        return QSize(660, 460);
+#endif
+    }
     QSize sizeHint() const override { return QSize(740, 560); }
 
   protected:
