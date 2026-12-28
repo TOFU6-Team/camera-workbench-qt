@@ -246,6 +246,27 @@ int checkPairedEntry() {
         if (frame.id == "502")
             unannotated = !frame.hasInfo && frame.targets.isEmpty();
     VERIFY(unannotated);
+    {
+        QTemporaryDir original;
+        VERIFY(original.isValid());
+        // V2.7 timestamps the JPEG and the AI report independently.
+        VERIFY(tofu::writeFile(original.filePath("100_2026-12-28-09-24-19-879.jpg"), jpeg));
+        VERIFY(tofu::writeFile(original.filePath("100_2026-12-28-09-24-19-852.txt"),
+                               "index=0  _left=10 _top=11_right=30_bottom=32 \n"));
+        VERIFY(tofu::writeFile(original.filePath("101_one.jpg"), jpeg));
+        VERIFY(tofu::writeFile(original.filePath("101_one.txt"),
+                               "index=0  _left=10 \t_top=11 _right=30 _bottom=32 class=7\r\n"
+                               "index=1  _left=10\n_top=11_right=30_bottom=32\n"
+                               "index=2  _left=10 _top=11_right=999999_bottom=32\n"));
+        const auto imported = tofu::openFolder(original.path());
+        VERIFY(imported.size() == 2 && imported[0].id == "100" && imported[1].id == "101");
+        for (const auto &frame : imported)
+            VERIFY(frame.hasInfo && frame.targets.size() == 1 &&
+                   frame.targets.first().bounds == QRect(10, 11, 20, 21));
+        VERIFY(imported[0].targets.first().label == -1 && imported[0].note.isEmpty());
+        VERIFY(imported[1].targets.first().label == 7 && !imported[1].note.isEmpty());
+        qInfo() << "PASS Windows 48M split timestamps, spaced TXT, bounds and line separation";
+    }
     save->click();
     VERIFY(!save->isChecked());
     auto *guide = page.findChild<QTableWidget *>("tofuGuidance");

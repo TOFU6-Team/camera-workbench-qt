@@ -137,12 +137,14 @@ static int checkReviewControls() {
     REQUIRE(table->rowCount() == 3);
     QCheckBox *filter = nullptr;
     for (auto *box : page.findChildren<QCheckBox *>())
-        if (box->text() == "按修改日期筛选")
+        if (box->text() == "按日期筛选")
             filter = box;
     REQUIRE(filter && filter->isVisible() && !filter->isChecked());
     REQUIRE(page.findChild<QDateEdit *>("playbackStartDate")->date() == QDate::currentDate().addDays(-20));
     REQUIRE(page.findChild<QDateEdit *>("playbackEndDate")->date() == QDate::currentDate().addDays(1));
-    page.findChild<QDateEdit *>("playbackEndDate")->setDate(QDate::currentDate().addDays(-1));
+    // These archive timestamps remain fixed even after copying the fixture today.
+    page.findChild<QDateEdit *>("playbackStartDate")->setDate(QDate(2026, 12, 23));
+    page.findChild<QDateEdit *>("playbackEndDate")->setDate(QDate(2026, 12, 23));
     REQUIRE(filter->isChecked() && !table->rowCount());
     filter->click();
     REQUIRE(!filter->isChecked() && table->rowCount() == 3);

@@ -359,6 +359,111 @@ int main(int argc, char **argv) {
     CHECK(fault->currentIndex() == 0 && !trap.hasPendingConnections());
     tabs->setCurrentIndex(5);
     CHECK(refresh() && model->text().contains("鸟类"));
+#ifdef Q_OS_WIN
+    if (app.arguments().size() == 1) {
+        monitor->click();
+        button("showDeviceTest");
+        auto *dialog = window.findChild<QDialog *>("deviceTestWindow");
+        auto *run = window.findChild<QPushButton *>("deviceTestSimulate");
+        auto *halt = window.findChild<QPushButton *>("deviceTestStop");
+        auto *manual = window.findChild<QPushButton *>("deviceTestPass");
+        auto *results = window.findChild<QTableWidget *>("deviceTestSummary");
+        auto *records = window.findChild<QTableWidget *>("deviceTestLog");
+        auto *progress = window.findChild<QProgressBar *>("deviceTestProgress");
+        auto *status = window.findChild<QLabel *>("deviceTestStatus");
+        CHECK(dialog && run && halt && manual && results && records && progress && status);
+        CHECK(waitFor([&] { return run->isVisible() && run->isEnabled(); }));
+        QList<QByteArray> arrived;
+        QList<bool> accepted;
+        QObject observer;
+        QObject::connect(&server, &SimDevice::motionReceived, &observer,
+                         [&](const QByteArray &packet, bool ok) {
+                             arrived.append(packet);
+                             accepted.append(ok);
+                         });
+        const auto up = QByteArray::fromHex("07ff070008000817");
+        const auto stop = QByteArray::fromHex("07ff070000000007");
+        const QList<QByteArray> expected{
+            up, stop, QByteArray::fromHex("07ff07001000081f"), stop,
+            QByteArray::fromHex("07ff070004080013"), stop, QByteArray::fromHex("07ff070002080011"), stop};
+        auto startCheck = [&] {
+            arrived.clear();
+            accepted.clear();
+            button("deviceTestSimulate");
+            return !run->isEnabled() && halt->isEnabled() && !manual->isEnabled();
+        };
+        auto finished = [&](int row, const QString &text) {
+            return !halt->isEnabled() && !server.motionActive() && results->rowCount() == row + 1 &&
+                   results->item(row, 1)->text() == text;
+        };
+        fault->setCurrentIndex(1);
+        CHECK(startCheck() && waitFor([&] { return finished(0, "正常"); }, 17000));
+        CHECK(arrived == expected && accepted.size() == 8 && !accepted.contains(false));
+        CHECK(progress->value() == 5 && records->rowCount() == 6 && results->item(0, 2)->text() == "5");
+        for (int i = 2; i <= 5; ++i)
+            CHECK(records->item(i, 3)->text().contains("已确认停止"));
+        capture(dialog, "practice-device-check.png");
+        fault->setCurrentIndex(0);
+        QTcpSocket other;
+        other.setProxy(QNetworkProxy::NoProxy);
+        other.connectToHost(QHostAddress::LocalHost, server.devicePort());
+        CHECK(waitFor([&] { return other.state() == QAbstractSocket::ConnectedState; }));
+        CHECK(startCheck() && waitFor([&] { return server.motionActive(); }));
+        // A second controller must not take over the same direction, or stop
+        // the simulated head between the movement and the telemetry report.
+        const auto compete = CameraWire::encode(0x0D0C, up) + CameraWire::encode(0x0D0C, stop);
+        CHECK(other.write(compete) == compete.size());
+        CHECK(waitFor([&] { return accepted.size() >= 3; }));
+        CHECK(accepted == (QList<bool>{true, false, false}) && server.motionActive());
+        button("deviceTestStop");
+        CHECK(waitFor([&] { return finished(1, "已停止") && arrived.size() == 4; }));
+        CHECK(arrived.first() == up && arrived.last() == stop && results->item(1, 5)->text() == "4");
+        CHECK(other.write(compete) == compete.size());
+        CHECK(waitFor([&] { return arrived.size() == 6; }));
+        CHECK(accepted.at(4) && accepted.at(5) && !server.motionActive());
+        other.abort();
+        qInfo() << "PASS exclusive simulation motion, competing move and stop rejected, released on cancel";
+        fault->setCurrentIndex(2);
+        CHECK(startCheck() && waitFor([&] { return finished(2, "异常"); }));
+        CHECK(arrived == QList<QByteArray>{up} && accepted == QList<bool>{false} &&
+              results->item(2, 3)->text() == "2" && status->text().contains("拒绝"));
+        fault->setCurrentIndex(4);
+        CHECK(startCheck() && waitFor([&] { return finished(3, "异常"); }));
+        CHECK(arrived.isEmpty() && status->text().contains("超时"));
+        fault->setCurrentIndex(0);
+        CHECK(startCheck() && waitFor([&] { return server.motionActive(); }));
+        button("practiceDrop");
+        CHECK(waitFor([&] { return finished(4, "异常") || finished(4, "已停止"); }));
+        CHECK(waitFor([&] { return !run->isEnabled() && !tofu->connectedPort(); }));
+        button("practiceReconnect");
+        CHECK(waitFor([&] { return run->isEnabled() && tofu->hasPreview(); }));
+        CHECK(startCheck() && waitFor([&] { return server.motionActive(); }));
+        dialog->close();
+        CHECK(waitFor([&] { return finished(5, "已停止"); }));
+        button("showDeviceTest");
+        CHECK(startCheck() && waitFor([&] { return server.motionActive(); }));
+        const auto original = store.profiles().first();
+        auto changed = original;
+        changed.control = port; // Another loopback listener, outside the simulation allowlist.
+        CHECK(store.save(changed));
+        CHECK(waitFor([&] { return finished(6, "已停止") && !run->isEnabled(); }));
+        run->click();
+        CHECK(results->rowCount() == 7 && !trap.hasPendingConnections());
+        auto *practiceState = window.findChild<QLabel *>("practiceState");
+        CHECK(practiceState && !tofu->connectedPort() && practiceState->text() == "数据已断开");
+        // Restore the exercise fixture before testing global disconnect. A
+        // profile edit alone must not reconnect or restart the aborted test.
+        CHECK(store.save(original) && !run->isEnabled() && !tofu->connectedPort());
+        const int previousFrames = frames;
+        button("practiceReconnect");
+        CHECK(waitFor([&] { return run->isEnabled() && frames > previousFrames && tofu->hasPreview(); }));
+        CHECK(!halt->isEnabled() && !server.motionActive() && !trap.hasPendingConnections() &&
+              results->rowCount() == 7);
+        dialog->close();
+        qInfo() << "PASS practice-only PTZ check, four movements and stops, cancel, reject, timeout,"
+                   " disconnect, close, changed endpoint and no outside connections";
+    }
+#endif
     button("stopAll");
     auto *summary = window.findChild<QLabel *>("practiceState");
     CHECK(!tofu->connectedPort() && summary && summary->text() == "数据已断开");

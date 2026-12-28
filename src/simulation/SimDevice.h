@@ -13,6 +13,9 @@ class SimDevice final : public QObject {
     bool start();
     quint16 devicePort() const;
     quint16 tofuPort() const;
+    bool motionActive() const;
+    // The calling practice connection keeps exclusive motion until disconnect.
+    bool reserveMotion(quint16 clientPort);
     void dropClients();
     void setSilent(bool enabled);
     void setFragmented(bool enabled);
@@ -22,6 +25,8 @@ class SimDevice final : public QObject {
 
   signals:
     void message(QString text);
+    // Emitted only for a complete, validated control-channel packet.
+    void motionReceived(const QByteArray &command, bool accepted);
 
   private:
     struct Impl;

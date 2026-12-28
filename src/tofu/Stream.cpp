@@ -360,8 +360,10 @@ static void loadText(Frame &frame, const QString &path) {
         return;
     }
     frame.hasInfo = true;
-    static const QRegularExpression coords(R"(_left=(\d+)_top=(\d+)_right=(\d+)_bottom=(\d+)(?!\d))",
-                                           QRegularExpression::CaseInsensitiveOption);
+    // V2.7 writes a space before _top. Accept horizontal separators, never join lines.
+    static const QRegularExpression coords(
+        R"(_left=(\d+)[ \t]*_top=(\d+)[ \t]*_right=(\d+)[ \t]*_bottom=(\d+)(?!\d))",
+        QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression category(R"((?:^|[^a-z])class(?:_?id)?\s*=\s*(\d+)\b)",
                                              QRegularExpression::CaseInsensitiveOption);
     int skipped = 0;

@@ -330,7 +330,10 @@ Review::Review(QWidget *parent) : QWidget(parent) {
         edit->setDisplayFormat("yyyy-MM-dd");
         edit->setCalendarPopup(true);
     }
-    byDay = new QCheckBox("按修改日期筛选");
+    byDay = new QCheckBox(ui::english() ? "Filter by date" : "按日期筛选");
+    byDay->setToolTip(ui::english() ? "Use the original archive date when folder, channel and timestamp "
+                                      "agree. Otherwise use the file modification date."
+                                    : "原厂目录、通道和文件时间戳一致时按归档日期筛选，其他文件按修改日期筛选。");
     rows->addWidget(new QLabel("设备通道"), 0, 0);
     rows->addWidget(channelNumber, 0, 1);
     rows->addWidget(new QLabel("媒体类型"), 1, 0);
@@ -707,6 +710,8 @@ void Review::refresh() {
     struct Candidate {
         QFileInfo file;
         bool alarm, bulk;
+        QDateTime archived;
+        QDateTime playbackTime() const { return archived.isValid() ? archived : file.lastModified(); }
     };
     QList<Candidate> listing;
     const auto subdirs = QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks;
@@ -715,7 +720,7 @@ void Review::refresh() {
         R"(^(?:ALARM-)?CH(0[0-9]|[1-5][0-9]|6[0-4])-(\d{8}-\d{6}-\d{3})-[0-9a-f]{8}\.(?:jpg|mp4)\z)",
         QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression legacy(
-        R"(^(?:.*_)?Ch(\d{1,2})_(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})(?:-\d{3}|_[0-9a-f]{32})?\.[a-z0-9]+\z)",
+        R"(^(?:.*_)?Ch(\d{1,2})_(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2})(?:-(\d{3})|_[0-9a-f]{32})?\.[a-z0-9]+\z)",
         QRegularExpression::CaseInsensitiveOption);
     auto usable = [](const QFileInfo &dir) {
         return dir.isDir() && !dir.isSymLink() && !dir.isJunction() &&
@@ -739,7 +744,8 @@ void Review::refresh() {
         };
         const bool alarmImages = separate(alarmPhoto, photo);
         const bool alarmVideos = separate(alarmMovie, movie);
-        auto add = [&](const QFileInfo &file, int number, bool capture) {
+        const auto tree = base.dirName().toLower();
+        auto add = [&](const QFileInfo &file, int number, bool capture, const QDate &folderDay) {
             if (file.isSymLink() || file.isJunction())
                 return;
             const auto name = file.fileName();
@@ -749,20 +755,34 @@ void Review::refresh() {
             const bool local = stamp.hasMatch() && (stamp.captured(1) != "00" || (alarmPrefix && image)) &&
                                QDateTime::fromString(stamp.captured(2), "yyyyMMdd-HHmmss-zzz").isValid();
             const auto old = legacy.match(name);
-            const bool dated = number && old.hasMatch() && old.captured(1).toInt() == number &&
-                               QDateTime::fromString(old.captured(2), "yyyy-MM-dd-HH-mm-ss").isValid();
+            const auto stampTime = number && old.hasMatch() && old.captured(1).toInt() == number
+                                       ? QDateTime::fromString(old.captured(2), "yyyy-MM-dd-HH-mm-ss")
+                                       : QDateTime();
+            const bool dated = stampTime.isValid();
+            // A copy may change mtime. Trust the filename only inside the matching original
+            // archive tree. Keep the real mtime for change detection before removal.
+            QDateTime archived;
+            if (dated && !alarmPrefix && stampTime.date() == folderDay) {
+                const bool clip = !capture && (tree == "video_normal" || tree == "video_alarm") &&
+                                  name.endsWith(".mp4", Qt::CaseInsensitive);
+                const bool photoFile = tree == (capture ? "image_normal" : "image_alarm") &&
+                                       name.endsWith(".jpg", Qt::CaseInsensitive);
+                if (clip || photoFile)
+                    archived = stampTime.addMSecs(old.captured(3).toInt());
+            }
             // Legacy normal photos are in click/collect, whereas alarm photos
             // sit directly in yyyy-MM-dd/ChN. New files identify alarms by name.
             const bool inAlarmFolder = alarmTree || (image ? alarmImages : alarmVideos);
             const bool legacyAlarm = image && dated && !normalTree && (path != photo || path == alarmPhoto);
             const bool alarm = alarmPrefix || (!capture && !local && (inAlarmFolder || legacyAlarm));
             const bool conflictingLocation = !alarm && inAlarmFolder;
-            listing.append({file, alarm, (local || dated) && !conflictingLocation});
+            listing.append({file, alarm, (local || dated) && !conflictingLocation, archived});
         };
         for (const auto &file : base.entryInfoList(patterns, regular))
-            add(file, 0, false);
+            add(file, 0, false, {});
         for (const auto &date : base.entryInfoList({"*-*-*"}, subdirs)) {
-            if (!usable(date) || !QDate::fromString(date.fileName(), "yyyy-MM-dd").isValid())
+            const auto folderDay = QDate::fromString(date.fileName(), "yyyy-MM-dd");
+            if (!usable(date) || !folderDay.isValid())
                 continue;
             for (const auto &ch : QDir(date.absoluteFilePath()).entryInfoList({"Ch?", "Ch??"}, subdirs)) {
                 const int n = ch.fileName().mid(2).toInt();
@@ -770,10 +790,11 @@ void Review::refresh() {
                     continue;
                 const QDir channelDir(ch.absoluteFilePath());
                 const auto prefix = QString("Ch%1_").arg(n);
+                const auto archiveDay = ch.fileName().mid(2) == QString::number(n) ? folderDay : QDate();
                 for (const auto &file : channelDir.entryInfoList(patterns, regular))
                     if (file.fileName().startsWith(prefix, Qt::CaseInsensitive) ||
                         file.fileName().startsWith("ALARM-", Qt::CaseInsensitive))
-                        add(file, n, false);
+                        add(file, n, false, archiveDay);
                 for (const auto &leaf : {"click", "collect"}) {
                     const QFileInfo capture(channelDir.filePath(leaf));
                     if (!usable(capture))
@@ -781,7 +802,7 @@ void Review::refresh() {
                     const auto pattern = prefix + "*.jpg";
                     for (const auto &file :
                          QDir(capture.absoluteFilePath()).entryInfoList({pattern, "*_" + pattern}, regular))
-                        add(file, n, true);
+                        add(file, n, true, archiveDay);
                 }
             }
         }
@@ -799,7 +820,7 @@ void Review::refresh() {
         }
     }
     std::stable_sort(listing.begin(), listing.end(), [](const Candidate &a, const Candidate &b) {
-        return a.file.lastModified() > b.file.lastModified();
+        return a.playbackTime() > b.playbackTime();
     });
     // The original software used Ch1_... and local recordings use [ALARM-]CH01-....
     const QRegularExpression prefix(QString("^(?:ALARM-|.*_)?CH0?%1[-_]").arg(channelNumber->currentIndex()),
@@ -812,8 +833,8 @@ void Review::refresh() {
         if (canonical.isEmpty() || canonical.contains("/.tofu6-trash/") || seen.contains(canonical))
             continue;
         seen.insert(canonical);
-        if (byDay->isChecked() &&
-            (day->date() > info.lastModified().date() || until->date() < info.lastModified().date()))
+        const auto timestamp = candidate.playbackTime();
+        if (byDay->isChecked() && (day->date() > timestamp.date() || until->date() < timestamp.date()))
             continue;
         if (channelNumber->currentIndex() && !prefix.match(info.fileName()).hasMatch())
             continue;
@@ -831,8 +852,11 @@ void Review::refresh() {
         auto *cell = new QTableWidgetItem(info.fileName());
         cell->setData(Qt::UserRole, info.absoluteFilePath());
         cell->setCheckState(Qt::Unchecked);
+        const auto sourceLabel = candidate.archived.isValid()
+                                     ? (ui::english() ? "Archive time  " : "归档时间  ")
+                                     : (ui::english() ? "Modified  " : "修改时间  ");
         cell->setToolTip(ui::text("单击勾选，双击打开\n") + info.fileName().toHtmlEscaped() + "\n" +
-                         info.lastModified().toString("yyyy-MM-dd HH:mm:ss"));
+                         sourceLabel + timestamp.toString("yyyy-MM-dd HH:mm:ss"));
         files->setItem(row, 0, cell);
         if (location == info.absoluteFilePath())
             files->setCurrentCell(row, 0);

@@ -1,4 +1,5 @@
 #include "simulation/Isolation.h"
+#include "simulation/SimDevice.h"
 #include "MonitorKeys.h"
 #include "SqlWorkspace.h"
 #include "Operators.h"
@@ -905,7 +906,17 @@ QWidget *Workbench::buildDevices() {
                 auto *scroll = new QScrollArea;
                 scroll->setWidgetResizable(true);
                 scroll->setFrameShape(QFrame::NoFrame);
-                scroll->setWidget(new DeviceTestPanel(store));
+                testPanel = new DeviceTestPanel(store);
+                scroll->setWidget(testPanel);
+                if (isolation::simulated() && practiceServer) {
+                    testPanel->enablePractice(*practiceServer, practiceProfileId, [this] {
+                        return practiceServer && page == 0 && Operators::allowed(store.permissions, 1) &&
+                               active.control && active.data && joined && authenticatedHost == "127.0.0.1" &&
+                               current.id == practiceProfileId && active.device.id == practiceProfileId &&
+                               current.ip == authenticatedHost && current.control == practiceServer->devicePort() &&
+                               current.data == practiceServer->tofuPort() && tofu->connectedPort() == current.data;
+                    });
+                }
                 layout->addWidget(scroll);
                 dialog->resize(QSize(900, 660).boundedTo(screen()->availableGeometry().size() - QSize(36, 70)));
             }
@@ -1178,6 +1189,8 @@ void Workbench::openData(const QString &ip, bool authorized) {
     joined = authorized || (active.control && active.device.ip == ip);
 }
 void Workbench::unbind() {
+    if (testPanel)
+        testPanel->stopPractice();
     tofu->setBandSession(current.ip, false);
     if (joined) {
         joined = false;
@@ -1301,6 +1314,8 @@ void Workbench::setPage(int i) {
     }
     if (immersive && i != page)
         setImmersive(false);
+    if (i != 0 && testPanel)
+        testPanel->stopPractice();
     ensureAuxiliaryPage(i);
     page = i;
     if (returnFrom48) {
@@ -1360,6 +1375,8 @@ void Workbench::setImmersive(bool on) {
         setWindowState(windowState().setFlag(Qt::WindowFullScreen, on));
 }
 void Workbench::stop() {
+    if (testPanel)
+        testPanel->stopPractice();
     abortRestart();
     if (auto *inputs = findChild<CaptureInput *>())
         inputs->stop();

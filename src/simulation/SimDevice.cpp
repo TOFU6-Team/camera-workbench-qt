@@ -13,6 +13,7 @@
 #include <QSet>
 #include <QTcpServer>
 #include <QtEndian>
+#include <utility>
 
 namespace {
 using CameraWire::encode;
@@ -174,6 +175,8 @@ struct SimDevice::Impl : QObject {
                     connect(socket, &QTcpSocket::disconnected, this, [this, peer] {
                         if (peer == moving)
                             stop();
+                        if (peer == motionOwner)
+                            motionOwner = nullptr;
                         peers.remove(peer);
                         peer->deleteLater();
                     });
@@ -208,6 +211,7 @@ struct SimDevice::Impl : QObject {
     Pose pose;
     QHash<int, Pose> presets;
     Peer *moving = nullptr;
+    Peer *motionOwner = nullptr;
     bool silent = false, fragment = false, reject = false, streaming = true;
     quint64 index = 0;
     QHash<int, int> writes;
@@ -258,6 +262,9 @@ struct SimDevice::Impl : QObject {
     }
 
     bool panTilt(Peer *peer, const QByteArray &frame) {
+        // Both control and JSON pass-through share this simulated head.
+        if (motionOwner && motionOwner != peer)
+            return false;
         if (frame.size() != 7 || quint8(frame[0]) != 0xff || frame[2] != 0)
             return false;
         quint8 sum = 0;
@@ -359,6 +366,8 @@ struct SimDevice::Impl : QObject {
             return encode(code, status());
         }
         const bool accepted = !reject && (code == 0x0D0C ? panTilt(peer, body.mid(1)) : modify(code, body));
+        if (code == 0x0D0C)
+            emit q->motionReceived(body, accepted);
         emit q->message(QString("8888 · %1 %2").arg(CameraWire::hex(code, 4),
                                                      accepted ? "已更新模拟值" : "拒绝写入或不支持"));
         return encode(code, status(accepted ? 0 : 3));
@@ -586,6 +595,21 @@ bool SimDevice::start() {
 
 quint16 SimDevice::devicePort() const { return d->device.serverPort(); }
 quint16 SimDevice::tofuPort() const { return d->tofuServer.serverPort(); }
+bool SimDevice::motionActive() const {
+    return d->moving || d->pose.dx || d->pose.dy || d->pose.dz;
+}
+bool SimDevice::reserveMotion(quint16 clientPort) {
+    if (!clientPort || d->motionOwner || motionActive())
+        return false;
+    for (auto *peer : std::as_const(d->peers)) {
+        if (peer->control && peer->online && peer->socket->peerPort() == clientPort &&
+            peer->socket->state() == QAbstractSocket::ConnectedState) {
+            d->motionOwner = peer;
+            return true;
+        }
+    }
+    return false;
+}
 void SimDevice::setSilent(bool enabled) {
     if (enabled)
         d->stop();

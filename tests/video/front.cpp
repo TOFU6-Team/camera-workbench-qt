@@ -186,6 +186,72 @@ static int checkMediaSeparation() {
     return 0;
 }
 
+static int checkArchiveDates() {
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const QDir root(temp.path());
+    const QDate leap(2024, 2, 29), next(2024, 3, 1), copied(2025, 6, 15);
+    const QString clip = "video_normal/2024-02-29/Ch1/Ch1_2024-02-29-23-59-59.mp4";
+    const QString still = "image_normal/2024-02-29/Ch1/click/Ch1_2024-02-29-00-00-00.jpg";
+    const QString sample = "image_normal/2024-02-29/Ch10/collect/Ch10_2024-02-29-12-30-00.jpg";
+    const QString alarm = "image_alarm/2024-03-01/Ch1/Ch1_2024-03-01-00-00-00-003.jpg";
+    const QString event = "video_alarm/2024-03-01/Ch1/Ch1_2024-03-01-00-00-00.mp4";
+    const QSet<QString> fallback{
+        "Ch1_2024-02-29-23-59-59.mp4", // No archive hierarchy.
+        "video_normal/2024-02-29/Ch1/Ch1_2024-03-01-00-00-00.mp4", // Conflicting day.
+        "video_normal/2024-02-29/Ch1/Ch1_2024-02-29-25-00-00.mp4",
+        "image_normal/2024-02-29/Ch1/click/Ch1_2023-02-29-12-00-00.jpg",
+        "image_normal/2024-02-29/Ch1/Ch1_2024-02-29-12-00-00.mp4", // Wrong media tree.
+        "image_normal/2024-02-29/Ch1/click/Ch1_personal.jpg"};
+    const QString other = "image_normal/backup/2024-02-29/Ch1/click/Ch1_2024-02-29-00-00-00.jpg";
+    const QString wrong = "image_normal/2024-02-29/Ch1/click/Ch10_2024-02-29-12-00-00.jpg";
+    const auto all = fallback + QSet<QString>{clip, still, sample, alarm, event};
+    for (const auto &item : all + QSet<QString>{other, wrong}) {
+        QFile file(root.filePath(item));
+        REQUIRE(root.mkpath(QFileInfo(file).absolutePath()) && file.open(QIODevice::WriteOnly));
+        REQUIRE(file.write("catalog placeholder") > 0 && file.flush());
+        REQUIRE(file.setFileTime(QDateTime(copied, QTime(12, 0)), QFileDevice::FileModificationTime));
+    }
+    media::Review view;
+    view.setFolder(root.path());
+    auto *kind = view.findChild<QComboBox *>("playbackKind");
+    auto *channel = view.findChild<QComboBox *>("playbackChannel");
+    auto *start = view.findChild<QDateEdit *>("playbackStartDate");
+    auto *end = view.findChild<QDateEdit *>("playbackEndDate");
+    auto *table = view.findChild<QTableWidget *>();
+    REQUIRE(kind && channel && start && end && table);
+    auto query = [&](QDate first, QDate last, int ch = 0, int type = 0) {
+        start->setDate(first);
+        end->setDate(last);
+        channel->setCurrentIndex(ch);
+        kind->setCurrentIndex(kind->findData(type));
+        view.refresh();
+        QStringList paths;
+        for (int i = 0; i < table->rowCount(); ++i)
+            paths << root.relativeFilePath(table->item(i, 0)->data(Qt::UserRole).toString());
+        return paths;
+    };
+    REQUIRE(query(leap, leap) == QStringList({clip, sample, still}));
+    REQUIRE(table->item(0, 0)->toolTip().contains("2024-02-29 23:59:59"));
+    REQUIRE(query(leap, leap, 1) == QStringList({clip, still}));
+    REQUIRE(query(leap, leap, 10, 2) == QStringList{sample});
+    REQUIRE(query(next, next, 1, 3) == QStringList{event});
+    REQUIRE(query(next, next, 1, 4) == QStringList{alarm});
+    REQUIRE(query(leap, next, 1) == QStringList({alarm, event, clip, still}));
+    auto paths = query(copied, copied);
+    REQUIRE(QSet<QString>(paths.cbegin(), paths.cend()) == fallback && paths.size() == fallback.size());
+    REQUIRE(table->item(0, 0)->toolTip().contains("2025-06-15 12:00:00"));
+    paths = query(leap, copied);
+    REQUIRE(QSet<QString>(paths.cbegin(), paths.cend()) == all && paths.size() == all.size());
+    view.setFolder(root.filePath("video_normal"));
+    REQUIRE(query(leap, leap) == QStringList{clip});
+    view.setFolder(root.filePath("image_normal/backup"));
+    REQUIRE(query(leap, leap).isEmpty() && query(copied, copied) == QStringList{other});
+    QSettings().remove("playback/view");
+    qInfo() << "PASS original archive dates, migration, day boundaries, channel and fallback";
+    return 0;
+}
+
 static int checkAlarmIndicator(VideoPage &page) {
     // The original hides btnAlarm, even while its two dedicated events change its colour.
     auto *indicator = page.findChild<QPushButton *>("btnAlarm");
@@ -239,6 +305,7 @@ int main(int argc, char **argv) {
         return checkSamplingControls();
     REQUIRE(checkDirectPreview() == 0);
     REQUIRE(checkMediaSeparation() == 0);
+    REQUIRE(checkArchiveDates() == 0);
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--catalog")
         return 0;
     REQUIRE(checkReviewControls() == 0);

@@ -2,24 +2,34 @@
 #include <QList>
 #include <QStringList>
 #include <QWidget>
+#include <functional>
 
 class Store;
 class QLabel;
 class QPushButton;
 class QProgressBar;
 class QTableWidget;
+class QHBoxLayout;
+class SimDevice;
+class MotionCheck;
 
-// A session-local checklist. No transport, authentication or device commands.
+// Session-local checklist. Only the isolated practice window can attach a runner.
 class DeviceTestPanel final : public QWidget {
     Q_OBJECT
   public:
     explicit DeviceTestPanel(Store &store, QWidget *parent = nullptr);
+    void enablePractice(SimDevice &server, int profileId, std::function<bool()> available);
+    void stopPractice();
+
+  protected:
+    void hideEvent(QHideEvent *event) override;
 
   private:
     struct Device {
         int id;
         QString name, address, kind;
         bool enabled;
+        int control, data;
         bool matches(const Device &other) const;
     };
     enum class Verdict { Pass, Fail, Unknown };
@@ -27,6 +37,8 @@ class DeviceTestPanel final : public QWidget {
         Device device;
         QList<Verdict> answers;
         bool stopped = false;
+        bool practice = false;
+        QString reason;
     };
 
     Store &store;
@@ -37,14 +49,19 @@ class DeviceTestPanel final : public QWidget {
     QTableWidget *deviceList, *items, *summary, *log;
     QPushButton *refresh, *start, *stop, *pass, *fail, *unknown;
     QProgressBar *progress;
+    QHBoxLayout *controls;
     QLabel *status;
+    QLabel *notice;
+    QPushButton *automatic = nullptr;
+    MotionCheck *check = nullptr;
+    std::function<bool()> canTest;
 
     const Device *selection() const;
     const Run *latest() const;
     void reload();
     void updateView();
-    void begin();
-    void mark(Verdict answer);
+    void begin(bool practice);
+    void mark(Verdict answer, const QString &detail = {});
     void halt(const QString &reason);
     void updateSummary();
     void appendLog(const QString &step, const QString &result);

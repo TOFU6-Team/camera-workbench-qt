@@ -31,6 +31,10 @@ bool Workbench::attachSimulation(SimDevice &server) {
     p = store.profiles().value(0);
     if (!p.id)
         return false;
+#ifdef Q_OS_WIN
+    practiceServer = &server;
+    practiceProfileId = p.id;
+#endif
     plan.user = "demo";
     plan.secret = QUuid::createUuid().toString(QUuid::Id128).left(8);
     plan.video = plan.shared = false;
@@ -108,7 +112,11 @@ bool Workbench::attachSimulation(SimDevice &server) {
     });
     button("通信记录", "practiceLog", [panel] { panel->setVisible(!panel->isVisible()); });
 
-    connect(device, &DevicePage::monitorEnded, state, [state] { state->setText(ui::text("控制已断开")); });
+    connect(device, &DevicePage::monitorEnded, state, [this, state] {
+        // A profile change can close data before control. Preserve the same
+        // disconnected indicator whichever channel finishes last.
+        state->setText(ui::text(tofu->connectedPort() ? "控制已断开" : "数据已断开"));
+    });
     connect(tofu, &TofuPage::previewReset, state, [this, state] {
         state->setText(ui::text(tofu->connectedPort() ? "等待新图像" : "数据已断开"));
     });

@@ -18,6 +18,9 @@ class Workbench final : public QMainWindow {
 
   private:
     class DevicePage *device;
+    QPointer<class SimDevice> practiceServer;
+    QPointer<class DeviceTestPanel> testPanel;
+    int practiceProfileId = 0;
     class TofuPage *tofu;
     class VideoPage *video;
     class OnvifPage *onvif;

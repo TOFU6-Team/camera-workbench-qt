@@ -49,6 +49,7 @@ class Session final : public QObject {
     bool request(int code, const QByteArray &payload = {});
     bool control(const QByteArray &data);
     bool ready() const;
+    quint16 localPort() const { return socket.localPort(); }
     bool retryable() const { return transientFailure; }
     bool idle() const { return ready() && !current && queue.isEmpty(); }
     void close();
