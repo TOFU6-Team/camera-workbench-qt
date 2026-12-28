@@ -721,6 +721,24 @@ int main(int argc, char **argv) {
     if (!dropChecked || video->selectedChannel() != channel || control.hasPendingConnections() ||
         data.hasPendingConnections())
         return fail("device tree drop cancelled");
+#ifdef Q_OS_WIN
+    for (int expected : {0, 1}) {
+        bool matches = false;
+        QTimer::singleShot(30, &window, [&] {
+            auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!dialog)
+                return;
+            auto *box = dialog->findChild<QComboBox *>("accessStream");
+            matches = dialog->objectName() == "accessDialog" && box && box->currentIndex() == expected;
+            dialog->reject();
+        });
+        video->deviceDropped(2, store.profiles().first().id, expected);
+        if (!matches || video->selectedChannel() != channel || control.hasPendingConnections() ||
+            data.hasPendingConnections())
+            return fail("explicit tree stream drop must preselect without connecting on cancel");
+    }
+    qInfo() << "PASS Windows stream drop dialog honors both choices without connecting on cancel";
+#endif
     auto *analyze = window.findChild<QPushButton *>("analyzeLive");
     auto *messages = window.findChild<QTableWidget *>("monitorMessages");
     if (!messages || !clickVisible(analyze) || analyze->isChecked() || !messages->item(0, 1) ||

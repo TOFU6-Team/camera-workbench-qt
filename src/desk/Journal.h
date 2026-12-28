@@ -48,7 +48,7 @@ class Journal : public QWidget {
     QPushButton *readDevice = nullptr;
     QPushButton *searchButton = nullptr;
     QPointer<TofuPage> historyDevice;
-    void updateDashboardActions();
+    void updateDashboardActions(bool allowPair = true);
     void viewDeviceHistory();
     QPushButton *deleteStats = nullptr, *clearStats = nullptr;
     QPushButton *csvButton = nullptr;

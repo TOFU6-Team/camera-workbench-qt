@@ -55,7 +55,7 @@ void Workbench::bindDeviceActions() {
         report(ui::text("通道 %1 与 %2 已交换").arg(from).arg(to));
     });
     connect(video, &VideoPage::dragStopped, this, &Workbench::detachChannel);
-    connect(video, &VideoPage::deviceDropped, this, [this](int channel, qint64 id) {
+    connect(video, &VideoPage::deviceDropped, this, [this](int channel, qint64 id, int stream) {
         if (channel < 1 || channel > 64 || page != 0 || id <= 0 || !device->canDragVideo() || restart)
             return;
         if (!video->channelIdle(channel))
@@ -64,6 +64,8 @@ void Workbench::bindDeviceActions() {
             if (!profile.enabled || profile.id != id)
                 continue;
             auto plan = Access::from(store, profile);
+            if (stream == 0 || stream == 1)
+                plan.sub = stream == 1;
             plan.video = true;
             if (!Access::edit(this, store, plan, checking))
                 return;

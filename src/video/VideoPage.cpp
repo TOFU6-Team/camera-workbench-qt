@@ -328,6 +328,7 @@ class Tile final : public QWidget {
     bool starting = false, stopping = false;
     quint64 generation = 0;
     qint64 pendingProfile = 0;
+    int pendingStream = -1;
     std::function<void()> select, maximize;
     std::function<bool()> beginDrag;
     std::function<Tile *(QPoint)> atPoint;
@@ -1562,13 +1563,15 @@ struct VideoPage::Impl {
             return false;
         const auto *mime = event->mimeData();
         if (event->source()) {
-            const auto id = media::droppedProfile(page, event->source(), mime);
-            if (!id || (commit && id != tile->pendingProfile))
+            int stream = -1;
+            const auto id = media::droppedProfile(page, event->source(), mime, &stream);
+            if (!id || (commit && (id != tile->pendingProfile || stream != tile->pendingStream)))
                 return false;
-            if (!commit)
+            if (!commit) {
                 tile->pendingProfile = id;
-            else
-                emit page->deviceDropped(tile->index() + 1, id);
+                tile->pendingStream = stream;
+            } else
+                emit page->deviceDropped(tile->index() + 1, id, stream);
             return true;
         }
         if (!mime->hasUrls() || mime->urls().size() != 1)

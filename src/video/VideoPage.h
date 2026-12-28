@@ -48,7 +48,7 @@ class VideoPage final : public QWidget {
     void selectedSourceChanged(int channel, const QString &host);
     void channelsSwapped(int from, int to);
     void dragStopped(int channel);
-    void deviceDropped(int channel, qint64 profileId);
+    void deviceDropped(int channel, qint64 profileId, int stream = -1);
     void pollSwitching();
     void fullscreenRequested(bool on);
     void showStatistics();

@@ -17,6 +17,10 @@ constexpr int right = Qt::AlignVCenter | Qt::AlignRight;
 QString hourLabel(int hour) {
     return QString("%1:00").arg(hour, 2, 10, QLatin1Char('0'));
 }
+QFont dateFont(QFont font) {
+    font.setPixelSize(11);
+    return font;
+}
 } // namespace
 
 bool TargetDashboard::enabled() {
@@ -46,7 +50,10 @@ void TargetDashboard::Data::add(int hour, int id, qint64 count, bool comparisonD
 TargetDashboard::TargetDashboard(QWidget *parent) : QWidget(parent) {
     setObjectName("targetDashboard");
     setAccessibleName(ui::text("目标统计仪表盘"));
-    setMinimumHeight(388);
+    // At the narrowest width the first chart still needs one full date range
+    // below its title. The workbench can scroll on smaller screens.
+    const QFontMetrics dates(dateFont(font()));
+    setMinimumSize(3 * qMax(150, dates.horizontalAdvance("0000-00-00 – 0000-00-00") + 20), 388);
 }
 
 void TargetDashboard::display(const Data &data) {
@@ -125,28 +132,41 @@ void TargetDashboard::paintEvent(QPaintEvent *) {
         p.setFont(base);
     }
 
-    auto title = [&](QRect r, const QString &name) {
+    const auto metrics = p.fontMetrics();
+    const int dateWidth = metrics.horizontalAdvance(stats.query.label);
+    // Give a long translated heading and its dates separate lines if needed.
+    auto headerDetail = [&](const QRect &r, const QString &name, int detailWidth) {
+        const auto label = ui::text(name);
+        const bool stacked = metrics.horizontalAdvance(label) + detailWidth + 32 > r.width();
+        const QRect title(r.x() + 10, r.y(), r.width() - 20, stacked ? 20 : 30);
         p.setPen(light);
-        p.drawText(r.adjusted(13, 0, -10, 30 - r.height()), left, ui::text(name));
+        p.drawText(title, left, label);
+        return title.translated(0, stacked ? title.height() : 0);
     };
-    title(bars, "小时分布");
-    title(pie, "类别占比");
-    title(lines, "小时趋势");
-    for (const auto &r : {bars, pie}) {
+    auto dateHeader = [&](const QRect &r, const QString &name) {
+        const auto area = headerDetail(r, name, dateWidth);
+        if (dateWidth > area.width())
+            p.setFont(dateFont(base));
         p.setPen(muted);
-        p.drawText(r.adjusted(80, 0, -12, 30 - r.height()), right, stats.query.label);
-    }
+        p.drawText(area, right, stats.query.label);
+        p.setFont(base);
+        return area.bottom() + 1 - r.top();
+    };
+    const int barHeader = dateHeader(bars, "小时分布");
+    const int pieHeader = dateHeader(pie, "类别占比");
+    const int legendWidth = dateWidth + 18 + (split ? metrics.horizontalAdvance(stats.comparison.label) + 33 : 0);
+    const auto legendArea = headerDetail(lines, "小时趋势", legendWidth);
 
     const auto &hours = stats.query.hours;
     const auto &other = stats.comparison.hours;
     const auto peak = qMax<qint64>(1, *std::max_element(hours.begin(), hours.end()));
-    const qreal row = (bars.height() - 37.) / 24;
+    const qreal row = (bars.height() - barHeader - 7.) / 24;
     QFont small = base;
     small.setPixelSize(qBound(10, int(row - 1), 13));
     p.setFont(small);
     const int countWidth = p.fontMetrics().horizontalAdvance(QString::number(peak)) + 18;
     for (int h = 0; h < 24; ++h) {
-        const qreal y = bars.top() + 30 + h * row;
+        const qreal y = bars.top() + barHeader + h * row;
         p.setPen(muted);
         p.drawText(QRectF(11, y - 2, 46, row + 4), left, hourLabel(h));
         QRectF bar(58, y + row * .25, column - 65 - countWidth, row * .5);
@@ -161,8 +181,8 @@ void TargetDashboard::paintEvent(QPaintEvent *) {
     }
     p.setFont(base);
 
-    const int diameter = qMin(pie.height() - 40, w / 3);
-    const QRect disk(x + (w * 2 / 5 - diameter) / 2, pie.y() + 30, diameter, diameter);
+    const int diameter = qMin(pie.height() - pieHeader - 10, w / 3);
+    const QRect disk(x + (w * 2 / 5 - diameter) / 2, pie.y() + pieHeader, diameter, diameter);
     int angle = 90 * 16;
     p.setPen(Qt::NoPen);
     p.setBrush(QColor("#505b69"));
@@ -174,8 +194,8 @@ void TargetDashboard::paintEvent(QPaintEvent *) {
         p.setBrush(colors[i]);
         p.drawPie(disk, angle, arc);
         angle += arc;
-        const int rowHeight = (pie.height() - 36) / 4;
-        QRect label(x + w * 2 / 5 + 12, pie.top() + 30 + i * rowHeight, w * 3 / 5 - 34, rowHeight);
+        const int rowHeight = (pie.height() - pieHeader - 6) / 4;
+        QRect label(x + w * 2 / 5 + 12, pie.top() + pieHeader + i * rowHeight, w * 3 / 5 - 34, rowHeight);
         p.fillRect(label.x(), label.center().y() - 4, 9, 9, colors[i]);
         p.setPen(light);
         p.drawText(label.adjusted(18, 0, -70, 0), left,
@@ -189,7 +209,7 @@ void TargetDashboard::paintEvent(QPaintEvent *) {
 
     const auto limit = qMax(peak, *std::max_element(other.begin(), other.end()));
     const int margin = p.fontMetrics().horizontalAdvance(QString::number(limit)) + 23;
-    trend = QRectF(lines.adjusted(margin, 41, -22, -27));
+    trend = QRectF(lines.adjusted(margin, legendArea.bottom() - lines.top() + 12, -22, -27));
     for (int tick = 0; tick <= 4; ++tick) {
         const qreal y = trend.bottom() - tick * trend.height() / 4;
         p.setPen(QColor("#515e6b"));
@@ -203,12 +223,12 @@ void TargetDashboard::paintEvent(QPaintEvent *) {
     auto hourX = [&](int h) { return trend.left() + h * trend.width() / 23; };
     for (int h : {0, 3, 6, 9, 12, 15, 18, 21, 23})
         p.drawText(QRectF(hourX(h) - 20, trend.bottom() + 3, 40, 20), Qt::AlignCenter, QString::number(h));
-    int legend = width() - 14;
+    int legend = legendArea.right() + 1;
     auto plot = [&](const Series &series, QColor color, bool dotted) {
         legend -= p.fontMetrics().horizontalAdvance(series.label);
         p.setPen(light);
-        p.drawText(QRect(legend, lines.y(), width() - legend, 30), left, series.label);
-        p.fillRect(legend - 15, lines.top() + 10, 9, 9, color);
+        p.drawText(QRect(legend, legendArea.y(), width() - legend, legendArea.height()), left, series.label);
+        p.fillRect(legend - 15, legendArea.center().y() - 4, 9, 9, color);
         legend -= 33;
         if (!series.received)
             return;

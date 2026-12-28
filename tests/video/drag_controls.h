@@ -64,6 +64,16 @@ static int checkTreeDrop(VideoPage &page) {
     item->setData(0, Qt::UserRole, qlonglong(456));
     new QTreeWidgetItem(item, {"child"});
     REQUIRE(!media::droppedProfile(&page, &tree, data.get()));
+    auto *parent = new QTreeWidgetItem(&tree, {"camera"}, media::CameraRow);
+    parent->setData(0, Qt::UserRole, 456);
+    auto *child = new QTreeWidgetItem(parent, {"sub"}, media::SubStreamRow);
+    child->setData(0, Qt::UserRole, 123);
+    tree.setCurrentItem(child);
+    std::unique_ptr<QMimeData> sub(tree.model()->mimeData({tree.currentIndex()}));
+    REQUIRE(!media::droppedProfile(&page, &tree, sub.get()));
+    child->setData(0, Qt::UserRole, 456);
+    int stream = -1;
+    REQUIRE(media::droppedProfile(&page, &tree, sub.get(), &stream) == 456 && stream == 1);
     return 0;
 }
 

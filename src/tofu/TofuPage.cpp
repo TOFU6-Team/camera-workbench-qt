@@ -599,6 +599,7 @@ class TofuPage::Impl : public QObject {
     QComboBox *filter = new QComboBox;
     QCheckBox *reconnect = new QCheckBox("自动重连");
     QCheckBox *autosave = new QCheckBox("自动保存");
+    QAction *tvmsTxt = nullptr;
     QCheckBox *cross = new QCheckBox("十字线");
     QCheckBox *uploadChoice = nullptr;
     QCheckBox *readAreaOnFrame = new QCheckBox("随实时帧读取区域（仅前台）");
@@ -908,6 +909,18 @@ class TofuPage::Impl : public QObject {
         library->setPopupMode(QToolButton::InstantPopup);
         menu->addAction("打开图像目录…", this, [this] { chooseFolder(); })->setObjectName("tofuFileOpen");
         menu->addAction("导入 8089…", this, [this] { importFile(); })->setObjectName("tofuFileImport");
+        if (windowsPanel) {
+            tvmsTxt = menu->addAction(ui::english() ? "TVMS TXT (coordinates only, no classes)"
+                                                    : "原厂 TXT（仅坐标，不含类别）");
+            tvmsTxt->setObjectName("tofuTvmsTxt");
+            tvmsTxt->setCheckable(true);
+            tvmsTxt->setToolTip(ui::english()
+                                    ? "Applies to Save Frame and Auto Save. Stop Auto Save to change the format."
+                                    : "用于保存本帧和自动保存。更改格式前请先关闭自动保存。");
+            menu->setToolTipsVisible(true);
+            // A JPEG and a delayed AI report must use the same format, in either arrival order.
+            connect(autosave, &QCheckBox::toggled, tvmsTxt, &QAction::setDisabled);
+        }
         menu->addAction("画面另存为 PNG…", this, [this] { exportPreview(); })->setObjectName("tofuFilePng");
         menu->addAction("全部 CSV…", this, [this] { exportCsv(); })->setObjectName("tofuFileCsv");
         menu->addAction("引导记录 CSV…", this, [this] { exportGuidance(); })
@@ -928,7 +941,11 @@ class TofuPage::Impl : public QObject {
             if (!on)
                 return;
             autosave->setChecked(false);
-            targetFolder = QFileDialog::getExistingDirectory(q, "实时图像与同帧 TXT 保存位置");
+            targetFolder = QFileDialog::getExistingDirectory(
+                q, txtFormat() == TxtFormat::TvmsCoordinates
+                       ? (ui::english() ? "Auto Save · JPEG and TVMS TXT (no classes)"
+                                        : "自动保存原图和原厂 TXT（不含类别）")
+                       : "实时图像与同帧 TXT 保存位置");
             autosave->setChecked(!targetFolder.isEmpty());
             autosave->setToolTip(targetFolder);
         });
@@ -2634,7 +2651,7 @@ class TofuPage::Impl : public QObject {
                 attach(frame, obj);
                 if (frame.hasInfo && autosave->isChecked() && autoPaths.contains(id)) {
                     const auto path = autoPaths.take(id);
-                    if (!writeFile(path, annotations(frame)))
+                    if (!writeFile(path, annotations(frame, txtFormat())))
                         stopAutoSave();
                 }
                 rebuild(onlineView && follow->isChecked());
@@ -2649,7 +2666,7 @@ class TofuPage::Impl : public QObject {
                 detection.id = id + "_48mtarget";
                 if (parseInfo(obj, detection.targets)) {
                     const auto base = basePath(detection, targetFolder);
-                    if (writeFile(base + ".txt", annotations(detection))) {
+                    if (writeFile(base + ".txt", annotations(detection, txtFormat()))) {
                         earlyTargets.insert(id, base);
                         note(ui::text("已保存识别记录，暂未收到同帧图片。"));
                     } else
@@ -2726,6 +2743,9 @@ class TofuPage::Impl : public QObject {
             frame.note = "标注无效";
         }
     }
+    TxtFormat txtFormat() const {
+        return tvmsTxt && tvmsTxt->isChecked() ? TxtFormat::TvmsCoordinates : TxtFormat::WithClass;
+    }
     void stopAutoSave() {
         autosave->setChecked(false);
         autoPaths.clear();
@@ -2738,7 +2758,7 @@ class TofuPage::Impl : public QObject {
             return false;
         QFile file(base + ".txt");
         const QFileInfo info(file);
-        const auto bytes = annotations(frame);
+        const auto bytes = annotations(frame, txtFormat());
         return info.isFile() && !info.isSymLink() && info.size() == bytes.size() &&
                file.open(QIODevice::ReadOnly) && file.read(bytes.size() + 1) == bytes &&
                file.error() == QFile::NoError;
@@ -2766,7 +2786,7 @@ class TofuPage::Impl : public QObject {
             const bool paired = matchingEarlyFile(early, f);
             const auto base = paired ? early : basePath(f, targetFolder);
             if (!writeFile(base + ".jpg", jpeg) ||
-                (f.hasInfo && !paired && !writeFile(base + ".txt", annotations(f)))) {
+                (f.hasInfo && !paired && !writeFile(base + ".txt", annotations(f, txtFormat())))) {
                 stopAutoSave();
                 saveFailed = true;
             } else if (!f.hasInfo)
@@ -2998,13 +3018,18 @@ class TofuPage::Impl : public QObject {
         if (i < 0)
             return;
         const auto f = onlineView && !displayed.jpeg.isEmpty() ? displayed : frames.at(i);
-        const auto dir = QFileDialog::getExistingDirectory(q, "保存本帧原图和同帧坐标");
+        const auto format = txtFormat();
+        const auto dir = QFileDialog::getExistingDirectory(
+            q, format == TxtFormat::TvmsCoordinates
+                   ? (ui::english() ? "Save Frame · JPEG and TVMS TXT (no classes)"
+                                    : "保存本帧原图和原厂 TXT（不含类别）")
+                   : "保存本帧原图和同帧坐标");
         if (dir.isEmpty())
             return;
         const auto base = basePath(f, dir);
         const bool jpg =
             f.path.isEmpty() ? writeFile(base + ".jpg", f.jpeg) : QFile::copy(f.path, base + ".jpg");
-        if (!jpg || (f.hasInfo && !writeFile(base + ".txt", annotations(f))))
+        if (!jpg || (f.hasInfo && !writeFile(base + ".txt", annotations(f, format))))
             note("部分文件保存失败");
         else
             note("已保存 " + base + ".jpg");
@@ -3208,6 +3233,10 @@ QString TofuPage::currentHost() const {
 }
 int TofuPage::connectedPort() const {
     return d->requested ? d->activePort : 0;
+}
+bool TofuPage::pairedDataReady() const {
+    // connectedPort() also covers a pending connection and the retry interval.
+    return !d->pairedHost().isEmpty();
 }
 void TofuPage::connectDevice(const QString &ip, int port) {
     d->begin(ip, port);

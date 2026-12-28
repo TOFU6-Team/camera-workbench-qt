@@ -181,6 +181,55 @@ static bool checkWindowsJournalViews(const QString &root) {
     EXPECT_JOURNAL(go(2, 2) && go(1, 1) && go(3, 3) && go(4, 4) && go(4, 5) && go(5, 6) &&
                    go(1, 2) && go(1, 1));
     qInfo() << "PASS Windows journal five numeric buttons across six pages";
+
+    auto *range = logs.findChild<QPushButton *>("journalDeleteRange");
+    auto *filter = logs.findChild<QLineEdit *>("journalFilter");
+    auto *pdf = logs.findChild<QPushButton *>("journalPdf");
+    EXPECT_JOURNAL(range && range->isEnabled() && filter && pdf);
+    auto cancelPicker = [&](int delay) {
+        bool cancelled = false;
+        QTimer cancel;
+        cancel.setSingleShot(true);
+        QObject::connect(&cancel, &QTimer::timeout, &logs, [&] {
+            auto *picker = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            if (!picker)
+                return;
+            if (auto *button = picker->findChild<QPushButton *>("journalDateCancel")) {
+                cancelled = true;
+                button->click();
+            } else
+                picker->reject();
+        });
+        cancel.start(delay);
+        range->click();
+        return cancelled;
+    };
+    auto waitForRow = [&](const QString &text) {
+        QElapsedTimer time;
+        time.start();
+        while (time.elapsed() < 3000) {
+            if (rows->rowCount() && rows->item(0, 3)->text() == text)
+                return true;
+            QEventLoop loop;
+            QTimer::singleShot(20, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        return false;
+    };
+    // Let both one-shot timers expire while the real date dialog is still open.
+    // The unsubmitted type would hide DemoRow-084, which is a user operation.
+    byType->click();
+    filter->setText(note(84));
+    EXPECT_JOURNAL(cancelPicker(360) && waitForRow(note(84)));
+    EXPECT_JOURNAL(rows->rowCount() == 1 && byType->isChecked() && !pdf->isEnabled());
+    byType->click();
+    EXPECT_JOURNAL(pdf->isEnabled());
+    filter->clear();
+    EXPECT_JOURNAL(waitForRow(note(142)));
+    EXPECT_JOURNAL(rows->rowCount() == 28 && rows->item(0, 3)->text() == note(142));
+    store.log("系统", "late journal entry");
+    EXPECT_JOURNAL(cancelPicker(1150) && waitForRow("late journal entry"));
+    qInfo() << "PASS Windows journal deferred filter and live refresh after modal cancellation";
     return true;
 #undef EXPECT_JOURNAL
 }

@@ -53,7 +53,7 @@ DeviceTestPanel::DeviceTestPanel(Store &s, QWidget *parent) : QWidget(parent), s
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(6, 6, 6, 6);
     layout->setSpacing(6);
-    notice = new QLabel(ui::text("仅手动核验，不连接设备或发送指令。请按实际观察记录，退出软件后记录清空。"));
+    notice = new QLabel(ui::text("勾选测试项，按实际观察手动记录。不会连接设备或发送指令，退出软件后记录清空。"));
     notice->setObjectName("deviceTestNotice");
     notice->setWordWrap(true);
     layout->addWidget(notice);
@@ -81,13 +81,31 @@ DeviceTestPanel::DeviceTestPanel(Store &s, QWidget *parent) : QWidget(parent), s
     items = table("deviceTestItems", {"编号", "测试项", "状态", "结果"}, 1);
     items->setAccessibleName(ui::text("测试项"));
     items->setSelectionMode(QAbstractItemView::NoSelection);
-    items->setFocusPolicy(Qt::NoFocus);
-    steps = {ui::text("初始化"), ui::text("上"), ui::text("下"), ui::text("左"), ui::text("右"),
-             ui::text("变焦加"), ui::text("变焦减"), ui::text("预置位回调"), ui::text("定位误差")};
+    items->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    items->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    items->horizontalHeader()->setStretchLastSection(true);
+    manualSteps = {ui::text("初始化"), ui::text("上"), ui::text("下"), ui::text("左"), ui::text("右"),
+                   ui::text("变焦 +"), ui::text("变焦 -"), ui::text("聚焦 +"), ui::text("聚焦 -"),
+                   ui::text("预置位 100")};
+    for (int i = 0; i < manualSteps.size(); ++i)
+        checked.append(i);
+    simulationSteps = {ui::text("初始化"), ui::text("上"), ui::text("下"), ui::text("左"), ui::text("右"),
+                       ui::text("变焦加"), ui::text("变焦减"), ui::text("预置位回调"), ui::text("定位误差")};
+    auto *pane = new QWidget;
+    auto *checks = new QVBoxLayout(pane);
+    checks->setContentsMargins(0, 0, 0, 0);
+    checks->setSpacing(2);
+    mode = new QTabBar;
+    mode->setObjectName("deviceTestMode");
+    mode->addTab(ui::text("手动记录"));
+    mode->addTab(ui::text("仿真自动核验"));
+    mode->hide();
+    checks->addWidget(mode);
+    checks->addWidget(items);
     split->addWidget(deviceList);
-    split->addWidget(items);
-    split->setSizes({380, 480});
-    layout->addWidget(split, 6);
+    split->addWidget(pane);
+    split->setSizes({320, 540});
+    layout->addWidget(split, 7);
 
     auto *actions = new QHBoxLayout;
     progress = new QProgressBar;
@@ -109,11 +127,24 @@ DeviceTestPanel::DeviceTestPanel(Store &s, QWidget *parent) : QWidget(parent), s
     log = table("deviceTestLog", {"时间", "设备", "项目", "进度/结果"}, 1);
     tabs->addTab(summary, ui::text("测试汇总"));
     tabs->addTab(log, ui::text("测试日志"));
-    layout->addWidget(tabs, 5);
+    layout->addWidget(tabs, 4);
 
     connect(refresh, &QPushButton::clicked, this, &DeviceTestPanel::reload);
     connect(&store, &Store::devicesChanged, this, &DeviceTestPanel::reload);
     connect(deviceList, &QTableWidget::itemSelectionChanged, this, &DeviceTestPanel::updateView);
+    connect(mode, &QTabBar::currentChanged, this, &DeviceTestPanel::updateView);
+    connect(items, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *item) {
+        if (item->column() != 0)
+            return;
+        if (!recording && mode->currentIndex() == 0) {
+            checked.clear();
+            for (int i = 0; i < manualSteps.size(); ++i)
+                if (items->item(i, 0)->checkState() == Qt::Checked)
+                    checked.append(i);
+            ++revision;
+        }
+        updateView();
+    });
     connect(start, &QPushButton::clicked, this, [this] { begin(false); });
     connect(stop, &QPushButton::clicked, this, [this] { halt(ui::text("已停止")); });
     connect(pass, &QPushButton::clicked, this, [this] { mark(Verdict::Pass); });
@@ -136,6 +167,8 @@ void DeviceTestPanel::enablePractice(SimDevice &server, int profileId, std::func
                d->control == control && d->data == data && available();
     };
     check = new MotionCheck(server, canTest, this);
+    mode->show();
+    mode->setCurrentIndex(1);
     connect(automatic, &QPushButton::clicked, this, [this] { begin(true); });
     connect(check, &MotionCheck::passed, this, [this](const QString &detail) {
         mark(Verdict::Pass, detail);
@@ -177,16 +210,12 @@ const DeviceTestPanel::Device *DeviceTestPanel::selection() const {
     return &devices.at(rows.first().row());
 }
 
-const DeviceTestPanel::Run *DeviceTestPanel::latest() const {
+const DeviceTestPanel::Run *DeviceTestPanel::latest(bool practice) const {
     if (const auto *d = selection())
         for (auto it = runs.crbegin(); it != runs.crend(); ++it)
-            if (it->device.matches(*d))
+            if (it->practice == practice && (practice || it->revision == revision) && it->device.matches(*d))
                 return &*it;
     return nullptr;
-}
-
-int DeviceTestPanel::stepCount(bool practice) const {
-    return practice ? int(steps.size()) : 5;
 }
 
 void DeviceTestPanel::reload() {
@@ -226,49 +255,66 @@ void DeviceTestPanel::updateView() {
         halt(ui::text("设备档案已变化，已停止记录。"));
         return;
     }
-    const auto *run = latest();
+    const bool simulation = recording ? runs.last().practice : check && mode->currentIndex() == 1;
+    const auto *run = latest(simulation);
     const int done = run ? run->answers.size() : 0;
-    const bool simulation = run && run->practice;
-    const int count = stepCount(run ? simulation : check && canTest());
-    if (items->rowCount() != count) {
-        items->setRowCount(count);
-        progress->setRange(0, count);
-        for (int i = 0; i < count; ++i) {
-            cell(items, i, 0, QString::number(i + 1));
-            cell(items, i, 1, steps.at(i));
-        }
-    }
+    const auto &steps = simulation ? simulationSteps : manualSteps;
+    const int count = simulation ? steps.size() : checked.size();
+    mode->setEnabled(!recording);
+    mode->setTabText(0, ui::text("手动记录 · %1 项").arg(checked.size()));
+    mode->setTabText(1, ui::text("仿真核验 · %1 项").arg(simulationSteps.size()));
     deviceList->setEnabled(!recording);
     refresh->setEnabled(!recording);
-    start->setEnabled(device && !recording);
+    start->setEnabled(device && !recording && !checked.isEmpty());
     if (automatic)
         automatic->setEnabled(!recording && canTest());
     stop->setEnabled(recording);
     for (auto *b : {pass, fail, unknown})
         b->setEnabled(recording && !simulation);
+    // Qt uses the 0..0 range for a busy animation, not an empty checklist.
+    progress->setRange(0, qMax(1, count));
+    progress->setFormat(count ? ui::text("已记录 %v / %m") : ui::text("已记录 0 / 0"));
     progress->setValue(done);
     if (devices.isEmpty())
         status->setText(ui::text("未读到设备，请检查档案后刷新。"));
     else if (recording && simulation)
         status->setText(ui::text("仿真核验 %1 / %2 · %3").arg(done + 1).arg(count).arg(steps.at(done)));
-    else if (recording)
-        status->setText(ui::text("请记录第 %1 项 · %2").arg(done + 1).arg(steps.at(done)));
-    else if (simulation)
+    else if (recording) {
+        const int index = run->plan.at(done);
+        status->setText(ui::text("请记录第 %1 项 · %2").arg(index + 1).arg(steps.at(index)));
+    } else if (run && simulation)
         status->setText(run->reason.isEmpty() ? ui::text("%1 项仿真核验通过，聚焦未验证").arg(count) : run->reason);
     else if (run)
         status->setText(ui::text(run->stopped ? "已停止。再次开始将新建一轮记录。" : "本轮记录完成。"));
+    else if (!count)
+        status->setText(ui::text("请至少勾选一项。"));
     else
         status->setText(ui::text("请选择设备并开始测试。"));
 
-    for (int i = 0; i < count; ++i) {
-        const bool current = recording && i == done;
-        const auto state = i < done                ? "已记录"
+    QSignalBlocker block(items);
+    items->setRowCount(steps.size());
+    for (int i = 0; i < steps.size(); ++i) {
+        const int index = simulation ? i : checked.indexOf(i);
+        const bool current = recording && index == done;
+        const bool recorded = index >= 0 && index < done;
+        cell(items, i, 0, QString::number(i + 1));
+        auto *number = items->item(i, 0);
+        auto flags = number->flags();
+        flags.setFlag(Qt::ItemIsUserCheckable, !simulation && !recording);
+        number->setFlags(flags);
+        if (simulation)
+            number->setData(Qt::CheckStateRole, {});
+        else
+            number->setCheckState(index < 0 ? Qt::Unchecked : Qt::Checked);
+        cell(items, i, 1, steps.at(i));
+        const auto state = index < 0               ? "未勾选"
+                           : recorded              ? "已记录"
                            : current && simulation ? "仿真中"
                            : current               ? "待记录"
                            : run && (run->stopped || simulation) ? "未完成"
                                                    : "待检";
         cell(items, i, 2, ui::text(state));
-        cell(items, i, 3, i < done ? caption(run->answers.at(i)) : QStringLiteral("—"));
+        cell(items, i, 3, recorded ? caption(run->answers.at(index)) : QStringLiteral("—"));
         for (int column = 0; column < items->columnCount(); ++column) {
             auto *item = items->item(i, column);
             auto font = items->font();
@@ -282,10 +328,24 @@ void DeviceTestPanel::updateView() {
 
 void DeviceTestPanel::begin(bool practice) {
     const auto *device = selection();
-    if (recording || !device || (practice && (!check || !isVisible() || !canTest())))
+    if (recording || !device || (!practice && checked.isEmpty()) ||
+        (practice && (!check || !isVisible() || !canTest())))
         return;
-    runs.append({*device, {}, false, practice, {}});
+    // Store physical row IDs, not sequential answer numbers. A later change of
+    // the manual checkboxes must never relabel an earlier run.
+    QList<int> plan;
+    if (practice) {
+        for (int i = 0; i < simulationSteps.size(); ++i)
+            plan.append(i);
+    } else {
+        plan = checked;
+    }
+    runs.append({*device, plan, {}, false, practice, {}, revision});
     recording = true;
+    {
+        QSignalBlocker block(mode);
+        mode->setCurrentIndex(practice ? 1 : 0);
+    }
     summary->insertRow(summary->rowCount());
     updateSummary();
     appendLog(ui::text(practice ? "仿真自动核验" : "开始测试"), ui::text(practice ? "仿真中" : "记录中"));
@@ -298,13 +358,14 @@ void DeviceTestPanel::mark(Verdict answer, const QString &detail) {
     if (!recording || runs.last().practice != !detail.isEmpty())
         return;
     auto &run = runs.last();
-    const int index = run.answers.size();
+    const int index = run.plan.at(run.answers.size());
     run.answers.append(answer);
-    recording = run.answers.size() < stepCount(run.practice);
+    recording = run.answers.size() < run.plan.size();
     if (run.practice && answer == Verdict::Fail) {
         recording = false;
         run.reason = detail;
     }
+    const auto &steps = run.practice ? simulationSteps : manualSteps;
     appendLog(steps.at(index), detail.isEmpty() ? caption(answer) : caption(answer) + " · " + detail);
     updateSummary();
     updateView();
@@ -332,7 +393,7 @@ void DeviceTestPanel::updateSummary() {
     QStringList errors;
     for (int i = 0; i < run.answers.size(); ++i)
         if (run.answers.at(i) == Verdict::Fail)
-            errors.append(QString::number(i + 1));
+            errors.append(QString::number(run.plan.at(i) + 1));
     const auto result = recording && run.practice ? "仿真中"
                         : recording          ? "记录中"
                         : run.stopped      ? "已停止"
@@ -345,7 +406,7 @@ void DeviceTestPanel::updateSummary() {
     cell(summary, row, 2, QString::number(passed));
     cell(summary, row, 3, errors.isEmpty() ? QStringLiteral("—") : errors.join(", "));
     cell(summary, row, 4, QString::number(pending));
-    cell(summary, row, 5, QString::number(stepCount(run.practice) - run.answers.size()));
+    cell(summary, row, 5, QString::number(run.plan.size() - run.answers.size()));
     summary->scrollToBottom();
 }
 
@@ -357,6 +418,6 @@ void DeviceTestPanel::appendLog(const QString &step, const QString &result) {
     cell(log, row, 1, run.practice ? ui::text("仿真 · %1").arg(run.device.name) : run.device.name);
     log->item(row, 1)->setToolTip(run.device.name + "\n" + run.device.address);
     cell(log, row, 2, step);
-    cell(log, row, 3, QString("%1 / %2 · %3").arg(run.answers.size()).arg(stepCount(run.practice)).arg(result));
+    cell(log, row, 3, QString("%1 / %2 · %3").arg(run.answers.size()).arg(run.plan.size()).arg(result));
     log->scrollToBottom();
 }

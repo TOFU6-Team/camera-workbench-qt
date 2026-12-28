@@ -665,10 +665,18 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
     }
     auto *typing = new QTimer(this);
     typing->setSingleShot(true);
-    connect(typing, &QTimer::timeout, this, [this] {
-        if (isVisible() && page == 0 && !QApplication::activeModalWidget())
-            refresh();
-    });
+    // A modal dialog can outlast either one-shot timer. Keep at most one
+    // pending refresh per timer, without applying an unsubmitted log filter.
+    auto refreshWhenReady = [this](QTimer *trigger) {
+        if (!isVisible() || page != 0)
+            return;
+        if (auto *modal = QApplication::activeModalWidget(); modal && modal != window()) {
+            trigger->start();
+            return;
+        }
+        refresh();
+    };
+    connect(typing, &QTimer::timeout, this, [=] { refreshWhenReady(typing); });
     connect(source, &QLineEdit::textChanged, this, [this, typing] {
         page = 0;
         if (statisticsTools && category->currentData().toString() == "统计") {
@@ -691,15 +699,36 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
             timer->start();
     });
     connect(timer, &QTimer::timeout, this, [=] {
-        if (live->isChecked() && isVisible() && page == 0 && !QApplication::activeModalWidget())
-            refresh();
+        if (live->isChecked())
+            refreshWhenReady(timer);
     });
+#ifdef Q_OS_WIN
+    if (!logs && !store.serverSchema()) {
+        // A separate SQLite session cannot emit this Store's appended signal.
+        // Poll only the database version while an empty dashboard cannot be queried.
+        auto *watch = new QTimer(this);
+        connect(watch, &QTimer::timeout, this, [this, live, version = qint64(-1)]() mutable {
+            if (!isVisible() || !chart->original || !live->isChecked() || searchButton->isEnabled() ||
+                QApplication::activeModalWidget())
+                return;
+            QSqlQuery probe(store.db);
+            if (!probe.exec("PRAGMA data_version") || !probe.next() || probe.value(0).toLongLong() == version)
+                return;
+            version = probe.value(0).toLongLong();
+            probe.finish();
+            updateDashboardActions();
+            if (searchButton->isEnabled())
+                refresh();
+        });
+        watch->start(1200);
+    }
+#endif
     if (loadNow)
         refresh();
 }
-void Journal::updateDashboardActions() {
+void Journal::updateDashboardActions(bool allowPair) {
 #ifdef Q_OS_WIN
-    const bool active = historyDevice && historyDevice->connectedPort() > 0;
+    const bool active = allowPair && historyDevice && historyDevice->pairedDataReady();
     readDevice->setEnabled(historyDevice && (!chart->original || active));
     if (!chart->original) {
         searchButton->setEnabled(true);
@@ -713,10 +742,12 @@ void Journal::updateDashboardActions() {
     // Clearing a dashboard keeps local counters. Later increments can arrive
     // through a second database session without emitting Store::appended.
     auto exists = [&](const QString &sql) { return local.exec(sql) && local.next(); };
-    searchButton->setEnabled(active || hasReports || exists("SELECT 1 FROM device LIMIT 1") ||
+    searchButton->setEnabled(active || hasReports ||
                              exists("SELECT 1 FROM hourly WHERE kind IN ('统计','报表已清') LIMIT 1"));
     for (auto *button : {deleteStats, clearStats})
         button->setEnabled(hasReports && store.permissions == 127 && validRange());
+#else
+    Q_UNUSED(allowPair)
 #endif
 }
 // The device does not attach a channel or a request ID. Resolve the live session
@@ -728,11 +759,16 @@ void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, i
     readDevice->setEnabled(true);
 #ifdef Q_OS_WIN
     updateDashboardActions();
-    connect(device, &TofuPage::dataStatus, this, [this] {
-        if (chart->original && historyDevice && readDevice->isEnabled() != (historyDevice->connectedPort() > 0))
-            updateDashboardActions();
+    connect(device, &TofuPage::positionSession, this, [this](const QString &host, int port) {
+        // resetBand announces loss before the old host is cleared.
+        const bool paired = !host.isEmpty() && port > 0;
+        if (chart->original && readDevice->isEnabled() != paired)
+            updateDashboardActions(paired);
     });
-    connect(device, &QObject::destroyed, readDevice, [button = readDevice] { button->setEnabled(false); });
+    connect(device, &QObject::destroyed, this, [this] {
+        historyDevice.clear();
+        updateDashboardActions(false);
+    });
 #endif
     connect(readDevice, &QPushButton::clicked, this, [this, device = QPointer<TofuPage>(device), resolve] {
         if (!device || !validRange()) {

@@ -295,11 +295,23 @@ bool writeFile(const QString &path, const QByteArray &data, bool newOnly) {
     return file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
 }
 
-QByteArray annotations(const Frame &f) {
+QByteArray annotations(const Frame &f, TxtFormat format) {
     QByteArray result;
     int i = 0;
     for (const auto &t : f.targets) {
         auto r = t.bounds;
+        if (format == TxtFormat::TvmsCoordinates) {
+            // TVMS pads the index to three columns and coordinates to four, all
+            // left-aligned. The trailing space and LF are part of each record.
+            result += QStringLiteral("index=%1_left=%2_top=%3_right=%4_bottom=%5 \n")
+                          .arg(i++, -3)
+                          .arg(r.x(), -4)
+                          .arg(r.y(), -4)
+                          .arg(r.right() + 1, -4)
+                          .arg(r.bottom() + 1, -4)
+                          .toLatin1();
+            continue;
+        }
         result += QString("index=%1  _left=%2_top=%3_right=%4_bottom=%5")
                       .arg(i++)
                       .arg(r.x())

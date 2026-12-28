@@ -6,6 +6,7 @@
 #include "desk/LogReport.h"
 #include "desk/Fleet.h"
 #include "desk/DeviceTestPanel.h"
+#include "desk/Language.h"
 #include "device/DevicePage.h"
 #include "video/VideoPage.h"
 #include <QPrintPreviewDialog>
@@ -227,22 +228,80 @@ int main(int argc, char **argv) {
         auto *summary = window.findChild<QTableWidget *>("deviceTestSummary");
         auto *records = window.findChild<QTableWidget *>("deviceTestLog");
         auto *progress = window.findChild<QProgressBar *>("deviceTestProgress");
+        auto *start = window.findChild<QPushButton *>("deviceTestStart");
+        auto *status = window.findChild<QLabel *>("deviceTestStatus");
+        auto *notice = window.findChild<QLabel *>("deviceTestNotice");
         VERIFY(dialog && devices && steps && summary && records && progress && devices->rowCount() == 1 &&
-               steps->rowCount() == 5 && !records->rowCount() && !summary->rowCount());
+               steps->rowCount() == 10 && !records->rowCount() && !summary->rowCount());
+        VERIFY(start && status && notice && notice->text().contains("不会连接设备或发送指令") &&
+               !dialog->findChild<QPushButton *>("deviceTestSimulate"));
+        const QStringList names{"初始化", "上", "下", "左", "右", "变焦 +", "变焦 -", "聚焦 +", "聚焦 -",
+                                "预置位 100"};
+        for (int i = 0; i < names.size(); ++i) {
+            auto *number = steps->item(i, 0);
+            VERIFY(number && number->text().toInt() == i + 1 && number->checkState() == Qt::Checked &&
+                   number->flags().testFlag(Qt::ItemIsUserCheckable) &&
+                   steps->item(i, 1)->text() == names[i] && steps->item(i, 2)->text() == "待检" &&
+                   steps->item(i, 3)->text() == "—");
+        }
+        VERIFY(progress->maximum() == 10 && !progress->value());
         VERIFY(use("deviceTestRefresh") && use("deviceTestStart") && !devices->isEnabled());
-        VERIFY(use("deviceTestPass") && use("deviceTestFail") && use("deviceTestUnknown") &&
-               use("deviceTestPass") && use("deviceTestPass"));
-        VERIFY(progress->value() == 5 && records->rowCount() == 6 && summary->rowCount() == 1 &&
-               summary->item(0, 1)->text() == "异常" && summary->item(0, 2)->text() == "3" &&
+        for (int i = 0; i < names.size(); ++i) {
+            VERIFY(!steps->item(i, 0)->flags().testFlag(Qt::ItemIsUserCheckable) &&
+                   steps->item(i, 2)->text() == "待记录" && status->text().endsWith(names[i]));
+            VERIFY(use(i == 1 ? "deviceTestFail" : i == 2 ? "deviceTestUnknown" : "deviceTestPass"));
+            VERIFY(progress->value() == i + 1 && records->item(i + 1, 2)->text() == names[i] &&
+                   steps->item(i, 2)->text() == "已记录" &&
+                   steps->item(i, 3)->text() == (i == 1 ? "异常" : i == 2 ? "未确认" : "正常"));
+        }
+        VERIFY(progress->value() == 10 && records->rowCount() == 11 && summary->rowCount() == 1 &&
+               summary->item(0, 1)->text() == "异常" && summary->item(0, 2)->text() == "8" &&
                summary->item(0, 3)->text() == "2" && summary->item(0, 4)->text() == "1" &&
                summary->item(0, 5)->text() == "0");
+        const auto normalSize = dialog->size();
+        dialog->resize(640, 440);
+        app.processEvents();
+        auto toggle = [&](int row) {
+            steps->setCurrentCell(row, 0);
+            steps->setFocus();
+            QKeyEvent space(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, " ");
+            QApplication::sendEvent(steps, &space);
+            app.processEvents();
+        };
+        for (int row = 0; row < names.size(); ++row) {
+            toggle(row);
+            VERIFY(steps->item(row, 0)->checkState() == Qt::Unchecked &&
+                   steps->item(row, 2)->text() == "未勾选" && steps->item(row, 3)->text() == "—");
+        }
+        VERIFY(!start->isEnabled() && !progress->value() && progress->text() == "已记录 0 / 0");
+        for (int row : {0, 5, 7, 8, 9})
+            toggle(row);
+        VERIFY(use("deviceTestRefresh") && progress->maximum() == 5 && !progress->value() &&
+               records->rowCount() == 11 && steps->item(9, 2)->text() == "待检");
         VERIFY(use("deviceTestStart") && use("deviceTestPass") && use("deviceTestStop"));
-        VERIFY(devices->isEnabled() && summary->rowCount() == 2 && summary->item(1, 5)->text() == "4");
+        VERIFY(devices->isEnabled() && summary->rowCount() == 2 && summary->item(1, 5)->text() == "4" &&
+               progress->value() == 1 && steps->item(1, 2)->text() == "未勾选" &&
+               steps->item(5, 2)->text() == "未完成" && records->rowCount() == 14);
+        VERIFY(use("deviceTestStart") && !progress->value() && steps->item(0, 3)->text() == "—" &&
+               use("deviceTestPass") && use("deviceTestFail") && use("deviceTestUnknown") &&
+               use("deviceTestFail"));
+        VERIFY(progress->value() == 4 && steps->item(9, 2)->text() == "待记录" &&
+               status->text().contains("第 10 项") &&
+               steps->viewport()->rect().intersects(steps->visualItemRect(steps->item(9, 1))));
+        VERIFY(use("deviceTestPass") && progress->value() == 5 && records->rowCount() == 20 &&
+               summary->rowCount() == 3 && summary->item(2, 1)->text() == "异常" &&
+               summary->item(2, 2)->text() == "2" && summary->item(2, 3)->text() == "6, 9" &&
+               summary->item(2, 4)->text() == "1" && summary->item(2, 5)->text() == "0" &&
+               records->item(19, 2)->text() == "预置位 100" && records->item(19, 3)->text() == "5 / 5 · 正常");
+        dialog->resize(normalSize);
+        app.processEvents();
         VERIFY(dialog->grab().save(output.filePath("device-checklist.png")));
         dialog->close();
-        VERIFY(use("showDeviceTest") && dialog->isVisible() && records->rowCount() == 9);
+        VERIFY(use("showDeviceTest") && dialog->isVisible() && records->rowCount() == 20 &&
+               steps->item(1, 0)->checkState() == Qt::Unchecked && progress->value() == 5);
         dialog->close();
         qInfo() << "PASS manual device checklist, empty store, verdicts, stop and reopen";
+        qInfo() << "PASS Windows 10 manual device checks, 5 selected, original IDs, progress and restart";
     }
 #endif
     auto open = [&](const QString &name) {
@@ -592,6 +651,25 @@ int main(int argc, char **argv) {
     qInfo() << "PASS Windows system usage" << details->text();
 #endif
     window.close();
+#ifdef Q_OS_WIN
+    // Language installation lasts for the process. Check the factory captions last.
+    cfg.setValue("desktop/language", 1);
+    ui::installLanguage();
+    DeviceTestPanel english(store);
+    english.resize(640, 440);
+    english.show();
+    app.processEvents();
+    auto *englishItems = english.findChild<QTableWidget *>("deviceTestItems");
+    const QStringList captions{"Initialize", "Up", "Down", "Left", "Right", "Zoom +", "Zoom -",
+                               "Focus +", "Focus -", "Preset 100"};
+    VERIFY(englishItems && englishItems->rowCount() == captions.size());
+    for (int i = 0; i < captions.size(); ++i)
+        VERIFY(englishItems->item(i, 1)->text() == captions[i] &&
+               englishItems->item(i, 2)->text() == "Pending" &&
+               englishItems->item(i, 0)->checkState() == Qt::Checked);
+    english.close();
+    qInfo() << "PASS Windows manual checklist English order and Pending defaults";
+#endif
     qInfo() << "PASS desktop, journal pagination, reports, deletion scope, precise alarm acknowledgement and "
                "profile removal";
     return 0;

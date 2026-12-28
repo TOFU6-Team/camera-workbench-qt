@@ -18,6 +18,7 @@
 #include "device/DevicePage.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
+#include "video/VideoDrop.h"
 #include "onvif/OnvifPage.h"
 #include "device/DeviceWire.h"
 
@@ -768,6 +769,10 @@ QWidget *Workbench::buildDevices() {
     tree->setIndentation(14);
     tree->setContextMenuPolicy(Qt::CustomContextMenu);
     tree->setObjectName("deviceTree");
+#ifdef Q_OS_WIN
+    // Double-clicking a camera opens its preferred stream without collapsing it.
+    tree->setExpandsOnDoubleClick(false);
+#endif
     tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     tree->setTextElideMode(Qt::ElideRight);
     tree->setMinimumHeight(85);
@@ -784,9 +789,16 @@ QWidget *Workbench::buildDevices() {
     connect(tree, &QTreeWidget::itemDoubleClicked, this, [this, selected](QTreeWidgetItem *item) {
         auto p = selected(item);
         if (p.id && p.enabled) {
+            const int explicitStream = media::treeStream(item);
+            if (explicitStream >= 0)
+                return enroll(p, false, explicitStream, true);
             const int preferred = QSettings().value("desktop/stream", 0).toInt();
             enroll(p, false, preferred == 2 ? 1 : preferred == 1 ? 0 : -1, true);
         }
+#ifdef Q_OS_WIN
+        else if (item && !item->data(0, Qt::UserRole).isValid())
+            item->setExpanded(!item->isExpanded());
+#endif
     });
     connect(tree, &QTreeWidget::customContextMenuRequested, this, [this, selected](const QPoint &pt) {
         auto p = selected(tree->itemAt(pt));
@@ -960,6 +972,9 @@ void Workbench::openAlarmRow(int row) {
 
 void Workbench::renderProfiles() {
     int selected = tree->currentItem() ? tree->currentItem()->data(0, Qt::UserRole).toInt() : 0;
+#ifdef Q_OS_WIN
+    const int selectedStream = media::treeStream(tree->currentItem());
+#endif
     tree->clear();
     auto *root = new QTreeWidgetItem(tree, {"Network Video"});
     root->setIcon(0, console::symbol(console::Tree));
@@ -978,12 +993,28 @@ void Workbench::renderProfiles() {
             }
             parent = groups[p.group];
         }
-        auto *entry = new QTreeWidgetItem(parent, {p.name == p.ip ? p.ip : p.name + "   " + p.ip});
+        auto *entry = new QTreeWidgetItem(parent, {p.name == p.ip ? p.ip : p.name + "   " + p.ip},
+                                         media::CameraRow);
         entry->setData(0, Qt::UserRole, p.id);
         entry->setToolTip(0, p.ip + ui::text("   双击接入，拖到画面选择通道，右键选择码流"));
         entry->setIcon(0, console::symbol(console::Camera));
         if (p.id == selected)
             tree->setCurrentItem(entry);
+#ifdef Q_OS_WIN
+        if (p.kind == "IPC") {
+            for (int stream : {0, 1}) {
+                const auto label = ui::english() ? (stream ? "Sub Stream" : "Main Stream")
+                                                 : (stream ? "子码流" : "主码流");
+                auto *row = new QTreeWidgetItem(entry, {QString::fromUtf8(label)},
+                                                stream ? media::SubStreamRow : media::MainStreamRow);
+                row->setIcon(0, console::symbol(console::Replay));
+                row->setData(0, Qt::UserRole, p.id);
+                row->setToolTip(0, entry->toolTip(0));
+                if (p.id == selected && stream == selectedStream)
+                    tree->setCurrentItem(row);
+            }
+        }
+#endif
     }
     tree->expandAll();
 }

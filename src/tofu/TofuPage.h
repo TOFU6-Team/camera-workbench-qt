@@ -30,6 +30,7 @@ class TofuPage final : public QWidget {
     tofu::TargetHistory *targetHistory();
     QString currentHost() const;
     int connectedPort() const;
+    bool pairedDataReady() const;
     bool hasPreview() const;
     static constexpr int StaleFrameMs = 2000;
     bool followingLive() const;

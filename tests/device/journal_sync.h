@@ -1,6 +1,7 @@
 #pragma once
 #include "desk/TargetDashboard.h"
 #include "tofu/TargetHistory.h"
+#include <QNetworkProxy>
 
 // Optional independent comparison with two days of exported six-column legacy data.
 // No legacy application, login or physical device is required.
@@ -54,6 +55,13 @@ static bool checkDeviceDays(const QString &root, const QDir &out) {
     preferences.setValue("desktop/dashboard", true);
     Store store(QDir(root).filePath("report-days.sqlite"));
     store.operatorName = "sync-test";
+    auto waitFor = [](std::function<bool()> ready) {
+        QElapsedTimer t;
+        t.start();
+        while (!ready() && t.elapsed() < 2500)
+            qApp->processEvents(QEventLoop::AllEvents, 10);
+        return ready();
+    };
 #ifdef Q_OS_WIN
     {
         TofuPage offline;
@@ -72,6 +80,101 @@ static bool checkDeviceDays(const QString &root, const QDir &out) {
             }
         }
         qInfo() << "PASS Windows empty dashboard 7 disabled controls across 2 channels";
+    }
+    {
+        const auto path = QDir(root).filePath("offline-scope.sqlite");
+        Store local(path);
+        Profile profile;
+        profile.name = "Offline camera";
+        profile.kind = "IPC";
+        profile.ip = "127.0.0.1";
+        EXPECT_SYNC(local.save(profile));
+        QTcpServer camera;
+        camera.setProxy(QNetworkProxy::NoProxy);
+        EXPECT_SYNC(camera.listen(QHostAddress::LocalHost, 0));
+        TofuPage data;
+        data.setAutoReconnect(true);
+        Journal stats(local, false);
+        stats.bindHistory(&data, [&](const QString &host, int port) {
+            return host == profile.ip && port == camera.serverPort() ? 1 : 0;
+        });
+        stats.resize(735, 410);
+        stats.showStatistics();
+        stats.show();
+        auto *view = stats.findChild<desk::TargetDashboard *>("targetDashboard");
+        auto *channel = stats.findChild<QComboBox *>("cboxCh");
+        auto *live = stats.findChild<QCheckBox *>("eventLive");
+        auto find = [&](const char *name) { return stats.findChild<QPushButton *>(name); };
+        auto *query = find("eventQuery"), *read = find("statisticsReadDevice");
+        EXPECT_SYNC(view && live && live->isChecked() && channel && query && read);
+        auto disabled = [&] {
+            for (auto name : {"statisticsReadDevice", "statisticsDelete", "statisticsXlsx",
+                              "statisticsClear", "statisticsPdf", "statisticsPrint", "eventQuery"})
+                if (!find(name) || find(name)->isEnabled())
+                    return false;
+            return true;
+        };
+        for (int choice : {-1, 1}) {
+            channel->setCurrentIndex(channel->findData(choice));
+            EXPECT_SYNC(channel->currentData().toInt() == choice && disabled());
+        }
+        data.connectDevice(profile.ip, camera.serverPort());
+        EXPECT_SYNC(data.connectedPort() == camera.serverPort() && !data.pairedDataReady() && disabled());
+        EXPECT_SYNC(waitFor([&] { return camera.hasPendingConnections(); }));
+        auto *peer = camera.nextPendingConnection();
+        EXPECT_SYNC(peer && !data.pairedDataReady() && disabled());
+        data.setBandSession(profile.ip, true);
+        EXPECT_SYNC(data.pairedDataReady() && read->isEnabled() && query->isEnabled());
+        data.setBandSession(profile.ip, false);
+        EXPECT_SYNC(!data.pairedDataReady() && disabled());
+        data.setBandSession(profile.ip, true);
+        EXPECT_SYNC(data.pairedDataReady() && read->isEnabled() && query->isEnabled());
+        peer->abort();
+        EXPECT_SYNC(waitFor([&] { return !data.pairedDataReady() && disabled(); }));
+        EXPECT_SYNC(data.connectedPort() == camera.serverPort());
+        data.stopAll();
+        qInfo() << "PASS Windows offline profile and unpaired TCP stay disabled, paired session and retry";
+
+        live->click();
+        {
+            Store writer(path);
+            const QJsonObject object{{"Class", 161}, {"Count", 100}};
+            EXPECT_SYNC(writer.ingest(profile.ip, {{"ControlType", "AIInfo"}, {"ObjectCount", 1},
+                                                   {"WorkMode", 1}, {"Object", QJsonObject{{"01", object}}}},
+                                      nullptr, 1));
+        }
+        EXPECT_SYNC(!live->isChecked() && disabled());
+        live->click();
+        EXPECT_SYNC(waitFor([&] { return query->isEnabled() && view->data().classes[0] == 100; }));
+        EXPECT_SYNC(!read->isEnabled() && find("statisticsXlsx")->isEnabled());
+        auto *source = stats.findChild<QLineEdit *>("journalFilter");
+        EXPECT_SYNC(source);
+        source->setText("127.0.0.2");
+        QDialog blocker(&stats);
+        QTimer::singleShot(360, &blocker, &QDialog::reject);
+        blocker.exec();
+        EXPECT_SYNC(waitFor([&] { return !view->data().query.received; }));
+        EXPECT_SYNC(!find("statisticsXlsx")->isEnabled() && query->isEnabled());
+        source->clear();
+        EXPECT_SYNC(waitFor([&] { return view->data().classes[0] == 100; }));
+        qInfo() << "PASS Windows empty dashboard receives second-session counts and deferred filters";
+    }
+    {
+        desk::TargetDashboard compact;
+        compact.resize(465, 388);
+        auto header = [&](const QString &start) {
+            desk::TargetDashboard::Data values;
+            values.setRange(start, "2026-12-28", false);
+            compact.display(values);
+            return compact.grab(QRect(0, 64, compact.width() / 3, 40)).toImage();
+        };
+        const auto early = header("2024-01-01");
+        const auto recent = header("2026-12-22");
+        EXPECT_SYNC(!early.isNull() && !recent.isNull());
+        if (compact.fontMetrics().inFont('2'))
+            EXPECT_SYNC(early != recent);
+        EXPECT_SYNC(compact.grab().save(out.filePath("statistics-compact-range.png")));
+        qInfo() << "PASS Windows compact dashboard date range header";
     }
 #endif
     QSqlQuery q(store.db);
@@ -101,13 +204,6 @@ static bool checkDeviceDays(const QString &root, const QDir &out) {
     page.resize(1150, 695);
     page.showStatistics();
     page.show();
-    auto waitFor = [](std::function<bool()> ready) {
-        QElapsedTimer t;
-        t.start();
-        while (!ready() && t.elapsed() < 2500)
-            qApp->processEvents(QEventLoop::AllEvents, 10);
-        return ready();
-    };
     device.connectDevice(ip, port);
     EXPECT_SYNC(waitFor([&] { return server.hasPendingConnections(); }));
     auto *peer = server.nextPendingConnection();

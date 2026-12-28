@@ -477,6 +477,10 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     QStandardPaths::setTestModeEnabled(true);
     console::theme();
+    if (app.arguments().contains("--check-tvms-txt")) {
+        VERIFY(app.arguments().size() == 4 && app.arguments().at(1) == "--check-tvms-txt");
+        return checkTvmsTxt(app.arguments().at(2), app.arguments().at(3));
+    }
     if (app.arguments().contains("--alarm-images")) {
         QImage source(160, 120, QImage::Format_RGB32);
         source.fill(Qt::darkBlue);
@@ -795,6 +799,35 @@ int main(int argc, char **argv) {
     file(raw);
     VERIFY(click("保存本帧"));
     VERIFY(QDir(raw).entryList({"*.jpg"}).size() == 1 && QDir(raw).entryList({"*.txt"}).size() == 1);
+#ifdef Q_OS_WIN
+    {
+        auto *format = page.findChild<QAction *>("tofuTvmsTxt");
+        VERIFY(format && !format->isChecked() && format->text().contains("不含类别"));
+        const auto first = tofu::openFolder(raw);
+        VERIFY(first.size() == 1 && first.first().id == "101" && first.first().targets.size() == 2 &&
+               first.first().targets[0].label == 7 && first.first().targets[1].label == 23);
+        const auto originalBytes = read(first.first().path);
+        VERIFY(!originalBytes.isEmpty() && fileMenu("tofuTvmsTxt") && format->isChecked());
+        const auto folder = dir.filePath("原厂 TXT");
+        VERIFY(QDir().mkpath(folder));
+        for (int i = 0; i < 2; ++i) {
+            file(folder);
+            VERIFY(click("保存本帧"));
+        }
+        const QByteArray expected = "index=0  _left=155 _top=170 _right=339 _bottom=333  \n"
+                                    "index=1  _left=805 _top=409 _right=989 _bottom=572  \n";
+        const auto saved = tofu::openFolder(folder);
+        VERIFY(saved.size() == 2 && QDir(folder).entryList({"*.txt"}).size() == 2);
+        for (const auto &frame : saved) {
+            VERIFY(frame.hasInfo && frame.targets.size() == 2 && frame.note.isEmpty());
+            VERIFY(read(frame.path) == originalBytes && read(frame.path.chopped(4) + ".txt") == expected);
+            for (int i = 0; i < 2; ++i)
+                VERIFY(frame.targets[i].label == -1 && frame.targets[i].bounds == first.first().targets[i].bounds);
+        }
+        VERIFY(fileMenu("tofuTvmsTxt") && !format->isChecked());
+        qInfo() << "PASS Windows TVMS TXT manual menu, two boxes, repeat save and class-free readback";
+    }
+#endif
     tabs->setCurrentIndex(2);
     auto *filter = tabs->currentWidget()->findChild<QComboBox *>();
     VERIFY(filter && filter->findData(7) > 0);

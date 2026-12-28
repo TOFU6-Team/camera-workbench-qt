@@ -8,6 +8,7 @@ class Store;
 class QLabel;
 class QPushButton;
 class QProgressBar;
+class QTabBar;
 class QTableWidget;
 class QHBoxLayout;
 class SimDevice;
@@ -35,18 +36,23 @@ class DeviceTestPanel final : public QWidget {
     enum class Verdict { Pass, Fail, Unknown };
     struct Run {
         Device device;
+        QList<int> plan;
         QList<Verdict> answers;
         bool stopped = false;
         bool practice = false;
         QString reason;
+        int revision = 0;
     };
 
     Store &store;
     QList<Device> devices;
     QList<Run> runs;
-    QStringList steps;
+    QStringList manualSteps, simulationSteps;
+    QList<int> checked;
+    int revision = 0;
     bool recording = false;
     QTableWidget *deviceList, *items, *summary, *log;
+    QTabBar *mode = nullptr;
     QPushButton *refresh, *start, *stop, *pass, *fail, *unknown;
     QProgressBar *progress;
     QHBoxLayout *controls;
@@ -57,8 +63,7 @@ class DeviceTestPanel final : public QWidget {
     std::function<bool()> canTest;
 
     const Device *selection() const;
-    const Run *latest() const;
-    int stepCount(bool practice) const;
+    const Run *latest(bool practice) const;
     void reload();
     void updateView();
     void begin(bool practice);

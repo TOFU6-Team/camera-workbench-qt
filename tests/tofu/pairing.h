@@ -1,5 +1,37 @@
 #pragma once
 
+// Optional, read-only cross-check of two captured directories. Serialize the
+// class-bearing reconstruction independently of the TVMS labels being compared.
+int checkTvmsTxt(const QString &original, const QString &rebuilt) {
+    VERIFY(!original.isEmpty() && !rebuilt.isEmpty() && QDir(original).exists() && QDir(rebuilt).exists());
+    const auto reference = tofu::openFolder(original);
+    const auto captured = tofu::openFolder(rebuilt);
+    const QDir source(original);
+    const auto files = QDir::Files | QDir::NoSymLinks;
+    VERIFY(!reference.isEmpty() && reference.size() == captured.size() &&
+           source.entryList({"*.txt"}, files).size() == reference.size());
+    QSet<QString> seen;
+    for (qsizetype i = 0; i < reference.size(); ++i) {
+        const auto &a = reference[i];
+        const auto &b = captured[i];
+        VERIFY(!a.id.isEmpty() && a.id == b.id && !seen.contains(a.id));
+        seen.insert(a.id);
+        VERIFY(a.hasInfo && b.hasInfo && a.note.isEmpty() && b.note.isEmpty() && a.size == b.size &&
+               !a.targets.isEmpty() && a.targets.size() == b.targets.size());
+        for (qsizetype j = 0; j < a.targets.size(); ++j)
+            VERIFY(a.targets[j].label == -1 && b.targets[j].label >= 0 &&
+                   a.targets[j].bounds == b.targets[j].bounds);
+        const auto names = source.entryList({a.id + "_*.txt"}, files);
+        VERIFY(names.size() == 1);
+        const auto expected = read(source.filePath(names.first()));
+        VERIFY(!expected.isEmpty() && tofu::annotations(b, tofu::TxtFormat::TvmsCoordinates) == expected);
+        const auto bytes = read(a.path);
+        VERIFY(!bytes.isEmpty() && bytes == read(b.path));
+    }
+    qInfo() << "PASS TVMS TXT exact bytes and identical JPEGs, frames:" << reference.size();
+    return 0;
+}
+
 // Called from buttons.cpp with temporary QSettings. Only the synthetic JSON
 // stream uses TCP. The parent login is observed as a signal, never emulated as a credential.
 int checkPairedEntry() {
@@ -194,15 +226,18 @@ int checkPairedEntry() {
     const QDir archive(log.path());
     auto *save = page.findChild<QCheckBox *>("tofuAutoSave");
     VERIFY(save && save->isVisible() && !save->isChecked());
-    QTimer::singleShot(60, &page, [&] {
-        if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
-            dialog->setDirectory(log.path());
-            QMetaObject::invokeMethod(dialog, "accept");
-            if (dialog->isVisible())
-                dialog->reject();
-        }
-    });
-    save->click();
+    auto startSaving = [&] {
+        QTimer::singleShot(60, &page, [&] {
+            if (auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget())) {
+                dialog->setDirectory(log.path());
+                QMetaObject::invokeMethod(dialog, "accept");
+                if (dialog->isVisible())
+                    dialog->reject();
+            }
+        });
+        save->click();
+    };
+    startSaving();
     VERIFY(save->isChecked());
     auto result = [](int id) {
         QJsonObject obj =
@@ -276,6 +311,37 @@ int checkPairedEntry() {
     VERIFY(list("503_*.txt").isEmpty() && list("504_*.txt").isEmpty());
     qInfo() << "PASS AI-only TXT, same-stem late JPEG, collision preservation, no stale ID fallback or "
                "post-stop writes";
+#ifdef Q_OS_WIN
+    auto *format = page.findChild<QAction *>("tofuTvmsTxt");
+    VERIFY(format && format->isEnabled() && format->isCheckable() && !format->isChecked());
+    format->trigger();
+    startSaving();
+    VERIFY(save->isChecked() && format->isChecked() && !format->isEnabled());
+    const QByteArray coords = "index=0  _left=10  _top=11  _right=30  _bottom=32   \n";
+    peer->write(result(505) + picture(jpeg, 506));
+    VERIFY(until([&] { return list("505_*.txt").size() == 1 && list("506_*.jpg").size() == 1; }));
+    const auto early = archive.filePath(list("505_*.txt").first());
+    const auto image = archive.filePath(list("506_*.jpg").first());
+    VERIFY(read(early) == coords && read(image) == jpeg);
+    peer->write(picture(jpeg, 505) + result(506));
+    VERIFY(until([&] { return list("505_*.jpg").size() == 1 && list("506_*.txt").size() == 1; }));
+    VERIFY(read(early.chopped(4) + ".jpg") == jpeg && read(image.chopped(4) + ".txt") == coords &&
+           read(early) == coords && read(first) == label);
+    save->click();
+    VERIFY(!save->isChecked() && format->isEnabled() && format->isChecked());
+    int reloadedCount = 0;
+    for (const auto &frame : tofu::openFolder(log.path())) {
+        if (frame.id != "505" && frame.id != "506")
+            continue;
+        VERIFY(frame.note.isEmpty() && frame.hasInfo && frame.targets.size() == 1 &&
+               frame.targets.first().label == -1 && frame.targets.first().bounds == QRect(10, 11, 20, 21));
+        ++reloadedCount;
+    }
+    VERIFY(reloadedCount == 2);
+    format->trigger();
+    VERIFY(!format->isChecked());
+    qInfo() << "PASS Windows TVMS TXT auto-save, both arrival orders and original JPEG bytes";
+#endif
     page.setControlPort(19087);
     VERIFY(state->text().contains("AI 19087 · 未绑定"));
     page.setBandSession(host, true);
@@ -304,6 +370,11 @@ int checkEnglishFields() {
     page.resize(1320, 800);
     page.show();
     wait(30);
+#ifdef Q_OS_WIN
+    auto *format = page.findChild<QAction *>("tofuTvmsTxt");
+    VERIFY(format && format->text().contains("TVMS TXT") && format->text().contains("no classes") &&
+           format->toolTip().contains("Auto Save") && !format->isChecked());
+#endif
     auto capture = [&](const QString &name) {
         const auto folder = qEnvironmentVariable("TOFU6_FENCE_CAPTURE");
         return folder.isEmpty() ||

@@ -395,8 +395,12 @@ int main(int argc, char **argv) {
         auto *records = window.findChild<QTableWidget *>("deviceTestLog");
         auto *progress = window.findChild<QProgressBar *>("deviceTestProgress");
         auto *status = window.findChild<QLabel *>("deviceTestStatus");
-        CHECK(dialog && run && halt && manual && results && records && progress && status);
+        auto *mode = window.findChild<QTabBar *>("deviceTestMode");
+        auto *items = window.findChild<QTableWidget *>("deviceTestItems");
+        CHECK(dialog && run && halt && manual && results && records && progress && status && mode && items);
         CHECK(waitFor([&] { return run->isVisible() && run->isEnabled(); }));
+        CHECK(mode->isVisible() && mode->currentIndex() == 1 && items->rowCount() == 9 &&
+              !items->item(0, 0)->flags().testFlag(Qt::ItemIsUserCheckable));
         QList<QByteArray> arrived;
         QList<bool> accepted;
         QObject observer;
@@ -474,6 +478,7 @@ int main(int argc, char **argv) {
         CHECK(records->item(6, 3)->text().contains("0.20×") && records->item(7, 3)->text().contains("-0.20×"));
         CHECK(records->item(8, 3)->text().contains("预置位 2") && records->item(9, 3)->text().count("0.00°") == 2);
         CHECK(status->text().contains("聚焦未验证"));
+        CHECK(items->item(7, 1)->text() == "预置位回调" && items->item(8, 1)->text() == "定位误差");
         capture(dialog, "practice-device-check.png");
         fault->setCurrentIndex(0);
         CHECK(verifyPose(initialPose) && send(CameraWire::presetCommand(7, CameraWire::Preset::Go, 2), 3));
@@ -555,11 +560,20 @@ int main(int argc, char **argv) {
         CHECK(send(CameraWire::presetCommand(7, CameraWire::Preset::Remove, 1)));
         witness.cancel();
         arrived.clear();
+        mode->setCurrentIndex(0);
+        CHECK(items->rowCount() == 10 && items->item(7, 1)->text() == "聚焦 +" &&
+              items->item(7, 2)->text() == "待检" && items->item(7, 3)->text() == "—" &&
+              items->item(9, 1)->text() == "预置位 100" && progress->maximum() == 10 && !progress->value());
+        for (int i = 5; i < 10; ++i)
+            items->item(i, 0)->setCheckState(Qt::Unchecked);
         button("deviceTestStart");
-        CHECK(progress->maximum() == 5 && manual->isEnabled());
+        CHECK(progress->maximum() == 5 && manual->isEnabled() && !mode->isEnabled());
         for (int i = 0; i < 5; ++i)
             button("deviceTestPass");
         CHECK(finished(9, "正常") && arrived.isEmpty() && !trap.hasPendingConnections());
+        CHECK(mode->isEnabled() && items->item(7, 3)->text() == "—" && items->item(8, 3)->text() == "—");
+        mode->setCurrentIndex(1);
+        CHECK(progress->maximum() == 9 && items->rowCount() == 9 && arrived.isEmpty());
         // Cancel after the simulator has received the first stop but before
         // it can reply. A second stop must not be sent during teardown.
         auto cancelBeforeAck = QObject::connect(&server, &SimDevice::motionReceived, &observer,

@@ -1,5 +1,6 @@
 #include "desk/Workbench.h"
 #include "video/VideoPage.h"
+#include "video/VideoDrop.h"
 #include <QtNetwork>
 
 #define EXPECT(test)                                                                                         \
@@ -99,6 +100,46 @@ int main(int argc, char **argv) {
     open(0, 1);
     EXPECT(page->selectedChannel() == 4 && request("main"));
     page->stopAll();
+#ifdef Q_OS_WIN
+    // Use the actual Windows device tree and the opposite global preference.
+    // A stream row must select the configured URL, including after a refresh.
+    auto camera = [&]() {
+        return list->findItems(ipc.name, Qt::MatchContains | Qt::MatchRecursive).value(0);
+    };
+    EXPECT(camera() && camera()->childCount() == 2 && camera()->isExpanded() &&
+           !list->expandsOnDoubleClick());
+    auto *group = camera()->parent();
+    EXPECT(group && group->isExpanded());
+    list->itemDoubleClicked(group, 0);
+    EXPECT(!group->isExpanded());
+    list->itemDoubleClicked(group, 0);
+    EXPECT(group->isExpanded());
+    const int id = store.profiles().first().id;
+    for (int stream : {0, 1}) {
+        w.findChild<QComboBox *>("desktop/stream")->setCurrentIndex(stream ? 1 : 2);
+        auto *row = camera()->child(stream);
+        EXPECT(row && row->text(0) == (stream ? "子码流" : "主码流") &&
+               row->data(0, Qt::UserRole).toInt() == id);
+        list->setCurrentItem(row);
+        store.devicesChanged();
+        EXPECT(camera() && camera()->isExpanded() && list->currentItem() == camera()->child(stream));
+        int choice = -1;
+        std::unique_ptr<QMimeData> mime(list->model()->mimeData({list->currentIndex()}));
+        EXPECT(media::droppedProfile(page, list, mime.get(), &choice) == id && choice == stream);
+        page->selectChannel(1);
+        list->itemDoubleClicked(list->currentItem(), 0);
+        EXPECT(page->selectedChannel() == 1 && request(stream ? "sub" : "main"));
+        page->stopAll();
+    }
+    list->setCurrentItem(camera());
+    int choice = 1;
+    std::unique_ptr<QMimeData> mime(list->model()->mimeData({list->currentIndex()}));
+    EXPECT(media::droppedProfile(page, list, mime.get(), &choice) == id && choice == -1);
+    list->itemDoubleClicked(camera(), 0);
+    EXPECT(camera() && camera()->isExpanded() && request("main"));
+    page->stopAll();
+    qInfo() << "PASS Windows camera and main/substream tree rows, drag choice and explicit HTTP paths";
+#endif
     w.close();
     return 0;
 }
