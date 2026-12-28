@@ -175,8 +175,15 @@ struct SimDevice::Impl : QObject {
                     connect(socket, &QTcpSocket::disconnected, this, [this, peer] {
                         if (peer == moving)
                             stop();
-                        if (peer == motionOwner)
+                        if (peer == motionOwner) {
+                            // Roll back even after a rejected write, silent
+                            // peer or abrupt disconnect during a check.
+                            pose = savedPose;
+                            if (scratchPreset)
+                                presets.remove(scratchPreset);
+                            scratchPreset = 0;
                             motionOwner = nullptr;
+                        }
                         peers.remove(peer);
                         peer->deleteLater();
                     });
@@ -208,8 +215,9 @@ struct SimDevice::Impl : QObject {
     QTcpServer device, tofuServer;
     QTimer timer;
     QSet<Peer *> peers;
-    Pose pose;
+    Pose pose, savedPose;
     QHash<int, Pose> presets;
+    int scratchPreset = 0;
     Peer *moving = nullptr;
     Peer *motionOwner = nullptr;
     bool silent = false, fragment = false, reject = false, streaming = true;
@@ -273,6 +281,8 @@ struct SimDevice::Impl : QObject {
         if (sum != quint8(frame[6]))
             return false;
         const int op = quint8(frame[3]), n = number(frame, 4);
+        if (motionOwner && (op == 3 || op == 5 || op == 7) && n != scratchPreset)
+            return false;
         if (!op || op == 0x60) {
             stop();
         } else if (op == 3 && n) {
@@ -598,13 +608,20 @@ quint16 SimDevice::tofuPort() const { return d->tofuServer.serverPort(); }
 bool SimDevice::motionActive() const {
     return d->moving || d->pose.dx || d->pose.dy || d->pose.dz;
 }
-bool SimDevice::reserveMotion(quint16 clientPort) {
+bool SimDevice::reserveMotion(quint16 clientPort, int &sparePreset) {
+    sparePreset = 0;
     if (!clientPort || d->motionOwner || motionActive())
         return false;
     for (auto *peer : std::as_const(d->peers)) {
         if (peer->control && peer->online && peer->socket->peerPort() == clientPort &&
             peer->socket->state() == QAbstractSocket::ConnectedState) {
             d->motionOwner = peer;
+            d->savedPose = d->pose;
+            for (int n = 1; n <= 65535; ++n)
+                if (!d->presets.contains(n)) {
+                    sparePreset = d->scratchPreset = n;
+                    break;
+                }
             return true;
         }
     }

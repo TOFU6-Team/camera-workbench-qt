@@ -58,9 +58,9 @@ void MotionCheck::cancel() {
     timeout.stop();
     // Do not queue behind an outstanding movement acknowledgement. Dropping
     // this peer also clears its motion in SimDevice if the stop is lost.
-    if (mayMove && isolated() && session.ready())
-        session.control(CameraWire::pelco(id, 0, 0));
-    mayMove = false;
+    if (!stopPacket.isEmpty() && isolated() && session.ready())
+        session.control(stopPacket);
+    stopPacket.clear();
     session.cancel();
 }
 
@@ -74,13 +74,63 @@ void MotionCheck::fail(const QString &reason) {
 void MotionCheck::move() {
     if (stage == Idle)
         return;
+    if (axis == 6) {
+        if (!preset)
+            return fail(ui::text("虚拟相机没有空闲预置位"));
+        // Move off the recorded position in all three coordinates. Confirm
+        // this new location on the wire before asking the camera to return.
+        offsetPan = (pan + 100) % 36000;
+        offsetTilt = tilt + (tilt > 0 ? -100 : 100);
+        offsetZoom = zoom + (zoom > 20 ? -20 : 20);
+        return presetRequest(SetAck, CameraWire::presetCommand(id, CameraWire::Preset::Set, preset));
+    }
     if (!isolated() || !allowed() || !session.idle() || server->motionActive())
         return fail(ui::text("仿真会话或云台状态已变化"));
+    using CameraWire::Lens;
+    const auto command = axis < 4 ? CameraWire::pelco(id, directions[axis], speed)
+                                 : CameraWire::lensCommand(id, camera, axis == 4 ? Lens::ZoomIn : Lens::ZoomOut);
+    stopPacket = axis < 4 ? CameraWire::pelco(id, 0, 0) : CameraWire::lensCommand(id, camera, Lens::ZoomStop);
     stage = MoveAck;
-    mayMove = true;
     timeout.start(1600);
-    if (!session.request(0x0D0C, CameraWire::pelco(id, directions[axis], speed)))
+    if (command.isEmpty() || stopPacket.isEmpty() || !session.request(0x0D0C, command))
         fail(ui::text("仿真运动请求失败"));
+}
+
+void MotionCheck::presetRequest(Stage next, const QByteArray &command) {
+    if (!isolated() || !allowed() || !session.idle() || server->motionActive())
+        return fail(ui::text("仿真会话或云台状态已变化"));
+    stage = next;
+    timeout.start(2200);
+    if (command.isEmpty() || !session.request(0x0D0C, command))
+        fail(ui::text("仿真通信失败"));
+}
+
+void MotionCheck::presetReply() {
+    using CameraWire::Pod;
+    switch (stage) {
+    case SetAck:
+        return presetRequest(PanAck, CameraWire::podCommand(id, camera, Pod::Heading, offsetPan));
+    case PanAck:
+        return presetRequest(TiltAck, CameraWire::podCommand(id, camera, Pod::Pitch, offsetTilt));
+    case TiltAck:
+        return presetRequest(RatioAck, CameraWire::podCommand(id, camera, Pod::Ratio, offsetZoom));
+    case RatioAck:
+    case RecallAck:
+        stage = stage == RatioAck ? Offset : Recalled;
+        timeout.start(2200);
+        return;
+    case RemoveAck:
+        emit passed(ui::text("临时预置位 %1 已回调并清除").arg(preset));
+        if (stage != RemoveAck)
+            return;
+        if (!exact)
+            return fail(errors);
+        cancel();
+        emit passed(errors);
+        return;
+    default:
+        fail(ui::text("仿真会话或云台状态已变化"));
+    }
 }
 
 void MotionCheck::receive(int code, const QByteArray &data, const QString &issue) {
@@ -93,7 +143,7 @@ void MotionCheck::receive(int code, const QByteArray &data, const QString &issue
             return fail(ui::text("仿真应答超时"));
         if (code == 0x0D0C && data == QByteArray(1, 3)) {
             if (stage == MoveAck && !server->motionActive())
-                mayMove = false;
+                stopPacket.clear();
             return fail(ui::text("虚拟相机拒绝指令"));
         }
         return fail(ui::text("仿真通信失败"));
@@ -101,9 +151,10 @@ void MotionCheck::receive(int code, const QByteArray &data, const QString &issue
     if (code == 0x0D08 && stage == Serial) {
         if (!factory::validValue(code, data))
             return fail(ui::text("无法读取仿真云台编号"));
-        if (!server->reserveMotion(session.localPort()))
+        if (!server->reserveMotion(session.localPort(), preset))
             return fail(ui::text("请先接入空闲的虚拟相机"));
         id = quint8(data.at(5)) & 15;
+        camera = quint8(data.at(5)) >> 4;
         stage = Baseline;
     } else if (code == 0x0D0C) {
         if (data != QByteArray(1, 0))
@@ -111,12 +162,15 @@ void MotionCheck::receive(int code, const QByteArray &data, const QString &issue
         if (stage == MoveAck && server->motionActive())
             stage = Moving;
         else if (stage == StopAck && !server->motionActive()) {
-            mayMove = false;
+            stopPacket.clear();
             stage = Stationary;
             timeout.start(2200);
-        } else
+        } else if (!server->motionActive())
+            presetReply();
+        else
             fail(ui::text("仿真会话或云台状态已变化"));
-    } else if (code == 0x0C08 && (stage == Baseline || stage == Moving || stage == Stationary))
+    } else if (code == 0x0C08 && (stage == Baseline || stage == Moving || stage == Stationary ||
+                                  stage == Offset || stage == Recalled))
         sample(data);
 }
 
@@ -137,17 +191,36 @@ void MotionCheck::sample(const QByteArray &data) {
         emit passed(ui::text("已读取仿真云台编号和初始姿态"));
         return move();
     }
+    // Signed shortest angular displacement, including 359.99 -> 0.00.
+    const int dx = (x - pan + 54000) % 36000 - 18000, dy = y - tilt, dz = z - zoom;
+    if (stage == Offset) {
+        if (server->motionActive() || x != offsetPan || y != offsetTilt || z != offsetZoom)
+            return fail(ui::text("仿真预置位偏移回报不符"));
+        return presetRequest(RecallAck, CameraWire::presetCommand(id, CameraWire::Preset::Go, preset));
+    }
+    if (stage == Recalled) {
+        if (server->motionActive() || dz || x == offsetPan || y == offsetTilt)
+            return fail(ui::text("仿真预置位回调未恢复角度或倍率"));
+        // The digital simulator stores integer hundredths. Exact equality
+        // here is not an optical or mechanical tolerance for real hardware.
+        exact = !dx && !dy;
+        errors = ui::text("仿真回调误差 · 水平 %1° · 俯仰 %2°")
+                     .arg(dx / 100., 0, 'f', 2).arg(dy / 100., 0, 'f', 2);
+        return presetRequest(RemoveAck, CameraWire::presetCommand(id, CameraWire::Preset::Remove, preset));
+    }
     if (stage == Moving) {
-        // Signed shortest angular displacement, including 359.99 -> 0.00.
-        const int dx = (x - pan + 54000) % 36000 - 18000, dy = y - tilt;
-        const bool correct[] = {dy > 0 && !dx, dy < 0 && !dx, dx < 0 && !dy, dx > 0 && !dy};
-        if (!correct[axis] || z != zoom || !server->motionActive())
+        const bool correct[] = {dy > 0 && !dx && !dz, dy < 0 && !dx && !dz,
+                                dx < 0 && !dy && !dz, dx > 0 && !dy && !dz,
+                                dz > 0 && !dx && !dy, dz < 0 && !dx && !dy};
+        if (!correct[axis] || !server->motionActive())
             return fail(ui::text("仿真运动方向不符"));
-        displacement = ui::text("仿真位移 %1°，已确认停止").arg((dx + dy) / 100., 0, 'f', 2);
+        displacement = axis < 4 ? ui::text("仿真位移 %1°，已确认停止").arg((dx + dy) / 100., 0, 'f', 2)
+                                : ui::text("仿真倍率变化 %1×，已确认停止").arg(dz / 100., 0, 'f', 2);
         pan = x;
         tilt = y;
+        zoom = z;
         stage = StopAck;
-        if (!session.request(0x0D0C, CameraWire::pelco(id, 0, 0)))
+        if (!session.request(0x0D0C, stopPacket))
             fail(ui::text("仿真停止请求失败"));
         return;
     }
@@ -155,9 +228,8 @@ void MotionCheck::sample(const QByteArray &data) {
     // sample from this same TCP stream, including the untouched axes.
     if (server->motionActive() || pan != x || tilt != y || zoom != z)
         return fail(ui::text("仿真停止后姿态仍在变化"));
-    if (++axis == 4)
-        cancel();
+    ++axis;
     emit passed(displacement);
-    if (stage != Idle)
+    if (stage == Stationary)
         move();
 }

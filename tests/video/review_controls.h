@@ -36,7 +36,10 @@ static int checkReviewControls() {
     for (int i = 1; i <= 3; ++i) {
         QImage image(260, 120, QImage::Format_RGB32);
         image.fill(QColor::fromHsv(i * 70, 220, 180));
-        REQUIRE(image.save(base.filePath(tree + QString("Ch1_2026-12-24-10-01-0%1.jpg").arg(i))));
+        QFile file(base.filePath(tree + QString("Ch1_2026-12-24-10-01-0%1.jpg").arg(i)));
+        REQUIRE(file.open(QIODevice::WriteOnly) && image.save(&file, "JPG") && file.flush());
+        const QDateTime modified(QDate(2026, 12, 28), QTime(10, 0, i == 2 ? 20 : 10));
+        REQUIRE(file.setFileTime(modified, QFileDevice::FileModificationTime));
     }
     VideoPage page;
     page.resize(1024, 565);
@@ -135,6 +138,16 @@ static int checkReviewControls() {
     button("playbackSearch")->click();
     spin(60);
     REQUIRE(table->rowCount() == 3);
+#ifdef Q_OS_WIN
+    const int order[] = {3, 1, 2}; // 3 and 1 share an earlier modification time than 2.
+#else
+    const int order[] = {3, 2, 1};
+#endif
+    const auto expectedName = [&](int row) {
+        return QString("Ch1_2026-12-24-10-01-0%1.jpg").arg(order[row]);
+    };
+    for (int row = 0; row < 3; ++row)
+        REQUIRE(table->item(row, 0)->text() == expectedName(row));
     QCheckBox *filter = nullptr;
     for (auto *box : page.findChildren<QCheckBox *>())
         if (box->text() == "按日期筛选")
@@ -179,8 +192,10 @@ static int checkReviewControls() {
     REQUIRE(!original.isNull() && fileActions(false));
     button("playbackNext")->click();
     REQUIRE(table->currentRow() == 1 && original != page.previewFrame(0));
+    REQUIRE(table->currentItem()->text() == expectedName(1));
     button("playbackPrevious")->click();
     REQUIRE(table->currentRow() == 0 && original == page.previewFrame(0));
+    REQUIRE(table->currentItem()->text() == expectedName(0));
     auto *speed = page.findChild<QSlider *>("playbackImageSpeed");
     auto *delay = page.findChild<QLabel *>("playbackImageInterval");
     REQUIRE(speed && delay && speed->value() == 1 && delay->text() == "100 ms");
@@ -222,6 +237,7 @@ static int checkReviewControls() {
     button("playbackToggle")->click();
     REQUIRE(waitFor([&] { return table->currentRow() == 2 && button("playbackToggle")->text() == "播放"; },
                     1000));
+    REQUIRE(table->currentItem()->text() == expectedName(2));
     REQUIRE(button("playbackPrevious")->isEnabled() && !button("playbackNext")->isEnabled());
     qInfo() << "PASS 10 slideshow intervals, timed advance, click and drag seek, end and button state";
     REQUIRE(context(table->viewport(), "全部勾选"));

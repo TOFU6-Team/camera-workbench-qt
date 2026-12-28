@@ -15,6 +15,7 @@
 #include "video/VideoChannel.h"
 #include <QTcpServer>
 #include <QNetworkProxy>
+#include <QtEndian>
 
 #define CHECK(expr) do { if (!(expr)) { qCritical() << "FAIL line" << __LINE__ << #expr; return 1; } } while (0)
 
@@ -383,9 +384,54 @@ int main(int argc, char **argv) {
                          });
         const auto up = QByteArray::fromHex("07ff070008000817");
         const auto stop = QByteArray::fromHex("07ff070000000007");
+        const auto zoomIn = QByteArray::fromHex("07ff030020000023");
+        const auto zoomStop = QByteArray::fromHex("07ff030060000063");
         const QList<QByteArray> expected{
             up, stop, QByteArray::fromHex("07ff07001000081f"), stop,
-            QByteArray::fromHex("07ff070004080013"), stop, QByteArray::fromHex("07ff070002080011"), stop};
+            QByteArray::fromHex("07ff070004080013"), stop, QByteArray::fromHex("07ff070002080011"), stop,
+            zoomIn, zoomStop, QByteArray::fromHex("07ff030040000043"), zoomStop,
+            QByteArray::fromHex("07ff07000300020c"), // save temporary preset 2
+            QByteArray::fromHex("07ff07004b003284"), // 359.50° + 1.00° wraps to 0.50°
+            QByteArray::fromHex("07ff07004d001e72"), // 0.70° to -0.30°
+            QByteArray::fromHex("07ff07005f026cd4"), // 6.40× to 6.20×
+            QByteArray::fromHex("07ff070007000210"), QByteArray::fromHex("07ff07000500020e")};
+        // A second real loopback client supplies a pre-existing preset at a
+        // different position. Observe cleanup via the protocol, not UI text.
+        CameraWire::Session witness;
+        QByteArray pose, answer;
+        QObject::connect(&witness, &CameraWire::Session::response, &observer,
+                         [&](int code, const QByteArray &value, const QString &issue, const QByteArray &) {
+                             if (code == 0x0C08 && issue.isEmpty())
+                                 pose = value;
+                             if (code == 0x0D0C)
+                                 answer = value;
+                         });
+        auto observe = [&] {
+            pose.clear();
+            witness.start(addr, c, {}, true);
+            return waitFor([&] { return witness.idle(); }) && witness.request(0x0D08, QByteArray(1, 1)) &&
+                   waitFor([&] { return witness.idle() && pose.size() == 14; });
+        };
+        auto send = [&](const QByteArray &packet, int response = 0) {
+            answer.clear();
+            return witness.request(0x0D0C, packet) && waitFor([&] { return !answer.isEmpty(); }) &&
+                   answer == QByteArray(1, char(response));
+        };
+        auto verifyPose = [&](const QByteArray &wanted) {
+            pose.clear();
+            return waitFor([&] { return pose == wanted; });
+        };
+        CHECK(observe());
+        const auto firstPose = pose;
+        CHECK(send(CameraWire::presetCommand(7, CameraWire::Preset::Set, 1)));
+        CHECK(send(CameraWire::panoramaHeading(7, 35950, false)));
+        CHECK(send(CameraWire::scanPosition(7, true, 70, false)));
+        CHECK(send(CameraWire::podCommand(7, 3, CameraWire::Pod::Ratio, 640)));
+        QByteArray initialPose(14, 0);
+        qToBigEndian<quint16>(640, initialPose.data());
+        qToBigEndian<qint32>(35950, initialPose.data() + 2);
+        qToBigEndian<qint32>(70, initialPose.data() + 6);
+        CHECK(firstPose != initialPose && verifyPose(initialPose));
         auto startCheck = [&] {
             arrived.clear();
             accepted.clear();
@@ -397,13 +443,18 @@ int main(int argc, char **argv) {
                    results->item(row, 1)->text() == text;
         };
         fault->setCurrentIndex(1);
-        CHECK(startCheck() && waitFor([&] { return finished(0, "正常"); }, 17000));
-        CHECK(arrived == expected && accepted.size() == 8 && !accepted.contains(false));
-        CHECK(progress->value() == 5 && records->rowCount() == 6 && results->item(0, 2)->text() == "5");
-        for (int i = 2; i <= 5; ++i)
+        CHECK(startCheck() && waitFor([&] { return finished(0, "正常"); }, 26000));
+        CHECK(arrived == expected && accepted.size() == expected.size() && !accepted.contains(false));
+        CHECK(progress->value() == 9 && records->rowCount() == 10 && results->item(0, 2)->text() == "9");
+        for (int i = 2; i <= 7; ++i)
             CHECK(records->item(i, 3)->text().contains("已确认停止"));
+        CHECK(records->item(6, 3)->text().contains("0.20×") && records->item(7, 3)->text().contains("-0.20×"));
+        CHECK(records->item(8, 3)->text().contains("预置位 2") && records->item(9, 3)->text().count("0.00°") == 2);
+        CHECK(status->text().contains("聚焦未验证"));
         capture(dialog, "practice-device-check.png");
         fault->setCurrentIndex(0);
+        CHECK(verifyPose(initialPose) && send(CameraWire::presetCommand(7, CameraWire::Preset::Go, 2), 3));
+        witness.cancel();
         QTcpSocket other;
         other.setProxy(QNetworkProxy::NoProxy);
         other.connectToHost(QHostAddress::LocalHost, server.devicePort());
@@ -417,7 +468,7 @@ int main(int argc, char **argv) {
         CHECK(accepted == (QList<bool>{true, false, false}) && server.motionActive());
         button("deviceTestStop");
         CHECK(waitFor([&] { return finished(1, "已停止") && arrived.size() == 4; }));
-        CHECK(arrived.first() == up && arrived.last() == stop && results->item(1, 5)->text() == "4");
+        CHECK(arrived.first() == up && arrived.last() == stop && results->item(1, 5)->text() == "8");
         CHECK(other.write(compete) == compete.size());
         CHECK(waitFor([&] { return arrived.size() == 6; }));
         CHECK(accepted.at(4) && accepted.at(5) && !server.motionActive());
@@ -459,9 +510,31 @@ int main(int argc, char **argv) {
         CHECK(waitFor([&] { return run->isEnabled() && frames > previousFrames && tofu->hasPreview(); }));
         CHECK(!halt->isEnabled() && !server.motionActive() && !trap.hasPendingConnections() &&
               results->rowCount() == 7);
+        CHECK(observe() && pose == initialPose);
+        CHECK(startCheck() && waitFor([&] { return arrived.size() == 9 && server.motionActive(); }, 16000));
+        CHECK(arrived.last() == zoomIn);
+        button("deviceTestStop");
+        CHECK(waitFor([&] { return finished(7, "已停止") && arrived.size() == 10; }));
+        CHECK(arrived.last() == zoomStop && accepted.last() && verifyPose(initialPose));
+        // Interrupt after all three offsets but before recall. Closing the
+        // exclusive peer must restore the pose and reclaim its scratch slot.
+        CHECK(startCheck() && waitFor([&] { return arrived.size() == 16; }, 20000));
+        CHECK(arrived == expected.mid(0, 16) && !accepted.contains(false));
+        button("deviceTestStop");
+        CHECK(waitFor([&] { return finished(8, "已停止"); }));
+        CHECK(verifyPose(initialPose) && send(CameraWire::presetCommand(7, CameraWire::Preset::Go, 2), 3));
+        CHECK(send(CameraWire::presetCommand(7, CameraWire::Preset::Go, 1)) && verifyPose(firstPose));
+        CHECK(send(CameraWire::presetCommand(7, CameraWire::Preset::Remove, 1)));
+        witness.cancel();
+        arrived.clear();
+        button("deviceTestStart");
+        CHECK(progress->maximum() == 5 && manual->isEnabled());
+        for (int i = 0; i < 5; ++i)
+            button("deviceTestPass");
+        CHECK(finished(9, "正常") && arrived.isEmpty() && !trap.hasPendingConnections());
         dialog->close();
-        qInfo() << "PASS practice-only PTZ check, four movements and stops, cancel, reject, timeout,"
-                   " disconnect, close, changed endpoint and no outside connections";
+        qInfo() << "PASS simulation-only PTZ, zoom and stops, preset recall and error, position and preset"
+                   " rollback, cancel, reject, timeout, disconnect, close, changed endpoint and manual no-send";
     }
 #endif
     button("stopAll");

@@ -711,6 +711,7 @@ void Review::refresh() {
         QFileInfo file;
         bool alarm, bulk;
         QDateTime archived;
+        int channel;
         QDateTime playbackTime() const { return archived.isValid() ? archived : file.lastModified(); }
     };
     QList<Candidate> listing;
@@ -776,7 +777,7 @@ void Review::refresh() {
             const bool legacyAlarm = image && dated && !normalTree && (path != photo || path == alarmPhoto);
             const bool alarm = alarmPrefix || (!capture && !local && (inAlarmFolder || legacyAlarm));
             const bool conflictingLocation = !alarm && inAlarmFolder;
-            listing.append({file, alarm, (local || dated) && !conflictingLocation, archived});
+            listing.append({file, alarm, (local || dated) && !conflictingLocation, archived, number});
         };
         for (const auto &file : base.entryInfoList(patterns, regular))
             add(file, 0, false, {});
@@ -827,6 +828,7 @@ void Review::refresh() {
                                     QRegularExpression::CaseInsensitiveOption);
     const int filter = kind->currentData().toInt();
     QSet<QString> seen;
+    QList<const Candidate *> matches;
     for (const auto &candidate : listing) {
         const auto &info = candidate.file;
         const auto canonical = info.canonicalFilePath();
@@ -842,21 +844,39 @@ void Review::refresh() {
             continue;
         if (filter && candidate.alarm != (filter >= 3))
             continue;
-        int row = files->rowCount();
-        if (row >= 5000)
-            break;
         listedFiles.insert(info.absoluteFilePath(),
                            {canonical, info.size(), info.lastModified().toMSecsSinceEpoch(), candidate.alarm,
                             candidate.bulk});
+        matches.append(&candidate);
+        if (matches.size() == 5000)
+            break;
+    }
+#ifdef Q_OS_WIN
+    // Windows TVMS groups by day and numeric channel, then uses file modification time.
+    // Select the newest 5000 first. All Media and unrecognized files keep newest-first order.
+    if (filter && std::all_of(matches.cbegin(), matches.cend(),
+                              [](const Candidate *entry) { return entry->archived.isValid(); }))
+        std::stable_sort(matches.begin(), matches.end(), [](const Candidate *a, const Candidate *b) {
+            if (a->archived.date() != b->archived.date())
+                return a->archived.date() < b->archived.date();
+            if (a->channel != b->channel)
+                return a->channel < b->channel;
+            const auto left = a->file.lastModified(), right = b->file.lastModified();
+            return left == right ? a->archived > b->archived : left < right;
+        });
+#endif
+    for (const auto *entry : matches) {
+        const auto &info = entry->file;
+        const int row = files->rowCount();
         files->insertRow(row);
         auto *cell = new QTableWidgetItem(info.fileName());
         cell->setData(Qt::UserRole, info.absoluteFilePath());
         cell->setCheckState(Qt::Unchecked);
-        const auto sourceLabel = candidate.archived.isValid()
+        const auto sourceLabel = entry->archived.isValid()
                                      ? (ui::english() ? "Archive time  " : "归档时间  ")
                                      : (ui::english() ? "Modified  " : "修改时间  ");
         cell->setToolTip(ui::text("单击勾选，双击打开\n") + info.fileName().toHtmlEscaped() + "\n" +
-                         sourceLabel + timestamp.toString("yyyy-MM-dd HH:mm:ss"));
+                         sourceLabel + entry->playbackTime().toString("yyyy-MM-dd HH:mm:ss"));
         files->setItem(row, 0, cell);
         if (location == info.absoluteFilePath())
             files->setCurrentCell(row, 0);

@@ -247,8 +247,119 @@ static int checkArchiveDates() {
     REQUIRE(query(leap, leap) == QStringList{clip});
     view.setFolder(root.filePath("image_normal/backup"));
     REQUIRE(query(leap, leap).isEmpty() && query(copied, copied) == QStringList{other});
+    view.setFolder(root.path());
+    const QDate from(2026, 12, 8), to(2026, 12, 29);
+    const auto write = [&](const QString &name, const QDateTime &mtime) {
+        QFile file(root.filePath(name));
+        return root.mkpath(QFileInfo(file).absolutePath()) && file.open(QIODevice::WriteOnly) &&
+               file.write("catalog placeholder") > 0 && file.flush() &&
+               file.setFileTime(mtime, QFileDevice::FileModificationTime);
+    };
+    const QStringList trees{"video_normal", "image_normal", "video_alarm", "image_alarm"};
+    QStringList videos;
+    for (int type = 1; type <= 4; ++type) {
+        QStringList oldestFirst, newestFirst;
+        for (int day : {26, 27, 28}) {
+            const QString date = QDate(2026, 12, day).toString("yyyy-MM-dd");
+            const QString time = day == 26 ? "09-02-03" : day == 27 ? "05-02-03" : "08-02-03";
+            const QString name = trees[type - 1] + "/" + date + "/Ch1/" + (type == 2 ? "click/" : "") +
+                                 "Ch1_" + date + "-" + time + (type % 2 ? ".mp4" : ".jpg");
+            REQUIRE(write(name, QDateTime(copied, QTime(0, 0, 30 - day))));
+            oldestFirst.append(name);
+            newestFirst.prepend(name);
+        }
+        if (type == 1) {
+            videos = newestFirst;
+            // All Media retains newest-first even when every displayed item is a video.
+            REQUIRE(query(from, to, 1) == newestFirst);
+        }
+#ifdef Q_OS_WIN
+        REQUIRE(query(from, to, 1, type) == oldestFirst);
+        REQUIRE(query(QDate(2026, 12, 27), to, 1, type) == oldestFirst.mid(1));
+#else
+        REQUIRE(query(from, to, 1, type) == newestFirst);
+#endif
+    }
+    const QString flatEarly = "Ch2_ordinary.mp4", flatLate = "Ch2_new.mp4";
+    REQUIRE(write(flatEarly, QDateTime(QDate(2026, 12, 27), QTime(12, 0))));
+    REQUIRE(write(flatLate, QDateTime(to, QTime(0, 0))));
+    REQUIRE(query(from, to, 2, 1) == QStringList({flatLate, flatEarly}));
+    REQUIRE(query(from, to, 0, 1) == QStringList({flatLate, videos[0], flatEarly, videos[1], videos[2]}));
+#ifdef Q_OS_WIN
+    REQUIRE(query(from, to, 1, 1) == QStringList({videos[2], videos[1], videos[0]}));
+    // Reproduce the two file-time permutations and the equal-time case from Windows TVMS.
+    const QStringList stems{"Ch1_2026-12-27-08-02-03", "Ch2_2026-12-27-06-02-03",
+                            "Ch10_2026-12-27-10-02-03", "Ch1_2026-12-28-08-02-03",
+                            "Ch1_2026-12-28-06-02-03", "Ch2_2026-12-28-07-02-03",
+                            "Ch2_2026-12-28-04-02-03", "Ch10_2026-12-28-09-02-03",
+                            "Ch10_2026-12-28-05-02-03"};
+    const int seconds[3][9]{{50, 45, 40, 30, 31, 20, 21, 10, 11},
+                            {50, 45, 40, 31, 30, 21, 20, 11, 10},
+                            {0, 0, 0, 0, 0, 0, 0, 0, 0}};
+    const QDate day27(2026, 12, 27), day28(2026, 12, 28);
+    view.setFolder(root.filePath("ordered"));
+    for (int type : {1, 2}) {
+        QStringList names;
+        for (const auto &stem : stems) {
+            const auto day = stem.section('_', 1).left(10);
+            const auto ch = stem.section('_', 0, 0);
+            names << "ordered/" + trees[type - 1] + "/" + day + "/" + ch +
+                         (type == 2 ? "/click/" : "/") + stem + (type == 2 ? ".jpg" : ".mp4");
+        }
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int i = 0; i < names.size(); ++i)
+                REQUIRE(write(names[i], QDateTime(copied, QTime(12, 0, seconds[pass][i]))));
+            auto expected = names;
+            if (pass == 1)
+                for (int i : {3, 5, 7})
+                    expected.swapItemsAt(i, i + 1);
+            REQUIRE(query(day27, day28, 0, type) == expected);
+            REQUIRE(query(day28, day28, 0, type) == expected.mid(3));
+            REQUIRE(query(day27, day28, 1, type) == QStringList({expected[0], expected[3], expected[4]}));
+            REQUIRE(query(day28, day28, 2, type) == expected.mid(5, 2));
+            REQUIRE(query(day27, day28, 10, type) == QStringList({expected[2], expected[7], expected[8]}));
+        }
+    }
+    qInfo() << "PASS Windows TVMS archive day, numeric channel, modified time, reversed and tied times";
+#endif
     QSettings().remove("playback/view");
+    qInfo() << "PASS playback order by media type, archive range, ordinary files and mixed results";
     qInfo() << "PASS original archive dates, migration, day boundaries, channel and fallback";
+    return 0;
+}
+
+// Keep the large filesystem fixture outside the timed media regression.
+static int checkArchiveLimit() {
+    QTemporaryDir temp;
+    REQUIRE(temp.isValid());
+    const QDir root(temp.path());
+    const QString tree = "video_normal/2026-12-28/Ch1/";
+    REQUIRE(root.mkpath(tree));
+    const auto name = [](int i) {
+        return "Ch1_2026-12-28-" + QTime(0, 0).addSecs(i).toString("HH-mm-ss") + ".mp4";
+    };
+    const QDateTime modified(QDate(2025, 6, 15), QTime(12, 0));
+    for (int i = 0; i <= 5000; ++i) {
+        QFile file(root.filePath(tree + name(i)));
+        REQUIRE(file.open(QIODevice::WriteOnly));
+        REQUIRE(file.setFileTime(modified.addSecs(2 * i), QFileDevice::FileModificationTime));
+    }
+    media::Review view;
+    auto *kind = view.findChild<QComboBox *>("playbackKind");
+    auto *table = view.findChild<QTableWidget *>();
+    REQUIRE(kind && table);
+    kind->setCurrentIndex(kind->findData(1));
+    view.setFolder(root.path());
+    view.refresh();
+    REQUIRE(table->rowCount() == 5000);
+    for (int i = 0; i < 5000; ++i) {
+#ifdef Q_OS_WIN
+        REQUIRE(table->item(i, 0)->text() == name(i + 1));
+#else
+        REQUIRE(table->item(i, 0)->text() == name(5000 - i));
+#endif
+    }
+    qInfo() << "PASS latest 5000 of 5001 archived videos in playback order";
     return 0;
 }
 
@@ -296,6 +407,8 @@ int main(int argc, char **argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, folder.path());
     REQUIRE(folder.isValid());
+    if (argc == 2 && QString::fromLatin1(argv[1]) == "--archive-limit")
+        return checkArchiveLimit();
     if (argc == 4 && QString::fromLatin1(argv[1]) == "--extensions")
         return checkExtensionButtons(QString::fromLocal8Bit(argv[2]), QString::fromLatin1(argv[3]),
                                      QString::fromLatin1(argv[3]) == "--duration");

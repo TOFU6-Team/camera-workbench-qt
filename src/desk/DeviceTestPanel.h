@@ -58,6 +58,7 @@ class DeviceTestPanel final : public QWidget {
 
     const Device *selection() const;
     const Run *latest() const;
+    int stepCount(bool practice) const;
     void reload();
     void updateView();
     void begin(bool practice);

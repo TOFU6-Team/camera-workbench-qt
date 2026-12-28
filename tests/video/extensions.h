@@ -2,6 +2,55 @@
 #include "video/SoundButton.h"
 #include "desk/ConsoleStyle.h"
 
+#ifdef Q_OS_WIN
+static int checkWindowsAlarmDuration() {
+    QTemporaryDir folder;
+    REQUIRE(folder.isValid());
+    const media::Source source{media::Source::Demo, {}, 8};
+    REQUIRE(!source.arguments(true).contains("-t") && !source.arguments(true, 60).contains("-t"));
+    QString failure;
+    media::Channel channel;
+    QObject::connect(&channel, &media::Channel::status, &channel, [&](const QString &text, bool warning) {
+        if (warning)
+            failure = text;
+    });
+    REQUIRE(channel.start(source, media::tool("ffmpeg")));
+    REQUIRE(waitFor([&] { return channel.ready(); }));
+    QString previous;
+    for (int seconds : {2, 1}) {
+        const auto start = channel.react(folder.path(), true, seconds, {}, 60, 0);
+        const QString path = channel.writingFile();
+        REQUIRE(start.started && !start.extended && channel.automatic() && !channel.continuous());
+        REQUIRE(!path.isEmpty() && path != previous);
+        REQUIRE(start.photo.isEmpty() == (seconds == 1));
+        const auto duplicate = channel.react(folder.path(), true, 10, {}, 60, 0);
+        REQUIRE(!duplicate.started && !duplicate.extended && duplicate.photo.isEmpty());
+        if (seconds == 2) {
+            spin(400);
+            const auto later = channel.react(folder.path(), true, 10, {}, 0, 0);
+            REQUIRE(!later.started && !later.extended && !later.photo.isEmpty() && later.photo != start.photo);
+            REQUIRE(channel.automatic() && channel.writingFile() == path);
+        }
+        REQUIRE(waitFor([&] { return !channel.recording(); }, seconds * 1000 + 3000));
+        REQUIRE(!channel.automatic() && channel.lastMovie() == path && failure.isEmpty());
+        QProcess probe;
+        probe.start(media::tool("ffprobe"), {"-v", "error", "-show_entries", "format=duration", "-of",
+                                             "default=nw=1:nk=1", path});
+        REQUIRE(probe.waitForFinished(5000) && probe.exitCode() == 0);
+        const double duration = probe.readAllStandardOutput().trimmed().toDouble();
+        qInfo() << "Windows alarm clip target" << seconds << "s, measured" << duration << "s";
+        REQUIRE(qAbs(duration - seconds) <= 0.04); // One frame at the demo source's 25 fps.
+        previous = path;
+    }
+    REQUIRE(QDir(folder.path()).entryList({"ALARM-*.mp4"}).size() == 2);
+    REQUIRE(QDir(folder.path()).entryList({"ALARM-*.jpg"}).size() == 2);
+    channel.stop();
+    channel.waitForStop(2000);
+    qInfo() << "PASS Windows fixed alarm clips (2 s, 1 s), independent snapshots and rearming after close";
+    return 0;
+}
+#endif
+
 static int checkExtensionButtons(const QString &folder, const QString &url, bool fullDuration) {
     console::theme();
     QTemporaryDir media;
@@ -112,6 +161,18 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     }
     if (fullDuration)
         return 0;
+#ifdef Q_OS_WIN
+    // Even if automatic recording cannot open its destination, a ready channel must not
+    // fall back to manual recording. Use an existing test file as the invalid directory.
+    QSettings().setValue("media/video", media.filePath(movies().first()));
+    save->click();
+    REQUIRE(save->isChecked() && !record->isChecked() && !record->isEnabled());
+    QSettings().remove("media/video");
+    REQUIRE(QMetaObject::invokeMethod(record, "clicked", Qt::DirectConnection, Q_ARG(bool, false)));
+    REQUIRE(!record->isChecked() && movies().size() == 1);
+    save->click();
+    REQUIRE(!save->isChecked() && record->isEnabled() && segment->currentData() == 2);
+#endif
     REQUIRE(!patrol->isEnabled());
     page.selectChannel(7);
     configure->click();
@@ -153,8 +214,26 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     REQUIRE(QDir(clips.path()).entryList({"CH01-*.jpg"}).size() == 2);
     REQUIRE(QDir(clips.path()).entryList({"CH07-*.jpg"}).size() == 1);
     REQUIRE(context(first, "录像") && record->isChecked());
+#ifdef Q_OS_WIN
+    auto *alarmMovie = check("videoAlarmMovie");
+    alarmMovie->click();
+    REQUIRE(alarmMovie->isChecked() && record->isEnabled() && record->isChecked());
+#endif
     spin(1400);
     REQUIRE(context(first, "结束录像") && waitFor([&] { return !record->isChecked(); }));
+#ifdef Q_OS_WIN
+    REQUIRE(!record->isEnabled() && !context(first, record->toolTip()));
+    record->click();
+    REQUIRE(QMetaObject::invokeMethod(record, "clicked", Qt::DirectConnection, Q_ARG(bool, false)));
+    REQUIRE(!record->isChecked());
+    page.selectChannel(7);
+    REQUIRE(!record->isEnabled() && !record->isChecked());
+    alarmMovie->click();
+    REQUIRE(!alarmMovie->isChecked() && record->isEnabled() && !record->isChecked());
+    page.selectChannel(1);
+    REQUIRE(record->isEnabled() && !record->isChecked());
+    qInfo() << "PASS Windows manual recording interlock for automatic and alarm modes, including tile menu";
+#endif
     REQUIRE(QDir(clips.path()).entryList({"CH01-*.mp4"}).size() == 1);
     REQUIRE(context(first, "停止当前通道") && waitFor([&] { return page.channelIdle(1); }));
     REQUIRE(!page.channelIdle(7));
@@ -176,6 +255,10 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     QSettings().remove("media/video");
     qInfo() << "PASS automatic recording, disabled manual overwrite, timer cycle 7-1-7, manual and page "
                "cancellation";
+
+#ifdef Q_OS_WIN
+    REQUIRE(checkWindowsAlarmDuration() == 0);
+#endif
 
     // Accelerated segment boundary checks use the production muxer with a short test interval.
     QTemporaryDir segments;

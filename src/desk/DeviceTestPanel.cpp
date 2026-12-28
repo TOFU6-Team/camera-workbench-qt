@@ -82,12 +82,8 @@ DeviceTestPanel::DeviceTestPanel(Store &s, QWidget *parent) : QWidget(parent), s
     items->setAccessibleName(ui::text("测试项"));
     items->setSelectionMode(QAbstractItemView::NoSelection);
     items->setFocusPolicy(Qt::NoFocus);
-    steps = {ui::text("初始化"), ui::text("上"), ui::text("下"), ui::text("左"), ui::text("右")};
-    items->setRowCount(steps.size());
-    for (int i = 0; i < steps.size(); ++i) {
-        cell(items, i, 0, QString::number(i + 1));
-        cell(items, i, 1, steps.at(i));
-    }
+    steps = {ui::text("初始化"), ui::text("上"), ui::text("下"), ui::text("左"), ui::text("右"),
+             ui::text("变焦加"), ui::text("变焦减"), ui::text("预置位回调"), ui::text("定位误差")};
     split->addWidget(deviceList);
     split->addWidget(items);
     split->setSizes({380, 480});
@@ -96,7 +92,6 @@ DeviceTestPanel::DeviceTestPanel(Store &s, QWidget *parent) : QWidget(parent), s
     auto *actions = new QHBoxLayout;
     progress = new QProgressBar;
     progress->setObjectName("deviceTestProgress");
-    progress->setRange(0, steps.size());
     progress->setFormat(ui::text("已记录 %v / %m"));
     progress->setAlignment(Qt::AlignCenter);
     pass = button("deviceTestPass", "正常");
@@ -130,7 +125,7 @@ DeviceTestPanel::DeviceTestPanel(Store &s, QWidget *parent) : QWidget(parent), s
 void DeviceTestPanel::enablePractice(SimDevice &server, int profileId, std::function<bool()> available) {
     if (check || !isolation::simulated() || !profileId || !available)
         return;
-    notice->setText(ui::text("自动核验仅向本机虚拟相机发包，检查方向与停止回报。结果不代表实机。手动记录不发包。"));
+    notice->setText(ui::text("自动核验仅向本机虚拟相机发包，结束时恢复姿态与预置位。聚焦无回报，未验证。结果不代表实机。手动记录不发包。"));
     start->setText(ui::text("手动记录"));
     automatic = button("deviceTestSimulate", "仿真自动核验");
     controls->insertWidget(controls->indexOf(stop), automatic);
@@ -190,6 +185,10 @@ const DeviceTestPanel::Run *DeviceTestPanel::latest() const {
     return nullptr;
 }
 
+int DeviceTestPanel::stepCount(bool practice) const {
+    return practice ? int(steps.size()) : 5;
+}
+
 void DeviceTestPanel::reload() {
     const auto *selected = selection();
     const int previous = selected ? selected->id : -1;
@@ -230,6 +229,15 @@ void DeviceTestPanel::updateView() {
     const auto *run = latest();
     const int done = run ? run->answers.size() : 0;
     const bool simulation = run && run->practice;
+    const int count = stepCount(run ? simulation : check && canTest());
+    if (items->rowCount() != count) {
+        items->setRowCount(count);
+        progress->setRange(0, count);
+        for (int i = 0; i < count; ++i) {
+            cell(items, i, 0, QString::number(i + 1));
+            cell(items, i, 1, steps.at(i));
+        }
+    }
     deviceList->setEnabled(!recording);
     refresh->setEnabled(!recording);
     start->setEnabled(device && !recording);
@@ -242,17 +250,17 @@ void DeviceTestPanel::updateView() {
     if (devices.isEmpty())
         status->setText(ui::text("未读到设备，请检查档案后刷新。"));
     else if (recording && simulation)
-        status->setText(ui::text("仿真核验 %1 / %2 · %3").arg(done + 1).arg(steps.size()).arg(steps.at(done)));
+        status->setText(ui::text("仿真核验 %1 / %2 · %3").arg(done + 1).arg(count).arg(steps.at(done)));
     else if (recording)
         status->setText(ui::text("请记录第 %1 项 · %2").arg(done + 1).arg(steps.at(done)));
     else if (simulation)
-        status->setText(run->reason.isEmpty() ? ui::text("五项仿真核验通过") : run->reason);
+        status->setText(run->reason.isEmpty() ? ui::text("%1 项仿真核验通过，聚焦未验证").arg(count) : run->reason);
     else if (run)
         status->setText(ui::text(run->stopped ? "已停止。再次开始将新建一轮记录。" : "本轮记录完成。"));
     else
         status->setText(ui::text("请选择设备并开始测试。"));
 
-    for (int i = 0; i < steps.size(); ++i) {
+    for (int i = 0; i < count; ++i) {
         const bool current = recording && i == done;
         const auto state = i < done                ? "已记录"
                            : current && simulation ? "仿真中"
@@ -292,7 +300,7 @@ void DeviceTestPanel::mark(Verdict answer, const QString &detail) {
     auto &run = runs.last();
     const int index = run.answers.size();
     run.answers.append(answer);
-    recording = run.answers.size() < steps.size();
+    recording = run.answers.size() < stepCount(run.practice);
     if (run.practice && answer == Verdict::Fail) {
         recording = false;
         run.reason = detail;
@@ -337,7 +345,7 @@ void DeviceTestPanel::updateSummary() {
     cell(summary, row, 2, QString::number(passed));
     cell(summary, row, 3, errors.isEmpty() ? QStringLiteral("—") : errors.join(", "));
     cell(summary, row, 4, QString::number(pending));
-    cell(summary, row, 5, QString::number(steps.size() - run.answers.size()));
+    cell(summary, row, 5, QString::number(stepCount(run.practice) - run.answers.size()));
     summary->scrollToBottom();
 }
 
@@ -349,6 +357,6 @@ void DeviceTestPanel::appendLog(const QString &step, const QString &result) {
     cell(log, row, 1, run.practice ? ui::text("仿真 · %1").arg(run.device.name) : run.device.name);
     log->item(row, 1)->setToolTip(run.device.name + "\n" + run.device.address);
     cell(log, row, 2, step);
-    cell(log, row, 3, QString("%1 / %2 · %3").arg(run.answers.size()).arg(steps.size()).arg(result));
+    cell(log, row, 3, QString("%1 / %2 · %3").arg(run.answers.size()).arg(stepCount(run.practice)).arg(result));
     log->scrollToBottom();
 }

@@ -14,8 +14,9 @@ class SimDevice final : public QObject {
     quint16 devicePort() const;
     quint16 tofuPort() const;
     bool motionActive() const;
-    // The calling practice connection keeps exclusive motion until disconnect.
-    bool reserveMotion(quint16 clientPort);
+    // Exclusive motion until disconnect. The server restores the idle pose
+    // and discards only this connection's temporary, initially unused preset.
+    bool reserveMotion(quint16 clientPort, int &sparePreset);
     void dropClients();
     void setSilent(bool enabled);
     void setFragmented(bool enabled);

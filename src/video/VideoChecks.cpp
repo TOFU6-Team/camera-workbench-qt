@@ -54,7 +54,12 @@ int exercise(const QString &directory, quint16 port, bool allChannels = false) {
     QTimer poll;
     QElapsedTimer elapsed, recording;
     QStringList snapshots;
-    bool failed = false, extended = false, checked = false;
+#ifdef Q_OS_WIN
+    constexpr bool extendsClip = false;
+#else
+    constexpr bool extendsClip = true;
+#endif
+    bool failed = false, repeated = false, checked = false;
     int before = 0;
     for (int i = 0; i < count; ++i) {
         auto &ch = channels[i];
@@ -88,7 +93,7 @@ int exercise(const QString &directory, quint16 port, bool allChannels = false) {
                     const auto action = channels[i].react(folder, true, 2);
                     const auto again = channels[i].react(folder, true, 2);
                     if (action.photo.isEmpty() || !action.started || !again.photo.isEmpty() ||
-                        again.started || !again.extended) {
+                        again.started || again.extended != extendsClip || !channels[i].automatic()) {
                         wait.exit(15);
                         return;
                     }
@@ -108,12 +113,15 @@ int exercise(const QString &directory, quint16 port, bool allChannels = false) {
                 }
             }
             recording.start();
-        } else if (!port && !extended && recording.elapsed() >= 1200) {
-            extended = channels[0].react(folder, false, 2).extended;
-            if (!extended)
+        } else if (!port && !repeated && recording.elapsed() >= 1200) {
+            const auto again = channels[0].react(folder, false, 2);
+            repeated = true;
+            if (again.started || again.extended != extendsClip || !channels[0].automatic())
                 wait.exit(17);
         } else if (!port && !checked && recording.elapsed() >= 2400) {
-            checked = channels[0].recording() && channels[0].automatic();
+            // The original two-second deadline has passed, but a renewed deadline has not.
+            checked = extendsClip ? channels[0].recording() && channels[0].automatic()
+                                  : !channels[0].automatic();
             if (!checked)
                 wait.exit(18);
         } else if (recording.elapsed() >= (port ? 6000 : 3600)) {
@@ -156,8 +164,12 @@ int exercise(const QString &directory, quint16 port, bool allChannels = false) {
     }
     if (allChannels)
         qInfo() << "PASS 16 JPEG snapshots and full decoding of all 16 recordings";
-    if (!port)
-        qInfo() << "PASS alarm IPv4 match, snapshot throttle, extension, auto-stop and manual recording";
+    if (!port) {
+        if (extendsClip)
+            qInfo() << "PASS alarm IPv4 match, snapshot throttle, extension, auto-stop and manual recording";
+        else
+            qInfo() << "PASS alarm IPv4 match, snapshot throttle, fixed alarm deadline, auto-stop and manual recording";
+    }
     // Seek into the newly recorded stream and decode it through the same local playback path.
     Channel playback;
     QEventLoop replay;

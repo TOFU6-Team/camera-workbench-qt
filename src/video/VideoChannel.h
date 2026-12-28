@@ -36,7 +36,7 @@ struct Source {
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;
     bool matchesIPv4(const QString &ip) const;
-    QStringList arguments(bool record, int segmentSeconds = 0) const;
+    QStringList arguments(bool record, int segmentSeconds = 0, int clipSeconds = 0) const;
     QByteArray manifest() const;
 };
 
@@ -75,7 +75,8 @@ class Channel final : public QObject {
                       int photoGapSeconds = 2, int movieGapSeconds = 3);
     bool automatic() const { return alarmStop.isActive(); }
     void cancelAlarm();
-    bool record(const QString &directory, bool fromAlarm = false, int segmentSeconds = 0);
+    // A positive duration is the segment interval, or the clip length for an alarm recording.
+    bool record(const QString &directory, bool fromAlarm = false, int seconds = 0);
     bool continuous() const { return recording() && interval > 0; }
     void stopRecording();
     QString lastMovie() const { return movie; }
@@ -100,7 +101,7 @@ class Channel final : public QObject {
     QByteArray boxHeader;
     quint32 leftInBox = 0;
     int interval = 0;
-    void launch(QProcess &process, bool record);
+    void launch(QProcess &process, bool record, int clipSeconds = 0);
     void shutdown(bool userRequest, const QString &error = {});
 
     QProcess player, recorder;

@@ -220,7 +220,7 @@ QByteArray Source::manifest() const {
     return input;
 }
 
-QStringList Source::arguments(bool record, int segmentSeconds) const {
+QStringList Source::arguments(bool record, int segmentSeconds, int clipSeconds) const {
     const bool still = mode == Local && singleFrame && !record;
     // Near the end the requested time can fall after the last video timestamp.
     // Decode a short lead-in so the last frame is still available in that case.
@@ -318,6 +318,8 @@ QStringList Source::arguments(bool record, int segmentSeconds) const {
                  << "movflags=+frag_keyframe+empty_moov+default_base_moof:frag_duration=750000"
                  << "-strftime" << "1";
         } else {
+            if (clipSeconds > 0)
+                args << "-t" << QString::number(clipSeconds);
             args << "-movflags" << "+frag_keyframe+empty_moov+default_base_moof"
                  << "-frag_duration" << "750000" << "-f" << "mp4";
         }
@@ -401,11 +403,11 @@ Channel::~Channel() {
     waitForStop(1500);
 }
 
-void Channel::launch(QProcess &process, bool recordMode) {
+void Channel::launch(QProcess &process, bool recordMode, int clipSeconds) {
     process.setProcessEnvironment(toolEnvironment());
     if (recordMode)
         process.setStandardErrorFile(QProcess::nullDevice());
-    process.start(executable, current.arguments(recordMode, recordMode ? interval : 0));
+    process.start(executable, current.arguments(recordMode, recordMode ? interval : 0, clipSeconds));
     if (process.state() == QProcess::NotRunning)
         return;
     const QByteArray input = current.manifest();
@@ -719,16 +721,21 @@ AlarmResult Channel::react(const QString &directory, bool capture, int seconds, 
     }
     if (seconds <= 0)
         return action;
-    const int delay = qBound(1, seconds, 300) * 1000;
+    const int duration = qBound(1, seconds, 300);
+    const int delay = duration * 1000;
     if (recording()) {
-        // Ownership is tied to this recorder instance. Never arm a stop for a manual movie.
+        // Windows keeps the first alarm's deadline (§5.4). Photo throttling is independent.
+#ifndef Q_OS_WIN
         if (automatic()) {
             alarmStop.start(qMax(delay, alarmStop.remainingTime()));
             action.extended = true;
         }
-    } else if (!alarmMovieTime.isValid() || alarmMovieTime.elapsed() >= movieGap) {
+#endif
+        return action;
+    }
+    if (!alarmMovieTime.isValid() || alarmMovieTime.elapsed() >= movieGap) {
         alarmMovieTime.start();
-        if (record(movieFolder.isEmpty() ? directory : movieFolder, true)) {
+        if (record(movieFolder.isEmpty() ? directory : movieFolder, true, duration)) {
             alarmStop.start(delay);
             action.started = true;
         }
@@ -741,7 +748,7 @@ void Channel::cancelAlarm() {
         stopRecording();
 }
 
-bool Channel::record(const QString &directory, bool fromAlarm, int segmentSeconds) {
+bool Channel::record(const QString &directory, bool fromAlarm, int seconds) {
     if (!ready() || recording() || current.mode == Source::Local)
         return false;
     movie.clear();
@@ -751,12 +758,19 @@ bool Channel::record(const QString &directory, bool fromAlarm, int segmentSecond
         return false;
     }
     writeError = false;
-    interval = fromAlarm ? 0 : qMax(0, segmentSeconds);
+    interval = fromAlarm ? 0 : qMax(0, seconds);
     segmentFolder = directory;
     boxHeader.clear();
     leftInBox = 0;
     recordingTime.start();
-    launch(recorder, true);
+    // On Windows terminate() can leave FFmpeg writing through the 1.8 s kill grace period.
+    // Limit the output timestamps as well, while retaining the timer for stalled inputs.
+    int clipSeconds = 0;
+#ifdef Q_OS_WIN
+    if (fromAlarm)
+        clipSeconds = seconds;
+#endif
+    launch(recorder, true, clipSeconds);
     return recording();
 }
 

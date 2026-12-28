@@ -836,7 +836,11 @@ struct VideoPage::Impl {
         seconds->setSuffix(" 秒");
         seconds->setEnabled(false);
         alarmPhoto->setToolTip("私有协议抓取同 IP 预览帧，JSON 协议保存设备原图。可在基本设置中切换。");
+#ifdef Q_OS_WIN
+        alarmMovie->setToolTip("告警短录按设定时长结束，期间重复告警不会延长录像。");
+#else
         alarmMovie->setToolTip("重复告警延长自动录像，不改变手动录像的停止时间");
+#endif
         allPhotos = new QPushButton("全部抓图");
         events->addWidget(alarmPhoto);
         events->addWidget(alarmMovie);
@@ -1227,7 +1231,7 @@ struct VideoPage::Impl {
         QObject::connect(rec, &QToolButton::clicked, page, [this] {
             if (current().recording()) {
                 current().stopRecording();
-            } else if (current().record(directory("video"))) {
+            } else if (manualRecordingAllowed() && current().record(directory("video"))) {
                 note->setText("正在录制。实时源会使用第二条视频连接。");
                 emit page->activity(QString("通道 %1 开始录像").arg(selected() + 1), selected() + 1);
             }
@@ -1571,6 +1575,15 @@ struct VideoPage::Impl {
                launch({Source::Local, url.toLocalFile(), tile->index() + 1}, false);
     }
 
+    bool manualRecordingAllowed() const {
+#ifdef Q_OS_WIN
+        // The live toolbar and the tile menu share the same recording action (manual §§5.1, 5.3).
+        return !autoRecord->isChecked() && !alarmMovie->isChecked();
+#else
+        return true;
+#endif
+    }
+
     void beginContinuous(Tile *tile) {
         if (!autoRecord->isChecked() || !tile->channel.ready() || tile->channel.recording() ||
             tile->channel.source().mode == Source::Local)
@@ -1852,12 +1865,14 @@ struct VideoPage::Impl {
         stop->setEnabled(busy);
         stopGlyph->setEnabled(busy);
         photo->setEnabled(current().ready());
+        const bool manual = manualRecordingAllowed();
         rec->setEnabled(current().source().mode != Source::Local && !current().continuous() &&
-                        (current().ready() || current().recording()));
+                        (current().recording() || (current().ready() && manual)));
         rec->setChecked(current().recording());
         rec->setToolTip(ui::text(current().continuous()  ? "自动录像中，请在视频设置中关闭"
                                  : current().automatic() ? "结束短录"
                                  : current().recording() ? "结束录像"
+                                 : !manual               ? "请先关闭告警短录和自动录像，再开始手动录像"
                                  : ui::english()         ? "Record"
                                                          : "录像"));
         sound->setChannel(canChangeAudio(), current().source().audio && busy, current().recording());
