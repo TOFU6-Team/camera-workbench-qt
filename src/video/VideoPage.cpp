@@ -60,7 +60,10 @@ class VideoTabs final : public QTabWidget {
     }
 };
 
-enum Icon { Camera = -1, Record = -2, Full = -3, Stop = -4, Connect = -5, Patrol = -6, AlarmPicture = -7 };
+enum Icon {
+    Camera = -1, Record = -2, Full = -3, Stop = -4, Connect = -5, Patrol = -6, AlarmPicture = -7,
+    ChannelAudio = -8, CloseChannel = -9, PreviewRate = -10, Lightning = -11
+};
 
 class GlyphButton final : public QToolButton {
   public:
@@ -87,9 +90,10 @@ class GlyphButton final : public QToolButton {
             p.fillRect(rect().adjusted(1, 1, -1, -1), QColor("#555e6c"));
         QColor ink = !isEnabled()                     ? QColor("#858c96")
                      : glyph == Record && isChecked() ? QColor("#ff827a")
+                     : glyph == Lightning && isChecked() ? QColor("#ff81b0")
                      : isChecked()                    ? QColor("#77d0ef")
                                                       : QColor("#eef1f5");
-        const auto scale = qMin(1., (width() - 2) / 20.);
+        const auto scale = qMin(1., (qMin(width(), height()) - 2) / 20.);
         p.translate(width() / 2. - scale * 10, height() / 2. - scale * 10);
         p.scale(scale, scale);
         p.setPen(QPen(ink, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
@@ -118,6 +122,31 @@ class GlyphButton final : public QToolButton {
         }
         p.setRenderHint(QPainter::Antialiasing);
         switch (glyph) {
+        case Lightning:
+            p.setBrush(ink);
+            p.drawPolygon(QPolygonF{{10, 2}, {15, 2}, {11, 8}, {16, 8}, {7, 18}, {9, 11}, {5, 11}});
+            break;
+        case PreviewRate:
+            p.drawLine(2, 17, 18, 17);
+            p.drawLine(3, 15, 3, 10);
+            p.drawLine(8, 15, 8, 6);
+            p.drawLine(13, 15, 13, 9);
+            p.drawLine(18, 15, 18, 3);
+            break;
+        case ChannelAudio:
+            p.drawPolygon(QPolygonF{{2, 7}, {6, 7}, {11, 3}, {11, 17}, {6, 13}, {2, 13}});
+            if (isChecked()) {
+                p.drawArc(QRectF(9, 5, 7, 10), -60 * 16, 120 * 16);
+                p.drawArc(QRectF(10, 2, 9, 16), -60 * 16, 120 * 16);
+            } else {
+                p.drawLine(14, 8, 19, 13);
+                p.drawLine(14, 13, 19, 8);
+            }
+            break;
+        case CloseChannel:
+            p.drawLine(4, 4, 16, 16);
+            p.drawLine(4, 16, 16, 4);
+            break;
         case AlarmPicture:
             p.drawRoundedRect(QRectF(1.5, 3, 17, 14), 2, 2);
             p.drawPolyline(QPolygonF{{2, 14}, {7, 9}, {12, 14}, {14, 12}, {18, 16}});
@@ -199,6 +228,10 @@ class Tile final : public QWidget {
         connect(&expiry, &QTimer::timeout, this, &Tile::clearResults);
         connect(&channel, &Channel::frame, this, [this](const QImage &image) {
             lastImage.start();
+#ifdef Q_OS_WIN
+            if (rateTimer.isActive())
+                frameBytes += channel.previewFrameBytes();
+#endif
             if (picture.isNull()) {
                 began = QDateTime::currentMSecsSinceEpoch();
                 failures = 0;
@@ -216,10 +249,21 @@ class Tile final : public QWidget {
             update();
         });
         connect(&channel, &Channel::ended, this, [this] {
+#ifdef Q_OS_WIN
+            resetOverlay();
+#endif
             picture = {};
             clearResults();
             update();
         });
+#ifdef Q_OS_WIN
+        connect(&rateTimer, &QTimer::timeout, this, [this] {
+            const auto elapsed = rateElapsed.restart();
+            if (elapsed > 0)
+                setRate(QString::number(double(frameBytes) / elapsed, 'f', 1) + " kB/s");
+            frameBytes = 0;
+        });
+#endif
     }
 
     int index() const { return number - 1; }
@@ -242,6 +286,9 @@ class Tile final : public QWidget {
     }
     void stop(Source pending = {}) {
         cancelDrag();
+#ifdef Q_OS_WIN
+        resetOverlay();
+#endif
         acquisition.stop();
         indicator.stop();
         resume.stop();
@@ -314,6 +361,27 @@ class Tile final : public QWidget {
     }
 
     QImage previewFrame() const { return picture; }
+#ifdef Q_OS_WIN
+    bool lightning = false;
+    bool showingRate() const { return rateTimer.isActive(); }
+    void toggleRate() {
+        if (showingRate()) {
+            rateTimer.stop();
+            rateLabel->hide();
+            return;
+        }
+        if (!rateLabel) {
+            rateLabel = new QLabel(this);
+            rateLabel->setObjectName("videoPreviewRate");
+            rateLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
+            rateLabel->setStyleSheet("background:rgba(0,0,0,175);color:white;padding:1px 4px;");
+        }
+        frameBytes = 0;
+        rateElapsed.start();
+        setRate("… kB/s");
+        rateTimer.start(1000);
+    }
+#endif
     Channel channel;
     Source::Mode input = Source::Tcp;
     Source retrySource, pausedSource, queuedSource;
@@ -336,6 +404,13 @@ class Tile final : public QWidget {
     std::function<bool(QDropEvent *, bool)> external;
 
   protected:
+#ifdef Q_OS_WIN
+    void resizeEvent(QResizeEvent *event) override {
+        QWidget::resizeEvent(event);
+        if (showingRate())
+            setRate(rateLabel->text());
+    }
+#endif
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.fillRect(rect(), picture.isNull() ? QColor("#43484f") : QColor("#090a0d"));
@@ -538,7 +613,108 @@ class Tile final : public QWidget {
     qint64 began = 0;
     QTimer expiry;
     QJsonObject overlay;
+#ifdef Q_OS_WIN
+    QTimer rateTimer;
+    QElapsedTimer rateElapsed;
+    qint64 frameBytes = 0;
+    QLabel *rateLabel = nullptr;
+
+    void resetOverlay() {
+        lightning = false;
+        if (showingRate())
+            toggleRate();
+    }
+    void setRate(const QString &text) {
+        rateLabel->setText(text);
+        rateLabel->adjustSize();
+        rateLabel->move(width() - rateLabel->width() - 5, height() - rateLabel->height() - 5);
+        rateLabel->setVisible(width() >= rateLabel->width() + 10 && height() >= rateLabel->height() + 40);
+    }
+#endif
 };
+
+#ifdef Q_OS_WIN
+// Only the video under the pointer owns the strip. It never participates in
+// the tile layout or appears in snapshots, which read the decoded frame.
+class FlowPanel final : public QFrame {
+  public:
+    explicit FlowPanel(QWidget *parent) : QFrame(parent) {
+        setObjectName("flowPanel");
+        setAttribute(Qt::WA_NoMousePropagation);
+        setStyleSheet("#flowPanel {background:rgba(25,30,38,225); border-radius:4px;}");
+        hide();
+        dismiss.setSingleShot(true);
+        connect(&dismiss, &QTimer::timeout, this, [this] {
+            if (!underMouse())
+                hide();
+        });
+    }
+    void watch(Tile *tile) {
+        tile->setMouseTracking(true);
+        tile->installEventFilter(this);
+        connect(&tile->channel, &Channel::ended, this, [this, tile] {
+            if (target == tile)
+                hide();
+        });
+    }
+    GlyphButton *add(int icon, const char *id, const QString &label) {
+        auto *button = new GlyphButton(icon, label, this);
+        button->setObjectName(id);
+        button->setFocusPolicy(Qt::NoFocus);
+        buttons.append(button);
+        return button;
+    }
+    QList<GlyphButton *> buttons;
+    Tile *target = nullptr;
+    std::function<void()> refresh;
+
+  private:
+    void display(Tile *tile) {
+        const int n = buttons.size();
+        const int columns = tile->width() >= n * 20 + 12 ? n : (n + 1) / 2;
+        const int rows = columns == n ? 1 : 2;
+        const int side = qMin(24, (tile->width() - 12) / columns);
+        if (side < 20 || tile->height() < rows * side + 24)
+            return hide();
+        if (target != tile) {
+            target = tile;
+            setParent(tile);
+        }
+        const int width = columns * side + 4;
+        setGeometry(tile->width() - width - 4, 4, width, rows * side + 4);
+        for (int i = 0; i < n; ++i) {
+            buttons[i]->setFixedSize(side, side);
+            buttons[i]->move(2 + side * (i % columns), 2 + side * (i / columns));
+        }
+        refresh();
+        show();
+        raise();
+        dismiss.start(2200);
+    }
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        auto *tile = static_cast<Tile *>(watched);
+        const auto type = event->type();
+        if (type == QEvent::Enter || type == QEvent::MouseMove) {
+            if ((type != QEvent::MouseMove || !static_cast<QMouseEvent *>(event)->buttons()) &&
+                !QApplication::activeModalWidget() && !QApplication::activePopupWidget() &&
+                tile->isVisible() && !tile->idle()) {
+                if (tile != target || !isVisible())
+                    display(tile);
+                else
+                    dismiss.start(2200);
+            }
+        } else if (tile == target && isVisible()) {
+            if (type == QEvent::Resize)
+                display(tile);
+            else if (type == QEvent::Leave || type == QEvent::Hide || type == QEvent::WindowDeactivate ||
+                     type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick)
+                hide();
+        }
+        return false;
+    }
+    QTimer dismiss;
+};
+#endif
 
 QString defaultFolder() {
     QString dir = QStandardPaths::writableLocation(QStandardPaths::MoviesLocation);
@@ -929,8 +1105,47 @@ struct VideoPage::Impl {
         QObject::connect(end, &QToolButton::clicked, page, &VideoPage::stopCurrent);
         QObject::connect(full, &QToolButton::clicked, page, &VideoPage::fullscreenRequested);
 
+#ifdef Q_OS_WIN
+        flow = new FlowPanel(monitor);
+        flowMarker = flow->add(Lightning, "btnCalcEnergy",
+                               ui::english() ? "Local marker only. No energy calculation."
+                                             : "仅切换本地闪电标记，不计算能量");
+        // The bottom strip owns btnShowAlarmImage (global). This entry is per channel.
+        flowAlarm = flow->add(AlarmPicture, "btnFlowAlarmImage", "显示报警图");
+        flowPhoto = flow->add(Camera, "btnFlowSnap", "抓图");
+        flowRecord = flow->add(Record, "btnFlowVideo", "录像");
+        flowRate = flow->add(PreviewRate, "btnVideoRate",
+                             ui::english() ? "Local preview data rate (kB/s)" : "本地预览画面数据量（kB/s）");
+        flowSound = flow->add(ChannelAudio, "btnFlowSound", "接收本路音频");
+        flowClose = flow->add(CloseChannel, "btnFlowClose", "停止当前通道");
+        flowRecord->setCheckable(true);
+        flowMarker->setCheckable(true);
+        flowRate->setCheckable(true);
+        flowSound->setCheckable(true);
+        flow->refresh = [this] { syncFlow(); };
+        for (auto *button : flow->buttons) {
+            QObject::connect(button, &QAbstractButton::pressed, page, [this, button] {
+                auto *tile = flow->target;
+                if (!tile || !flow->isVisible())
+                    return;
+                press = {button, tile, tile->index(), selected(), tile->generation,
+                         tile->channel.recording(), tile->channel.source().audio};
+            });
+            QObject::connect(button, &QAbstractButton::clicked, page, [this, button] {
+                const auto before = press;
+                press = {};
+                if (before.button == button)
+                    activateFlow(before);
+                if (flow->isVisible())
+                    syncFlow();
+            });
+        }
+#endif
         for (int i = 0; i < VideoPage::ChannelCount; ++i) {
             auto *tile = new Tile(i + 1, monitor);
+#ifdef Q_OS_WIN
+            flow->watch(tile);
+#endif
             tiles.append(tile);
             tile->input = defaultRtsp();
             QObject::connect(&tile->queued, &QTimer::timeout, tile, [this, tile] {
@@ -1504,12 +1719,106 @@ struct VideoPage::Impl {
             QString("通道 %1 已开始数据采集，每 %2 秒保存一帧").arg(tile->index() + 1).arg(sec),
             tile->index() + 1);
     }
-    bool canDrop(Tile *tile) const {
+    bool canUseTile(Tile *tile) const {
         return !stoppingAll && !tile->paused() && !tile->queued.isActive() && !settings->isVisible() &&
                !QApplication::activeModalWidget() && tabs->currentIndex() == 0 && tile->isVisible() &&
-               !tile->starting && !tile->stopping && (!allowDrag || allowDrag());
+               !tile->starting && !tile->stopping;
     }
+    bool canDrop(Tile *tile) const { return canUseTile(tile) && (!allowDrag || allowDrag()); }
     bool canMove(Tile *tile) const { return canDrop(tile) && tile == tiles[selected()] && !tile->idle(); }
+#ifdef Q_OS_WIN
+    struct FlowPress {
+        GlyphButton *button = nullptr;
+        Tile *tile = nullptr;
+        int index = -1, selection = -1;
+        quint64 generation = 0;
+        bool recording = false, audio = false;
+    } press;
+    FlowPanel *flow = nullptr;
+    GlyphButton *flowMarker, *flowAlarm, *flowPhoto, *flowRecord, *flowRate, *flowSound, *flowClose;
+
+    void syncFlow() {
+        auto *tile = flow->target;
+        if (!tile || tile->idle() || !tile->isVisible())
+            return flow->hide();
+        auto &input = tile->channel;
+        // Only a channel switch, teardown or audio reconnect needs to touch
+        // the linked device. Keep current-channel tools aligned with the strip.
+        const bool canSwitch = canDrop(tile);
+        const bool allowed = canSwitch || (tile == tiles[selected()] && canUseTile(tile));
+        flowMarker->setEnabled(allowed && input.ready());
+        flowMarker->setChecked(tile->lightning);
+        flowRate->setEnabled(allowed && input.ready());
+        flowRate->setChecked(tile->showingRate());
+        flowAlarm->setEnabled(allowed);
+        flowPhoto->setEnabled(allowed && input.ready());
+        flowRecord->setEnabled(allowed && canRecord(input));
+        flowRecord->setChecked(input.recording());
+        flowRecord->setToolTip(recordTip(input));
+        flowRecord->setAccessibleName(flowRecord->toolTip());
+        flowSound->setEnabled(canSwitch && canChangeAudio(input));
+        flowSound->setChecked(input.source().audio);
+        flowSound->setToolTip(ui::text(input.source().audio ? "停止接收本路音频" : "接收本路音频"));
+        flowSound->setAccessibleName(flowSound->toolTip());
+        flowClose->setEnabled(canSwitch);
+    }
+    void activateFlow(const FlowPress &before) {
+        auto *tile = before.tile;
+        const bool switching = before.index != before.selection;
+        const bool needsGuard = switching || before.button == flowSound || before.button == flowClose;
+        const auto valid = [&] {
+            return tile->generation == before.generation && tile->index() == before.index &&
+                   (needsGuard ? canDrop(tile) : canUseTile(tile)) && !tile->idle() &&
+                   tile->channel.recording() == before.recording &&
+                   tile->channel.source().audio == before.audio;
+        };
+        // A press must not follow a source replacement, layout swap or patrol
+        // switch. Selection itself may synchronously invoke workbench handlers.
+        if (!flow->isVisible() || flow->target != tile || before.selection != selected() || !valid())
+            return;
+        if (switching)
+            tile->select();
+        if (tiles[selected()] != tile || !valid())
+            return;
+        if (before.button == flowMarker && tile->channel.ready())
+            tile->lightning = !tile->lightning;
+        else if (before.button == flowRate && tile->channel.ready())
+            tile->toggleRate();
+        else if (before.button == flowAlarm) {
+            flow->hide();
+            emit page->showChannelAlarmImage(before.index + 1);
+        } else if (before.button == flowPhoto)
+            photo->click();
+        else if (before.button == flowRecord && canRecord(tile->channel))
+            rec->click();
+        else if (before.button == flowSound && canChangeAudio())
+            changeAudio(!before.audio);
+        else if (before.button == flowClose && stopGlyph->isEnabled()) {
+            flow->hide();
+            confirmStop(tile, false);
+        }
+    }
+#endif
+    void confirmStop(Tile *tile, bool dragged) {
+        const int from = tile->index();
+        const auto generation = tile->generation;
+        const auto recording = tile->channel.recording();
+        const auto text = ui::english()
+                              ? QString("Stop channel %1 and disconnect its linked controls?%2")
+                                    .arg(from + 1)
+                                    .arg(recording ? " Recording will also stop." : "")
+                              : QString("停止通道 %1 并断开关联控制？%2")
+                                    .arg(from + 1)
+                                    .arg(recording ? "正在进行的录像也将结束。" : "");
+        if (QMessageBox::question(page, ui::text(dragged ? "拖出监控区" : "停止当前通道"), text,
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes ||
+            !canMove(tile) || tile->generation != generation || tile->index() != from ||
+            (!recording && tile->channel.recording()))
+            return;
+        emit page->dragStopped(from + 1);
+        if (tile == tiles[selected()] && tile->generation == generation)
+            page->stopCurrent();
+    }
     Tile *tileAt(QPoint p) const {
         for (auto *tile : tiles)
             if (tile->isVisible() && tile->rect().contains(tile->mapFromGlobal(p)))
@@ -1525,17 +1834,7 @@ struct VideoPage::Impl {
             // The gutters between pictures should never be interpreted as a request to stop.
             if (grid->geometry().contains(tile->parentWidget()->mapFromGlobal(p)))
                 return;
-            const auto generation = tile->generation;
-            const auto text = QString("停止通道 %1 并断开关联控制？%2")
-                                  .arg(from + 1)
-                                  .arg(tile->channel.recording() ? "正在进行的录像也将结束。" : "");
-            if (QMessageBox::question(page, "拖出监控区", text, QMessageBox::Yes | QMessageBox::No,
-                                      QMessageBox::No) != QMessageBox::Yes ||
-                !canMove(tile) || tile->generation != generation || tile->index() != from)
-                return;
-            emit page->dragStopped(from + 1);
-            if (tile == tiles[selected()] && tile->generation == generation)
-                page->stopCurrent();
+            confirmStop(tile, true);
             return;
         }
         if (other == tile || !canDrop(other))
@@ -1615,9 +1914,22 @@ struct VideoPage::Impl {
             tile->channel.setSound(level);
     }
 
-    bool canChangeAudio() const {
-        return current().ready() && current().source().mode != Source::Demo && !current().recording();
+    bool canRecord(const Channel &channel) const {
+        return channel.source().mode != Source::Local && !channel.continuous() &&
+               (channel.recording() || (channel.ready() && manualRecordingAllowed()));
     }
+    QString recordTip(const Channel &channel) const {
+        return ui::text(channel.continuous()  ? "自动录像中，请在视频设置中关闭"
+                        : channel.automatic() ? "结束短录"
+                        : channel.recording() ? "结束录像"
+                        : !manualRecordingAllowed() ? "请先关闭告警短录和自动录像，再开始手动录像"
+                        : ui::english()       ? "Record"
+                                              : "录像");
+    }
+    static bool canChangeAudio(const Channel &channel) {
+        return channel.ready() && channel.source().mode != Source::Demo && !channel.recording();
+    }
+    bool canChangeAudio() const { return canChangeAudio(current()); }
     QString audioKey(const Source &source) const {
         const auto identity =
             QUrl(source.location).toEncoded(QUrl::RemoveUserInfo | QUrl::RemoveQuery | QUrl::RemoveFragment);
@@ -1877,16 +2189,9 @@ struct VideoPage::Impl {
         stop->setEnabled(busy);
         stopGlyph->setEnabled(busy);
         photo->setEnabled(current().ready());
-        const bool manual = manualRecordingAllowed();
-        rec->setEnabled(current().source().mode != Source::Local && !current().continuous() &&
-                        (current().recording() || (current().ready() && manual)));
+        rec->setEnabled(canRecord(current()));
         rec->setChecked(current().recording());
-        rec->setToolTip(ui::text(current().continuous()  ? "自动录像中，请在视频设置中关闭"
-                                 : current().automatic() ? "结束短录"
-                                 : current().recording() ? "结束录像"
-                                 : !manual               ? "请先关闭告警短录和自动录像，再开始手动录像"
-                                 : ui::english()         ? "Record"
-                                                         : "录像"));
+        rec->setToolTip(recordTip(current()));
         sound->setChannel(canChangeAudio(), current().source().audio && busy, current().recording());
         sound->setInfo(!current().ready()                        ? "请先接入视频"
                        : current().source().mode == Source::Demo ? "合成源没有音轨"
@@ -1920,6 +2225,10 @@ struct VideoPage::Impl {
                 ? ui::text("停止轮巡")
                 : ui::text("轮巡已接入通道，每 %1 秒切换当前通道和关联设备").arg(patrolSeconds->value()));
         summary->setText(ui::text("预览 %1  ·  录像 %2").arg(playing).arg(recording));
+#ifdef Q_OS_WIN
+        if (flow && flow->isVisible())
+            syncFlow();
+#endif
     }
 
     void doAlarm() {

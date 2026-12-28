@@ -58,12 +58,13 @@ class AlarmRow final : public QStyledItemDelegate {
 class AlarmCanvas final : public QWidget {
   public:
     QImage picture;
+    QString emptyMessage;
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.fillRect(rect(), QColor("#10161d"));
         if (picture.isNull()) {
             p.setPen(Qt::white);
-            p.drawText(rect(), Qt::AlignCenter, ui::text("等待设备告警图"));
+            p.drawText(rect(), Qt::AlignCenter | Qt::TextWordWrap, emptyMessage);
             return;
         }
         QRect bounds({}, picture.size().scaled(size(), Qt::KeepAspectRatio));
@@ -210,6 +211,7 @@ void AlarmQueue::display(int row) {
     const auto *item = list->item(row, 1);
     QString info;
     canvas->picture = {};
+    canvas->emptyMessage = ui::text("等待设备告警图");
     if (time && item) {
         const auto *picture = cache.object(time->data(ImageRole).toULongLong());
         canvas->picture = picture ? *picture : item->icon().pixmap(196, 128).toImage();
@@ -236,6 +238,31 @@ void AlarmQueue::showLatest() {
     window->raise();
     window->activateWindow();
 }
+
+#ifdef Q_OS_WIN
+void AlarmQueue::showChannel(int channel) {
+    if (channel < 1)
+        return;
+    // Pin this image, just as if the user had opened its row. Unrelated
+    // incoming alarms must not replace it, including an empty result.
+    following = false;
+    int row = 0;
+    for (; row < list->rowCount(); ++row) {
+        const auto *time = list->item(row, 0);
+        if (time && time->data(ChannelRole).toInt() == channel && time->data(ImageRole).isValid())
+            break;
+    }
+    display(row);
+    window->setWindowTitle(channelName(channel) + " · " + ui::text("最新告警图"));
+    if (row == list->rowCount()) {
+        canvas->emptyMessage = ui::english() ? "No alarm image for this channel." : "本通道暂无告警图片";
+        canvas->update();
+    }
+    window->show();
+    window->raise();
+    window->activateWindow();
+}
+#endif
 
 void AlarmQueue::activate(int row, int) {
     const auto *item = list->item(row, 0);

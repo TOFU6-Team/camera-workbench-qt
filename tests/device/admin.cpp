@@ -36,6 +36,145 @@ class OpenFolderProbe final : public QObject {
     }
 };
 
+#ifdef Q_OS_WIN
+static int checkProfileTree(const QString &path) {
+    Store store(path);
+    Profile p;
+    p.name = "Tree camera";
+    p.group = "Laboratory";
+    p.kind = "IPC";
+    p.ip = "127.0.0.1";
+    CHECK(store.error.isEmpty() && store.save(p));
+    p = store.profiles().value(0);
+    CHECK(p.id);
+    Workbench w(store, 0, true);
+    w.show();
+    qApp->processEvents();
+    auto *tree = w.findChild<QTreeWidget *>("deviceTree");
+    auto *search = w.findChild<QLineEdit *>("deviceSearch");
+    auto *quick = w.findChild<QPushButton *>("quickAccess");
+    auto *messages = w.findChild<QTableWidget *>("monitorMessages");
+    auto *session = w.findChild<QLabel *>("currentSession");
+    CHECK(tree && search && quick && messages && session);
+    auto camera = [&] { return tree->findItems(p.name, Qt::MatchContains | Qt::MatchRecursive).value(0); };
+    auto group = [&] { return tree->findItems(p.group, Qt::MatchExactly | Qt::MatchRecursive).value(0); };
+    CHECK(camera() && group() && camera()->parent() == group() && camera()->childCount() == 2);
+    tree->setCurrentItem(group());
+    camera()->setExpanded(false);
+    group()->setExpanded(false);
+    store.devicesChanged();
+    CHECK(group() && tree->currentItem() == group() && !group()->isExpanded() && !camera()->isExpanded());
+    tree->topLevelItem(0)->setExpanded(false);
+    search->setText("camera");
+    CHECK(tree->topLevelItem(0)->isExpanded() && group()->isExpanded() && camera()->isExpanded());
+    search->setText("no such device");
+    CHECK(!camera() && !group());
+    search->clear();
+    CHECK(!tree->topLevelItem(0)->isExpanded() && tree->currentItem() == group() &&
+          !group()->isExpanded() && !camera()->isExpanded());
+    tree->expandAll();
+    qInfo() << "PASS Windows device tree restores collapsed rows and group selection after search";
+
+    const auto prefix = QString("access/profile-%1/").arg(p.id);
+    QSettings prefs;
+    auto cleanup = qScopeGuard([&] { prefs.remove(prefix); });
+    prefs.setValue(prefix + "video", false);
+    prefs.setValue(prefix + "data", false);
+    // Even a regression on a direct stream command must stop at a cancelled editor.
+    prefs.setValue(prefix + "auth", true);
+    auto execute = [&](const QString &action, int expected, std::function<bool()> change = {}) {
+        int choice = -1;
+        bool clicked = false;
+        QTimer cancel;
+        QObject::connect(&cancel, &QTimer::timeout, &w, [&] {
+            auto *dlg = qobject_cast<QDialog *>(qApp->activeModalWidget());
+            if (!dlg)
+                return;
+            auto *stream = dlg->findChild<QComboBox *>("accessStream");
+            auto matches = [&](const char *key, bool selected) {
+                auto *box = dlg->findChild<QCheckBox *>(key);
+                return box && box->isChecked() == selected;
+            };
+            auto *name = dlg->findChild<QLineEdit *>("accessName");
+            bool valid = stream && name && name->text() == p.name && matches("accessControl", true) &&
+                         matches("accessData", false) && matches("accessVideo", false) &&
+                         matches("accessStartup", false);
+            choice = valid ? stream->currentIndex() : -2;
+            dlg->reject();
+        });
+        cancel.start(25);
+        if (action.isEmpty()) {
+            quick->click();
+            return choice == expected;
+        }
+        auto *row = tree->currentItem();
+        if (!row)
+            return false;
+        tree->scrollToItem(row);
+        const auto pos = tree->visualItemRect(row).center();
+        if (tree->itemAt(pos) != row)
+            return false;
+        QTimer::singleShot(20, &cancel, [&] {
+            auto *menu = qobject_cast<QMenu *>(qApp->activePopupWidget());
+            if (!menu)
+                return;
+            auto *item = menu->findChild<QAction *>(action);
+            if (item && item->isEnabled() && (!change || change())) {
+                clicked = true;
+                item->trigger();
+            }
+            menu->close();
+        });
+        QContextMenuEvent event(QContextMenuEvent::Mouse, pos, tree->viewport()->mapToGlobal(pos));
+        qApp->sendEvent(tree->viewport(), &event);
+        return clicked && choice == expected;
+    };
+    for (int sub : {1, 0}) {
+        prefs.setValue(prefix + "sub", !sub);
+        tree->setCurrentItem(camera()->child(sub));
+        search->setText(sub ? p.name : p.ip);
+        store.devicesChanged();
+        CHECK(tree->currentItem() == camera()->child(sub));
+        CHECK(execute({}, sub) && execute("treeAccess", sub));
+        search->clear();
+        tree->setCurrentItem(camera());
+        CHECK(execute({}, !sub) && execute("treeAccess", !sub));
+        CHECK(Access::from(store, p).sub == !sub && !Access::from(store, p).video);
+    }
+    qInfo() << "PASS Windows quick and context access preserve stream choice and disabled auto-preview";
+
+    Store writer(path);
+    CHECK(writer.error.isEmpty());
+    const auto original = session->text();
+    for (const QString key : {"treeMain", "treeSub", "treeAccess", "treeConfig", "treeTofu", "treeOnvif"}) {
+        CHECK(camera() && camera()->childCount() == 2);
+        tree->setCurrentItem(camera()->child(1));
+        // The monitor's rolling log can already be at its row limit.
+        const QPersistentModelIndex previous(messages->model()->index(0, 1));
+        CHECK(execute(key, -1, [&] {
+            if (key == "treeOnvif")
+                return store.remove(p.id);
+            auto copy = p;
+            if (key == "treeConfig" || key == "treeSub") {
+                copy.enabled = false;
+                return store.save(copy);
+            }
+            // This session cannot notify the visible tree of the changed profile.
+            copy.note = "edited elsewhere";
+            return writer.save(copy);
+        }));
+        CHECK(previous.row() != 0 && messages->item(0, 1) &&
+              messages->item(0, 1)->text() == "设备档案已改变，请重新选择。" &&
+              session->text() == original && tree->isVisible());
+        if (key != "treeOnvif")
+            CHECK(store.save(p));
+    }
+    CHECK(!camera());
+    qInfo() << "PASS Windows six stale device menu actions rejected after edit, disable or removal";
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -57,6 +196,7 @@ int main(int argc, char **argv) {
     CHECK(monitorKeyChecks(out));
 #ifdef Q_OS_WIN
     CHECK(checkWindowsJournalViews(temp.path()));
+    CHECK(checkProfileTree(temp.filePath("tree.sqlite")) == 0);
 #endif
     {
         // These two suites exercise raw rows. Device-day deletion has its

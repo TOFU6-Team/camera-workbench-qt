@@ -5,6 +5,7 @@
 #include <functional>
 
 class Store;
+struct Profile;
 class QLabel;
 class QPushButton;
 class QProgressBar;
@@ -31,6 +32,8 @@ class DeviceTestPanel final : public QWidget {
         QString name, address, kind;
         bool enabled;
         int control, data;
+        QByteArray profileStamp;
+        static Device fromProfile(const Profile &profile);
         bool matches(const Device &other) const;
     };
     enum class Verdict { Pass, Fail, Unknown };
@@ -63,6 +66,7 @@ class DeviceTestPanel final : public QWidget {
     std::function<bool()> canTest;
 
     const Device *selection() const;
+    bool confirmSelection();
     const Run *latest(bool practice) const;
     void reload();
     void updateView();

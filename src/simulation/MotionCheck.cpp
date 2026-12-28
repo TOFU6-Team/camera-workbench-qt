@@ -18,6 +18,11 @@ MotionCheck::MotionCheck(SimDevice &device, std::function<bool()> permitted, QOb
     timeout.setSingleShot(true);
     connect(&timeout, &QTimer::timeout, this, [this] { fail(ui::text("仿真应答超时")); });
     connect(&device, &QObject::destroyed, this, [this] { fail(ui::text("仿真连接已断开")); });
+    connect(&device, &SimDevice::motionReceived, this, [this](const QByteArray &command, bool accepted) {
+        // Only the owner of the exclusive motion session can send an accepted stop.
+        if (stage == Draining && accepted && command == stopPacket)
+            finishStop();
+    });
     connect(&session, &CameraWire::Session::ended, this, [this] { fail(ui::text("仿真连接已断开")); });
     connect(&session, &CameraWire::Session::response, this, &MotionCheck::receive);
     connect(&session, &CameraWire::Session::online, this, [this] {
@@ -29,7 +34,11 @@ MotionCheck::MotionCheck(SimDevice &device, std::function<bool()> permitted, QOb
     });
 }
 
-MotionCheck::~MotionCheck() { cancel(); }
+MotionCheck::~MotionCheck() {
+    cancel();
+    if (stage == Draining)
+        finishStop();
+}
 
 bool MotionCheck::isolated() const {
     // controlAllowed alone also permits normal operation outside simulation.
@@ -39,6 +48,8 @@ bool MotionCheck::isolated() const {
 }
 
 void MotionCheck::start() {
+    if (stage == Draining)
+        return emit failed(ui::text("请先接入空闲的虚拟相机"));
     if (stage != Idle)
         return;
     stage = Connecting;
@@ -52,24 +63,39 @@ void MotionCheck::start() {
 }
 
 void MotionCheck::cancel() {
-    if (stage == Idle)
+    if (stage == Idle || stage == Draining)
         return;
     const bool stopSent = stage == StopAck;
     const bool stopping = !stopPacket.isEmpty() && isolated() && session.ready();
+    timeout.stop();
+    if (!stopping) {
+        stage = Idle;
+        stopPacket.clear();
+        return session.cancel();
+    }
+    // On Windows, closing with an unread move reply can discard a flushed stop.
+    // Keep this loopback session until the simulator parses the stop. A lost
+    // peer still releases the reservation and restores the pose on disconnect.
+    stage = Draining;
+    timeout.start(500);
+    if (stopSent) {
+        if (!server->motionActive())
+            finishStop();
+    } else if (!session.control(stopPacket) && stage == Draining) {
+        finishStop();
+    }
+}
+
+void MotionCheck::finishStop() {
     stage = Idle;
     timeout.stop();
-    // Bypass an outstanding move acknowledgement, but never duplicate a stop
-    // already sent by sample(). Peer teardown also rolls back the simulated pose.
-    if (stopping && !stopSent)
-        session.control(stopPacket);
     stopPacket.clear();
-    if (stopping)
-        session.cancelAfterWrite();
-    else
-        session.cancel();
+    session.cancelAfterWrite();
 }
 
 void MotionCheck::fail(const QString &reason) {
+    if (stage == Draining)
+        return finishStop();
     if (stage == Idle)
         return;
     cancel();
@@ -139,7 +165,7 @@ void MotionCheck::presetReply() {
 }
 
 void MotionCheck::receive(int code, const QByteArray &data, const QString &issue) {
-    if (stage == Idle)
+    if (stage == Idle || stage == Draining)
         return;
     if (!isolated() || !allowed())
         return fail(ui::text("仿真会话或云台状态已变化"));

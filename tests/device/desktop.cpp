@@ -299,6 +299,43 @@ int main(int argc, char **argv) {
         dialog->close();
         VERIFY(use("showDeviceTest") && dialog->isVisible() && records->rowCount() == 20 &&
                steps->item(1, 0)->checkState() == Qt::Unchecked && progress->value() == 5);
+        VERIFY(use("deviceTestStart") && use("deviceTestPass"));
+        auto changed = item;
+        changed.ipcType = "Littro-IPC";
+        VERIFY(store.save(changed));
+        VERIFY(devices->isEnabled() && !progress->value() && summary->item(3, 1)->text() == "已停止" &&
+               summary->item(3, 2)->text() == "1" && summary->item(3, 5)->text() == "4" &&
+               !use("deviceTestPass") && steps->item(0, 3)->text() == "—");
+        {
+            Store peer(store.db.databaseName());
+            changed.main = "rtsp://127.0.0.1/test-primary";
+            VERIFY(peer.error.isEmpty() && peer.save(changed) && use("deviceTestStart"));
+            VERIFY(devices->isEnabled() && summary->rowCount() == 4 && status->text().contains("重新选择"));
+            VERIFY(use("deviceTestStart") && use("deviceTestPass"));
+            changed.sub = "rtsp://127.0.0.1/test-secondary";
+            VERIFY(peer.save(changed) && use("deviceTestFail"));
+            VERIFY(devices->isEnabled() && !progress->value() && summary->item(4, 1)->text() == "已停止" &&
+                   summary->item(4, 2)->text() == "1" && summary->item(4, 5)->text() == "4" &&
+                   records->item(records->rowCount() - 1, 2)->text() == "停止测试");
+        }
+        VERIFY(store.save(item) && summary->rowCount() == 5 && summary->item(2, 1)->text() == "异常");
+        {
+            auto other = item;
+            other.id = 0;
+            other.name = "临时档案";
+            other.ip = "127.0.0.2";
+            VERIFY(store.save(other) && devices->rowCount() == 2);
+            const int row = devices->item(0, 0)->text() == other.name ? 0 : 1;
+            devices->selectRow(row);
+            Store peer(store.db.databaseName());
+            VERIFY(peer.remove(devices->item(row, 0)->data(Qt::UserRole).toInt()));
+            VERIFY(use("deviceTestStart") && !start->isEnabled() && devices->rowCount() == 1 &&
+                   devices->selectionModel()->selectedRows().isEmpty() && summary->rowCount() == 5);
+            VERIFY(use("deviceTestRefresh") && !start->isEnabled());
+            devices->selectRow(0);
+            VERIFY(start->isEnabled());
+        }
+        qInfo() << "PASS checklist rejects changed type and external stream edits without mixing results";
         dialog->close();
         qInfo() << "PASS manual device checklist, empty store, verdicts, stop and reopen";
         qInfo() << "PASS Windows 10 manual device checks, 5 selected, original IDs, progress and restart";

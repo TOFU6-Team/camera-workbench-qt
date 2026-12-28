@@ -21,7 +21,7 @@ class MotionCheck final : public QObject {
 
   private:
     enum Stage {
-        Idle, Connecting, Serial, Baseline, MoveAck, Moving, StopAck, Stationary,
+        Idle, Connecting, Serial, Baseline, MoveAck, Moving, StopAck, Stationary, Draining,
         SetAck, PanAck, TiltAck, RatioAck, Offset, RecallAck, Recalled, RemoveAck
     };
     Stage stage = Idle;
@@ -37,6 +37,7 @@ class MotionCheck final : public QObject {
     QString displacement, errors;
     bool exact = false;
     bool isolated() const;
+    void finishStop();
     void fail(const QString &reason);
     void move();
     void presetRequest(Stage next, const QByteArray &command);

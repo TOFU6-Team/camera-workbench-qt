@@ -23,6 +23,53 @@
 #include "device/DeviceWire.h"
 
 namespace {
+// Rows are rebuilt on every profile change. Keep only stable keys, never
+// pointers into the previous tree. Search results expand temporarily.
+class ProfileTree final : public QTreeWidget {
+  public:
+    struct Selection {
+        int id = 0, stream = -1;
+        QString group;
+        bool root = false;
+    };
+    Selection remember(bool filtering) {
+        Selection current;
+        if (auto *row = currentItem()) {
+            current.id = row->data(0, Qt::UserRole).toInt();
+            current.stream = media::treeStream(row);
+            current.root = !row->parent();
+            if (!current.id && !current.root)
+                current.group = row->text(0);
+        }
+        if (!filtered) {
+            beforeSearch = current;
+            foldedGroups.clear();
+            foldedDevices.clear();
+            for (QTreeWidgetItemIterator it(this); *it; ++it) {
+                auto *item = *it;
+                if (!item->parent())
+                    rootFolded = !item->isExpanded();
+                else if (!item->isExpanded() && item->childCount()) {
+                    if (item->type() == media::CameraRow)
+                        foldedDevices.insert(item->data(0, Qt::UserRole).toInt());
+                    else
+                        foldedGroups.insert(item->text(0));
+                }
+            }
+        } else if (!filtering && (!currentItem() || !currentItem()->isSelected()))
+            current = beforeSearch;
+        filtered = filtering;
+        return current;
+    }
+    QSet<QString> foldedGroups;
+    QSet<int> foldedDevices;
+    bool rootFolded = false;
+
+  private:
+    bool filtered = false;
+    Selection beforeSearch;
+};
+
 // Keep navigation and the clock visible when there is no room for the title.
 class HeaderText final : public QLabel {
   public:
@@ -761,7 +808,7 @@ QWidget *Workbench::buildDevices() {
     search->setClearButtonEnabled(true);
     search->setObjectName("deviceSearch");
     body->addWidget(search);
-    tree = new QTreeWidget;
+    tree = new ProfileTree;
     tree->setHeaderHidden(true);
     tree->setDragEnabled(true);
     tree->setDragDropMode(QAbstractItemView::DragOnly);
@@ -801,21 +848,30 @@ QWidget *Workbench::buildDevices() {
 #endif
     });
     connect(tree, &QTreeWidget::customContextMenuRequested, this, [this, selected](const QPoint &pt) {
-        auto p = selected(tree->itemAt(pt));
-        if (!p.id)
+        auto *row = tree->itemAt(pt);
+        const auto p = selected(row);
+        if (!p.id || !p.enabled)
             return;
+        const int stream = media::treeStream(row);
         QMenu options(this);
-        options.addAction("主码流", this, [this, p] { enroll(p, false, 0); });
-        options.addAction("子码流", this, [this, p] { enroll(p, false, 1); });
+        // The menu runs a nested event loop. A refresh can replace the row or
+        // another database session can edit the device while it is open.
+        auto add = [&](const QString &title, const QString &id, auto invoke) {
+            auto *action = options.addAction(title, this, [this, p, invoke] {
+                for (const auto &live : store.profiles())
+                    if (live.id == p.id && live.enabled && live.toJson() == p.toJson())
+                        return invoke(live);
+                report(ui::text("设备档案已改变，请重新选择。"));
+            });
+            action->setObjectName(id);
+        };
+        add("主码流", "treeMain", [this](const Profile &item) { enroll(item, false, 0); });
+        add("子码流", "treeSub", [this](const Profile &item) { enroll(item, false, 1); });
         options.addSeparator();
-        options.addAction("接入设置", this, [this, p] { enroll(p); });
-        options.addAction("设备参数", this, [this, p] { route(p, 0); });
-        options.addAction("48M 管理", this, [this, p] { route(p, 1); });
-        options.addAction("ONVIF 取流", this, [this, p] { route(p, 5); });
-        const QStringList ids = {"treeMain",   "treeSub",  "",         "treeAccess",
-                                 "treeConfig", "treeTofu", "treeOnvif"};
-        for (int i = 0; i < ids.size(); ++i)
-            options.actions().at(i)->setObjectName(ids.at(i));
+        add("接入设置", "treeAccess", [this, stream](const Profile &item) { enroll(item, true, stream); });
+        add("设备参数", "treeConfig", [this](const Profile &item) { route(item, 0); });
+        add("48M 管理", "treeTofu", [this](const Profile &item) { route(item, 1); });
+        add("ONVIF 取流", "treeOnvif", [this](const Profile &item) { route(item, 5); });
         options.exec(tree->viewport()->mapToGlobal(pt));
     });
     auto *buttons = new QGridLayout;
@@ -862,7 +918,7 @@ QWidget *Workbench::buildDevices() {
         const QString host = CameraWire::canonical(search->text());
         if (!host.isEmpty() && p.ip != host)
             p = {};
-        enroll(p);
+        enroll(p, true, p.id ? media::treeStream(tree->currentItem()) : -1);
     });
     connect(search, &QLineEdit::returnPressed, add, &QPushButton::click);
     connect(discover, &QPushButton::clicked, this, &Workbench::lookup);
@@ -971,18 +1027,19 @@ void Workbench::openAlarmRow(int row) {
 }
 
 void Workbench::renderProfiles() {
-    int selected = tree->currentItem() ? tree->currentItem()->data(0, Qt::UserRole).toInt() : 0;
-#ifdef Q_OS_WIN
-    const int selectedStream = media::treeStream(tree->currentItem());
-#endif
+    auto *view = static_cast<ProfileTree *>(tree);
+    const auto term = search->text().trimmed();
+    const bool filtering = !term.isEmpty();
+    const auto selected = view->remember(filtering);
     tree->clear();
     auto *root = new QTreeWidgetItem(tree, {"Network Video"});
     root->setIcon(0, console::symbol(console::Tree));
     root->setFlags(root->flags() & ~Qt::ItemIsDragEnabled);
+    if (selected.root)
+        tree->setCurrentItem(root);
     QMap<QString, QTreeWidgetItem *> groups;
     for (auto &p : store.profiles()) {
-        if (!p.enabled ||
-            !(p.name + " " + p.ip + " " + p.group).contains(search->text().trimmed(), Qt::CaseInsensitive))
+        if (!p.enabled || !(p.name + " " + p.ip + " " + p.group).contains(term, Qt::CaseInsensitive))
             continue;
         auto *parent = root;
         if (!p.group.isEmpty()) {
@@ -990,6 +1047,8 @@ void Workbench::renderProfiles() {
                 groups[p.group] = new QTreeWidgetItem(root, {p.group});
                 groups[p.group]->setIcon(0, console::symbol(console::Network));
                 groups[p.group]->setFlags(groups[p.group]->flags() & ~Qt::ItemIsDragEnabled);
+                if (selected.group == p.group)
+                    tree->setCurrentItem(groups[p.group]);
             }
             parent = groups[p.group];
         }
@@ -998,7 +1057,7 @@ void Workbench::renderProfiles() {
         entry->setData(0, Qt::UserRole, p.id);
         entry->setToolTip(0, p.ip + ui::text("   双击接入，拖到画面选择通道，右键选择码流"));
         entry->setIcon(0, console::symbol(console::Camera));
-        if (p.id == selected)
+        if (p.id == selected.id)
             tree->setCurrentItem(entry);
 #ifdef Q_OS_WIN
         if (p.kind == "IPC") {
@@ -1010,13 +1069,16 @@ void Workbench::renderProfiles() {
                 row->setIcon(0, console::symbol(console::Replay));
                 row->setData(0, Qt::UserRole, p.id);
                 row->setToolTip(0, entry->toolTip(0));
-                if (p.id == selected && stream == selectedStream)
+                if (p.id == selected.id && stream == selected.stream)
                     tree->setCurrentItem(row);
             }
+            entry->setExpanded(filtering || !view->foldedDevices.contains(p.id));
         }
 #endif
     }
-    tree->expandAll();
+    for (auto it = groups.cbegin(); it != groups.cend(); ++it)
+        it.value()->setExpanded(filtering || !view->foldedGroups.contains(it.key()));
+    root->setExpanded(filtering || !view->rootFolded);
 }
 void Workbench::report(const QString &text, bool alarm) {
     auto *view = alarm ? alerts : messages;
@@ -1081,8 +1143,10 @@ void Workbench::enroll(Profile p, bool edit, int stream, bool fromTree) {
         return;
     }
     auto a = Access::from(store, p);
-    if (stream >= 0) {
+    if (stream >= 0)
         a.sub = stream;
+    // A row preselects the stream in the editor without turning on auto-preview.
+    if (stream >= 0 && !edit) {
         a.video = true;
         if (a.device.kind == "NVR") {
             a.control = false;

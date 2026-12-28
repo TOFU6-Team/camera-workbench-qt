@@ -198,9 +198,29 @@ void DeviceTestPanel::hideEvent(QHideEvent *event) {
     QWidget::hideEvent(event);
 }
 
+DeviceTestPanel::Device DeviceTestPanel::Device::fromProfile(const Profile &p) {
+    // Keep historical rows independent of editable stream paths, endpoints and notes.
+    auto snapshot = QJsonDocument(p.toJson()).toJson(QJsonDocument::Compact);
+    return {p.id, p.name, p.ip, p.kind, p.enabled, p.control, p.data,
+            QCryptographicHash::hash(snapshot, QCryptographicHash::Sha256)};
+}
+
 bool DeviceTestPanel::Device::matches(const Device &other) const {
-    return id == other.id && name == other.name && address == other.address && kind == other.kind &&
-           enabled == other.enabled && control == other.control && data == other.data;
+    return id == other.id && profileStamp == other.profileStamp;
+}
+
+bool DeviceTestPanel::confirmSelection() {
+    // Another connection to the workspace does not emit this Store's devicesChanged.
+    if (const auto *selected = selection()) {
+        for (const auto &p : store.profiles())
+            if (p.id == selected->id && selected->matches(Device::fromProfile(p)))
+                return true;
+    }
+    const auto reason = ui::text(recording ? "设备档案已变化，已停止记录。" : "档案已变化，请重新选择设备。");
+    halt(reason);
+    reload();
+    status->setText(reason);
+    return false;
 }
 
 const DeviceTestPanel::Device *DeviceTestPanel::selection() const {
@@ -221,7 +241,9 @@ const DeviceTestPanel::Run *DeviceTestPanel::latest(bool practice) const {
 void DeviceTestPanel::reload() {
     const auto *selected = selection();
     const int previous = selected ? selected->id : -1;
-    int row = 0;
+    // Preselect only on first population. A removed device must never hand
+    // the next Start click to the first remaining row.
+    int row = devices.isEmpty() ? 0 : -1;
     {
         QSignalBlocker block(deviceList);
         devices.clear();
@@ -230,15 +252,17 @@ void DeviceTestPanel::reload() {
             const int i = deviceList->rowCount();
             if (p.id == previous)
                 row = i;
-            devices.append({p.id, p.name, p.ip, p.kind, p.enabled, p.control, p.data});
+            devices.append(Device::fromProfile(p));
             deviceList->insertRow(i);
             cell(deviceList, i, 0, p.name);
             cell(deviceList, i, 1, p.ip);
             cell(deviceList, i, 2, ui::text(p.enabled ? "启用" : "停用"));
             deviceList->item(i, 0)->setData(Qt::UserRole, p.id);
         }
-        if (!devices.isEmpty())
+        if (row >= 0 && !devices.isEmpty())
             deviceList->selectRow(row);
+        else
+            deviceList->setCurrentCell(-1, -1);
     }
     updateView();
 }
@@ -253,6 +277,7 @@ void DeviceTestPanel::updateView() {
     const auto *device = selection();
     if (recording && (!device || !runs.last().device.matches(*device))) {
         halt(ui::text("设备档案已变化，已停止记录。"));
+        status->setText(ui::text("设备档案已变化，已停止记录。"));
         return;
     }
     const bool simulation = recording ? runs.last().practice : check && mode->currentIndex() == 1;
@@ -329,7 +354,7 @@ void DeviceTestPanel::updateView() {
 void DeviceTestPanel::begin(bool practice) {
     const auto *device = selection();
     if (recording || !device || (!practice && checked.isEmpty()) ||
-        (practice && (!check || !isVisible() || !canTest())))
+        (practice && (!check || !isVisible() || !canTest())) || !confirmSelection())
         return;
     // Store physical row IDs, not sequential answer numbers. A later change of
     // the manual checkboxes must never relabel an earlier run.
@@ -355,7 +380,7 @@ void DeviceTestPanel::begin(bool practice) {
 }
 
 void DeviceTestPanel::mark(Verdict answer, const QString &detail) {
-    if (!recording || runs.last().practice != !detail.isEmpty())
+    if (!recording || runs.last().practice != !detail.isEmpty() || !confirmSelection())
         return;
     auto &run = runs.last();
     const int index = run.plan.at(run.answers.size());

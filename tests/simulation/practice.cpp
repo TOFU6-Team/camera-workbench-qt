@@ -13,6 +13,7 @@
 #include "simulation/SimDevice.h"
 #include "tofu/TofuPage.h"
 #include "video/VideoChannel.h"
+#include "video/VideoPage.h"
 #include <QTcpServer>
 #include <QNetworkProxy>
 #include <QStatusBar>
@@ -587,9 +588,58 @@ int main(int argc, char **argv) {
         CHECK(arrived == (QList<QByteArray>{up, stop}) && !accepted.contains(false));
         witness.cancel();
         qInfo() << "PASS exactly one stop on cancel before acknowledgement";
+        // Cancel from the receiver before it has even queued the move reply.
+        // Disconnect alone also stops the simulator, so count the actual packets.
+        auto cancelOnMove = QObject::connect(&server, &SimDevice::motionReceived, &observer,
+                                             [&](const QByteArray &packet, bool ok) {
+            if (packet == up && ok && halt->isEnabled())
+                button("deviceTestStop");
+        });
+        for (int i = 0; i < 3; ++i) {
+            fault->setCurrentIndex(i % 2);
+            CHECK(startCheck() && waitFor([&] { return finished(11 + i, "已停止") && arrived.size() == 2; }));
+            CHECK(observe() && pose == firstPose);
+            CHECK(arrived == (QList<QByteArray>{up, stop}) && accepted == (QList<bool>{true, true}));
+            witness.cancel();
+        }
+        QObject::disconnect(cancelOnMove);
+        qInfo() << "PASS cancellation during move receipt delivers exactly one stop in all three cases";
         dialog->close();
         qInfo() << "PASS simulation-only PTZ, zoom and stops, preset recall and error, position and preset"
                    " rollback, cancel, reject, timeout, disconnect, close, changed endpoint and manual no-send";
+
+        // Exercise the real workbench guard as well as VideoPage's standalone test.
+        // The paired simulator is still logged in, but this tile is a local demo.
+        auto *video = window.findChild<VideoPage *>();
+        auto *configure = window.findChild<QToolButton *>("videoConfigure");
+        auto *source = window.findChild<QComboBox *>("videoMode");
+        auto *snap = window.findChild<QToolButton *>("videoSnapshot");
+        CHECK(video && configure && source && snap && configure->isVisible());
+        video->selectChannel(1);
+        configure->click();
+        source->setCurrentIndex(source->findText("合成源"));
+        CHECK(source->currentText() == "合成源");
+        button("videoStart");
+        CHECK(waitFor([&] { return snap->isEnabled() && !video->previewFrame(1).isNull(); }));
+        auto *tile = video->findChild<QWidget *>("videoTile1");
+        CHECK(tile && tile->isVisible());
+        const QPoint point = tile->rect().center();
+        QEnterEvent enter(point, point, tile->mapToGlobal(point));
+        QApplication::sendEvent(tile, &enter);
+        auto *tools = tile->findChild<QWidget *>("flowPanel");
+        CHECK(tools && tools->isVisible());
+        for (auto id : {"btnCalcEnergy", "btnFlowAlarmImage", "btnFlowSnap", "btnFlowVideo", "btnVideoRate"}) {
+            auto *action = tools->findChild<QToolButton *>(id);
+            CHECK(action && action->isVisible() && action->isEnabled());
+        }
+        const auto selectedGeneration = video->selectedGeneration();
+        auto *rate = tools->findChild<QToolButton *>("btnVideoRate");
+        rate->click();
+        CHECK(rate->isChecked() && video->selectedGeneration() == selectedGeneration &&
+              tofu->connectedPort() == d && !trap.hasPendingConnections());
+        capture(&window, "practice-flow.png");
+        video->stopCurrent();
+        qInfo() << "PASS Windows local preview controls in the paired simulation workbench";
     }
 #endif
     button("stopAll");

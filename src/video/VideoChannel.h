@@ -66,6 +66,12 @@ class Channel final : public QObject {
     qint64 audioBytes() const { return decoded; }
     qint64 outputBytes() const { return sound.bytesSubmitted(); }
     int frameCount() const { return frames; }
+#ifdef Q_OS_WIN
+    // Payload actually published to the local preview, not network or recorder traffic.
+    qsizetype previewFrameBytes() const {
+        return current.rgbPreview() ? lastRgb.sizeInBytes() : lastFrame.size();
+    }
+#endif
     qint64 playbackMs() const;
     qint64 recordingMs() const;
     static QString saveAlarmFrame(const QString &directory, int number, const QByteArray &jpeg);

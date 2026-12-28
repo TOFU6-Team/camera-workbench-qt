@@ -59,6 +59,7 @@ inline constexpr EnglishLabel englishLabels[] = {
     {"档案启用状态，不代表设备在线。", "Profile status only. It does not indicate connectivity."},
     {"已记录 %v / %m", "Recorded %v / %m"},
     {"设备档案已变化，已停止记录。", "Profile changed. Recording stopped."},
+    {"档案已变化，请重新选择设备。", "Profile changed. Select the device again."},
     {"未读到设备，请检查档案后刷新。", "No devices found. Check your profiles and refresh."},
     {"请记录第 %1 项 · %2", "Record item %1 · %2"},
     {"已停止。再次开始将新建一轮记录。", "Stopped. Start again for a new run."},

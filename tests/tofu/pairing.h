@@ -314,9 +314,54 @@ int checkPairedEntry() {
 #ifdef Q_OS_WIN
     auto *format = page.findChild<QAction *>("tofuTvmsTxt");
     VERIFY(format && format->isEnabled() && format->isCheckable() && !format->isChecked());
+    auto checkReports = [&](int base, bool tvms) -> int {
+        const auto empty = [](int id) {
+            return tofu::request(5, {{"ControlType", "AIInfo"}, {"Index", id},
+                                     {"ObjectCount", 0}, {"Object", QJsonObject{}}});
+        };
+        const auto files = [&](int id, const QString &ext) {
+            return list(QString::number(id) + "_*." + ext);
+        };
+        // Detection first (including an exact retransmission), then image first.
+        // The following JPEG is a barrier so absence checks cannot pass early.
+        peer->write(empty(base) + empty(base) + picture(jpeg, base + 1));
+        VERIFY(until([&] { return files(base + 1, "jpg").size() == 1; }));
+        VERIFY(files(base, "txt").size() == (tvms ? 0 : 1) && files(base + 1, "txt").isEmpty());
+        peer->write(picture(jpeg, base) + picture(jpeg, base) + empty(base + 1) + empty(base + 1) +
+                    result(base + 2) + picture(jpeg, base + 2) + picture(jpeg, base + 3) + result(base + 3));
+        VERIFY(until([&] { return files(base + 3, "txt").size() == 1; }));
+        VERIFY(save->isChecked());
+        int seen = 0;
+        for (const auto &frame : tofu::openFolder(log.path())) {
+            const int id = frame.id.toInt();
+            if (id < base || id > base + 3)
+                continue;
+            ++seen;
+            const bool boxed = id >= base + 2;
+            const bool paired = boxed || !tvms;
+            VERIFY(files(id, "jpg").size() == 1 && read(frame.path) == jpeg);
+            VERIFY(files(id, "txt").size() == int(paired) && frame.hasInfo == paired &&
+                   frame.targets.size() == int(boxed));
+            const auto sidecar = frame.path.chopped(4) + ".txt";
+            VERIFY(QFileInfo::exists(sidecar) == paired);
+            if (boxed) {
+                VERIFY(frame.targets.first().label == (tvms ? -1 : 7));
+                VERIFY(frame.targets.first().bounds == QRect(10, 11, 20, 21));
+            } else if (paired) {
+                VERIFY(QFileInfo(sidecar).size() == 0);
+            }
+        }
+        VERIFY(seen == 4);
+        return 0;
+    };
+    startSaving();
+    VERIFY(save->isChecked() && checkReports(510, false) == 0);
+    save->click();
     format->trigger();
     startSaving();
     VERIFY(save->isChecked() && format->isChecked() && !format->isEnabled());
+    VERIFY(checkReports(520, true) == 0);
+    qInfo() << "PASS Windows zero detections in both orders, TVMS JPEG only and default empty TXT";
     const QByteArray coords = "index=0  _left=10  _top=11  _right=30  _bottom=32   \n";
     peer->write(result(505) + picture(jpeg, 506));
     VERIFY(until([&] { return list("505_*.txt").size() == 1 && list("506_*.jpg").size() == 1; }));

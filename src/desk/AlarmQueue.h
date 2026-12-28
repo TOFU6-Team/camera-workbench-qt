@@ -10,6 +10,9 @@ class AlarmQueue final : public QObject {
     void append(const QString &message, qint64 event, int channel, const QString &source, QImage image);
     void cancelPending();
     void showLatest();
+#ifdef Q_OS_WIN
+    void showChannel(int channel);
+#endif
     void activate(int row, int column);
 
   signals:

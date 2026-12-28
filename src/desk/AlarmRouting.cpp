@@ -33,6 +33,9 @@ void Workbench::bindAlarmSources() {
             [this](const QString &message) { report(message, true); });
     connect(alarmQueue, &AlarmQueue::openEvent, this, &Workbench::openAlarmRow);
     connect(video, &VideoPage::showAlarmImage, alarmQueue, &AlarmQueue::showLatest);
+#ifdef Q_OS_WIN
+    connect(video, &VideoPage::showChannelAlarmImage, alarmQueue, &AlarmQueue::showChannel);
+#endif
     connect(style, &QComboBox::currentIndexChanged, alarmQueue, &AlarmQueue::cancelPending);
     connect(findChild<QComboBox *>("desktop/alarmDisplay"), &QComboBox::currentIndexChanged, alarmQueue,
             &AlarmQueue::cancelPending);

@@ -2651,7 +2651,7 @@ class TofuPage::Impl : public QObject {
                 attach(frame, obj);
                 if (frame.hasInfo && autosave->isChecked() && autoPaths.contains(id)) {
                     const auto path = autoPaths.take(id);
-                    if (!writeFile(path, annotations(frame, txtFormat())))
+                    if (shouldSaveTxt(frame, txtFormat()) && !writeFile(path, annotations(frame, txtFormat())))
                         stopAutoSave();
                 }
                 rebuild(onlineView && follow->isChecked());
@@ -2664,7 +2664,8 @@ class TofuPage::Impl : public QObject {
                 (!earlyTargets.contains(id) || infos.value(id) != obj)) {
                 Frame detection;
                 detection.id = id + "_48mtarget";
-                if (parseInfo(obj, detection.targets)) {
+                detection.hasInfo = parseInfo(obj, detection.targets);
+                if (shouldSaveTxt(detection, txtFormat())) {
                     const auto base = basePath(detection, targetFolder);
                     if (writeFile(base + ".txt", annotations(detection, txtFormat()))) {
                         earlyTargets.insert(id, base);
@@ -2746,6 +2747,11 @@ class TofuPage::Impl : public QObject {
     TxtFormat txtFormat() const {
         return tvmsTxt && tvmsTxt->isChecked() ? TxtFormat::TvmsCoordinates : TxtFormat::WithClass;
     }
+    static bool shouldSaveTxt(const Frame &frame, TxtFormat format) {
+        // V2.7 writes no sidecar for zero detections. The default archive keeps
+        // an empty TXT to distinguish a valid empty report from missing data.
+        return frame.hasInfo && (format != TxtFormat::TvmsCoordinates || !frame.targets.isEmpty());
+    }
     void stopAutoSave() {
         autosave->setChecked(false);
         autoPaths.clear();
@@ -2754,7 +2760,7 @@ class TofuPage::Impl : public QObject {
         note(autosave->toolTip());
     }
     bool matchingEarlyFile(const QString &base, const Frame &frame) const {
-        if (base.isEmpty() || !frame.hasInfo || QFileInfo::exists(base + ".jpg"))
+        if (base.isEmpty() || !shouldSaveTxt(frame, txtFormat()) || QFileInfo::exists(base + ".jpg"))
             return false;
         QFile file(base + ".txt");
         const QFileInfo info(file);
@@ -2786,7 +2792,7 @@ class TofuPage::Impl : public QObject {
             const bool paired = matchingEarlyFile(early, f);
             const auto base = paired ? early : basePath(f, targetFolder);
             if (!writeFile(base + ".jpg", jpeg) ||
-                (f.hasInfo && !paired && !writeFile(base + ".txt", annotations(f, txtFormat())))) {
+                (shouldSaveTxt(f, txtFormat()) && !paired && !writeFile(base + ".txt", annotations(f, txtFormat())))) {
                 stopAutoSave();
                 saveFailed = true;
             } else if (!f.hasInfo)
@@ -3029,7 +3035,7 @@ class TofuPage::Impl : public QObject {
         const auto base = basePath(f, dir);
         const bool jpg =
             f.path.isEmpty() ? writeFile(base + ".jpg", f.jpeg) : QFile::copy(f.path, base + ".jpg");
-        if (!jpg || (f.hasInfo && !writeFile(base + ".txt", annotations(f, format))))
+        if (!jpg || (shouldSaveTxt(f, format) && !writeFile(base + ".txt", annotations(f, format))))
             note("部分文件保存失败");
         else
             note("已保存 " + base + ".jpg");

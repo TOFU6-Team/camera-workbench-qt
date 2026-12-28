@@ -824,7 +824,22 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 2; ++i)
                 VERIFY(frame.targets[i].label == -1 && frame.targets[i].bounds == first.first().targets[i].bounds);
         }
+        // The third demo frame carries a valid report with no detections.
+        VERIFY(click("下一帧") && until([&] { return origin().startsWith("102"); }));
+        VERIFY(click("下一帧") && until([&] { return origin().startsWith("103"); }));
+        const auto empty = dir.filePath("zero detections");
+        VERIFY(QDir().mkpath(empty));
+        file(empty);
+        VERIFY(click("保存本帧") && QDir(empty).entryList({"103_*.jpg"}).size() == 1 &&
+               QDir(empty).entryList({"*.txt"}).isEmpty());
         VERIFY(fileMenu("tofuTvmsTxt") && !format->isChecked());
+        file(empty);
+        VERIFY(click("保存本帧") && QDir(empty).entryList({"103_*.jpg"}).size() == 2);
+        const auto labels = QDir(empty).entryInfoList({"103_*.txt"}, QDir::Files);
+        VERIFY(labels.size() == 1 && labels.first().size() == 0);
+        VERIFY(click("上一帧") && until([&] { return origin().startsWith("102"); }));
+        VERIFY(click("上一帧") && until([&] { return origin().startsWith("101"); }));
+        qInfo() << "PASS Windows manual zero detections, TVMS JPEG only and default empty TXT";
         qInfo() << "PASS Windows TVMS TXT manual menu, two boxes, repeat save and class-free readback";
     }
 #endif
