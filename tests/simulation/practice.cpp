@@ -537,8 +537,13 @@ int main(int argc, char **argv) {
         CHECK(startCheck() && waitFor([&] { return arrived.size() == 9 && server.motionActive(); }, 16000));
         CHECK(arrived.last() == zoomIn);
         button("deviceTestStop");
-        CHECK(waitFor([&] { return finished(7, "已停止") && arrived.size() == 10; }));
+        const bool zoomStopped = waitFor([&] { return finished(7, "已停止") && arrived.size() == 10; });
+        if (!zoomStopped)
+            qWarning() << "Zoom cancel" << arrived.size() << accepted << server.motionActive()
+                       << results->rowCount() << status->text();
+        CHECK(zoomStopped);
         CHECK(arrived.last() == zoomStop && accepted.last() && verifyPose(initialPose));
+        CHECK(arrived.size() == 10);
         // Interrupt after all three offsets but before recall. Closing the
         // exclusive peer must restore the pose and reclaim its scratch slot.
         CHECK(startCheck() && waitFor([&] { return arrived.size() == 16; }, 20000));
@@ -555,6 +560,19 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 5; ++i)
             button("deviceTestPass");
         CHECK(finished(9, "正常") && arrived.isEmpty() && !trap.hasPendingConnections());
+        // Cancel after the simulator has received the first stop but before
+        // it can reply. A second stop must not be sent during teardown.
+        auto cancelBeforeAck = QObject::connect(&server, &SimDevice::motionReceived, &observer,
+                                               [&](const QByteArray &packet, bool ok) {
+            if (packet == stop && ok && halt->isEnabled())
+                button("deviceTestStop");
+        });
+        CHECK(startCheck() && waitFor([&] { return finished(10, "已停止"); }));
+        QObject::disconnect(cancelBeforeAck);
+        CHECK(observe() && pose == firstPose);
+        CHECK(arrived == (QList<QByteArray>{up, stop}) && !accepted.contains(false));
+        witness.cancel();
+        qInfo() << "PASS exactly one stop on cancel before acknowledgement";
         dialog->close();
         qInfo() << "PASS simulation-only PTZ, zoom and stops, preset recall and error, position and preset"
                    " rollback, cancel, reject, timeout, disconnect, close, changed endpoint and manual no-send";

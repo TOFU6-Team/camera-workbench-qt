@@ -566,6 +566,14 @@ void Session::shutdown() {
 }
 
 void Session::cancel() {
+    finish(false);
+}
+
+void Session::cancelAfterWrite() {
+    finish(true);
+}
+
+void Session::finish(bool drain) {
     if (!active)
         return;
     active = false;
@@ -576,6 +584,13 @@ void Session::cancel() {
     queue.clear();
     buffer.clear();
     current = 0;
+    // Drop queued requests as usual. Only drain bytes already handed to Qt.
+    // Mark the session inactive first so disconnect cannot start another request.
+    if (drain && socket.state() == QAbstractSocket::ConnectedState) {
+        socket.disconnectFromHost();
+        if (socket.bytesToWrite() > 0)
+            socket.waitForBytesWritten(250);
+    }
     socket.abort();
     emit ended();
 }

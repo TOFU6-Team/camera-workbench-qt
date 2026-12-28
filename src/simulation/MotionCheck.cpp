@@ -54,14 +54,19 @@ void MotionCheck::start() {
 void MotionCheck::cancel() {
     if (stage == Idle)
         return;
+    const bool stopSent = stage == StopAck;
+    const bool stopping = !stopPacket.isEmpty() && isolated() && session.ready();
     stage = Idle;
     timeout.stop();
-    // Do not queue behind an outstanding movement acknowledgement. Dropping
-    // this peer also clears its motion in SimDevice if the stop is lost.
-    if (!stopPacket.isEmpty() && isolated() && session.ready())
+    // Bypass an outstanding move acknowledgement, but never duplicate a stop
+    // already sent by sample(). Peer teardown also rolls back the simulated pose.
+    if (stopping && !stopSent)
         session.control(stopPacket);
     stopPacket.clear();
-    session.cancel();
+    if (stopping)
+        session.cancelAfterWrite();
+    else
+        session.cancel();
 }
 
 void MotionCheck::fail(const QString &reason) {

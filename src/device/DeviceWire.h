@@ -54,6 +54,7 @@ class Session final : public QObject {
     bool idle() const { return ready() && !current && queue.isEmpty(); }
     void close();
     void cancel();
+    void cancelAfterWrite();
     void shutdown();
   signals:
     void response(int code, const QByteArray &data, const QString &issue, const QByteArray &frame);
@@ -62,6 +63,7 @@ class Session final : public QObject {
     void ended();
 
   private:
+    void finish(bool drain);
     void next();
     void consume();
     void resolve(const QByteArray &data, const QString &issue = {}, const QByteArray &frame = {});
