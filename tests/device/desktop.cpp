@@ -5,6 +5,7 @@
 #include "desk/Journal.h"
 #include "desk/LogReport.h"
 #include "desk/Fleet.h"
+#include "desk/DeviceTestPanel.h"
 #include "device/DevicePage.h"
 #include "video/VideoPage.h"
 #include <QPrintPreviewDialog>
@@ -175,6 +176,14 @@ int main(int argc, char **argv) {
     Store store(temp.filePath("desktop.sqlite"));
     VERIFY(store.error.isEmpty());
     Profile item;
+#ifdef Q_OS_WIN
+    {
+        DeviceTestPanel empty(store);
+        auto *begin = empty.findChild<QPushButton *>("deviceTestStart");
+        auto *list = empty.findChild<QTableWidget *>("deviceTestDevices");
+        VERIFY(begin && list && !begin->isEnabled() && list->rowCount() == 0);
+    }
+#endif
     item.ip = "127.0.0.1";
     item.name = "测试相机";
     item.kind = "IPC";
@@ -201,6 +210,41 @@ int main(int argc, char **argv) {
     Workbench window(store, 0, true);
     window.show();
     app.processEvents();
+#ifdef Q_OS_WIN
+    {
+        auto use = [&](const char *name) {
+            auto *button = window.findChild<QPushButton *>(name);
+            if (!button || !button->isVisible() || !button->isEnabled())
+                return false;
+            button->click();
+            app.processEvents();
+            return true;
+        };
+        VERIFY(use("showDeviceTest"));
+        auto *dialog = window.findChild<QDialog *>("deviceTestWindow");
+        auto *devices = window.findChild<QTableWidget *>("deviceTestDevices");
+        auto *steps = window.findChild<QTableWidget *>("deviceTestItems");
+        auto *summary = window.findChild<QTableWidget *>("deviceTestSummary");
+        auto *records = window.findChild<QTableWidget *>("deviceTestLog");
+        auto *progress = window.findChild<QProgressBar *>("deviceTestProgress");
+        VERIFY(dialog && devices && steps && summary && records && progress && devices->rowCount() == 1 &&
+               steps->rowCount() == 5 && !records->rowCount() && !summary->rowCount());
+        VERIFY(use("deviceTestRefresh") && use("deviceTestStart") && !devices->isEnabled());
+        VERIFY(use("deviceTestPass") && use("deviceTestFail") && use("deviceTestUnknown") &&
+               use("deviceTestPass") && use("deviceTestPass"));
+        VERIFY(progress->value() == 5 && records->rowCount() == 6 && summary->rowCount() == 1 &&
+               summary->item(0, 1)->text() == "异常" && summary->item(0, 2)->text() == "3" &&
+               summary->item(0, 3)->text() == "2" && summary->item(0, 4)->text() == "1" &&
+               summary->item(0, 5)->text() == "0");
+        VERIFY(use("deviceTestStart") && use("deviceTestPass") && use("deviceTestStop"));
+        VERIFY(devices->isEnabled() && summary->rowCount() == 2 && summary->item(1, 5)->text() == "4");
+        VERIFY(dialog->grab().save(output.filePath("device-checklist.png")));
+        dialog->close();
+        VERIFY(use("showDeviceTest") && dialog->isVisible() && records->rowCount() == 9);
+        dialog->close();
+        qInfo() << "PASS manual device checklist, empty store, verdicts, stop and reopen";
+    }
+#endif
     auto open = [&](const QString &name) {
         auto *b = window.findChild<QToolButton *>("goto" + name);
         if (!b)
@@ -333,6 +377,15 @@ int main(int argc, char **argv) {
     VERIFY(confirmed.next() && confirmed.value(0).toLongLong() == expected && !confirmed.next());
     {
         // An alarm previously changed the date, source and current page.
+#ifdef Q_OS_WIN
+        // Verify the operator can restore the original table/export workflow
+        // from the new dashboard default. Dashboard reports are covered in policies.
+        VERIFY(open("系统设置") && open("基本设置"));
+        auto *charts = window.findChild<QCheckBox *>("ckEnableDashboard");
+        VERIFY(charts && charts->isVisible() && charts->isChecked());
+        charts->click();
+        VERIFY(!QSettings().value("desktop/dashboard").toBool());
+#endif
         VERIFY(open("视频回放"));
         auto *entry = window.findChild<QToolButton *>("playbackStats");
         VERIFY(entry && entry->isVisible() && entry->isEnabled());
@@ -404,6 +457,10 @@ int main(int argc, char **argv) {
         kind->setCurrentText("逐帧");
         VERIFY(!button("statisticsPrint")->isVisible() && button("eventCsv")->isEnabled());
         QSettings().remove("stats/label161");
+#ifdef Q_OS_WIN
+        charts->click();
+        VERIFY(charts->isChecked() && QSettings().value("desktop/dashboard").toBool());
+#endif
     }
     // Logical screen bounds at 1366x768 (200%, 150%) and 1920x1080 (200%).
     for (auto size : {QSize(683, 384), QSize(911, 512), QSize(960, 540)}) {

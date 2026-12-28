@@ -101,7 +101,12 @@ int checkDashboard(const QString &database, const QDir &output) {
         };
         auto *box = window.findChild<QCheckBox *>("ckEnableDashboard");
         auto *journal = window.findChild<Journal *>("journalEvents");
-        REQUIRE(box && journal && box->isChecked() == reopen);
+        REQUIRE(box && journal && box->isChecked() == desk::TargetDashboard::enabled());
+#ifdef Q_OS_WIN
+        REQUIRE(box->isChecked());
+#else
+        REQUIRE(box->isChecked() == reopen);
+#endif
         auto *view = journal->findChild<desk::TargetDashboard *>();
         auto *table = journal->findChild<QTableWidget *>("journalTable");
         auto *compare = journal->findChild<QCheckBox *>("statisticsCompare");
@@ -111,6 +116,8 @@ int checkDashboard(const QString &database, const QDir &output) {
         auto *source = journal->findChild<QLineEdit *>("journalFilter");
         auto *category = journal->findChild<QComboBox *>("journalCategory");
         REQUIRE(view && table && compare && begin && end && channel && source && category);
+        if (!reopen && box->isChecked())
+            REQUIRE(click("ckEnableDashboard") && !desk::TargetDashboard::enabled());
         if (!reopen)
             REQUIRE(click("ckEnableDashboard") && QSettings().value(key).toBool());
         REQUIRE(click("goto视频回放") && click("playbackStats") && journal->isVisible() &&

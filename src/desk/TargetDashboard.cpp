@@ -20,7 +20,11 @@ QString hourLabel(int hour) {
 } // namespace
 
 bool TargetDashboard::enabled() {
+#ifdef Q_OS_WIN
+    return QSettings().value("desktop/dashboard", true).toBool();
+#else
     return QSettings().value("desktop/dashboard", false).toBool();
+#endif
 }
 
 void TargetDashboard::Data::setRange(const QString &from, const QString &until, bool compare) {

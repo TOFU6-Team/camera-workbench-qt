@@ -15,6 +15,7 @@
 #include "Operators.h"
 #include "ScanPreference.h"
 #include "Journal.h"
+#include "TargetDashboard.h"
 #include <QKeySequenceEdit>
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -406,7 +407,8 @@ QWidget *Workbench::buildPreferences() {
     common->addRow("窗口信息", listCapacity(false));
     common->addRow("图文警情", listCapacity(true));
     common->addRow(desk::scanPreference(store, controls));
-    auto *dashboard = toggle(common, "目标统计仪表盘（本机）", "desktop/dashboard", false, [](bool) {});
+    auto *dashboard = toggle(common, "目标统计仪表盘（本机）", "desktop/dashboard",
+                             desk::TargetDashboard::enabled(), [](bool) {});
     dashboard->setObjectName("ckEnableDashboard");
     dashboard->setToolTip("从视频回放进入目标统计，查看本机统计图表。关闭后仍可查询明细。");
     connect(dashboard, &QCheckBox::toggled, this, [this] {

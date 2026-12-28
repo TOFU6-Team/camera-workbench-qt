@@ -55,8 +55,22 @@ int main(int argc, char **argv) {
     QDesktopServices::setUrlHandler("file", &reports, "capture");
     const auto resetFiles = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
     CHECK(monitorKeyChecks(out));
-    CHECK(checkStatisticsActions(temp.path()));
-    CHECK(checkJournalChannels(temp.path(), out));
+    {
+        // These two suites exercise raw rows. Device-day deletion has its
+        // own date picker, confirmation, and transaction checks below.
+        QSettings prefs;
+        const auto key = QStringLiteral("desktop/dashboard");
+        const auto old = prefs.value(key);
+        const auto restore = qScopeGuard([&] {
+            if (old.isValid())
+                prefs.setValue(key, old);
+            else
+                prefs.remove(key);
+        });
+        prefs.setValue(key, false);
+        CHECK(checkStatisticsActions(temp.path()));
+        CHECK(checkJournalChannels(temp.path(), out));
+    }
     CHECK(checkDeviceDays(temp.path(), out));
     CHECK(checkLocalReports(temp.path(), out, reports.reports));
     Store store(temp.filePath("profiles.sqlite"));

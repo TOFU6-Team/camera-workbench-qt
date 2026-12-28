@@ -1,0 +1,287 @@
+#include "DeviceTestPanel.h"
+#include "Language.h"
+#include "Store.h"
+#include <QtWidgets>
+
+namespace {
+QTableWidget *table(const char *name, QStringList headers, int stretch) {
+    auto *view = new QTableWidget(0, headers.size());
+    view->setObjectName(name);
+    for (auto &text : headers)
+        text = ui::text(text);
+    view->setHorizontalHeaderLabels(headers);
+    view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view->setSelectionMode(QAbstractItemView::SingleSelection);
+    view->setAlternatingRowColors(true);
+    view->setWordWrap(false);
+    view->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    view->verticalHeader()->hide();
+    view->verticalHeader()->setDefaultSectionSize(qMax(26, view->fontMetrics().height() + 8));
+    auto *head = view->horizontalHeader();
+    head->setMinimumSectionSize(48);
+    head->setSectionResizeMode(QHeaderView::ResizeToContents);
+    head->setResizeContentsPrecision(50);
+    head->setSectionResizeMode(stretch, QHeaderView::Stretch);
+    return view;
+}
+
+void cell(QTableWidget *view, int row, int column, const QString &text) {
+    auto *item = view->item(row, column);
+    if (!item) {
+        item = new QTableWidgetItem;
+        view->setItem(row, column, item);
+    }
+    item->setText(text);
+    item->setToolTip(text);
+}
+
+QPushButton *button(const char *name, const QString &label) {
+    auto *b = new QPushButton(ui::text(label));
+    b->setAutoDefault(false);
+    b->setObjectName(name);
+    return b;
+}
+} // namespace
+
+DeviceTestPanel::DeviceTestPanel(Store &s, QWidget *parent) : QWidget(parent), store(s) {
+    setObjectName("deviceTestPanel");
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(6, 6, 6, 6);
+    layout->setSpacing(6);
+    auto *note = new QLabel(ui::text("仅手动核验，不连接设备或发送指令。请按实际观察记录，退出软件后记录清空。"));
+    note->setObjectName("deviceTestNotice");
+    note->setWordWrap(true);
+    layout->addWidget(note);
+
+    auto *controls = new QHBoxLayout;
+    refresh = button("deviceTestRefresh", "刷新");
+    start = button("deviceTestStart", "开始测试");
+    start->setProperty("primary", true);
+    stop = button("deviceTestStop", "停止测试");
+    status = new QLabel;
+    status->setObjectName("deviceTestStatus");
+    status->setTextFormat(Qt::PlainText);
+    status->setWordWrap(true);
+    controls->addWidget(refresh);
+    controls->addWidget(status, 1);
+    controls->addWidget(start);
+    controls->addWidget(stop);
+    layout->addLayout(controls);
+
+    auto *split = new QSplitter(Qt::Horizontal);
+    split->setChildrenCollapsible(false);
+    deviceList = table("deviceTestDevices", {"设备", "地址", "状态"}, 0);
+    deviceList->setAccessibleName(ui::text("设备列表"));
+    deviceList->horizontalHeaderItem(2)->setToolTip(ui::text("档案启用状态，不代表设备在线。"));
+    items = table("deviceTestItems", {"编号", "测试项", "状态", "结果"}, 1);
+    items->setAccessibleName(ui::text("测试项"));
+    items->setSelectionMode(QAbstractItemView::NoSelection);
+    items->setFocusPolicy(Qt::NoFocus);
+    steps = {ui::text("初始化"), ui::text("上"), ui::text("下"), ui::text("左"), ui::text("右")};
+    items->setRowCount(steps.size());
+    for (int i = 0; i < steps.size(); ++i) {
+        cell(items, i, 0, QString::number(i + 1));
+        cell(items, i, 1, steps.at(i));
+    }
+    split->addWidget(deviceList);
+    split->addWidget(items);
+    split->setSizes({380, 480});
+    layout->addWidget(split, 6);
+
+    auto *actions = new QHBoxLayout;
+    progress = new QProgressBar;
+    progress->setObjectName("deviceTestProgress");
+    progress->setRange(0, steps.size());
+    progress->setFormat(ui::text("已记录 %v / %m"));
+    progress->setAlignment(Qt::AlignCenter);
+    pass = button("deviceTestPass", "正常");
+    fail = button("deviceTestFail", "异常");
+    unknown = button("deviceTestUnknown", "未确认");
+    actions->addWidget(progress, 1);
+    actions->addWidget(pass);
+    actions->addWidget(fail);
+    actions->addWidget(unknown);
+    layout->addLayout(actions);
+
+    auto *tabs = new QTabWidget;
+    tabs->setObjectName("deviceTestTabs");
+    summary = table("deviceTestSummary", {"设备", "结果", "正常", "异常编号", "未确认", "未完成"}, 0);
+    log = table("deviceTestLog", {"时间", "设备", "项目", "进度/结果"}, 1);
+    tabs->addTab(summary, ui::text("测试汇总"));
+    tabs->addTab(log, ui::text("测试日志"));
+    layout->addWidget(tabs, 5);
+
+    connect(refresh, &QPushButton::clicked, this, &DeviceTestPanel::reload);
+    connect(&store, &Store::devicesChanged, this, &DeviceTestPanel::reload);
+    connect(deviceList, &QTableWidget::itemSelectionChanged, this, &DeviceTestPanel::updateView);
+    connect(start, &QPushButton::clicked, this, &DeviceTestPanel::begin);
+    connect(stop, &QPushButton::clicked, this, [this] { halt(ui::text("已停止")); });
+    connect(pass, &QPushButton::clicked, this, [this] { mark(Verdict::Pass); });
+    connect(fail, &QPushButton::clicked, this, [this] { mark(Verdict::Fail); });
+    connect(unknown, &QPushButton::clicked, this, [this] { mark(Verdict::Unknown); });
+    reload();
+}
+
+bool DeviceTestPanel::Device::matches(const Device &other) const {
+    return id == other.id && name == other.name && address == other.address && kind == other.kind &&
+           enabled == other.enabled;
+}
+
+const DeviceTestPanel::Device *DeviceTestPanel::selection() const {
+    const auto rows = deviceList->selectionModel()->selectedRows();
+    if (rows.size() != 1 || rows.first().row() >= devices.size())
+        return nullptr;
+    return &devices.at(rows.first().row());
+}
+
+const DeviceTestPanel::Run *DeviceTestPanel::latest() const {
+    if (const auto *d = selection())
+        for (auto it = runs.crbegin(); it != runs.crend(); ++it)
+            if (it->device.matches(*d))
+                return &*it;
+    return nullptr;
+}
+
+void DeviceTestPanel::reload() {
+    const auto *selected = selection();
+    const int previous = selected ? selected->id : -1;
+    int row = 0;
+    {
+        QSignalBlocker block(deviceList);
+        devices.clear();
+        deviceList->setRowCount(0);
+        for (const auto &p : store.profiles()) {
+            const int i = deviceList->rowCount();
+            if (p.id == previous)
+                row = i;
+            devices.append({p.id, p.name, p.ip, p.kind, p.enabled});
+            deviceList->insertRow(i);
+            cell(deviceList, i, 0, p.name);
+            cell(deviceList, i, 1, p.ip);
+            cell(deviceList, i, 2, ui::text(p.enabled ? "启用" : "停用"));
+            deviceList->item(i, 0)->setData(Qt::UserRole, p.id);
+        }
+        if (!devices.isEmpty())
+            deviceList->selectRow(row);
+    }
+    updateView();
+}
+
+QString DeviceTestPanel::caption(Verdict answer) {
+    if (answer == Verdict::Pass)
+        return ui::text("正常");
+    return ui::text(answer == Verdict::Fail ? "异常" : "未确认");
+}
+
+void DeviceTestPanel::updateView() {
+    const auto *device = selection();
+    if (recording && (!device || !runs.last().device.matches(*device))) {
+        halt(ui::text("设备档案已变化，已停止记录。"));
+        return;
+    }
+    const auto *run = latest();
+    const int done = run ? run->answers.size() : 0;
+    deviceList->setEnabled(!recording);
+    refresh->setEnabled(!recording);
+    start->setEnabled(device && !recording);
+    for (auto *b : {stop, pass, fail, unknown})
+        b->setEnabled(recording);
+    progress->setValue(done);
+    if (devices.isEmpty())
+        status->setText(ui::text("未读到设备，请检查档案后刷新。"));
+    else if (recording)
+        status->setText(ui::text("请记录第 %1 项 · %2").arg(done + 1).arg(steps.at(done)));
+    else if (run)
+        status->setText(ui::text(run->stopped ? "已停止。再次开始将新建一轮记录。" : "本轮记录完成。"));
+    else
+        status->setText(ui::text("请选择设备并开始测试。"));
+
+    for (int i = 0; i < steps.size(); ++i) {
+        const bool current = recording && i == done;
+        const auto state = i < done                ? "已记录"
+                           : current               ? "待记录"
+                           : run && run->stopped   ? "未完成"
+                                                   : "待检";
+        cell(items, i, 2, ui::text(state));
+        cell(items, i, 3, i < done ? caption(run->answers.at(i)) : QStringLiteral("—"));
+        for (int column = 0; column < items->columnCount(); ++column) {
+            auto *item = items->item(i, column);
+            auto font = items->font();
+            font.setBold(current);
+            item->setFont(font);
+        }
+        if (current)
+            items->scrollToItem(items->item(i, 1));
+    }
+}
+
+void DeviceTestPanel::begin() {
+    const auto *device = selection();
+    if (recording || !device)
+        return;
+    runs.append({*device, {}, false});
+    recording = true;
+    summary->insertRow(summary->rowCount());
+    updateSummary();
+    appendLog(ui::text("开始测试"), ui::text("记录中"));
+    updateView();
+}
+
+void DeviceTestPanel::mark(Verdict answer) {
+    if (!recording)
+        return;
+    auto &run = runs.last();
+    const int index = run.answers.size();
+    run.answers.append(answer);
+    recording = run.answers.size() < steps.size();
+    appendLog(steps.at(index), caption(answer));
+    updateSummary();
+    updateView();
+}
+
+void DeviceTestPanel::halt(const QString &reason) {
+    if (!recording)
+        return;
+    recording = false;
+    runs.last().stopped = true;
+    appendLog(ui::text("停止测试"), reason);
+    updateSummary();
+    updateView();
+}
+
+void DeviceTestPanel::updateSummary() {
+    const auto &run = runs.last();
+    const int row = summary->rowCount() - 1;
+    const int passed = run.answers.count(Verdict::Pass);
+    const int pending = run.answers.count(Verdict::Unknown);
+    QStringList errors;
+    for (int i = 0; i < run.answers.size(); ++i)
+        if (run.answers.at(i) == Verdict::Fail)
+            errors.append(QString::number(i + 1));
+    const auto result = recording          ? "记录中"
+                        : run.stopped      ? "已停止"
+                        : !errors.isEmpty() ? "异常"
+                        : pending          ? "未确认"
+                                           : "正常";
+    cell(summary, row, 0, run.device.name);
+    summary->item(row, 0)->setToolTip(run.device.name + "\n" + run.device.address);
+    cell(summary, row, 1, ui::text(result));
+    cell(summary, row, 2, QString::number(passed));
+    cell(summary, row, 3, errors.isEmpty() ? QStringLiteral("—") : errors.join(", "));
+    cell(summary, row, 4, QString::number(pending));
+    cell(summary, row, 5, QString::number(steps.size() - run.answers.size()));
+    summary->scrollToBottom();
+}
+
+void DeviceTestPanel::appendLog(const QString &step, const QString &result) {
+    const auto &run = runs.last();
+    const int row = log->rowCount();
+    log->insertRow(row);
+    cell(log, row, 0, QTime::currentTime().toString("HH:mm:ss"));
+    cell(log, row, 1, run.device.name);
+    log->item(row, 1)->setToolTip(run.device.name + "\n" + run.device.address);
+    cell(log, row, 2, step);
+    cell(log, row, 3, QString("%1 / %2 · %3").arg(run.answers.size()).arg(steps.size()).arg(result));
+    log->scrollToBottom();
+}

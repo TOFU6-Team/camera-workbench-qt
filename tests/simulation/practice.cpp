@@ -120,6 +120,17 @@ int main(int argc, char **argv) {
     CHECK(window.attachSimulation(server));
     window.show();
     window.resize(1400, 860);
+#ifdef Q_OS_WIN
+    auto *mast = window.findChild<QWidget *>("mast");
+    auto *home = window.findChild<QPushButton *>("tofuReturnHome");
+    auto *disconnectAll = window.findChild<QPushButton *>("stopAll");
+    CHECK(mast && home && disconnectAll && !mast->isVisible() && home->isVisible() &&
+          tofu->isVisible() && disconnectAll->isVisible());
+    home->click();
+    CHECK(mast->isVisible() && !home->isVisible() && !tofu->isVisible());
+    window.findChild<QPushButton *>("practicePreview")->click();
+    CHECK(!mast->isVisible() && home->isVisible() && tofu->isVisible());
+#endif
     auto button = [&](QString id) {
         auto *b = window.findChild<QPushButton *>(id);
         if (!b || !b->isEnabled())

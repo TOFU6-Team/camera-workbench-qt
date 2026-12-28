@@ -546,6 +546,70 @@ int main(int argc, char **argv) {
     auto *times = page.findChild<QTableWidget *>("tofuTimes");
     auto *speed = page.findChild<QSpinBox *>("tofuSpeed");
     VERIFY(tabs && view && guide && times && speed && !tabs->isTabVisible(3));
+#ifdef Q_OS_WIN
+    {
+        auto *ptz = page.findChild<QComboBox *>("tofuPtzProtocol");
+        auto *mode48 = page.findChild<QComboBox *>("tofuMode");
+        auto *slider = page.findChild<QSlider *>("tofuSpeedSlider");
+        auto *osd = page.findChild<QCheckBox *>("tofuCrosshair");
+        auto *save = page.findChild<QCheckBox *>("tofuAutoSave");
+        auto *upload = page.findChild<QCheckBox *>("tofuUploadChoice");
+        auto *draw = page.findChild<QPushButton *>("tofuMaskDraw");
+        auto *hide = page.findChild<QPushButton *>("tofuMaskHide");
+        auto *fields = page.findChild<QTableWidget *>("tofuSettings");
+        VERIFY(ptz && mode48 && slider && osd && save && upload && draw && hide && fields);
+        VERIFY(!page.hasPreview() && !page.connectedPort() && mode48->currentIndex() == -1);
+        VERIFY(mode48->itemText(0) == "关闭" && mode48->itemText(1) == "识别");
+        VERIFY(ptz->currentText() == "Pelco-D" && ptz->itemText(1) == "LPP" &&
+               !(ptz->model()->flags(ptz->model()->index(1, 0)) & Qt::ItemIsEnabled));
+        VERIFY(speed->value() == 13 && slider->value() == 13 && slider->minimum() == 0 && slider->maximum() == 63);
+        osd->click();
+        VERIFY(!osd->isChecked());
+        osd->click();
+        bool blankMenu = false;
+        QObject guard;
+        QTimer::singleShot(40, &guard, [&] {
+            if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                blankMenu = menu->actions().size() == 4;
+                for (auto *action : menu->actions())
+                    blankMenu &= !action->isEnabled();
+                menu->close();
+            }
+        });
+        const QPoint center48 = view->viewport()->rect().center();
+        QContextMenuEvent ctx(QContextMenuEvent::Mouse, center48, view->viewport()->mapToGlobal(center48));
+        QApplication::sendEvent(view->viewport(), &ctx);
+        VERIFY(blankMenu && !page.connectedPort());
+        slider->setValue(18);
+        VERIFY(speed->value() == 18);
+        speed->setValue(13);
+        VERIFY(slider->value() == 13 && osd->isChecked() && upload->isChecked() && !save->isChecked());
+        upload->click(); // No connection, so the request cannot be submitted.
+        VERIFY(upload->isChecked() && !page.connectedPort());
+        const QStringList references{"0.8", "12", "0.0", "0"};
+        for (int i = 0; i < references.size(); ++i)
+            VERIFY(fields->item(i, 1)->text() == "参考 " + references[i]);
+        VERIFY(fields->isVisible() && guide->isVisible() && guide->rowCount() == 0);
+        draw->click();
+        hide->click();
+        VERIFY(draw->text() == "结束绘制区域" && hide->text() == "显示区域");
+        draw->click();
+        hide->click();
+        VERIFY(draw->text() == "开始绘制区域" && hide->text() == "隐藏区域");
+        VERIFY(tabs->currentIndex() == 0 && tabs->isTabVisible(0) && tabs->isTabVisible(1));
+        for (int index : {2, 4, 5}) {
+            VERIFY(!tabs->isTabVisible(index));
+            VERIFY(chooseMenu(page, "tofuMore", "tofuMore" + QString::number(index)));
+            VERIFY(tabs->currentIndex() == index && tabs->isTabVisible(index) && tabs->widget(index)->isVisible());
+            tabs->setCurrentIndex(0);
+            VERIFY(!tabs->isTabVisible(index));
+            tabs->setCurrentIndex(index);
+            VERIFY(tabs->currentIndex() == index && tabs->isTabVisible(index) && tabs->widget(index)->isVisible());
+            tabs->setCurrentIndex(0);
+        }
+        qInfo() << "PASS Windows 48M offline defaults, draw/show, reference optics and extra pages";
+    }
+#endif
     auto *address = page.findChild<QLineEdit *>("tofuHost");
     VERIFY(address && address->isVisible());
     auto editAddress = [&](const QString &value) {

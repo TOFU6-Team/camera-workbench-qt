@@ -690,6 +690,15 @@ int main(int argc, char **argv) {
                          {"ObjectCount", 1},
                          {"Object", QJsonObject{{"0", QJsonObject{{"Class", 161}, {"Count", 6}}}}}}));
     events->showStatistics();
+#ifdef Q_OS_WIN
+    // The Windows client starts on the dashboard. Verify both views and
+    // exercise the raw-record deletion prompts only from the details view.
+    auto *details = button("statisticsDetails");
+    EXPECT(details && details->isVisible() && !details->isChecked() && !rows->isVisible());
+    details->click();
+    wait();
+    EXPECT(details->isChecked() && rows->isVisible());
+#endif
     EXPECT(category->currentData() == "统计" && button("statisticsDelete")->isVisible());
     EXPECT(button("eventCsv")->text() == "Raw messages CSV");
     EXPECT(cancelQuestion("statisticsDelete", "1 local statistics"));
@@ -698,6 +707,7 @@ int main(int argc, char **argv) {
     EXPECT(rows->rowCount() == 1 && rows->item(0, 1)->text() == profile.ip);
     QSettings().setValue("desktop/dashboard", true);
     QSettings().setValue("stats/label161", profile.name);
+    events->showStatistics();
     events->refresh();
     wait();
     auto *dashboard = events->findChild<QWidget *>("targetDashboard");

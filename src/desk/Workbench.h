@@ -34,6 +34,7 @@ class Workbench final : public QMainWindow {
     QLabel *session;
     QCheckBox *link;
     QPushButton *analyze;
+    QPushButton *returnFrom48 = nullptr;
     QMap<int, QToolButton *> headings, sections;
     Store &store;
     Profile current;

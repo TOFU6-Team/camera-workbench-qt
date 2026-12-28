@@ -117,6 +117,9 @@ int main(int argc, char **argv) {
         QApplication::processEvents();
         return true;
     };
+#ifdef Q_OS_WIN
+    CHECK(click("tofuReturnHome") && !window.findChild<Journal *>());
+#endif
     CHECK(click("goto日志查询") && window.findChildren<Journal *>().size() == 1);
     CHECK(click("goto系统设置"));
     bool worked = false;

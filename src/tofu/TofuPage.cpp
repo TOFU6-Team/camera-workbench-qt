@@ -24,6 +24,11 @@ using namespace tofu;
 
 namespace {
 constexpr int All = -2;
+#ifdef Q_OS_WIN
+constexpr bool windowsPanel = true;
+#else
+constexpr bool windowsPanel = false;
+#endif
 QString categoryName(int label) {
     return label < 0 ? ui::text("未提供类别") : ui::text("类别 %1").arg(label);
 }
@@ -75,6 +80,10 @@ class BandSwitch final : public QPushButton {
     }
 };
 
+QStringList alignmentNames() {
+    return {ui::text("可见光_低倍率标定"), ui::text("可见光_高倍率标定"),
+            ui::text("红外_低倍率标定"), ui::text("红外_高倍率标定")};
+}
 class Canvas : public QGraphicsView {
   public:
     PressImage *pressImage = new PressImage(viewport());
@@ -335,7 +344,20 @@ class Canvas : public QGraphicsView {
         }
     }
     void contextMenuEvent(QContextMenuEvent *e) override {
-        selectPixel(e->pos(), Pick::Calibration);
+        if (windowsPanel && previewImage.isNull() && drawMode == Off) {
+            // Mirror the four choices on a blank canvas, with no command
+            // handlers until the live frame and both poses have been validated.
+            QMenu menu(this);
+            menu.setToolTipsVisible(true);
+            for (const auto &name : alignmentNames()) {
+                auto *action = menu.addAction(name);
+                action->setEnabled(false);
+                action->setToolTip(ui::text("请启用云台，并核对联动授权、原生 48M 图像、跟随与镜头位姿"));
+            }
+            menu.exec(e->globalPos());
+        } else {
+            selectPixel(e->pos(), Pick::Calibration);
+        }
         e->accept();
     }
     void mouseDoubleClickEvent(QMouseEvent *event) override {
@@ -576,6 +598,8 @@ class TofuPage::Impl : public QObject {
     QComboBox *filter = new QComboBox;
     QCheckBox *reconnect = new QCheckBox("自动重连");
     QCheckBox *autosave = new QCheckBox("自动保存");
+    QCheckBox *cross = new QCheckBox("十字线");
+    QCheckBox *uploadChoice = nullptr;
     QCheckBox *readAreaOnFrame = new QCheckBox("随实时帧读取区域（仅前台）");
     QCheckBox *follow = new QCheckBox("跟随最新帧");
     QSpinBox *speed = new QSpinBox;
@@ -945,13 +969,16 @@ class TofuPage::Impl : public QObject {
         });
         overlay->addWidget(boxes);
         overlay->addWidget(trail);
-        auto *cross = new QCheckBox("十字线");
-        cross->setChecked(true);
+        cross->setObjectName("tofuCrosshair");
+        cross->setChecked(!windowsPanel || QSettings().value("tofu/showCrosshair", true).toBool());
+        canvas->crosshair = cross->isChecked();
         connect(cross, &QCheckBox::toggled, this, [this](bool enabled) {
             canvas->crosshair = enabled;
+            if (windowsPanel)
+                QSettings().setValue("tofu/showCrosshair", enabled);
             canvas->viewport()->update();
         });
-        overlay->addWidget(cross);
+        overlay->addWidget(windowsPanel ? follow : cross);
         overlay->addWidget(detail, 1);
         imageTools = {button("−", [this] { canvas->zoom(0.66); }),
                       button("适配", [this] { canvas->zoom(1. / canvas->factor); }),
@@ -1050,13 +1077,17 @@ class TofuPage::Impl : public QObject {
             [this](int type, const QJsonObject &value) { return send(type, value); });
         tabs->addTab(protocol, ui::text("透传"));
         if (ui::english()) {
-            const QStringList compact{"Control", "Version", "Targets", "Band", "Details", "Serial"};
+            const QStringList compact{windowsPanel ? "Control/Par" : "Control",
+                                      windowsPanel ? "Version/Upgrade" : "Version",
+                                      "Targets", "Band", "Details", "Serial"};
             for (int i = 0; i < tabs->count(); ++i) {
                 tabs->setTabToolTip(i, ui::text(tabs->tabText(i)));
                 tabs->setTabText(i, compact.at(i));
             }
         }
         connect(tabs, &QTabWidget::currentChanged, this, [this] { release(); });
+        if (windowsPanel)
+            makeExtraMenu();
         refreshBand();
         auto *right = new QWidget;
         auto *rightLayout = new QVBoxLayout(right);
@@ -1076,6 +1107,30 @@ class TofuPage::Impl : public QObject {
         split->setStretchFactor(0, 1);
         split->setSizes({950, 371});
         root->addWidget(split, 1);
+    }
+
+    void makeExtraMenu() {
+        // Keep the page indices stable for direct navigation from the device
+        // window and for parameter editing. The band tab is owned by refreshBand.
+        auto *more = new QToolButton;
+        more->setObjectName("tofuMore");
+        more->setText(ui::english() ? "More" : "更多");
+        more->setPopupMode(QToolButton::InstantPopup);
+        auto *menu = new QMenu(more);
+        more->setMenu(menu);
+        tabs->setCornerWidget(more);
+        for (int i : {2, 4, 5}) {
+            auto *page = tabs->widget(i);
+            auto *action = menu->addAction(tabs->tabText(i), this, [this, i] {
+                tabs->setTabVisible(i, true);
+                tabs->setCurrentIndex(i);
+            });
+            action->setObjectName("tofuMore" + QString::number(i));
+            tabs->setTabVisible(i, false);
+            connect(tabs, &QTabWidget::currentChanged, this, [this, i, page](int) {
+                tabs->setTabVisible(i, tabs->currentWidget() == page);
+            });
+        }
     }
 
     void supplyPort(int value) {
@@ -1423,10 +1478,13 @@ class TofuPage::Impl : public QObject {
         body->setContentsMargins(6, 4, 6, 4);
         body->setSpacing(4);
         auto *ai = new QHBoxLayout;
-        ai->addWidget(label("AI 模式"));
+        ai->addWidget(label(windowsPanel && ui::english() ? "AI-Mode" : "AI 模式"));
         mode->setObjectName("tofuMode");
         mode->setPlaceholderText("未回读");
-        mode->addItems({"关闭识别", "识别"});
+        if (windowsPanel)
+            mode->addItems(ui::english() ? QStringList{"Close", "Detection"} : QStringList{"关闭", "识别"});
+        else
+            mode->addItems({"关闭识别", "识别"});
         mode->setCurrentIndex(-1);
         connect(mode, &QComboBox::activated, this, [this](int i) {
             mode->setCurrentIndex(lastMode);
@@ -1437,11 +1495,12 @@ class TofuPage::Impl : public QObject {
         ai->addWidget(button("读取参数", [this] { send(5); send(12); send(14); }));
         body->addLayout(ai);
 
-        auto *group = new QGroupBox("云台运动");
+        auto *group = new QGroupBox(windowsPanel && ui::english() ? "PTZ" : "云台运动");
         auto *motion = new QVBoxLayout(group);
         motion->setContentsMargins(6, 7, 6, 3);
         motion->setSpacing(4);
         auto *slide = new QSlider(Qt::Horizontal);
+        slide->setObjectName("tofuSpeedSlider");
         slide->setRange(0, 63);
         speed->setRange(0, 63);
         connect(slide, &QSlider::valueChanged, speed, &QSpinBox::setValue);
@@ -1452,7 +1511,28 @@ class TofuPage::Impl : public QObject {
             QSettings().setValue("tofu/handSpeed", value);
         });
         auto *top = new QHBoxLayout;
-        top->addWidget(arm);
+        if (windowsPanel) {
+            ai->addWidget(arm);
+            auto *protocolChoice = new SettingChoice;
+            protocolChoice->setObjectName("tofuPtzProtocol");
+            protocolChoice->addItems({"Pelco-D", "LPP"});
+            const QString hint = ui::english()
+                                     ? "Only Pelco-D movement is available. LPP is not supported."
+                                     : "仅支持 Pelco-D 运动控制。暂不支持 LPP。";
+            protocolChoice->setToolTip(hint);
+            protocolChoice->setItemData(1, hint, Qt::ToolTipRole);
+            // The 48M motion path encodes Pelco-D only. Never fall back to
+            // those commands for an unsupported protocol.
+            if (auto *model = qobject_cast<QStandardItemModel *>(protocolChoice->model()))
+                model->item(1)->setEnabled(false);
+            else
+                protocolChoice->setEnabled(false);
+            auto *caption = label(ui::english() ? "Protocol" : "协议");
+            caption->setBuddy(protocolChoice);
+            top->addWidget(caption);
+            top->addWidget(protocolChoice);
+        } else
+            top->addWidget(arm);
         top->addWidget(label("速度"));
         top->addWidget(slide, 1);
         top->addWidget(speed);
@@ -1550,6 +1630,12 @@ class TofuPage::Impl : public QObject {
         grid->setSpacing(4);
         auto startRegion = [this](Canvas::Region mode) {
             if (canvas->previewImage.isNull()) {
+                if (windowsPanel && !requested && mode == Canvas::Mask) {
+                    // An empty viewport can enter and leave draw mode, but it
+                    // has no image coordinates. A new source clears the draft.
+                    canvas->startDrawing(mode);
+                    return true;
+                }
                 note("请先接收设备图像或打开本地图片");
                 return false;
             }
@@ -1566,11 +1652,13 @@ class TofuPage::Impl : public QObject {
         auto *draw = button("开始绘制区域", [this, startRegion] {
             if (canvas->drawMode == Canvas::Mask) {
                 canvas->startDrawing(Canvas::Off);
-                note("已结束绘制。写入区域前请核对草稿");
+                note(canvas->previewImage.isNull() ? ui::text("未连接") : ui::text("已结束绘制。写入区域前请核对草稿"));
             } else if (startRegion(Canvas::Mask)) {
-                note("双击开始，单击加点，双击末点完成。也可直接单击绘制 3–8 点。");
+                note(canvas->previewImage.isNull() ? ui::text("请先接收设备图像或打开本地图片")
+                                                   : ui::text("双击开始，单击加点，双击末点完成。也可直接单击绘制 3–8 点。"));
             }
         });
+        draw->setObjectName("tofuMaskDraw");
         auto *toolsRow = new QHBoxLayout;
         toolsRow->setSpacing(3);
         toolsRow->addWidget(draw);
@@ -1578,19 +1666,29 @@ class TofuPage::Impl : public QObject {
         toggleFence->setObjectName("tofuFenceToggle");
         toggleFence->setCheckable(true);
         toggleFence->setToolTip("展开或收起检测区草稿。仅在本机预览。");
-        toolsRow->addWidget(toggleFence);
-        grid->addLayout(toolsRow, 0, 0);
+        if (!windowsPanel)
+            toolsRow->addWidget(toggleFence);
+        grid->addLayout(toolsRow, 0, windowsPanel ? 1 : 0);
         auto *clearMask = button("清空区域", [this] {
             confirm(15, {{"ControlType", "SetIgnoreArea"}, {"IgnoreArea", QJsonObject{{"AreaItem", 0}}}},
                     "清空设备的屏蔽区域");
         });
-        grid->addWidget(clearMask, 0, 1);
+        clearMask->setObjectName("tofuMaskClear");
+        if (windowsPanel && ui::english())
+            clearMask->setText("Clear All Areas");
+        grid->addWidget(clearMask, 0, windowsPanel ? 0 : 1);
         auto *hide = new QPushButton("隐藏区域");
+        hide->setObjectName("tofuMaskHide");
+        if (windowsPanel && ui::english())
+            hide->setText("Hide");
         hide->setCheckable(true);
         connect(hide, &QPushButton::toggled, this, [this, hide](bool hidden) {
             canvas->displayZones = !hidden;
             QSettings().setValue("tofu/showShieldArea", !hidden);
-            hide->setText(hidden ? "显示区域" : "隐藏区域");
+            if (windowsPanel && ui::english())
+                hide->setText(hidden ? "Show" : "Hide");
+            else
+                hide->setText(hidden ? "显示区域" : "隐藏区域");
             canvas->viewport()->update();
         });
         hide->setChecked(!QSettings().value("tofu/showShieldArea", true).toBool());
@@ -1613,9 +1711,13 @@ class TofuPage::Impl : public QObject {
         grid->addWidget(button("读取区域", [this] { send(14); }), 1, 2);
         readAreaOnFrame->setObjectName("tofuAreaOnFrame");
         readAreaOnFrame->setEnabled(false);
+        if (windowsPanel && ui::english())
+            readAreaOnFrame->setText("Read per frame");
         readAreaOnFrame->setToolTip(
             ui::text("仅在控制页处于前台时，每收到一张实时图片就读取一次屏蔽区域。断开后自动取消。"));
-        grid->addWidget(readAreaOnFrame, 2, 0, 1, 3);
+        if (windowsPanel)
+            grid->addWidget(toggleFence, 2, 2);
+        grid->addWidget(readAreaOnFrame, 2, 0, 1, windowsPanel ? 2 : 3);
         body->addWidget(shield);
 
         auto *fence = new QGroupBox("检测区草稿（仅本机）");
@@ -1671,7 +1773,10 @@ class TofuPage::Impl : public QObject {
                                   hint, pixels, draft] {
             const bool localOnly = canvas->hasFence();
             const bool active = canvas->drawMode == Canvas::Fence;
-            draw->setText(canvas->drawMode == Canvas::Mask ? "结束绘制区域" : "开始绘制区域");
+            if (windowsPanel && ui::english())
+                draw->setText(canvas->drawMode == Canvas::Mask ? "End Draw Area" : "Draw Area");
+            else
+                draw->setText(canvas->drawMode == Canvas::Mask ? "结束绘制区域" : "开始绘制区域");
             drawFence->setText(active ? "结束绘制围栏" : "开始绘制围栏");
             clearFence->setEnabled(localOnly);
             clearMask->setEnabled(!localOnly);
@@ -1719,23 +1824,55 @@ class TofuPage::Impl : public QObject {
         auto *menu = new QMenu(upload);
         upload->setObjectName("tofuUploadMenu");
         upload->setMenu(menu);
-        upload->setText("图片上传");
         upload->setPopupMode(QToolButton::InstantPopup);
         for (int i : {1, 0})
             menu->addAction(i ? "开启上传" : "停止上传", this, [this, i] {
                 confirm(9, {{"ControlType", "ImageUpload"}, {"Upload", i}},
                         i ? "请求设备开启图片上传" : "请求设备停止图片上传");
             })->setObjectName(i ? "tofuUploadStart" : "tofuUploadStop");
+        if (windowsPanel) {
+            // The box and its dropdown share the same two confirmed actions.
+            // Never send a request on construction, reconnect or a UI refresh.
+            uploadChoice = new QCheckBox(ui::english() ? "Upload image" : "图片上传");
+            uploadChoice->setObjectName("tofuUploadChoice");
+            uploadChoice->setToolTip(ui::english()
+                ? "Offline default or last request only. Check the device for actual upload status."
+                : "仅表示离线默认选项或本次发送的请求。上传状态请以设备为准。");
+            uploadChoice->setChecked(true);
+            connect(uploadChoice, &QCheckBox::clicked, this, [this, menu](bool checked) {
+                uploadChoice->setChecked(!checked);
+                menu->actions().at(checked ? 0 : 1)->trigger();
+            });
+            upload->setAccessibleName(ui::text("图片上传"));
+            upload->setToolTip(ui::text("图片上传"));
+            upload->setArrowType(Qt::DownArrow);
+            upload->setStyleSheet("QToolButton#tofuUploadMenu {padding:1px;} "
+                                  "QToolButton#tofuUploadMenu::menu-indicator {image:none;}");
+            files->setSpacing(4);
+            files->addWidget(uploadChoice);
+            cross->setAccessibleName("OSD");
+            cross->setToolTip(ui::english() ? "OSD · Crosshair" : "OSD · 十字线");
+            if (ui::english())
+                cross->setText("OSD");
+            autosave->setToolTip(ui::english() ? "Save images and recognition info" : "保存图片和识别信息");
+        } else
+            upload->setText("图片上传");
         files->addWidget(upload);
         files->addWidget(autosave);
-        files->addWidget(follow);
+        files->addWidget(windowsPanel ? cross : follow);
         body->addLayout(files);
         paramTable->setObjectName("tofuSettings");
         times->setObjectName("tofuTimes");
-        paramTable->setHorizontalHeaderLabels({"参数名", "参数值"});
+        if (windowsPanel && ui::english())
+            paramTable->setHorizontalHeaderLabels({"Par name", "Par value"});
+        else
+            paramTable->setHorizontalHeaderLabels({"参数名", "参数值"});
         times->setHorizontalHeaderLabels({"序号", "接收时间"});
         guidance->setObjectName("tofuGuidance");
-        guidance->setHorizontalHeaderLabels({"序号", "引导时间"});
+        if (windowsPanel && ui::english())
+            guidance->setHorizontalHeaderLabels({"No.", "Guidance Time"});
+        else
+            guidance->setHorizontalHeaderLabels({"序号", "引导时间"});
         guidance->setColumnWidth(0, 67);
         guidance->setMinimumHeight(76);
         guidance->setToolTip("最近 10 条 Track=1 上报，双击查看同图号的缓存图像");
@@ -1750,6 +1887,16 @@ class TofuPage::Impl : public QObject {
             t->setAlternatingRowColors(true);
         }
         paramTable->setMinimumHeight(100);
+        if (windowsPanel) {
+            // The two tables stay in the same control pane. Reserve four
+            // optical rows and three guidance rows at the active font size.
+            const int rowHeight = qMax(22, paramTable->fontMetrics().height() + 4);
+            for (auto *t : {paramTable, guidance}) {
+                t->verticalHeader()->setDefaultSectionSize(rowHeight);
+                t->setMinimumHeight(t->horizontalHeader()->sizeHint().height() +
+                                    (t == paramTable ? 4 : 3) * rowHeight + 2 * t->frameWidth());
+            }
+        }
         times->setMinimumHeight(76);
         paramTable->setColumnWidth(0, 192);
         times->setColumnWidth(0, 67);
@@ -1817,7 +1964,10 @@ class TofuPage::Impl : public QObject {
                                   : sawMessage || sawPicture ? ui::text("已接收")
                                                              : ui::text("已连接");
         const auto aiState = pairedHost().isEmpty() ? ui::text("未绑定") : ui::text("已认证");
-        position->setText(QString("PAN %1    TILT %2    %3 %4\nJSON %5 · %6    AI %7 · %8")
+        const QString format = windowsPanel && ui::english()
+            ? "PAN: %1    TILT: %2    %3 %4\nJson status: %5 · %6    AI Status: %7 · %8"
+            : "PAN %1    TILT %2    %3 %4\nJSON %5 · %6    AI %7 · %8";
+        position->setText(format
                               .arg(angle("PTZInfoH"), angle("PTZInfoV"), ui::text("模式"), aiMode)
                               .arg(port->value())
                               .arg(channelState)
@@ -1877,6 +2027,15 @@ class TofuPage::Impl : public QObject {
                 const auto index = val.toInt(-1);
                 text = index == 0 || index == 1 ? baudRate->itemText(index) : QString{};
             }
+            // The vendor's offline placeholders are display-only. Never put
+            // them into settings, the editor, or the pose calculation.
+            const auto offline = cell->data(Qt::UserRole).toString();
+            if (!requested && settings.isEmpty() && !offline.isEmpty()) {
+                cell->setText((ui::english() ? "Ref. " : "参考 ") + offline);
+                cell->setToolTip(ui::english() ? "Offline reference only. No device reading received."
+                                               : "原厂离线界面参考值，当前没有设备回读。");
+                continue;
+            }
             cell->setText(text.isEmpty() ? "—" : text);
             cell->setToolTip(field + "  " + text);
         }
@@ -1896,10 +2055,16 @@ class TofuPage::Impl : public QObject {
             if (editable)
                 key->addItem(caption, field);
         };
-        add("Tofu7PixSize", "tofu7 相机像元尺寸");
-        add("Tofu7MinFocalLength", "tofu7 相机最小焦距");
-        add("Tofu6PixSize", "tofu6 相机像元尺寸");
-        add("Tofu6MinFocalLength", "tofu6 相机最小焦距");
+        auto optical = [&](const QString &field, const QString &name, const QString &english,
+                           const QString &reference) {
+            add(field, windowsPanel && ui::english() ? english : name);
+            if (windowsPanel)
+                paramTable->item(paramTable->rowCount() - 1, 1)->setData(Qt::UserRole, reference);
+        };
+        optical("Tofu7PixSize", "tofu7 相机像元尺寸", "tofu7 Pixel size", "0.8");
+        optical("Tofu7MinFocalLength", "tofu7 相机最小焦距", "tofu7 min focal length", "12");
+        optical("Tofu6PixSize", "tofu6 相机像元尺寸", "tofu6 Pixel size", "0.0");
+        optical("Tofu6MinFocalLength", "tofu6 相机最小焦距", "tofu6 min focal length", "0");
         add("Tofu6ExpectedSize", "tofu6 相机期望像素数量");
         for (QString suffix : QStringList{"", "_IR"})
             for (QString side : QStringList{"Min", "Max"})
@@ -2057,8 +2222,7 @@ class TofuPage::Impl : public QObject {
         const auto original = settings;
         const bool infrared = dual || settings.value("ControlOneTofu6Dual").toInt() == 1;
         QMenu choices(canvas);
-        const QStringList names{"可见光_低倍率标定", "可见光_高倍率标定", "红外_低倍率标定",
-                                "红外_高倍率标定"};
+        const auto names = alignmentNames();
         for (int i = 0; i < (infrared ? 4 : 2); ++i) {
             auto *action = choices.addAction(names[i]);
             action->setObjectName("tofuAlignment" + QString::number(i));
@@ -2154,6 +2318,8 @@ class TofuPage::Impl : public QObject {
             // An explicit 48M menu action takes precedence over a pending automatic request.
             alarmSubscription.stop();
             uploadStopped = obj.value("Upload").toInt() == 0;
+            if (uploadChoice)
+                uploadChoice->setChecked(!uploadStopped);
         }
         socket.flush();
         return true;
@@ -2331,6 +2497,8 @@ class TofuPage::Impl : public QObject {
         readAreaOnFrame->setChecked(false);
         readAreaOnFrame->setEnabled(false);
         alarmSubscription.stop();
+        if (uploadChoice)
+            uploadChoice->setChecked(true);
         const bool hadSession = requested;
         requested = false;
         dual = false;

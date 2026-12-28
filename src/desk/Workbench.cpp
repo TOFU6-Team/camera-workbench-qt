@@ -5,6 +5,7 @@
 #include "Language.h"
 #include "Workbench.h"
 #include "ConsoleStyle.h"
+#include "DeviceTestPanel.h"
 #include "ai/LocalAIPage.h"
 #include "Fleet.h"
 #include "ImageMap.h"
@@ -307,7 +308,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
             body->removeWidget(primaryBar);
             header->insertWidget(header->indexOf(extraClock), primaryBar);
         }
-        primaryBar->setVisible(!immersive);
+        primaryBar->setVisible(!immersive && !(returnFrom48 && page == 2));
         center->setDirection(secondaryTop ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
         subnav->setDirection(secondaryTop ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom);
         navArea->setHorizontalScrollBarPolicy(secondaryTop ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
@@ -467,6 +468,18 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     session->setStyleSheet("padding-left:6px;color:#a7d8fa");
     statusBar()->setSizeGripEnabled(false);
     statusBar()->addWidget(session);
+#ifdef Q_OS_WIN
+    // Only a direct 48M launch uses the compact frame. Preserve the normal
+    // navigation when the operator selects 48M from the monitoring workspace.
+    if (initial == 2 && Operators::allowed(store.permissions, 2) && Operators::landing(store.permissions) >= 0) {
+        returnFrom48 = new QPushButton(ui::text("返回首页"));
+        returnFrom48->setObjectName("tofuReturnHome");
+        returnFrom48->setStyleSheet("font-size:12px;padding:2px 7px");
+        statusBar()->addPermanentWidget(returnFrom48);
+        connect(returnFrom48, &QPushButton::clicked, this,
+                [this] { setPage(Operators::landing(store.permissions)); });
+    }
+#endif
     if (store.remote()) {
         auto *workspace = new QLabel(ui::text(!store.serverSchema()              ? "文件工作库"
                                               : store.db.driverName() == "QODBC" ? "ODBC"
@@ -874,9 +887,40 @@ QWidget *Workbench::buildDevices() {
     body->addWidget(info, 6);
     auto *bottom = new QHBoxLayout;
     auto *group = new QButtonGroup(area);
+#ifdef Q_OS_WIN
+    if (Operators::allowed(store.permissions, 1)) {
+        auto *test = new QPushButton(ui::text("设备测试"));
+        test->setObjectName("showDeviceTest");
+        bottom->setSpacing(2);
+        bottom->addWidget(test);
+        connect(test, &QPushButton::clicked, this, [this] {
+            if (page != 0 || !Operators::allowed(store.permissions, 1))
+                return;
+            auto *dialog = findChild<QDialog *>("deviceTestWindow");
+            if (!dialog) {
+                dialog = new QDialog(this);
+                dialog->setObjectName("deviceTestWindow");
+                dialog->setWindowTitle(ui::text("设备测试"));
+                auto *layout = new QVBoxLayout(dialog);
+                auto *scroll = new QScrollArea;
+                scroll->setWidgetResizable(true);
+                scroll->setFrameShape(QFrame::NoFrame);
+                scroll->setWidget(new DeviceTestPanel(store));
+                layout->addWidget(scroll);
+                dialog->resize(QSize(900, 660).boundedTo(screen()->availableGeometry().size() - QSize(36, 70)));
+            }
+            dialog->show();
+            dialog->raise();
+            dialog->activateWindow();
+        });
+    }
+#endif
     for (int i : {1, 0}) {
         auto *b = new QPushButton(i ? "图文警情" : "窗口信息");
         b->setObjectName(i ? "showAlerts" : "showMessages");
+#ifdef Q_OS_WIN
+        b->setStyleSheet("QPushButton{padding:4px 3px; font-size:12px}");
+#endif
         b->setCheckable(true);
         b->setChecked(!i);
         group->addButton(b, i);
@@ -1259,6 +1303,11 @@ void Workbench::setPage(int i) {
         setImmersive(false);
     ensureAuxiliaryPage(i);
     page = i;
+    if (returnFrom48) {
+        mast->setVisible(i != 2 && !immersive);
+        primaryBar->setVisible(i != 2 && !immersive);
+        returnFrom48->setVisible(i == 2);
+    }
     if (i == 6)
         atlas->loadLocalOnce();
     if (i == 11 || i == 12 || i == 3)
