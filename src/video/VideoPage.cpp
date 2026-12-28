@@ -242,7 +242,7 @@ class Tile final : public QWidget {
             update();
         });
         connect(&channel, &Channel::status, this, [this](const QString &text, bool problem) {
-            caption = text == "已停止" ? QString() : text;
+            caption = text == "已停止" ? QString() : ui::text(text);
             warning = problem;
             if (!channel.ready())
                 picture = {};
@@ -302,7 +302,7 @@ class Tile final : public QWidget {
         failures = 0;
         channel.stop();
         picture = {};
-        caption = paused() ? "编码切换中，点停止可取消恢复" : QString();
+        caption = paused() ? ui::text("编码切换中，点停止可取消恢复") : QString();
         clearResults();
         update();
     }
@@ -312,7 +312,7 @@ class Tile final : public QWidget {
         input = source.mode;
         queuedSource = source;
         autoRetry = retry;
-        caption = "等待批量预览，点停止可取消";
+        caption = ui::text("等待批量预览，点停止可取消");
         warning = false;
         queued.start(delay);
         update();
@@ -333,7 +333,7 @@ class Tile final : public QWidget {
 
     void scheduleRetry(int seconds) {
         reconnect.start(seconds * 1000);
-        caption = QString("已断开，%1 秒后重连").arg(seconds);
+        caption = ui::text("已断开，%1 秒后重连").arg(seconds);
         update();
     }
 
@@ -422,9 +422,9 @@ class Tile final : public QWidget {
             painter.drawImage(target, picture);
             QString label = ui::text("通道 %1").arg(number);
             if (channel.source().mode == Source::Demo)
-                label += "    合成源";
+                label += ui::text("    合成源");
             if (channel.recording())
-                label += (channel.automatic() ? "    告警  " : "    REC  ") +
+                label += (channel.automatic() ? ui::text("    告警  ") : QStringLiteral("    REC  ")) +
                          media::clockText(channel.recordingMs());
             if (width() < 90 || height() < 45)
                 label = QString::number(number);
@@ -450,7 +450,7 @@ class Tile final : public QWidget {
             const auto light = blinking ? QColor("#ffb454") : QColor("#70edb4");
             if (width() >= 120 && height() >= 60)
                 badge(painter, QPoint(5, height() - painter.fontMetrics().height() - 12),
-                      QString("采集 · %1 秒").arg(acquisition.interval() / 1000), light);
+                      ui::text("采集 · %1 秒").arg(acquisition.interval() / 1000), light);
             else
                 painter.fillRect(width() - 12, 5, 7, 7, light);
         }
@@ -873,7 +873,7 @@ struct VideoPage::Impl {
         auto *border = new QComboBox;
         border->setObjectName("videoBorder");
         for (int px = 0; px <= 5; ++px)
-            border->addItem(QString("%1 像素").arg(px), px);
+            border->addItem(ui::text("%1 像素").arg(px), px);
         border->setCurrentIndex(qBound(0, saved.value("video/border", 2).toInt(), 5));
         QObject::connect(border, &QComboBox::currentIndexChanged, page, [this](int px) {
             QSettings().setValue("video/border", px);
@@ -939,7 +939,7 @@ struct VideoPage::Impl {
         auto *period = new QComboBox;
         period->setObjectName("videoCheckInterval");
         for (int sec : {0, 5, 8, 10, 30, 60})
-            period->addItem(sec ? QString("%1 秒").arg(sec) : QString("关闭"), sec);
+            period->addItem(sec ? ui::text("%1 秒").arg(sec) : ui::english() ? "Off" : "关闭", sec);
         int savedPeriod = period->findData(saved.value("video/checkInterval", 10).toInt());
         period->setCurrentIndex(savedPeriod < 0 ? 3 : savedPeriod);
         period->setToolTip("检查已出图的网络摄像机。10 秒没有新画面且允许重连时，尝试重新连接。录像中跳过。");
@@ -959,7 +959,7 @@ struct VideoPage::Impl {
         openGap = new QComboBox;
         openGap->setObjectName("videoOpenInterval");
         for (int ms : {0, 100, 300, 500, 1000, 2000, 3000, 5000})
-            openGap->addItem(ms ? QString("%1 秒").arg(ms / 1000.) : QString("同时"), ms);
+            openGap->addItem(ms ? ui::text("%1 秒").arg(ms / 1000.) : ui::english() ? "0 s" : "同时", ms);
         const int savedGap = openGap->findData(saved.value("video/openInterval", 2000).toInt());
         openGap->setCurrentIndex(savedGap < 0 ? 5 : savedGap);
         QObject::connect(openGap, &QComboBox::currentIndexChanged, page,
@@ -1006,7 +1006,9 @@ struct VideoPage::Impl {
         auto *audioRow = new QHBoxLayout;
         audioRow->addWidget(audioDefault);
         audioRow->addStretch();
-        audioRow->addWidget(new QLabel("轮巡会切换当前通道和关联设备"));
+        auto *cycleHint = new QLabel(ui::text("轮巡会切换当前通道和关联设备"));
+        cycleHint->setWordWrap(ui::english());
+        audioRow->addWidget(cycleHint);
         options->addLayout(audioRow);
 
         auto *events = new QHBoxLayout;
@@ -1242,7 +1244,7 @@ struct VideoPage::Impl {
                     const int n = split->itemData(index).toInt();
                     if (n == 1)
                         continue;
-                    auto *group = menu.addMenu(QString("切换到%1画面").arg(n));
+                    auto *group = menu.addMenu(ui::text("切换到%1画面").arg(n));
                     const int limit = (n == 4 || n == 6) ? 36 : VideoPage::ChannelCount;
                     auto add = [this, group, n](int base) {
                         const auto text = ui::text("通道%1–通道%2").arg(base + 1).arg(base + n);
@@ -1303,7 +1305,7 @@ struct VideoPage::Impl {
             });
             QObject::connect(&tile->channel, &Channel::saved, page, [this, tile](const QString &file) {
                 const int i = tile->index();
-                note->setText("已保存    " + QDir::toNativeSeparators(file));
+                note->setText(ui::text("已保存    ") + QDir::toNativeSeparators(file));
                 emit page->activity(
                     QString("通道 %1 已保存%2").arg(i + 1).arg(file.endsWith(".jpg") ? "截图" : "录像"),
                     i + 1);
@@ -1338,8 +1340,9 @@ struct VideoPage::Impl {
         });
         QObject::connect(mode, &QComboBox::currentIndexChanged, page, [this](int idx) {
             tiles[selected()]->input = static_cast<Source::Mode>(idx);
-            location->setPlaceholderText(idx == Source::Local ? "输入本地视频绝对路径，或直接拖入空闲画面"
-                                                              : "输入完整视频地址，连接后清空");
+            location->setPlaceholderText(ui::text(idx == Source::Local
+                                                       ? "输入本地视频绝对路径，或直接拖入空闲画面"
+                                                       : "输入完整视频地址，连接后清空"));
             update();
         });
         QObject::connect(location, &QLineEdit::returnPressed, start, &QPushButton::click);
@@ -1469,7 +1472,7 @@ struct VideoPage::Impl {
             folder = path;
             QSettings().setValue("video/folder", folder);
             review->setFolder(folder, true);
-            note->setText("保存目录    " + QDir::toNativeSeparators(folder));
+            note->setText(ui::text("保存目录    ") + QDir::toNativeSeparators(folder));
         });
         QObject::connect(browse, &QPushButton::clicked, page, [this] {
             if (QDir().mkpath(folder))
@@ -1563,7 +1566,7 @@ struct VideoPage::Impl {
         line->addWidget(number);
         body->addLayout(line);
         body->addWidget(new QLabel(
-            QString("按下列顺序启动预览，间隔 %1。地址仅供本次使用。").arg(openGap->currentText())));
+            ui::text("按下列顺序启动预览，间隔 %1。地址仅供本次使用。").arg(openGap->currentText())));
         auto *fields = new QTableWidget(int(free.size()), 2);
         fields->setHorizontalHeaderLabels({"通道", "RTSP 或 HTTP(S) 视频地址"});
         fields->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
@@ -1623,7 +1626,7 @@ struct VideoPage::Impl {
                               url, tile->index() + 1};
                 if (!source.valid())
                     return notice->setText(
-                        QString("通道 %1 的地址无效，未启动任何预览。").arg(source.channel));
+                        ui::text("通道 %1 的地址无效，未启动任何预览。").arg(source.channel));
                 applySourceOptions(source, false);
                 sources.append(source);
             }
@@ -1671,7 +1674,7 @@ struct VideoPage::Impl {
         const auto generation = tile->generation;
         QDialog prompt(page);
         prompt.setObjectName("videoAcquisitionDialog");
-        prompt.setWindowTitle(QString("通道 %1 数据采集").arg(tile->index() + 1));
+        prompt.setWindowTitle(ui::text("通道 %1 数据采集").arg(tile->index() + 1));
         auto *form = new QFormLayout(&prompt);
         auto *interval = new QSpinBox;
         interval->setObjectName("videoAcquisitionSeconds");

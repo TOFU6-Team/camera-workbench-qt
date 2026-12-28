@@ -26,6 +26,17 @@ class Labels final : public QObject {
             return;
         if (auto *button = qobject_cast<QAbstractButton *>(widget)) {
             auto label = text(button->text());
+#ifdef Q_OS_WIN
+            // Three tabs share the narrow device pane. Keep the full caption
+            // available to keyboard and screen-reader users.
+            if (firstShow && (button->objectName() == "showDeviceTest" || button->objectName() == "showMessages")) {
+                const bool test = button->objectName() == "showDeviceTest";
+                const auto full = text(test ? "设备测试" : "窗口信息");
+                button->setToolTip(full);
+                button->setAccessibleName(full);
+                label = test ? "Test" : "Info";
+            }
+#endif
             if (label != button->text()) {
                 button->setText(label);
                 if (!button->isCheckable() && button->maximumWidth() == button->minimumWidth() &&
@@ -52,12 +63,28 @@ class Labels final : public QObject {
             widget->setAccessibleName(text(widget->accessibleName()));
         if (widget->isWindow())
             widget->setWindowTitle(text(widget->windowTitle()));
+        // The connection form's explicit minimum width predates translation.
+        // Wait for its nested form layout to recalculate the stream row.
+        if (widget->objectName() == "accessDialog")
+            QTimer::singleShot(0, widget, [widget] {
+                widget->setMinimumWidth(qMax(widget->minimumWidth(), widget->minimumSizeHint().width()));
+            });
         if (!widget->toolTip().isEmpty())
             widget->setToolTip(text(widget->toolTip()));
         if (auto *edit = qobject_cast<QLineEdit *>(widget))
             edit->setPlaceholderText(text(edit->placeholderText()));
         if (auto *edit = qobject_cast<QPlainTextEdit *>(widget))
             edit->setPlaceholderText(text(edit->placeholderText()));
+        // The calendar popup otherwise follows the system language even
+        // after an English restart. Keep local week boundaries and date formats.
+        if (auto *date = qobject_cast<QDateTimeEdit *>(widget); date && date->calendarPopup()) {
+            auto *calendar = date->calendarWidget();
+            if (calendar && calendar->locale().language() != QLocale::English) {
+                const auto first = calendar->firstDayOfWeek();
+                calendar->setLocale(QLocale(QLocale::English));
+                calendar->setFirstDayOfWeek(first);
+            }
+        }
         auto translateSpin = [](auto *spin) {
             QSignalBlocker block(spin);
             spin->setPrefix(text(spin->prefix()));
@@ -78,11 +105,22 @@ class Labels final : public QObject {
                 key.startsWith("serialPort") || key.startsWith("serialRate") || key == "desktop/language")
                 return;
             QSignalBlocker block(combo);
+            if (key == "accessStream" || key == "videoCheckInterval" || key == "videoOpenInterval")
+                combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
             for (int row = 0; row < combo->count(); ++row) {
                 const auto current = combo->itemText(row);
                 const auto label = text(current);
                 if (label != current)
                     combo->setItemText(row, label);
+            }
+            // This field sits between two checkboxes. The dialog may have
+            // sized its row before the main/substream labels were translated.
+            if (key == "accessStream") {
+                const auto metrics = combo->fontMetrics();
+                int needed = 0;
+                for (int i = 0; i < combo->count(); ++i)
+                    needed = qMax(needed, metrics.horizontalAdvance(combo->itemText(i)));
+                combo->setMinimumWidth(qMax(combo->minimumWidth(), needed + 32));
             }
         }
         if (auto *tabs = qobject_cast<QTabBar *>(widget)) {

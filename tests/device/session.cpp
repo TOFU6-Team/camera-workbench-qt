@@ -1859,12 +1859,13 @@ bool networkEditorChecks() {
         send(0x0B38, fields({"127.0.0.7"}));
         return waitFor([&] { return read->isEnabled(); });
     };
-    auto confirm = [&](QPushButton *key, bool allow, bool interrupt = false) {
+    auto confirm = [&](QPushButton *key, bool allow, bool interrupt = false, const QString &detail = {}) {
         bool opened = false;
         QTimer timer;
         QObject::connect(&timer, &QTimer::timeout, &page, [&] {
             if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
-                opened = box->text().contains(host) && !box->text().contains("private-query");
+                opened = box->text().contains(host) && !box->text().contains("private-query") &&
+                         box->text().contains(detail);
                 if (interrupt)
                     page.stopAll();
                 box->button(allow ? QMessageBox::Yes : QMessageBox::Cancel)->click();
@@ -1883,12 +1884,12 @@ bool networkEditorChecks() {
     CHECK_NET(image && apply && progress);
     const auto initial = QByteArray::fromHex("00aabbcc00ddee100000110000000000000000");
     const auto expected = QByteArray::fromHex("aabbcc03ddee060001110000000000000000");
-    auto loadEncoding = [&] {
+    auto loadEncoding = [&](const QByteArray &reply = {}) {
         tabs->setCurrentIndex(1);
         image->click();
         if (!expect(0x0E0E))
             return false;
-        send(0x0E0E, initial);
+        send(0x0E0E, reply.isEmpty() ? initial : reply);
         return waitFor([&] { return page.findChild<QComboBox *>("deviceResolution") != nullptr; });
     };
     CHECK_NET(loadEncoding() && !apply->isEnabled());
@@ -2102,6 +2103,95 @@ bool networkEditorChecks() {
     CHECK_NET(waitFor([&] { return page.canDragVideo(); }));
     CHECK_NET(!waitFor([&] { return controlBytes(peer); }, 120));
     qInfo() << "PASS fusion initial read: 50 ms, visible parameter page, once per authenticated session";
+#ifdef Q_OS_WIN
+    const auto menuMatches = [](QComboBox *box, const QList<QPair<int, QString>> &items) {
+        if (!box || box->count() != items.size())
+            return false;
+        for (int i = 0; i < items.size(); ++i)
+            if (box->itemData(i) != items.at(i).first || box->itemText(i) != items.at(i).second)
+                return false;
+        return true;
+    };
+    const QList<QPair<int, QString>> rates = {{4096, "4M (4096)"}, {2048, "2M (2048)"}, {1536, "1.5M (1536)"},
+                                             {1024, "1M (1024)"}, {512, "0.5M (512)"}};
+    const QList<QPair<int, QString>> sizes = {{3, "1440P"}, {0, "1080P"}, {1, "720P"}, {2, "PAL D1"}};
+    const QList<QPair<int, QString>> codecs = {{0, "H264"}, {1, "H265"}};
+    auto rejectEncoding = [&] {
+        send(0x0E0F, QByteArray(1, 1));
+        return waitFor([&] { return !page.findChild<QComboBox *>("deviceResolution"); }) && !pauses &&
+               !finishes && !progress->isVisible();
+    };
+    // Different resolution and codec bytes on every turn catch any switch to presentation order.
+    for (int i = 0; i < 8; ++i) {
+        const int reading = i < 5 ? rates.at(i).first : QList<int>{0, 4000, 65535}.at(i - 5);
+        auto reply = initial;
+        reply[4] = char(i % 4);
+        reply[7] = char(reading >> 8);
+        reply[8] = char(reading);
+        reply[9] = char(i % 2);
+        CHECK_NET(loadEncoding(reply));
+        QApplication::processEvents();
+        auto *resolution = page.findChild<QComboBox *>("deviceResolution");
+        auto *rate = page.findChild<QComboBox *>("deviceBitRate");
+        auto *codec = page.findChild<QComboBox *>("deviceCodec");
+        auto choices = rates;
+        if (i >= 5)
+            choices.append({reading, QString("保留原值 %1（原厂显示 4M）").arg(reading)});
+        CHECK_NET(menuMatches(resolution, sizes) && menuMatches(codec, codecs) && menuMatches(rate, choices));
+        CHECK_NET(resolution->y() < codec->y() && codec->y() < rate->y());
+        CHECK_NET(resolution->currentData().toInt() == i % 4 && codec->currentIndex() == i % 2 &&
+                  rate->currentIndex() == qMin(i, 5) && rate->currentData().toInt() == reading);
+        // Changing only the codec must not normalise unknowns, including zero, to 4096.
+        codec->setCurrentIndex(1 - i % 2);
+        auto changed = reply.mid(1);
+        changed[8] = char(1 - i % 2);
+        CHECK_NET(confirm(apply, true) && expect(0x0E0F, changed) && rejectEncoding());
+    }
+    {
+        const auto reply = QByteArray::fromHex("00aabbcc00ddee0fa000110000000000000000");
+        CHECK_NET(loadEncoding(reply));
+        auto *rate = page.findChild<QComboBox *>("deviceBitRate");
+        CHECK_NET(rate && rate->currentData().toInt() == 4000);
+        rate->setCurrentIndex(0);
+        const QString change = "设备读数 4000 → 拟提交 4M (4096)";
+        CHECK_NET(confirm(apply, false, false, change) && !controlBytes(peer));
+        rate->setCurrentIndex(5);
+        CHECK_NET(rate->currentData().toInt() == 4000);
+        QTemporaryDir temp;
+        const auto path = temp.filePath("video.json");
+        auto *load = page.findChild<QPushButton *>("deviceLoadGroups");
+        CHECK_NET(temp.isValid() && load && load->isEnabled() &&
+                  ParameterFile::save(path, {{0x0E0E, {2, 4096, 1}}}));
+        QTimer timer;
+        QObject::connect(&timer, &QTimer::timeout, &page, [&] {
+            auto *dialog = QApplication::activeModalWidget();
+            if (!dialog)
+                return;
+            if (auto *file = qobject_cast<QFileDialog *>(dialog)) {
+                file->findChild<QLineEdit *>("fileNameEdit")->setText(path);
+                QMetaObject::invokeMethod(file, "accept");
+                return;
+            }
+            auto *all = dialog->findChild<QCheckBox *>("deviceParameterSelectAll");
+            auto *buttons = dialog->findChild<QDialogButtonBox *>();
+            if (!all || !buttons || !all->isEnabled() || all->isChecked())
+                qFatal("Expected the saved video group to be selectable");
+            all->click();
+            buttons->button(QDialogButtonBox::Ok)->click();
+        });
+        timer.start(25);
+        load->click();
+        timer.stop();
+        auto *resolution = page.findChild<QComboBox *>("deviceResolution");
+        auto *codec = page.findChild<QComboBox *>("deviceCodec");
+        rate = page.findChild<QComboBox *>("deviceBitRate");
+        CHECK_NET(resolution && codec && rate && resolution->currentText() == "PAL D1" &&
+                  codec->currentText() == "H265" && rate->currentText() == "4M (4096)");
+        CHECK_NET(!controlBytes(peer) && confirm(apply, true, false, change) &&
+                  expect(0x0E0F, QByteArray::fromHex("aabbcc02ddee100001110000000000000000")) && rejectEncoding());
+    }
+    qInfo() << "PASS Windows encoding menus, exact raw bit rates, explicit preset and video file field order";
+#endif
     for (const auto &ack : {QByteArray(1, 1), QByteArray(2, 0)}) {
         CHECK_NET(loadEncoding() && updateEncoding());
         send(0x0E0F, ack);

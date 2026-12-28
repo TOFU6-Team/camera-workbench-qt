@@ -60,6 +60,20 @@ static int englishParameters(Workbench &training, const QString &screens) {
         EXPECT(page->grab().save(screens + "/device-video-read.png"));
         auto *codec = page->findChild<QComboBox *>("deviceCodec");
         EXPECT(codec && codec->isEnabled() && write->isEnabled());
+#ifdef Q_OS_WIN
+        auto *resolution = page->findChild<QComboBox *>("deviceResolution");
+        auto *rate = page->findChild<QComboBox *>("deviceBitRate");
+        EXPECT(resolution && rate && resolution->y() < codec->y() && codec->y() < rate->y());
+        EXPECT(resolution->currentText() == "1080P" && codec->currentText() == "H264" &&
+               rate->currentText() == "2M (2048)" && rate->currentData().toInt() == 2048);
+        rate->setCurrentIndex(0);
+        const QString proposed = "Device reading 2048 → Proposed 4M (4096)";
+        bool preview = false;
+        for (auto *label : page->findChildren<QLabel *>())
+            if (label->isVisible() && label->text().contains(proposed))
+                preview = true;
+        EXPECT(preview && rate->currentData().toInt() == 4096);
+#endif
         codec->setCurrentIndex(codec->currentIndex() ? 0 : 1);
         QTimer timer;
         timer.setSingleShot(true);
@@ -69,6 +83,10 @@ static int englishParameters(Workbench &training, const QString &screens) {
                 qFatal("Expected device write confirmation");
             check(box->windowTitle());
             check(box->text());
+#ifdef Q_OS_WIN
+            if (!box->text().contains(proposed) || box->defaultButton() != box->button(QMessageBox::Cancel))
+                qFatal("Incorrect encoding change preview or default action");
+#endif
             if (box->text().contains("13") && box->text().contains("H.26"))
                 ++confirmation;
             box->button(QMessageBox::Cancel)->click();

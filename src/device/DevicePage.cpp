@@ -51,6 +51,15 @@
 using namespace CameraWire;
 
 namespace {
+#ifdef Q_OS_WIN
+QString bitRateChange(int reading, const QString &proposed) {
+    return (ui::english() ? QString("Bit rate    Device reading %1 → Proposed %2")
+                          : QString("码率    设备读数 %1 → 拟提交 %2"))
+        .arg(reading)
+        .arg(proposed);
+}
+#endif
+
 // Translate only generated captions. Device-supplied names, versions and bytes remain verbatim.
 QString inspectorText(const QByteArray &frame) {
     const auto report = inspect(frame);
@@ -1313,12 +1322,38 @@ class DevicePanel : public QWidget {
                                      : index == 1 ? "deviceBitRate"
                                                   : "deviceCodec");
                 if (index == 1) {
+#ifdef Q_OS_WIN
+                    // TVMS also displays 4M for unrecognised readings. Only an explicit
+                    // choice of the 4M preset should replace those two bytes with 4096.
+                    const QList<QPair<int, QString>> presets = {
+                        {4096, "4M"}, {2048, "2M"}, {1536, "1.5M"}, {1024, "1M"}, {512, "0.5M"}};
+                    for (const auto &preset : presets)
+                        combo->addItem(QString("%1 (%2)").arg(preset.second).arg(preset.first), preset.first);
+                    if (combo->findData(f.value) < 0)
+                        combo->addItem((ui::english() ? QString("Keep %1 (TVMS shows 4M)")
+                                                      : QString("保留原值 %1（原厂显示 4M）"))
+                                           .arg(f.value),
+                                       f.value);
+                    connect(combo, &QComboBox::currentTextChanged, combo,
+                            [this, combo, reading = f.value, hint = note->text()](const QString &text) {
+                                note->setText(combo->currentData().toInt() == reading
+                                                  ? hint
+                                                  : hint + "\n" + bitRateChange(reading, text));
+                            });
+#else
                     for (int kb : {4096, 2048, 1536, 1024, 512})
                         combo->addItem(QString::number(kb / 1024.) + "M", kb);
+#endif
                 } else {
                     const QList<int> order = index == 0 ? QList<int>{3, 0, 1, 2} : QList<int>{0, 1};
-                    for (int key : order)
-                        combo->addItem(f.choices.value(key), key);
+                    for (int key : order) {
+                        auto label = f.choices.value(key);
+#ifdef Q_OS_WIN
+                        if (index == 2)
+                            label.remove('.');
+#endif
+                        combo->addItem(label, key);
+                    }
                 }
                 if (combo->findData(f.value) < 0)
                     combo->addItem(ui::text("设备原值 ") + QString::number(f.value), f.value);
@@ -1344,6 +1379,15 @@ class DevicePanel : public QWidget {
             }
             widget->setEnabled(editable);
             editors << widget;
+#ifdef Q_OS_WIN
+            // The Windows form puts codec before bit rate. Keep editors in wire/file order.
+            if (code == 0x0E0E && editors.size() == 3) {
+                fields->insertRow(1, ui::text(f.title), widget);
+                QWidget::setTabOrder(editors.at(0), widget);
+                QWidget::setTabOrder(widget, editors.at(1));
+                continue;
+            }
+#endif
             fields->addRow(ui::text(f.title), widget);
         }
         updateGroup();
@@ -1625,6 +1669,16 @@ class DevicePanel : public QWidget {
             numbers << n;
             const auto &f = current.fields.at(i);
             if (n != f.value) {
+#ifdef Q_OS_WIN
+                if (code == 0x0E0E && i == 1) {
+                    changes << bitRateChange(f.value, c->currentText());
+                    continue;
+                }
+                if (code == 0x0E0E && i == 2) {
+                    changes << ui::text(f.title) + "    " + f.choices.value(f.value) + " → " + f.choices.value(n);
+                    continue;
+                }
+#endif
                 const auto before = c ? c->itemText(c->findData(f.value)) : QString::number(f.value);
                 changes << ui::text(f.title) + "    " + before + " → " + (c ? c->currentText() : QString::number(n));
             }

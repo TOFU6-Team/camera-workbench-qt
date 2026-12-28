@@ -28,6 +28,119 @@
 
 #include "english_parameters.h"
 
+#ifdef Q_OS_WIN
+// Exercise dialogs opened after the initial page translation, including
+// labels computed from live selections. No video or device is connected.
+static int checkMonitorLanguage(Workbench &w, bool english, const QDir &out) {
+    auto button = [&](const QString &id) { return w.findChild<QAbstractButton *>(id); };
+    auto combo = [&](const QString &id) { return w.findChild<QComboBox *>(id); };
+    auto click = [&](const QString &id) {
+        auto *b = button(id);
+        if (!b || !b->isEnabled())
+            return false;
+        b->click();
+        qApp->processEvents();
+        return true;
+    };
+    EXPECT(click("goto视频监控") && button("quickAccess")->isVisible());
+    EXPECT(button("showDeviceTest")->text() == (english ? "Test" : "设备测试") &&
+           button("showAlerts")->text() == (english ? "Alarms" : "图文警情") &&
+           button("showMessages")->text() == (english ? "Info" : "窗口信息"));
+    if (english)
+        EXPECT(button("showDeviceTest")->accessibleName() == "Device test");
+    bool opened = false;
+    QObject scope;
+    QTimer::singleShot(60, &scope, [&] {
+        auto *dlg = qobject_cast<QDialog *>(qApp->activeModalWidget());
+        if (!dlg)
+            return;
+        auto *streams = dlg->findChild<QComboBox *>("accessStream");
+        auto *shared = dlg->findChild<QCheckBox *>("accessShared");
+        opened = streams && streams->itemText(0) == (english ? "Main stream" : "主码流") &&
+                 streams->itemText(1) == (english ? "Substream" : "子码流") &&
+                 shared && shared->text() == (english ? "Reuse login for this IP" : "同 IP 复用账号") &&
+                 (!english || (shared->width() >= shared->fontMetrics().horizontalAdvance(shared->text()) + 18 &&
+                               dlg->rect().contains(shared->mapTo(dlg, shared->rect().bottomRight())))) &&
+                 (!english || streams->width() >= streams->fontMetrics().horizontalAdvance("Main stream") + 24);
+        if (english)
+            opened &= dlg->grab().save(out.filePath("access-english.png"));
+        dlg->reject();
+    });
+    EXPECT(click("quickAccess") && opened);
+
+    EXPECT(click("videoConfigure"));
+    auto *border = combo("videoBorder"), *period = combo("videoCheckInterval"),
+         *gap = combo("videoOpenInterval"), *source = combo("videoMode");
+    auto *url = w.findChild<QLineEdit *>("videoLocation");
+    EXPECT(border && border->isVisible() && border->count() == 6 && period && gap && source && url);
+    for (int i = 0; i < 6; ++i)
+        EXPECT(border->itemData(i).toInt() == i &&
+               border->itemText(i) == QString::number(i) + (english ? " px" : " 像素"));
+    EXPECT(period->itemText(0) == (english ? "Off" : "关闭") && period->itemData(0).toInt() == 0 &&
+           gap->itemText(0) == (english ? "0 s" : "同时") && gap->itemData(1).toInt() == 100 &&
+           gap->itemText(1) == (english ? "0.1 s" : "0.1 秒"));
+    const auto previous = source->currentIndex();
+    source->setCurrentIndex(4);
+    EXPECT(url->placeholderText().startsWith(english ? "Enter an absolute" : "输入本地视频"));
+    source->setCurrentIndex(previous);
+    EXPECT(url->placeholderText().startsWith(english ? "Enter the full video" : "输入完整视频"));
+    if (english)
+        EXPECT(border->window()->grab().save(out.filePath("video-options-english.png")));
+    opened = false;
+    QTimer::singleShot(60, &scope, [&] {
+        auto *dlg = qobject_cast<QDialog *>(qApp->activeModalWidget());
+        if (!dlg)
+            return;
+        for (auto *label : dlg->findChildren<QLabel *>())
+            opened |= label->text().startsWith(english ? "Previews start" : "按下列顺序") &&
+                      label->text().contains(gap->currentText());
+        dlg->reject();
+    });
+    EXPECT(click("videoBatch") && opened && click("videoCloseSettings"));
+    auto *tile = w.findChild<QWidget *>("videoTile1");
+    EXPECT(tile && tile->isVisible());
+    opened = false;
+    QTimer::singleShot(60, &scope, [&] {
+        auto *menu = qobject_cast<QMenu *>(qApp->activePopupWidget());
+        if (!menu)
+            return;
+        for (auto *entry : menu->actions())
+            opened |= entry->menu() && entry->text() == (english ? "Switch to 4 views" : "切换到4画面");
+        menu->close();
+    });
+    const auto point = tile->rect().center();
+    QContextMenuEvent context(QContextMenuEvent::Mouse, point, tile->mapToGlobal(point));
+    qApp->sendEvent(tile, &context);
+    EXPECT(opened);
+
+    // The operating-system locale and date values stay unchanged. Only the
+    // calendar's built-in month names and weekday headings switch languages.
+    const auto locale = QLocale().language();
+    EXPECT(locale == QLocale::Chinese);
+    for (const auto &page : {"goto视频回放", "goto日志查询"}) {
+        EXPECT(click(page));
+        auto *date = QString(page) == "goto视频回放"
+                         ? w.findChild<QDateEdit *>("playbackStartDate")
+                         : w.findChild<Journal *>("journalLogs")->findChild<QDateEdit *>("periodFrom");
+        EXPECT(date && date->isVisible() && date->displayFormat() == "yyyy-MM-dd");
+        auto *calendar = date->calendarWidget();
+        const auto initial = date->date();
+        EXPECT(calendar && calendar->firstDayOfWeek() == QLocale().firstDayOfWeek());
+        calendar->window()->show();
+        qApp->processEvents();
+        EXPECT(calendar->isVisible() && calendar->locale().language() == (english ? QLocale::English : locale));
+        if (english && QString(page) == "goto视频回放")
+            EXPECT(calendar->grab().save(out.filePath("calendar-english.png")));
+        calendar->window()->hide();
+        EXPECT(date->date() == initial && QLocale().language() == locale);
+    }
+    EXPECT(click(english ? "goto视频监控" : "goto系统设置"));
+    qInfo() << "PASS Windows monitor, batch preview, stream selection and calendars on Chinese locale"
+            << (english ? "English" : "Chinese");
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
@@ -50,12 +163,20 @@ int main(int argc, char **argv) {
     profile.name = "视频监控";
     profile.ip = "127.0.0.1";
     EXPECT(store.save(profile));
+#ifdef Q_OS_WIN
+    const auto originalLocale = QLocale();
+    QLocale::setDefault(QLocale(QLocale::Chinese, QLocale::China));
+#endif
     {
         Workbench w(store, 10, true);
         w.show();
         app.processEvents();
         auto *lang = w.findChild<QComboBox *>("desktop/language");
         EXPECT(lang && lang->currentIndex() == 0 && lang->isVisible());
+#ifdef Q_OS_WIN
+        EXPECT(checkMonitorLanguage(w, false, QDir(app.arguments()[1])) == 0);
+        EXPECT(lang->isVisible());
+#endif
         lang->setCurrentIndex(1);
         EXPECT(QSettings().value("desktop/language").toInt() == 1 && ui::text("视频监控") == "视频监控");
         w.close();
@@ -70,6 +191,10 @@ int main(int argc, char **argv) {
         loop.exec();
     };
     wait();
+#ifdef Q_OS_WIN
+    EXPECT(checkMonitorLanguage(w, true, QDir(app.arguments()[1])) == 0);
+    QLocale::setDefault(originalLocale);
+#endif
     const QRegularExpression chinese("[\\x{4e00}-\\x{9fff}]");
     // Exercise connection-state transitions directly, without opening a socket.
     auto *control = w.findChild<DevicePage *>();
