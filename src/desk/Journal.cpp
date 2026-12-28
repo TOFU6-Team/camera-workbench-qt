@@ -202,6 +202,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
     source->setObjectName("journalFilter");
     source->setClearButtonEnabled(true);
     auto *search = new QPushButton("查询");
+    searchButton = search;
     const QString keyPrefix = logs ? "journal" : "event";
     search->setObjectName(keyPrefix + "Query");
     search->setProperty("primary", true);
@@ -293,6 +294,11 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
             clear->hide();
         }
         pane->addLayout(tools);
+        logActions = {save, print, pdf, excel, del, clear};
+        pendingNotice = new QLabel(ui::english() ? "Filters changed. Click Search." : "筛选条件已改，请点查询。");
+        pendingNotice->setWordWrap(true);
+        pendingNotice->hide();
+        pane->addWidget(pendingNotice);
         auto *more = new QToolButton;
         more->setObjectName("journalMore");
         more->setCheckable(true);
@@ -337,8 +343,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
             category->setCurrentIndex(0);
             source->clear();
             indicate();
-            page = 0;
-            refresh();
+            submitQuery();
         });
         connect(print, &QPushButton::clicked, this, [this] { printLogs(false); });
         connect(pdf, &QPushButton::clicked, this, [this] { printLogs(true); });
@@ -348,7 +353,7 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
             refresh();
         });
         connect(excel, &QPushButton::clicked, this, [this] {
-            if (!validRange())
+            if (!validRange() || pendingFilter())
                 return refresh();
             journal::output(this, store, journal::Output::Excel, rows->property("originalLog").toBool(),
                             [this](bool count) { return query(true, count); });
@@ -510,8 +515,27 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
     prev->setObjectName(keyPrefix + "Previous");
     foot->addStretch();
     foot->addWidget(position);
-    for (auto *b : {first, prev, next, last})
-        foot->addWidget(b);
+    foot->addWidget(first);
+    foot->addWidget(prev);
+#ifdef Q_OS_WIN
+    if (logs) {
+        for (int i = 1; i <= 5; ++i) {
+            auto *number = new QPushButton;
+            number->setObjectName(QString("journalPage%1").arg(i));
+            number->setCheckable(true);
+            number->setStyleSheet("QPushButton { padding: 1px 3px; min-width: 0; }");
+            number->hide();
+            pageNumbers << number;
+            foot->addWidget(number);
+            connect(number, &QPushButton::clicked, this, [this, number] {
+                page = number->text().toInt() - 1;
+                refresh();
+            });
+        }
+    }
+#endif
+    foot->addWidget(next);
+    foot->addWidget(last);
     foot->addWidget(destination);
     foot->addWidget(jump);
     connect(first, &QPushButton::clicked, this, [this] {
@@ -621,12 +645,23 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
         connect(compare, &QCheckBox::toggled, this, reset);
         connect(chart->details, &QCheckBox::toggled, this, reset);
     }
+    auto filterChanged = [this] {
+#ifdef Q_OS_WIN
+        // Keep the last Search result during paging, auto-refresh and navigation.
+        if (logs) {
+            updateLogActions();
+            return;
+        }
+#endif
+        submitQuery();
+    };
     for (auto *date : {from, until})
-        connect(date, &QDateEdit::dateChanged, this, reset);
+        connect(date, &QDateEdit::dateChanged, this, filterChanged);
     if (logs) {
-        connect(logType, &QComboBox::currentIndexChanged, this, reset);
-        for (auto *box : {fromEnabled, untilEnabled, useType, useChannel})
-            connect(box, &QCheckBox::toggled, this, reset);
+        connect(logType, &QComboBox::currentIndexChanged, this, filterChanged);
+        for (auto *box : {fromEnabled, untilEnabled, useType})
+            connect(box, &QCheckBox::toggled, this, filterChanged);
+        connect(useChannel, &QCheckBox::toggled, this, reset);
     }
     auto *typing = new QTimer(this);
     typing->setSingleShot(true);
@@ -643,13 +678,15 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
         }
         typing->start(220);
     });
-    connect(search, &QPushButton::clicked, this, reset);
-    connect(source, &QLineEdit::returnPressed, this, reset);
+    connect(search, &QPushButton::clicked, this, &Journal::submitQuery);
+    connect(source, &QLineEdit::returnPressed, this, &Journal::submitQuery);
     connect(save, &QPushButton::clicked, this, &Journal::exportData);
     timer = new QTimer(this);
     timer->setSingleShot(true);
     timer->setInterval(900);
     connect(&s, &Store::appended, this, [=] {
+        if (!logs && isVisible() && !searchButton->isEnabled())
+            updateDashboardActions();
         if (isVisible() && !page && live->isChecked() && !timer->isActive())
             timer->start();
     });
@@ -660,12 +697,43 @@ Journal::Journal(Store &s, bool isLog, QWidget *parent, bool loadNow)
     if (loadNow)
         refresh();
 }
+void Journal::updateDashboardActions() {
+#ifdef Q_OS_WIN
+    const bool active = historyDevice && historyDevice->connectedPort() > 0;
+    readDevice->setEnabled(historyDevice && (!chart->original || active));
+    if (!chart->original) {
+        searchButton->setEnabled(true);
+        return;
+    }
+    // Deletion can target a different day. A blank visible day does not mean
+    // that the local ledger is empty.
+    QSqlQuery local(store.db);
+    const bool hasReports = local.exec("SELECT 1 FROM " + desk::targets::reportSource() + " LIMIT 1") &&
+                            local.next();
+    // Clearing a dashboard keeps local counters. Later increments can arrive
+    // through a second database session without emitting Store::appended.
+    auto exists = [&](const QString &sql) { return local.exec(sql) && local.next(); };
+    searchButton->setEnabled(active || hasReports || exists("SELECT 1 FROM device LIMIT 1") ||
+                             exists("SELECT 1 FROM hourly WHERE kind IN ('统计','报表已清') LIMIT 1"));
+    for (auto *button : {deleteStats, clearStats})
+        button->setEnabled(hasReports && store.permissions == 127 && validRange());
+#endif
+}
 // The device does not attach a channel or a request ID. Resolve the live session
 // before sending and again before committing a complete response.
 void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, int)> resolve) {
-    if (!readDevice || !device || !resolve || readDevice->isEnabled())
+    if (!readDevice || !device || !resolve || historyDevice)
         return;
+    historyDevice = device;
     readDevice->setEnabled(true);
+#ifdef Q_OS_WIN
+    updateDashboardActions();
+    connect(device, &TofuPage::dataStatus, this, [this] {
+        if (chart->original && historyDevice && readDevice->isEnabled() != (historyDevice->connectedPort() > 0))
+            updateDashboardActions();
+    });
+    connect(device, &QObject::destroyed, readDevice, [button = readDevice] { button->setEnabled(false); });
+#endif
     connect(readDevice, &QPushButton::clicked, this, [this, device = QPointer<TofuPage>(device), resolve] {
         if (!device || !validRange()) {
             refresh();
@@ -893,9 +961,33 @@ void Journal::showAlarm(qint64 id) {
     }
     summary->setText(ui::text("告警位置已更新，请重试"));
 }
+Journal::LogFilter Journal::editedFilter() const {
+    return {fromEnabled->isChecked() ? from->date() : QDate(),
+            untilEnabled->isChecked() ? until->date() : QDate(),
+            useType->isChecked() ? logType->currentData().toString() : QString()};
+}
+bool Journal::pendingFilter() const {
+    if (!logs)
+        return false;
+    const auto edit = editedFilter();
+    return edit.start != applied.start || edit.end != applied.end || edit.type != applied.type;
+}
+void Journal::updateLogActions() {
+    const bool pending = pendingFilter();
+    pendingNotice->setVisible(pending);
+    for (auto *button : logActions)
+        button->setEnabled(!pending && validRange());
+}
+void Journal::submitQuery() {
+    if (logs)
+        applied = editedFilter();
+    page = 0;
+    refresh();
+}
 bool Journal::validRange() const {
-    return (logs && (!fromEnabled->isChecked() || !untilEnabled->isChecked())) ||
-           (!logs && desk::TargetDashboard::enabled() && comparing()) || from->date() <= until->date();
+    if (logs)
+        return !applied.start.isValid() || !applied.end.isValid() || applied.start <= applied.end;
+    return (desk::TargetDashboard::enabled() && comparing()) || from->date() <= until->date();
 }
 int Journal::selectedChannel() const {
     return logs && !useChannel->isChecked() ? -1 : channel->currentData().toInt();
@@ -907,7 +999,7 @@ bool Journal::comparing() const {
 QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
     QSqlQuery q(store.db);
     const auto bound = selectedChannel();
-    const bool byType = logs && useType->isChecked();
+    const bool byType = logs && !applied.type.isEmpty();
     const auto term = !logs && chart->original ? sourceFilter(source->text()) : source->text();
     QString sql = countOnly ? "SELECT COUNT(*)"
                   : logs ? "SELECT id,stamp,module,source,note," + channelColumn(store) + "," + logTypeSql +
@@ -915,9 +1007,9 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
                          : "SELECT id,stamp,source,frame,data,ack," + channelColumn(store);
     sql += logs ? " FROM diary WHERE 1=1" : " FROM event WHERE 1=1";
     if (logs) {
-        if (fromEnabled->isChecked())
+        if (applied.start.isValid())
             sql += " AND stamp>=?";
-        if (untilEnabled->isChecked())
+        if (applied.end.isValid())
             sql += " AND stamp<?";
     } else
         sql += dateClause("stamp", comparing());
@@ -941,10 +1033,10 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
     q.setForwardOnly(!store.postgres());
     q.prepare(sql);
     if (logs) {
-        if (fromEnabled->isChecked())
-            q.addBindValue(from->date().toString(Qt::ISODate));
-        if (untilEnabled->isChecked())
-            q.addBindValue(until->date().addDays(1).toString(Qt::ISODate));
+        if (applied.start.isValid())
+            q.addBindValue(applied.start.toString(Qt::ISODate));
+        if (applied.end.isValid())
+            q.addBindValue(applied.end.addDays(1).toString(Qt::ISODate));
     } else
         bindDates(q, from->date(), until->date(), comparing());
     if (newerThan)
@@ -954,7 +1046,7 @@ QSqlQuery Journal::query(bool all, bool countOnly, qint64 newerThan) {
     if (bound >= 0)
         q.addBindValue(bound);
     if (byType)
-        q.addBindValue(logType->currentData());
+        q.addBindValue(applied.type);
     if (!term.isEmpty()) {
         q.addBindValue(term);
         if (logs) {
@@ -1168,6 +1260,8 @@ void Journal::deleteStatistics(bool all) {
 }
 
 void Journal::refresh() {
+    if (logs)
+        updateLogActions();
     bool stats = category->currentData().toString() == "统计",
          alarm = category->currentData().toString() == "告警";
     const bool configured = !logs && stats && desk::TargetDashboard::enabled();
@@ -1198,6 +1292,7 @@ void Journal::refresh() {
             b->setEnabled(stats && store.permissions == 127 && validRange());
         }
         statisticsBar->setVisible(stats && !dashboard);
+        updateDashboardActions();
         chart->enableOutput(false);
         statisticsTools->setEnabled(false);
         csvButton->setText(ui::text(stats ? "原始报文 CSV" : "导出 CSV"));
@@ -1212,6 +1307,8 @@ void Journal::refresh() {
         detail->clear();
         for (auto *b : {first, last, next, prev, jump})
             b->setEnabled(false);
+        for (auto *number : pageNumbers)
+            number->hide();
         position->clear();
         summary->setText(ui::text("开始日期不能晚于结束日期"));
         if (chart)
@@ -1371,7 +1468,15 @@ void Journal::refresh() {
     next->setEnabled(total > start + 28);
     first->setEnabled(page > 0);
     last->setEnabled(page + 1 < pages);
-    jump->setEnabled(pages > 1);
+    jump->setEnabled(pages > 1 || (!pageNumbers.isEmpty() && count));
+    const int firstNumber = qBound(1, page - 1, qMax(1, pages - 4));
+    for (int i = 0; i < pageNumbers.size(); ++i) {
+        auto *button = pageNumbers.at(i);
+        button->setText(QString::number(firstNumber + i));
+        button->setChecked(firstNumber + i == page + 1);
+        button->setFixedWidth(qMax(27, button->fontMetrics().horizontalAdvance(button->text()) + 12));
+        button->setVisible(count && firstNumber + i <= pages);
+    }
     destination->setRange(1, pages);
     if (!destination->hasFocus())
         destination->setValue(page + 1);
@@ -1436,7 +1541,7 @@ void Journal::exportData() {
         QMessageBox::warning(this, "导出失败", "数据库读取或写入失败。");
 }
 bool Journal::saveCsv(const QString &file) {
-    if (!validRange() ||
+    if (!validRange() || pendingFilter() ||
         (!logs && category->currentData() == "统计" && !Operators::allowed(store.permissions, 5)))
         return false;
     QSaveFile out(file);
@@ -1456,7 +1561,7 @@ bool Journal::saveCsv(const QString &file) {
 }
 
 void Journal::printLogs(bool pdf) {
-    if (!validRange())
+    if (!validRange() || pendingFilter())
         return refresh();
     journal::output(this, store, pdf ? journal::Output::Pdf : journal::Output::Print,
                     rows->property("originalLog").toBool(),
@@ -1464,7 +1569,7 @@ void Journal::printLogs(bool pdf) {
 }
 
 void Journal::deleteLogs(bool filtered) {
-    if (!(store.permissions & 64))
+    if (!(store.permissions & 64) || pendingFilter())
         return;
     if (!logs || !validRange()) {
         refresh();
@@ -1506,7 +1611,7 @@ void Journal::deleteLogs(bool filtered) {
             : ui::text("将永久删除本机 %1 条日志。设备档案、告警和录像会保留。是否继续？").arg(ids.size());
     if (QMessageBox::question(this, title, note, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
             QMessageBox::Yes ||
-        !(store.permissions & 64) || requestedScope != scope())
+        !(store.permissions & 64) || pendingFilter() || requestedScope != scope())
         return;
     if (!store.db.transaction()) {
         summary->setText(store.db.lastError().text());

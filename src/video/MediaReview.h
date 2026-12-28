@@ -4,6 +4,7 @@
 #include <QHash>
 #ifdef Q_OS_WIN
 #include <QDate>
+#include <QStringList>
 #include <QTableWidgetItem>
 #endif
 #include <QWidget>
@@ -43,6 +44,7 @@ class Review final : public QWidget {
     void play(qint64 ms, bool singleFrame = false);
     bool playing() const { return channel.active() && !channel.source().singleFrame; }
     void setNotice(const QString &message);
+    void updateFolderLabel();
     void pause();
     void changeRow(int increment);
     void updateTime();
@@ -88,8 +90,10 @@ class Review final : public QWidget {
     // Local video and image playback retain independent last searches in TVMS.
     QHash<int, PlaybackView> savedViews;
     Criteria applied;
+    QStringList queriedDirectories;
     int selectedType = 0;
     Criteria criteria() const;
+    bool invalidateChangedDirectories(const QStringList &directories);
     void rememberView();
     void selectView(int page);
 #endif

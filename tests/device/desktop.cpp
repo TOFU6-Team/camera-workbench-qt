@@ -331,6 +331,10 @@ int main(int argc, char **argv) {
            logs->findChild<QDateEdit *>("periodUntil")->isEnabled());
     logs->findChild<QDateEdit *>("periodFrom")
         ->setDate(logs->findChild<QDateEdit *>("periodUntil")->date().addDays(1));
+#ifdef Q_OS_WIN
+    VERIFY(table->rowCount() > 0 && !logs->saveCsv(output.filePath("pending.csv")));
+    logs->findChild<QPushButton *>("journalQuery")->click();
+#endif
     VERIFY(table->rowCount() == 0 && !logs->saveCsv(output.filePath("invalid.csv")));
     logs->findChild<QPushButton *>("journalReset")->click();
     VERIFY(table->rowCount() == 28 &&

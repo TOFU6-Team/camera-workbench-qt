@@ -99,8 +99,13 @@ struct Session {
     Pane *view = nullptr;
     media::Channel channel;
     NvrRequest request;
-    bool paused = false, custom = false, save = false, pending = false;
-    QString state, user, password;
+    bool paused = false, custom = false, save = false, pending = false, warning = false;
+    QString state, user, password, savedFile;
+    bool atEnd(qint64 elapsedMs) const {
+        // Match the whole-second precision used to generate and validate the next RTSP URL.
+        return request.replay &&
+               request.from.toSecsSinceEpoch() + elapsedMs / 1000 >= request.to.toSecsSinceEpoch();
+    }
     void clearCredentials() {
         user.clear();
         password.clear();
@@ -177,6 +182,7 @@ struct Nvr::Ui {
             QObject::connect(&s.channel, &media::Channel::status, owner,
                              [this, &s](const QString &why, bool warning) {
                                  if (warning) {
+                                     s.warning = true;
                                      s.state = why;
                                      sync();
                                      if (&s == &panes[focus])
@@ -195,9 +201,18 @@ struct Nvr::Ui {
                 if (&s == &panes[focus])
                     showState();
             });
-            QObject::connect(&s.channel, &media::Channel::saved, owner, [this](const QString &file) {
-                status->setText("已保存   " + QDir::toNativeSeparators(file));
-                status->setToolTip(file);
+            QObject::connect(&s.channel, &media::Channel::saved, owner, [this, &s](const QString &file) {
+                // The recorder can finish after a pane switch or a playback error.
+                s.savedFile = file;
+                sync();
+                if (&s != &panes[focus])
+                    return;
+                if (s.warning)
+                    showState();
+                else {
+                    status->setToolTip(file);
+                    status->setText("已保存   " + QDir::toNativeSeparators(file));
+                }
             });
         }
         auto *right = new QWidget;
@@ -361,8 +376,7 @@ struct Nvr::Ui {
         QObject::connect(&pulse, &QTimer::timeout, owner, [this] {
             for (int i = 0; i < 4; i++) {
                 auto &s = panes[i];
-                if (s.request.replay && !s.paused && s.channel.ready() &&
-                    s.request.from.msecsTo(s.request.to) <= s.channel.playbackMs())
+                if (!s.paused && s.channel.ready() && s.atEnd(s.channel.playbackMs()))
                     finish(i);
             }
             sync();
@@ -415,7 +429,11 @@ struct Nvr::Ui {
     }
     void showState() {
         const auto &s = panes[focus];
-        status->setToolTip({});
+        status->setToolTip(s.savedFile);
+        if (s.state.isEmpty() && !s.savedFile.isEmpty()) {
+            status->setText("已保存   " + QDir::toNativeSeparators(s.savedFile));
+            return;
+        }
         status->setText(s.state.isEmpty() ? ::ui::text("选择画面后播放。账号仅用于本次连接，地址不含密码。")
                                           : s.view->caption);
     }
@@ -442,7 +460,7 @@ struct Nvr::Ui {
     }
     void finish(int i) {
         auto &s = panes[i];
-        s.paused = s.pending = false;
+        s.paused = s.pending = s.warning = false;
         s.clearCredentials();
         s.channel.stop();
         s.view->image = {};
@@ -456,9 +474,13 @@ struct Nvr::Ui {
         auto &s = panes[focus];
         if (!s.channel.ready())
             return;
+        // A pause click can arrive at the endpoint before the next 250 ms timer tick.
+        const auto elapsed = s.channel.playbackMs();
+        if (s.atEnd(elapsed))
+            return finish(focus);
         s.paused = true;
         if (s.request.replay && !s.custom) {
-            s.request.from = s.request.from.addSecs(s.channel.playbackMs() / 1000);
+            s.request.from = s.request.from.addSecs(elapsed / 1000);
             s.channel.stop();
             status->setText("已暂停回放。继续时从已播放到的时间点重新取流。");
         } else
@@ -526,7 +548,9 @@ struct Nvr::Ui {
             settings.setValue("nvr/save", s.save);
         }
         s.channel.waitForStop(1400);
-        s.paused = false;
+        s.paused = s.warning = false;
+        s.savedFile.clear();
+        status->setToolTip({});
         s.state = "正在连接";
         s.pending = true;
         status->setText(s.save ? "已请求播放和保存，录像机需允许第二路连接。" : "已请求播放，正在等待画面。");

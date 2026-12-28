@@ -54,6 +54,26 @@ static bool checkDeviceDays(const QString &root, const QDir &out) {
     preferences.setValue("desktop/dashboard", true);
     Store store(QDir(root).filePath("report-days.sqlite"));
     store.operatorName = "sync-test";
+#ifdef Q_OS_WIN
+    {
+        TofuPage offline;
+        Journal blank(store, false);
+        blank.bindHistory(&offline, [](const QString &, int) { return 0; });
+        blank.showStatistics();
+        auto *channel = blank.findChild<QComboBox *>("cboxCh");
+        EXPECT_SYNC(channel);
+        for (int selected : {-1, 1}) {
+            channel->setCurrentIndex(channel->findData(selected));
+            EXPECT_SYNC(channel->currentData().toInt() == selected);
+            for (auto name : {"statisticsReadDevice", "statisticsDelete", "statisticsXlsx",
+                              "statisticsClear", "statisticsPdf", "statisticsPrint", "eventQuery"}) {
+                auto *button = blank.findChild<QPushButton *>(name);
+                EXPECT_SYNC(button && !button->isEnabled());
+            }
+        }
+        qInfo() << "PASS Windows empty dashboard 7 disabled controls across 2 channels";
+    }
+#endif
     QSqlQuery q(store.db);
     EXPECT_SYNC(store.error.isEmpty() && q.exec("INSERT INTO event(stamp,source,kind,channel) VALUES"
                                                 "('2024-11-21 02:00','127.0.0.1','统计',1),"
@@ -100,6 +120,8 @@ static bool checkDeviceDays(const QString &root, const QDir &out) {
     auto find = [&](const char *name) { return page.findChild<QPushButton *>(name); };
     auto *read = find("statisticsReadDevice"), *erase = find("statisticsDelete"),
          *clear = find("statisticsClear");
+    EXPECT_SYNC(read->isEnabled() && find("eventQuery")->isEnabled() && erase->isEnabled() &&
+                clear->isEnabled());
     from->setDate(days.firstKey());
     until->setDate(days.lastKey());
     channel->setCurrentIndex(channel->findData(1));
@@ -294,6 +316,7 @@ static bool checkDeviceDays(const QString &root, const QDir &out) {
     EXPECT_SYNC(confirm(clear, true) && !synced() && !view->data().query.received &&
                 !view->data().comparison.received && scalar("SELECT count(*) FROM event") == 5 &&
                 scalar("SELECT count(*) FROM device_hourly") == 48);
+    EXPECT_SYNC(find("eventQuery")->isEnabled());
     EXPECT_SYNC(q.exec("UPDATE hourly SET amount=amount+4 WHERE kind='统计' AND channel=2"));
     find("eventQuery")->click();
     EXPECT_SYNC(view->data().classes[0] == 4 &&

@@ -1,6 +1,7 @@
 #include "desk/Workbench.h"
 #include "desk/Nvr.h"
 #include "desk/ConsoleStyle.h"
+#include <QThread>
 #include <QtWidgets>
 namespace {
 void spin(int ms) {
@@ -136,6 +137,7 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     CHECK(!frozen(1, !old));
     CHECK(click("Continue"));
     CHECK(until([&] { return button("Pause")->isEnabled(); }));
+    CHECK(status->toolTip().isEmpty());
     CHECK(click("Save"));
     choose(2);
     CHECK(!button("Stop")->isEnabled());
@@ -152,10 +154,15 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
         choose(i);
         CHECK(!button("Stop")->isEnabled());
         number("Channel")->setValue(i + 1);
+        if (i == 4)
+            CHECK(click("Save") && button("Save")->isChecked());
         CHECK(click("Play") && until([&] { return button("Pause")->isEnabled(); }));
         CHECK(pane(i)->hasFocus());
         CHECK(status->text().contains(QString("CH%1").arg(i + 1)));
     }
+    CHECK(click("Save") && !button("Save")->isChecked());
+    spin(2600);
+    CHECK(pane(4)->accessibleName().contains("录像"));
     CHECK(view->grab().save(folder + "/nvr-four.png"));
     for (int i = 1; i <= 4; ++i) {
         const auto small = pane(i)->size();
@@ -177,17 +184,54 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     CHECK(signal.open(QIODevice::WriteOnly));
     signal.close();
     CHECK(until([&] { return !button("Continue")->isEnabled(); }));
+    // A usable partial recording must not hide the selected pane's playback error.
+    CHECK(until([&] { return !status->toolTip().isEmpty(); }));
+    const QFileInfo interrupted(status->toolTip());
+    CHECK(interrupted.fileName().startsWith("CH05-") && interrupted.size() > 0);
     CHECK(!button("Pause")->isEnabled() && !pane(4)->accessibleName().contains("已暂停"));
     CHECK(!status->text().contains("已暂停") && status->text().contains("CH5"));
+    CHECK(status->text() == pane(4)->accessibleName() && !status->text().contains("已保存"));
     CHECK(view->grab().save(folder + "/nvr-disconnect.png"));
     CHECK(click("Stop"));
     choose(3);
     CHECK(button("Pause")->isEnabled() && click("Stop"));
     choose(1);
-    CHECK(click("Stop") && until([&] { return !button("Stop")->isEnabled(); }));
+    CHECK(button("Stop")->isVisible() && button("Stop")->isEnabled() &&
+          pane(1)->accessibleName().contains("录像"));
+    // Switch synchronously before Qt delivers the recorder's finished/saved events.
+    button("Stop")->click();
+    choose(2);
+    CHECK(until([&] { return !pane(1)->accessibleName().contains("录像"); }));
+    CHECK(button("Pause")->isEnabled() && status->text() == pane(2)->accessibleName() &&
+          status->text().contains("CH3") && status->toolTip().isEmpty());
+    choose(1);
+    CHECK(until([&] { return !button("Stop")->isEnabled(); }));
+    const QFileInfo stopped(status->toolTip());
+    CHECK(stopped.fileName().startsWith("CH12-") && stopped.size() > 0);
+    qInfo() << "PASS NVR asynchronous saves stay with their pane and preserve playback errors";
     choose(2);
     CHECK(button("Pause")->isEnabled() && click("Stop"));
     choose(3);
+    if (!old) {
+        vendor->setCurrentIndex(0);
+        mode->setCurrentIndex(1);
+        number("Channel")->setValue(7);
+        combo("Stream")->setCurrentIndex(0);
+        to->setDateTime(from->dateTime().addSecs(1));
+        CHECK(click("Play") && until([&] { return button("Pause")->isEnabled(); }));
+        CHECK(status->text().contains("CH7") && status->text().contains("回放中"));
+        // Delay the UI timer while the playback clock runs, then deliver the pause click first.
+        QThread::msleep(1100);
+        button("Pause")->click();
+        CHECK(!button("Continue")->isEnabled() && !button("Pause")->isEnabled());
+        CHECK(!pane(3)->accessibleName().contains("已暂停"));
+        CHECK(until([&] { return !button("Stop")->isEnabled(); }));
+        qInfo() << "PASS NVR pause at the replay endpoint cannot leave an invalid continuation";
+        mode->setCurrentIndex(0);
+        vendor->setCurrentIndex(1);
+        number("Channel")->setValue(5);
+        combo("Stream")->setCurrentIndex(1);
+    }
     number("Port")->setValue(denied);
     CHECK(edit("User")->text().isEmpty() && edit("Password")->text().isEmpty());
     CHECK(click("Play") && until([&] { return !button("Stop")->isEnabled(); }));

@@ -133,6 +133,16 @@ bool isPicture(const QString &file) {
     return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "bmp";
 }
 
+QStringList mediaDirectories() {
+    const QSettings settings;
+    const auto source = [&](const QString &key) {
+        const QString value = settings.value("media/" + key).toString().trimmed();
+        return value.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(value).absoluteFilePath());
+    };
+    // Keep roles separate even when two of them point at the same directory.
+    return {source("photo"), source("video"), source("alarmPhoto"), source("alarmVideo")};
+}
+
 QIcon transportIcon(int direction) {
     QPixmap icon(40, 40);
     icon.fill(Qt::transparent);
@@ -426,6 +436,9 @@ Review::Review(QWidget *parent) : QWidget(parent) {
     files->setTextElideMode(Qt::ElideMiddle);
     side->addWidget(files, 1);
     path = new QLabel;
+#ifdef Q_OS_WIN
+    path->setObjectName("playbackPath");
+#endif
     path->installEventFilter(this);
     notice = new QLabel;
     notice->setObjectName("playbackNotice");
@@ -713,6 +726,10 @@ void Review::setFolder(const QString &directory, bool configured) {
     configuredFolders = configured;
     folder = directory;
     path->setToolTip(QDir::toNativeSeparators(folder).toHtmlEscaped());
+    updateFolderLabel();
+}
+
+void Review::updateFolderLabel() {
     path->setText(path->fontMetrics().elidedText(QDir::toNativeSeparators(folder), Qt::ElideMiddle,
                                                  qMax(0, path->contentsRect().width() - 4)));
 }
@@ -726,10 +743,22 @@ Review::Criteria Review::criteria() const {
     return {selectedType, channelNumber->currentIndex(), day->date(), until->date(), byDay->isChecked()};
 }
 
+bool Review::invalidateChangedDirectories(const QStringList &directories) {
+    if (!configuredFolders || queriedDirectories == directories)
+        return false;
+    queriedDirectories = directories;
+    savedViews.clear();
+    applied = {};
+    return true;
+}
+
 void Review::rememberView() {
     const int page = playbackPage(selectedType);
     if (!page || !applied.start.isValid())
         return;
+    // A tab switch ends the double-click window. Settle a pending check or
+    // uncheck before the table is copied and its current rows disappear.
+    static_cast<MediaList *>(files)->commit();
     auto &view = savedViews[page];
     view.edited = criteria();
     view.applied = applied;
@@ -742,8 +771,12 @@ void Review::rememberView() {
 }
 
 void Review::selectView(int page) {
-    if (playbackPage(selectedType) == page)
+    const bool changed = invalidateChangedDirectories(mediaDirectories());
+    if (playbackPage(selectedType) == page) {
+        if (changed)
+            refresh();
         return;
+    }
     rememberView();
     clearMedia();
     const auto saved = savedViews.take(page);
@@ -807,7 +840,9 @@ void Review::filtersChanged() {
 }
 
 void Review::refresh() {
+    const auto directories = mediaDirectories();
 #ifdef Q_OS_WIN
+    invalidateChangedDirectories(directories);
     selectedType = kind->currentData().toInt();
     applied = criteria();
     setNotice(fullNotice);
@@ -824,16 +859,11 @@ void Review::refresh() {
     }
     const QStringList patterns{"*.mp4",  "*.mov", "*.mkv",  "*.avi", "*.flv",  "*.ts",  "*.h264",
                                "*.h265", "*.m4v", "*.webm", "*.jpg", "*.jpeg", "*.png", "*.bmp"};
-    const QSettings settings;
-    const auto source = [&](const QString &key) {
-        const QString value = settings.value("media/" + key).toString().trimmed();
-        return value.isEmpty() ? QString() : QDir::cleanPath(QFileInfo(value).absoluteFilePath());
-    };
-    const QString photo = source("photo"), movie = source("video"), alarmPhoto = source("alarmPhoto"),
-                  alarmMovie = source("alarmVideo");
+    const auto &photo = directories.at(0), &movie = directories.at(1), &alarmPhoto = directories.at(2),
+               &alarmMovie = directories.at(3);
     QStringList roots{QDir::cleanPath(QFileInfo(folder).absoluteFilePath())};
     if (configuredFolders)
-        for (const auto &custom : {photo, movie, alarmPhoto, alarmMovie})
+        for (const auto &custom : directories)
             if (!custom.isEmpty() && !roots.contains(custom))
                 roots.append(custom);
     path->setToolTip(roots.join("\n").toHtmlEscaped());
@@ -1165,6 +1195,11 @@ void Review::draw(const QImage &image) {
 
 void Review::showEvent(QShowEvent *event) {
     QWidget::showEvent(event);
+#ifdef Q_OS_WIN
+    // Workbench can hide and reshow this page without changing the video tab.
+    if (applied.start.isValid() && invalidateChangedDirectories(mediaDirectories()))
+        refresh();
+#endif
     channel.setSound(sound->level());
 }
 
@@ -1192,8 +1227,14 @@ void Review::setNotice(const QString &message) {
 bool Review::eventFilter(QObject *watched, QEvent *event) {
     if (watched == notice && event->type() == QEvent::Resize)
         setNotice(fullNotice);
-    if (watched == path && event->type() == QEvent::Resize)
+    if (watched == path && event->type() == QEvent::Resize) {
+#ifdef Q_OS_WIN
+        // Text elision is not a folder selection and must keep both queries.
+        updateFolderLabel();
+#else
         setFolder(folder, configuredFolders);
+#endif
+    }
     if (watched == surface && event->type() == QEvent::Resize && !current.isNull())
         draw(current);
     return QWidget::eventFilter(watched, event);

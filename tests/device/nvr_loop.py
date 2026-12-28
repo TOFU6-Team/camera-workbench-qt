@@ -61,16 +61,21 @@ def main(binary, output):
             first = prefix + "06z&endtime=20260103T040806z"
             if first not in ok.requests or not any(x.startswith(prefix) and x != first for x in ok.requests):
                 raise ValueError(("replay or continuation time", ok.requests))
+            short = "/Streaming/tracks/701?starttime=20260103T040506z&endtime=20260103T040507z"
+            if short not in ok.requests:
+                raise ValueError(("one-second replay", ok.requests))
         for channel in (3, 4, 5):
             expected = (f"/Streaming/Channels/{channel}02" if old else
                         f"/cam/realmonitor?channel={channel}&subtype=1&unicast=true&proto=Onvif")
             if expected not in ok.requests:
                 raise ValueError(("missing stream", channel, ok.requests))
         captures = sorted(Path(root).glob("*.mp4"), key=lambda p: -p.stat().st_size)
-        if not captures:
-            raise ValueError("no recording")
-        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(captures[0]),
-                        "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"], check=True, timeout=12)
+        channels = sorted(p.name.split("-", 1)[0] for p in captures)
+        if channels != (["CH05", "CH12"] if old else ["CH05", "CH12", "CH12"]):
+            raise ValueError(("recording channels", channels))
+        for recording in captures:
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(recording),
+                            "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"], check=True, timeout=12)
         for png in Path(root).glob("*.png"):
             (output / png.name).write_bytes(png.read_bytes())
         (output / "requests.txt").write_text("\n".join(ok.requests), encoding="utf-8")

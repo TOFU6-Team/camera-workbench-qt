@@ -23,6 +23,17 @@ class Journal : public QWidget {
     QComboBox *category;
     QComboBox *channel, *logType = nullptr;
     QCheckBox *useChannel = nullptr, *useType = nullptr;
+    struct LogFilter {
+        QDate start, end;
+        QString type;
+    };
+    LogFilter applied;
+    LogFilter editedFilter() const;
+    bool pendingFilter() const;
+    void submitQuery();
+    void updateLogActions();
+    QList<QPushButton *> logActions, pageNumbers;
+    QLabel *pendingNotice = nullptr;
     QCheckBox *compare = nullptr;
     int selectedChannel() const;
     bool comparing() const;
@@ -35,6 +46,9 @@ class Journal : public QWidget {
     class Histogram *chart = nullptr;
     QWidget *statisticsTools = nullptr, *statisticsBar = nullptr;
     QPushButton *readDevice = nullptr;
+    QPushButton *searchButton = nullptr;
+    QPointer<TofuPage> historyDevice;
+    void updateDashboardActions();
     void viewDeviceHistory();
     QPushButton *deleteStats = nullptr, *clearStats = nullptr;
     QPushButton *csvButton = nullptr;

@@ -55,6 +55,9 @@ int main(int argc, char **argv) {
     QDesktopServices::setUrlHandler("file", &reports, "capture");
     const auto resetFiles = qScopeGuard([] { QDesktopServices::unsetUrlHandler("file"); });
     CHECK(monitorKeyChecks(out));
+#ifdef Q_OS_WIN
+    CHECK(checkWindowsJournalViews(temp.path()));
+#endif
     {
         // These two suites exercise raw rows. Device-day deletion has its
         // own date picker, confirmation, and transaction checks below.

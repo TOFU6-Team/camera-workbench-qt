@@ -1,6 +1,102 @@
 #pragma once
 
 #ifdef Q_OS_WIN
+static int checkWindowsPlaybackGuards() {
+    QTemporaryDir root;
+    REQUIRE(root.isValid());
+    const QString oldDir = root.filePath("old"), newDir = root.filePath("new");
+    const QString oldName = "CH01-20261228-091212-123-00000001.jpg";
+    const QString newName = "CH01-20261228-091212-123-00000002.jpg";
+    QImage image(16, 16, QImage::Format_RGB32);
+    image.fill(Qt::blue);
+    REQUIRE(QDir().mkpath(oldDir) && QDir().mkpath(newDir) && QDir().mkpath(root.filePath("default")));
+    REQUIRE(image.save(QDir(oldDir).filePath(oldName)) && image.save(QDir(newDir).filePath(newName)));
+    QSettings settings;
+    settings.setValue("media/photo", oldDir);
+    media::Review view;
+    view.setFolder(root.filePath("default"), true);
+    view.resize(1320, 810);
+    view.show();
+    auto *photos = view.findChild<QToolButton *>("playbackPhotos");
+    auto *movies = view.findChild<QToolButton *>("playbackMovies");
+    auto *ch = view.findChild<QComboBox *>("playbackChannel");
+    auto *files = view.findChild<QTableWidget *>();
+    auto *search = view.findChild<QPushButton *>("playbackSearch");
+    auto *path = view.findChild<QLabel *>("playbackPath");
+    auto *clear = view.findChild<QPushButton *>("playbackClear");
+    auto *remove = view.findChild<QPushButton *>("playbackDelete");
+    auto *save = view.findChild<QPushButton *>("playbackExport");
+    auto *pdf = view.findChild<QPushButton *>("playbackPdf");
+    auto *print = view.findChild<QPushButton *>("playbackPrint");
+    REQUIRE(photos && movies && ch && files && search && path && clear && remove && save && pdf && print);
+    const auto listed = [&](const QString &dir, const QString &name, Qt::CheckState state) {
+        auto *entry = files->item(0, 0);
+        return files->rowCount() == 1 && entry && entry->checkState() == state &&
+               entry->data(Qt::UserRole).toString() == QDir(dir).filePath(name);
+    };
+    const auto actions = [&](bool enabled) {
+        return remove->isEnabled() == enabled && save->isEnabled() == enabled &&
+               pdf->isEnabled() == enabled && print->isEnabled() == enabled;
+    };
+    photos->click();
+    ch->setCurrentIndex(1);
+    search->click();
+    spin(35);
+    REQUIRE(listed(oldDir, oldName, Qt::Unchecked));
+    files->item(0, 0)->setCheckState(Qt::Checked);
+    REQUIRE(clear->isEnabled() && actions(true));
+    ch->setCurrentIndex(2);
+    REQUIRE(!clear->isEnabled() && actions(false));
+    view.resize(950, 460);
+    spin(35);
+    // A sidebar scrollbar can narrow this label. Exercise its resize even if
+    // the offscreen platform's font metrics do not require a scrollbar.
+    path->resize(path->width() - 10, path->height());
+    ch->setCurrentIndex(10);
+    REQUIRE(listed(oldDir, oldName, Qt::Checked) && !clear->isEnabled() && actions(false));
+    movies->click();
+    view.resize(1320, 810);
+    spin(35);
+    photos->click();
+    REQUIRE(ch->currentIndex() == 10 && listed(oldDir, oldName, Qt::Checked) && !clear->isEnabled() &&
+            actions(false));
+    ch->setCurrentIndex(1);
+    REQUIRE(clear->isEnabled() && actions(true));
+    spin(35);
+    // Switch before the 300 ms single-click timer fires, for both uncheck and check.
+    for (bool checked : {false, true}) {
+        const QPoint pos = files->visualItemRect(files->item(0, 0)).center();
+        REQUIRE(files->viewport()->rect().contains(pos));
+        for (auto type : {QEvent::MouseButtonPress, QEvent::MouseButtonRelease}) {
+            QMouseEvent event(type, pos, files->viewport()->mapToGlobal(pos), Qt::LeftButton,
+                              type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, {});
+            QApplication::sendEvent(files->viewport(), &event);
+        }
+        REQUIRE(actions(false));
+        movies->click();
+        spin(340);
+        photos->click();
+        REQUIRE(listed(oldDir, oldName, checked ? Qt::Checked : Qt::Unchecked) && actions(checked));
+    }
+    movies->click();
+    view.hide();
+    settings.setValue("media/photo", newDir);
+    view.show();
+    spin(35);
+    photos->click();
+    REQUIRE(listed(newDir, newName, Qt::Unchecked) && actions(false));
+    files->item(0, 0)->setCheckState(Qt::Checked);
+    view.hide();
+    settings.remove("media/photo");
+    view.show();
+    spin(35);
+    REQUIRE(!files->rowCount() && !clear->isEnabled() && actions(false));
+    REQUIRE(QFileInfo::exists(QDir(oldDir).filePath(oldName)) && QFileInfo::exists(QDir(newDir).filePath(newName)));
+    settings.remove("playback/view");
+    qInfo() << "PASS Windows pending playback filters across resize, fast check/uncheck and directory changes";
+    return 0;
+}
+
 // Replay the Windows TVMS search sequence with disposable files, including
 // equal modification times and distinct 1 / 10 channel prefixes.
 static int checkWindowsPlaybackViews() {
@@ -123,6 +219,6 @@ static int checkWindowsPlaybackViews() {
     REQUIRE(!files->rowCount() && !clear->isEnabled());
     QSettings().remove("playback/view");
     qInfo() << "PASS Windows TVMS 20 playback states, independent queries, safe pending filters and directory reset";
-    return 0;
+    return checkWindowsPlaybackGuards();
 }
 #endif

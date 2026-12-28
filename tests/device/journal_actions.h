@@ -5,6 +5,187 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 
+#ifdef Q_OS_WIN
+// Windows TVMS, 28 rows per page. The client's own startup line contributes to
+// both counts but only DemoRow IDs are present in the accessibility trace.
+static bool checkWindowsJournalViews(const QString &root) {
+#define EXPECT_JOURNAL(expr)                                                                                 \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            qCritical() << "Windows journal" << __LINE__ << #expr;                                           \
+            return false;                                                                                    \
+        }                                                                                                    \
+    } while (0)
+    Store store(QDir(root).filePath("windows-journal.sqlite"));
+    EXPECT_JOURNAL(store.error.isEmpty());
+    const auto today = QDate::currentDate();
+    const QStringList times{"00:00:00", "01:02:03", "23:59:59", "12:00:00"};
+    const QStringList types{"运行日志", "设备日志", "报警日志", "用户操作"};
+    const auto note = [](int id) {
+        return id == 85 ? QStringLiteral("Startup") : QString("DemoRow-%1").arg(id, 3, 10, QChar('0'));
+    };
+    QSqlQuery sql(store.db);
+    EXPECT_JOURNAL(sql.prepare("INSERT INTO diary(id,stamp,module,source,note,channel,operator_name) "
+                               "VALUES(?,?,?,'lab',?,?,'Operator')"));
+    for (int id = 1; id <= 85; ++id) {
+        const auto day = today.addDays(((id - 1) / 4) % 4 - 1);
+        sql.bindValue(0, id);
+        sql.bindValue(1, id == 85 ? QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss")
+                                  : day.toString(Qt::ISODate) + " " + times[(id / 8) % 4]);
+        sql.bindValue(2, types[id == 85 ? 3 : (id - 1) % 4]);
+        sql.bindValue(3, note(id));
+        sql.bindValue(4, id == 85 ? 0 : (id - 1) % 10 + 1);
+        EXPECT_JOURNAL(sql.exec());
+    }
+    sql.finish();
+    Journal logs(store, true);
+    logs.resize(1320, 810);
+    logs.show();
+    QApplication::processEvents();
+    auto *rows = logs.findChild<QTableWidget *>("journalTable");
+    auto *position = logs.findChild<QLabel *>("journalPosition");
+    auto *dest = logs.findChild<QSpinBox *>("journalDestination");
+    auto *type = logs.findChild<QComboBox *>("cboxLogType");
+    auto *byType = logs.findChild<QCheckBox *>("ckLogType");
+    auto *start = logs.findChild<QCheckBox *>("useFrom");
+    auto *end = logs.findChild<QCheckBox *>("useUntil");
+    auto *from = logs.findChild<QDateEdit *>("periodFrom");
+    auto *until = logs.findChild<QDateEdit *>("periodUntil");
+    auto *query = logs.findChild<QPushButton *>("journalQuery");
+    auto *next = logs.findChild<QPushButton *>("journalNext");
+    auto *last = logs.findChild<QPushButton *>("journalLast");
+    auto *third = logs.findChild<QAbstractButton *>("journalPage3");
+    EXPECT_JOURNAL(rows && position && dest && type && byType && start && end && from && until && query &&
+                   next && last && third);
+    EXPECT_JOURNAL(!byType->isChecked() && type->currentIndex() == 0 && !start->isChecked() &&
+                   !end->isChecked() && from->date() == today && until->date() == today.addDays(1));
+    auto descending = [](int high, int low, int step = 1) {
+        QList<int> ids;
+        for (int id = high; id >= low; id -= step)
+            ids << id;
+        return ids;
+    };
+    int states = 0;
+    auto snapshot = [&](const QString &key, int page, int total, const QList<int> &expected,
+                        bool pending = false) {
+        const int pages = (total + 27) / 28;
+        EXPECT_JOURNAL(dest->value() == page && dest->maximum() == pages && query->isEnabled());
+        const auto numbers = position->text().split(QRegularExpression("[^0-9]+"), Qt::SkipEmptyParts);
+        EXPECT_JOURNAL((numbers.size() == 3 || (numbers.size() == 4 && numbers[1] == "28")) &&
+                       numbers.first().toInt() == page && numbers.at(numbers.size() - 2).toInt() == pages &&
+                       numbers.last().toInt() == total);
+        EXPECT_JOURNAL(next->isEnabled() == (page < pages) && last->isEnabled() == (page < pages));
+        for (int n = 1; n <= pages; ++n) {
+            auto *number = logs.findChild<QPushButton *>(QString("journalPage%1").arg(n));
+            EXPECT_JOURNAL(number && number->isVisible() && number->text().toInt() == n &&
+                           number->isChecked() == (n == page));
+        }
+        for (auto id : {"journalCsv", "journalPdf", "journalXlsx", "journalPrint", "journalDelete",
+                        "journalClear"}) {
+            auto *button = logs.findChild<QPushButton *>(id);
+            EXPECT_JOURNAL(button && button->isEnabled() == !pending);
+        }
+        EXPECT_JOURNAL(rows->rowCount() == expected.size());
+        QJsonArray ids;
+        for (int row = 0; row < rows->rowCount(); ++row) {
+            const auto *entry = rows->item(row, 0);
+            const auto *text = rows->item(row, 3);
+            const auto *category = rows->item(row, 5);
+            const int id = expected[row];
+            EXPECT_JOURNAL(entry && entry->data(Qt::UserRole).toInt() == id && text &&
+                           text->text() == note(id) && category &&
+                           category->text() == types[id == 85 ? 3 : (id - 1) % 4]);
+            if (id != 85)
+                ids.append(entry->data(Qt::UserRole).toInt());
+        }
+        qInfo().noquote() << "TVMS journal"
+                          << QJsonDocument(QJsonArray{key, page, total, ids}).toJson(QJsonDocument::Compact);
+        ++states;
+        return true;
+    };
+    const auto general = descending(81, 1, 4), device = descending(82, 2, 4), alarm = descending(83, 3, 4);
+    const QList<int> generalDates{73, 69, 57, 53, 41, 37, 25, 21, 9, 5};
+    const QList<int> deviceDates{74, 70, 58, 54, 42, 38, 26, 22, 10, 6};
+    query->click();
+    EXPECT_JOURNAL(snapshot("page1", 1, 85, descending(85, 58)));
+    next->click();
+    EXPECT_JOURNAL(snapshot("page2", 2, 85, descending(57, 30)));
+    next->click();
+    EXPECT_JOURNAL(snapshot("page3", 3, 85, descending(29, 2)));
+    last->click();
+    EXPECT_JOURNAL(snapshot("last", 4, 85, {1}));
+    byType->click();
+    EXPECT_JOURNAL(snapshot("generalPending", 4, 85, {1}, true));
+    EXPECT_JOURNAL(third->isVisible() && third->isEnabled() && third->text() == "3");
+    third->click();
+    EXPECT_JOURNAL(snapshot("generalPaged", 3, 85, descending(29, 2), true));
+    query->click();
+    EXPECT_JOURNAL(snapshot("general", 1, 21, general));
+    end->click();
+    EXPECT_JOURNAL(start->isChecked() && end->isChecked());
+    EXPECT_JOURNAL(snapshot("generalDatePending", 1, 21, general, true));
+    query->click();
+    EXPECT_JOURNAL(snapshot("generalDates", 1, 10, generalDates));
+    type->setCurrentIndex(1);
+    EXPECT_JOURNAL(snapshot("devicePending", 1, 10, generalDates, true));
+    query->click();
+    EXPECT_JOURNAL(snapshot("deviceDates", 1, 10, deviceDates));
+    start->click();
+    EXPECT_JOURNAL(!start->isChecked() && !end->isChecked());
+    EXPECT_JOURNAL(snapshot("deviceDateOff", 1, 10, deviceDates, true));
+    query->click();
+    EXPECT_JOURNAL(snapshot("deviceAll", 1, 21, device));
+    type->setCurrentIndex(2);
+    EXPECT_JOURNAL(snapshot("alarmPending", 1, 21, device, true));
+    logs.hide();
+    logs.show();
+    logs.refresh();
+    QApplication::processEvents();
+    EXPECT_JOURNAL(type->currentIndex() == 2 && byType->isChecked());
+    EXPECT_JOURNAL(snapshot("afterNavigation", 1, 21, device, true));
+    query->click();
+    EXPECT_JOURNAL(snapshot("alarmAll", 1, 21, alarm));
+    type->setCurrentIndex(3);
+    EXPECT_JOURNAL(snapshot("userPending", 1, 21, alarm, true));
+    query->click();
+    auto user = descending(84, 4, 4);
+    user.prepend(85);
+    EXPECT_JOURNAL(snapshot("userAll", 1, 22, user));
+    EXPECT_JOURNAL(states == 18);
+    qInfo() << "PASS Windows journal 18 TVMS states";
+    // Exercise the moving five-button window separately from the four-page
+    // reference. After sliding, the same button must jump to the new number.
+    for (int id = 86; id <= 142; ++id) {
+        sql.bindValue(0, id);
+        sql.bindValue(1, today.toString(Qt::ISODate) + " 12:00:00");
+        sql.bindValue(2, types.first());
+        sql.bindValue(3, note(id));
+        sql.bindValue(4, 1);
+        EXPECT_JOURNAL(sql.exec());
+    }
+    sql.finish();
+    auto *reset = logs.findChild<QPushButton *>("journalReset");
+    EXPECT_JOURNAL(reset);
+    reset->click();
+    EXPECT_JOURNAL(dest->maximum() == 6 && dest->value() == 1);
+    auto go = [&](int slotNumber, int target) {
+        auto *button = logs.findChild<QPushButton *>(QString("journalPage%1").arg(slotNumber));
+        EXPECT_JOURNAL(button && button->isVisible() && button->text().toInt() == target);
+        button->click();
+        const int newest = 142 - (target - 1) * 28;
+        EXPECT_JOURNAL(dest->value() == target && rows->rowCount() == qMin(28, newest));
+        for (int n = 0; n < rows->rowCount(); ++n)
+            EXPECT_JOURNAL(rows->item(n, 3) && rows->item(n, 3)->text() == note(newest - n));
+        return true;
+    };
+    EXPECT_JOURNAL(go(2, 2) && go(1, 1) && go(3, 3) && go(4, 4) && go(4, 5) && go(5, 6) &&
+                   go(1, 2) && go(1, 1));
+    qInfo() << "PASS Windows journal five numeric buttons across six pages";
+    return true;
+#undef EXPECT_JOURNAL
+}
+#endif
+
 static bool checkStatisticsActions(const QString &root) {
     Store store(QDir(root).filePath("statistics-actions.sqlite"));
     QSqlQuery sql(store.db);
@@ -289,6 +470,13 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     auto *modules = logs.findChild<QComboBox *>("journalCategory");
     auto *logsTable = logs.findChild<QTableWidget *>("journalTable");
     auto *more = logs.findChild<QToolButton *>("journalMore");
+#ifdef Q_OS_WIN
+    auto *logQuery = logs.findChild<QPushButton *>("journalQuery");
+    EXPECT_CHANNEL(logQuery);
+    const auto applyType = [logQuery] { logQuery->click(); };
+#else
+    const auto applyType = [] {};
+#endif
     EXPECT_CHANNEL(more && more->isVisible() && !more->isChecked());
     EXPECT_CHANNEL(useChannel && useType && channels && types && modules && logsTable &&
                    types->count() == 4 && !useChannel->isVisible() && !channels->isVisible() &&
@@ -312,10 +500,12 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     const QList<int> expected{2, 2, 2, 1};
     for (int i = 0; i < 4; ++i) {
         types->setCurrentIndex(i);
+        applyType();
         EXPECT_CHANNEL(logsTable->rowCount() == expected[i] &&
                        logsTable->item(0, 5)->text() == types->currentText());
     }
     types->setCurrentIndex(1);
+    applyType();
     useChannel->click();
     EXPECT_CHANNEL(channels->isEnabled() && logsTable->rowCount() == 1 &&
                    logsTable->item(0, 3)->text() == "通道一同址");
@@ -348,6 +538,7 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
     EXPECT_CHANNEL(logCsv.contains("通道二联动") && logCsv.contains(",\"2\",\"设备日志\"") &&
                    !logCsv.contains("通道二预览"));
     useType->click();
+    applyType();
     EXPECT_CHANNEL(logsTable->rowCount() == 3 && types->isEnabled() && !useType->isChecked());
     useChannel->click();
     EXPECT_CHANNEL(logsTable->rowCount() == 10 && !channels->isEnabled());
@@ -355,6 +546,7 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
                          "AND channel=0") == 3);
     useChannel->click();
     useType->click();
+    applyType();
     EXPECT_CHANNEL(logsTable->rowCount() == 1);
     auto clearLogs = [&](bool changed) {
         QObject guard;
