@@ -49,6 +49,7 @@ class AlarmEvents final : public QObject {
 #include "playback_views.h"
 #ifdef Q_OS_WIN
 #include "local_pacing.h"
+#include "recording_files.h"
 #endif
 
 static int checkMediaSeparation() {
@@ -252,6 +253,43 @@ static int checkArchiveDates() {
     REQUIRE(query(leap, leap) == QStringList{clip});
     view.setFolder(root.filePath("image_normal/backup"));
     REQUIRE(query(leap, leap).isEmpty() && query(copied, copied) == QStringList{other});
+#ifdef Q_OS_WIN
+    auto *clear = view.findChild<QPushButton *>("playbackClear");
+    REQUIRE(clear);
+    // Direct selections preserve the copied archive time and the query
+    // boundary. No newly discovered recordings should be eligible for Clear.
+    for (const auto &path : {clip, still, sample, alarm, event}) {
+        const auto date = path.contains("/2024-02-29/") ? leap : next;
+        const int type = path == clip ? 1 : path == event ? 3 : path == alarm ? 4 : 2;
+        const int number = path == sample ? 10 : 1;
+        for (auto dir = QFileInfo(path).path(); dir.contains('/'); dir = QFileInfo(dir).path()) {
+            view.setFolder(root.filePath(dir));
+            REQUIRE(query(date, date, number, type) == QStringList{path});
+            REQUIRE(!clear->isEnabled());
+            REQUIRE(query(date, date, number, type > 2 ? type - 2 : type + 2).isEmpty());
+            REQUIRE(!query(copied, copied).contains(path));
+        }
+    }
+    view.setFolder(root.filePath("image_normal/2024-02-29"));
+    REQUIRE(query(leap, leap) == QStringList({sample, still}));
+    view.setFolder(root.filePath("image_normal/2024-02-29/Ch1"));
+    REQUIRE(query(leap, leap, 10).isEmpty());
+    REQUIRE(query(leap, leap) == QStringList{still});
+    view.setFolder(root.filePath("image_normal/backup/2024-02-29/Ch1/click"));
+    REQUIRE(query(leap, leap).isEmpty() && query(copied, copied) == QStringList{other});
+    const QString nested = "image_alarm/2024-03-01/Ch1/ALARM-CH01-20240301-120000-123-1234abcd.jpg";
+    QFile local(root.filePath(nested));
+    REQUIRE(local.open(QIODevice::WriteOnly | QIODevice::NewOnly) && local.write("sample") > 0 && local.flush());
+    REQUIRE(local.setFileTime(QDateTime(copied, QTime(12, 0)), QFileDevice::FileModificationTime));
+    local.close();
+    view.setFolder(root.filePath("image_alarm/2024-03-01"));
+    REQUIRE(query(copied, copied, 1, 4) == QStringList{nested});
+    REQUIRE(!clear->isEnabled());
+    view.setFolder(root.filePath("image_alarm/2024-03-01/Ch1"));
+    REQUIRE(query(copied, copied, 1, 4) == QStringList{nested});
+    REQUIRE(clear->isEnabled());
+    REQUIRE(local.remove());
+#endif
     view.setFolder(root.path());
     const QDate from(2026, 12, 8), to(2026, 12, 29);
     const auto write = [&](const QString &name, const QDateTime &mtime) {
@@ -404,6 +442,12 @@ static int checkAlarmIndicator(VideoPage &page) {
 }
 
 int main(int argc, char **argv) {
+#ifdef Q_OS_WIN
+    if (qEnvironmentVariableIsSet(recordingFixture)) {
+        QCoreApplication fixture(argc, argv);
+        return runRecordingFixture();
+    }
+#endif
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
     app.setQuitOnLastWindowClosed(false);
@@ -416,6 +460,8 @@ int main(int argc, char **argv) {
 #ifdef Q_OS_WIN
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--pacing")
         return checkLocalPacing();
+    if (argc == 2 && QString::fromLatin1(argv[1]) == "--recording-files")
+        return checkRecordingFiles();
 #endif
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--archive-limit")
         return checkArchiveLimit();
@@ -442,6 +488,7 @@ int main(int argc, char **argv) {
     REQUIRE(argc == 4);
 #ifdef Q_OS_WIN
     REQUIRE(checkLocalPacing() == 0);
+    REQUIRE(checkRecordingFiles() == 0);
 #endif
     const int port = QString::fromLatin1(argv[1]).toUShort();
     const int denied = QString::fromLatin1(argv[2]).toUShort();

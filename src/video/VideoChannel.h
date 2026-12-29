@@ -88,8 +88,8 @@ class Channel final : public QObject {
     bool record(const QString &directory, bool fromAlarm = false, int seconds = 0);
     bool continuous() const { return recording() && interval > 0; }
     void stopRecording();
-    QString lastMovie() const { return movie; }
-    QString writingFile() const { return output.isOpen() ? output.fileName() : QString(); }
+    QString lastMovie() const { return output.isOpen() ? QString() : movie; }
+    QString writingFile() const { return output.isOpen() ? movie : QString(); }
 
   signals:
     void frame(const QImage &image);
@@ -104,6 +104,7 @@ class Channel final : public QObject {
     bool saveFrame(QFile &file) const;
     void publish(const QImage &image);
     void pumpMovie();
+    bool openRecording(const QString &name);
     void finalize();
     void finishRecording(bool reachedAlarmDeadline);
     bool writeSegments(QByteArrayView chunk);

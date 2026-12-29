@@ -905,7 +905,36 @@ void Review::refresh() {
         };
         const bool alarmImages = separate(alarmPhoto, photo);
         const bool alarmVideos = separate(alarmMovie, movie);
-        const auto tree = base.dirName().toLower();
+        auto tree = base.dirName().toLower();
+        QDate selectedDay;
+        int selectedChannel = 0;
+        bool selectedCapture = false;
+#ifdef Q_OS_WIN
+        // A copied TVMS archive may be opened at any level. Read the context
+        // from its suffix, but never walk up to enumerate siblings.
+        static const QRegularExpression subtree(
+            R"((?:^|/)(image_normal|video_normal|image_alarm|video_alarm)/(\d{4}-\d{2}-\d{2})(?:/Ch([1-9]\d?)(?:/(click|collect))?)?\z)",
+            QRegularExpression::CaseInsensitiveOption);
+        const auto match = subtree.match(path);
+        if (match.hasMatch()) {
+            const auto day = QDate::fromString(match.captured(2), "yyyy-MM-dd");
+            const auto channel = match.captured(3).toInt();
+            const bool capture = !match.captured(4).isEmpty();
+            const auto category = match.captured(1).toLower();
+            if (day.isValid() && channel <= VideoPage::ChannelCount && (!capture || category == "image_normal")) {
+                auto ancestor = root;
+                for (int i = 0; i < 1 + (channel != 0) + capture; ++i) {
+                    ancestor = QFileInfo(ancestor.absolutePath());
+                    if (!usable(ancestor))
+                        return;
+                }
+                selectedDay = day;
+                selectedChannel = channel;
+                selectedCapture = capture;
+                tree = category;
+            }
+        }
+#endif
         auto add = [&](const QFileInfo &file, int number, bool capture, const QDate &folderDay) {
             if (file.isSymLink() || file.isJunction())
                 return;
@@ -937,40 +966,60 @@ void Review::refresh() {
             const bool legacyAlarm = image && dated && !normalTree && (path != photo || path == alarmPhoto);
             const bool alarm = alarmPrefix || (!capture && !local && (inAlarmFolder || legacyAlarm));
             const bool conflictingLocation = !alarm && inAlarmFolder;
-            listing.append({file, alarm, (local || dated) && !conflictingLocation, archived, number});
+            // Opening a narrower directory is for review. Don't expand the
+            // set eligible for Clear just because legacy dates now resolve.
+            const bool inScope = selectedDay.isValid() ? local && file.absolutePath() == path : local || dated;
+            const bool bulk = inScope && !conflictingLocation;
+            listing.append({file, alarm, bulk, archived, number});
         };
+        auto scanChannel = [&](const QFileInfo &ch, const QDate &folderDay, bool openedDirectly) {
+            const int n = ch.fileName().mid(2).toInt();
+            if (n < 1 || n > VideoPage::ChannelCount || !usable(ch))
+                return;
+            const QDir channelDir(ch.absoluteFilePath());
+            const auto prefix = QString("Ch%1_").arg(n);
+            const auto archiveDay = ch.fileName().mid(2) == QString::number(n) ? folderDay : QDate();
+            for (const auto &file : channelDir.entryInfoList(patterns, regular)) {
+                if (file.fileName().startsWith(prefix, Qt::CaseInsensitive) ||
+                    file.fileName().startsWith("ALARM-", Qt::CaseInsensitive))
+                    add(file, n, false, archiveDay);
+                else if (openedDirectly)
+                    add(file, 0, false, {});
+            }
+#ifdef Q_OS_WIN
+            // TVMS stores alarm pictures directly in the channel folder.
+            if (tree == "image_alarm")
+                return;
+#endif
+            for (const auto &leaf : {"click", "collect"}) {
+                const QFileInfo capture(channelDir.filePath(leaf));
+                if (!usable(capture))
+                    continue;
+                const auto pattern = prefix + "*.jpg";
+                for (const auto &file :
+                     QDir(capture.absoluteFilePath()).entryInfoList({pattern, "*_" + pattern}, regular))
+                    add(file, n, true, archiveDay);
+            }
+        };
+        if (selectedChannel && !selectedCapture) {
+            scanChannel(root, selectedDay, true);
+            return;
+        }
         for (const auto &file : base.entryInfoList(patterns, regular))
-            add(file, 0, false, {});
+            add(file, selectedChannel, selectedCapture, selectedDay);
+        auto scanDay = [&](const QDir &dir, const QDate &date) {
+            for (const auto &ch : dir.entryInfoList({"Ch?", "Ch??"}, subdirs))
+                scanChannel(ch, date, false);
+        };
+        if (selectedDay.isValid()) {
+            if (!selectedCapture)
+                scanDay(base, selectedDay);
+            return;
+        }
         for (const auto &date : base.entryInfoList({"*-*-*"}, subdirs)) {
             const auto folderDay = QDate::fromString(date.fileName(), "yyyy-MM-dd");
-            if (!usable(date) || !folderDay.isValid())
-                continue;
-            for (const auto &ch : QDir(date.absoluteFilePath()).entryInfoList({"Ch?", "Ch??"}, subdirs)) {
-                const int n = ch.fileName().mid(2).toInt();
-                if (n < 1 || n > VideoPage::ChannelCount || !usable(ch))
-                    continue;
-                const QDir channelDir(ch.absoluteFilePath());
-                const auto prefix = QString("Ch%1_").arg(n);
-                const auto archiveDay = ch.fileName().mid(2) == QString::number(n) ? folderDay : QDate();
-                for (const auto &file : channelDir.entryInfoList(patterns, regular))
-                    if (file.fileName().startsWith(prefix, Qt::CaseInsensitive) ||
-                        file.fileName().startsWith("ALARM-", Qt::CaseInsensitive))
-                        add(file, n, false, archiveDay);
-#ifdef Q_OS_WIN
-                // TVMS stores alarm pictures directly in the channel folder.
-                if (tree == "image_alarm")
-                    continue;
-#endif
-                for (const auto &leaf : {"click", "collect"}) {
-                    const QFileInfo capture(channelDir.filePath(leaf));
-                    if (!usable(capture))
-                        continue;
-                    const auto pattern = prefix + "*.jpg";
-                    for (const auto &file :
-                         QDir(capture.absoluteFilePath()).entryInfoList({pattern, "*_" + pattern}, regular))
-                        add(file, n, true, archiveDay);
-                }
-            }
+            if (usable(date) && folderDay.isValid())
+                scanDay(QDir(date.absoluteFilePath()), folderDay);
         }
     };
     QSet<QString> scanned;

@@ -13,6 +13,11 @@
 #include <QRegularExpression>
 #include <QUuid>
 #include <QtEndian>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace media {
 namespace {
@@ -90,21 +95,29 @@ bool createPrivate(QFile &file) {
     return true;
 }
 
-// The recorder emits fragmented MP4. On platforms without SIGTERM a forced stop
-// can leave an unfinished fragment. Retain the last complete moof/mdat pair.
-bool closeFragments(const QString &path) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadWrite))
-        return false;
+#ifdef Q_OS_WIN
+// Only called on the still-open handle created by openRecording. Never remove
+// or truncate a path that might now refer to a different file.
+void discardNewRecording(HANDLE handle) {
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
+}
+#endif
+
+// A forced stop can interrupt the muxer. Keep every complete moof/mdat pair.
+// Read or resize failures must not be mistaken for a file with no frames.
+bool closeFragments(QFile &file, bool &empty) {
     const qint64 total = file.size();
+    if (total < 0)
+        return false;
     qint64 end = 0, pos = 0;
     bool header = false, fragment = false;
     while (pos + 8 <= total) {
         if (!file.seek(pos))
-            break;
+            return false;
         const QByteArray h = file.read(8);
         if (h.size() != 8)
-            break;
+            return false;
         const quint32 size = qFromBigEndian<quint32>(h.constData());
         if (size < 8 || size > total - pos)
             break;
@@ -121,7 +134,8 @@ bool closeFragments(const QString &path) {
         if (type == "mfra" && end > 0 && !fragment)
             end = pos;
     }
-    return end > 0 && (end == total || file.resize(end));
+    empty = end == 0;
+    return !empty && (end == total || file.resize(end));
 }
 } // namespace
 
@@ -808,12 +822,43 @@ void Channel::cancelAlarm() {
         stopRecording();
 }
 
+bool Channel::openRecording(const QString &name) {
+    movie.clear();
+#ifdef Q_OS_WIN
+    // CREATE_NEW refuses collisions. Keep this handle for validation and cleanup
+    // and deny writes and renames until the recording is closed.
+    if (name.isEmpty())
+        return false;
+    auto path = QDir::toNativeSeparators(name);
+    if (path.size() >= MAX_PATH && !path.startsWith("\\\\?\\"))
+        path = path.startsWith("\\\\") ? "\\\\?\\UNC\\" + path.mid(2) : "\\\\?\\" + path;
+    const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ | GENERIC_WRITE | DELETE,
+                                      FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return false;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY | _O_NOINHERIT);
+    if (fd == -1 || !output.open(fd, QIODevice::ReadWrite, QFileDevice::AutoCloseHandle)) {
+        discardNewRecording(handle);
+        if (fd == -1)
+            CloseHandle(handle);
+        else
+            _close(fd);
+        return false;
+    }
+#else
+    output.setFileName(name);
+    if (!createPrivate(output))
+        return false;
+#endif
+    // A QFile backed by a descriptor has no fileName().
+    movie = name;
+    return true;
+}
+
 bool Channel::record(const QString &directory, bool fromAlarm, int seconds) {
     if (!ready() || recording() || current.mode == Source::Local)
         return false;
-    movie.clear();
-    output.setFileName(newPath(directory, current.channel, "mp4", fromAlarm));
-    if (!createPrivate(output)) {
+    if (!openRecording(newPath(directory, current.channel, "mp4", fromAlarm))) {
         emit status("无法创建录像，请检查磁盘和目录权限", true);
         return false;
     }
@@ -853,9 +898,7 @@ bool Channel::writeSegments(QByteArrayView chunk) {
                 finalize();
                 if (movie.isEmpty())
                     return false;
-                movie.clear();
-                output.setFileName(newPath(segmentFolder, current.channel, "mp4", false));
-                if (!createPrivate(output)) {
+                if (!openRecording(newPath(segmentFolder, current.channel, "mp4", false))) {
                     emit status("创建新录像分段失败，请检查保存目录", true);
                     return false;
                 }
@@ -888,15 +931,26 @@ void Channel::finalize() {
     alarmStop.stop();
     if (!output.isOpen())
         return;
-    const QString name = output.fileName();
+    const QString name = movie;
     const bool flushed = output.flush();
+    bool empty = false;
+#ifdef Q_OS_WIN
+    const bool complete = flushed && closeFragments(output, empty);
+    if (empty)
+        discardNewRecording(reinterpret_cast<HANDLE>(_get_osfhandle(output.handle())));
     output.close();
-    if (flushed && !writeError && closeFragments(name)) {
-        movie = name;
+#else
+    output.close();
+    QFile file(name);
+    const bool complete = flushed && !writeError && file.open(QIODevice::ReadWrite) && closeFragments(file, empty);
+    file.close();
+    if (!complete && QFileInfo(name).size() == 0)
+        QFile::remove(name);
+#endif
+    if (complete && !writeError) {
         emit saved(name);
     } else {
-        if (QFileInfo(name).size() == 0)
-            QFile::remove(name);
+        movie.clear();
         emit status("录像未形成完整片段，请检查连接数、编码和剩余空间", true);
     }
 }
