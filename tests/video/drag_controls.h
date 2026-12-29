@@ -331,6 +331,14 @@ static int checkDragControls() {
         REQUIRE(clickFlow(tile(1), "btnFlowClose"));
         REQUIRE(stopped == 1 && waitFor([&] { return page.channelIdle(1); }));
         qInfo() << "PASS Windows hover controls, channel selection, alarm isolation, audio and safe close";
+        auto *sound = tool("videoSound");
+        REQUIRE(sound && sound->isHidden() && tool("videoConfigure")->isVisible());
+        tool("videoConfigure")->click();
+        auto *showSound = page.findChild<QCheckBox *>("videoShowSoundButton");
+        REQUIRE(showSound && showSound->isVisible() && !showSound->isChecked());
+        showSound->click();
+        page.findChild<QPushButton *>("videoCloseSettings")->click();
+        REQUIRE(sound->isVisible() && QSettings().value("video/showSoundButton").toBool());
 #endif
         REQUIRE(context(tile(3), "videoGroup16From49"));
         mouseAt(tile(64), QEvent::MouseButtonDblClick, centerOf(tile(64)));
@@ -349,6 +357,17 @@ static int checkDragControls() {
         REQUIRE(!restored.findChild<QWidget *>("videoTile48")->isVisible());
         for (int n = 1; n <= 64; ++n)
             REQUIRE(restored.channelIdle(n));
+#ifdef Q_OS_WIN
+        auto *sound = restored.findChild<QToolButton *>("videoSound");
+        REQUIRE(sound && sound->isVisible());
+        restored.findChild<QToolButton *>("videoConfigure")->click();
+        auto *showSound = restored.findChild<QCheckBox *>("videoShowSoundButton");
+        REQUIRE(showSound && showSound->isVisible() && showSound->isChecked());
+        showSound->click();
+        restored.findChild<QPushButton *>("videoCloseSettings")->click();
+        REQUIRE(sound->isHidden() && !QSettings().value("video/showSoundButton", true).toBool());
+        qInfo() << "PASS Windows monitor volume button hidden by default, opt-in restored and disabled";
+#endif
     }
     QSettings().clear();
     qInfo()

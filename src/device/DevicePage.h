@@ -17,6 +17,7 @@ class DevicePage final : public QWidget {
     QWidget *createMonitorPanel(QWidget *parent);
     bool connectFromMonitor(const QString &ip, int port, const QString &user, const QString &password);
     void setMonitorTarget(const QString &ip);
+    void setMonitorSettingsMode(bool enabled);
     void setMonitorDeviceType(const QString &ip, const QString &type, int channel, int direction = -1);
     void setMonitorFrameProvider(std::function<QImage(const QString &)> provider);
     std::function<bool()> captureSetup(int channel, std::function<bool()> validPreview);
@@ -34,7 +35,7 @@ class DevicePage final : public QWidget {
   signals:
     void transmissionRequested(int target, const QString &hex, const QString &host);
     void proportionalSpeedChanged(bool enabled);
-    void parametersRequested();
+    void parametersRequested(bool monitorSettings = false);
     void regionsRequested();
     void acquisitionRequested(const QString &host);
     void modeConfirmed(const QString &host);

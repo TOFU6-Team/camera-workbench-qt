@@ -203,7 +203,8 @@ class DevicePanel : public QWidget {
     explicit DevicePanel(DevicePage *parent) : QWidget(parent), owner(parent) {
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
-        auto *row = new QHBoxLayout;
+        auto *row = new QHBoxLayout(connectionBar);
+        row->setContentsMargins(0, 0, 0, 0);
         host->setObjectName("deviceIp");
         port->setObjectName("devicePort");
         user->setObjectName("deviceUser");
@@ -225,7 +226,7 @@ class DevicePanel : public QWidget {
         row->addWidget(password, 2);
         row->addWidget(quick);
         row->addWidget(persistent);
-        layout->addLayout(row);
+        layout->addWidget(connectionBar);
         layout->addWidget(status);
         warning->setObjectName("deviceWarning");
         warning->setStyleSheet("color:#ffdda8; background:#544435; padding:5px 9px");
@@ -560,7 +561,7 @@ class DevicePanel : public QWidget {
             }
 #endif
             tabs->setCurrentIndex(1);
-            emit owner->parametersRequested();
+            emit owner->parametersRequested(true);
         });
         connect(monitor, &MonitorPanel::overview, this, [this] {
             if (!matches())
@@ -624,6 +625,12 @@ class DevicePanel : public QWidget {
         monitorTarget = dest;
         resetAreaSelection();
         syncMonitor();
+    }
+
+    void setMonitorSettingsMode(bool enabled) {
+        // The monitor owns the session. Do not offer a second login or
+        // disconnect action inside its settings window.
+        connectionBar->setVisible(!enabled);
     }
 
     void resetAreaSelection() {
@@ -837,6 +844,7 @@ class DevicePanel : public QWidget {
 
   private:
     DevicePage *owner;
+    QWidget *connectionBar = new QWidget;
     Session session;
     QPointer<MonitorPanel> monitor;
     QString monitorTarget, areaIp, areaType;
@@ -2411,6 +2419,9 @@ bool DevicePage::connectFromMonitor(const QString &ip, int port, const QString &
 }
 void DevicePage::setMonitorTarget(const QString &ip) {
     panel->target(ip);
+}
+void DevicePage::setMonitorSettingsMode(bool enabled) {
+    panel->setMonitorSettingsMode(enabled);
 }
 void DevicePage::setMonitorDeviceType(const QString &ip, const QString &type, int channel, int direction) {
     panel->setMonitorDeviceType(ip, type, channel, direction);

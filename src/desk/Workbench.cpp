@@ -371,14 +371,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     monitorKeys = new MonitorKeys(
         monitor, controls,
         [this] { return page == 0 && !immersive && Operators::allowed(store.permissions, 0); },
-        [this] {
-            return Operators::allowed(store.permissions, 1) && monitorSession && active.control &&
-                   !authenticatedHost.isEmpty() && authenticatedHost == active.device.ip &&
-                   authenticatedHost == current.ip && current.control == active.device.control &&
-                   video->selectedChannel() == pairedChannel &&
-                   (video->selectedHost() == authenticatedHost ||
-                    (!active.video && video->channelIdle(pairedChannel)));
-        });
+        [this] { return selectedControlReady(); });
     monitorKeys->reload(navigation);
 #ifdef Q_OS_WIN
     tofu->setMotionKeys(monitorKeys);
@@ -464,7 +457,17 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         if (video->selectedHost() == ip)
             video->stopAcquisition();
     });
-    connect(device, &DevicePage::parametersRequested, this, [this] { setPage(1); });
+    connect(device, &DevicePage::parametersRequested, this, [this](bool settings) {
+#ifdef Q_OS_WIN
+        if (settings && page == 0 && !immersive && Operators::allowed(store.permissions, 1)) {
+            showMonitorSettings();
+            return;
+        }
+#else
+        Q_UNUSED(settings)
+#endif
+        setPage(1);
+    });
     connect(tofu, &TofuPage::deviceDetailsRequested, this, [this] { setPage(1); });
     connect(device, &DevicePage::transmissionRequested, this,
             [this](int target, const QString &hex, const QString &ip) {
@@ -658,6 +661,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     connect(tofu, &TofuPage::bandRequested, device, &DevicePage::requestBand);
     connect(device, &DevicePage::bandResult, tofu, &TofuPage::bandResult);
     connect(device, &DevicePage::sessionClosed, this, [this] {
+#ifdef Q_OS_WIN
+        closeMonitorSettings();
+#endif
         authenticatedHost.clear();
         unbind();
     });
@@ -1361,6 +1367,9 @@ void Workbench::unbind() {
     }
 }
 void Workbench::cancelAccess() {
+#ifdef Q_OS_WIN
+    closeMonitorSettings();
+#endif
     restoreRetry.reset();
     retry.stop();
     attempts = 0;
@@ -1381,6 +1390,95 @@ int Workbench::eventChannel(const QString &ip, int dataPort) const {
                    : 0;
     return active.control && monitorSession && current.control == active.device.control ? pairedChannel : 0;
 }
+
+bool Workbench::selectedControlReady() const {
+    return Operators::allowed(store.permissions, 1) && monitorSession && active.control &&
+           !authenticatedHost.isEmpty() && authenticatedHost == active.device.ip &&
+           authenticatedHost == current.ip && current.control == active.device.control &&
+           video->selectedChannel() == pairedChannel &&
+           (video->selectedHost() == authenticatedHost || (!active.video && video->channelIdle(pairedChannel)));
+}
+
+#ifdef Q_OS_WIN
+void Workbench::closeMonitorSettings() {
+    if (monitorSettings)
+        monitorSettings->reject();
+}
+
+void Workbench::showMonitorSettings() {
+    if (monitorSettings) {
+        if (monitorSettings->isMinimized())
+            monitorSettings->showNormal();
+        monitorSettings->raise();
+        monitorSettings->activateWindow();
+        return;
+    }
+    if (testPanel)
+        testPanel->stopPractice();
+    device->stopMotion();
+    const int channel = video->selectedChannel();
+    const auto generation = video->selectedGeneration();
+    const auto user = store.operatorName;
+    const int permissions = store.permissions;
+    const bool live = selectedControlReady();
+    auto *dialog = new QDialog(this, Qt::Dialog | Qt::WindowTitleHint | Qt::WindowCloseButtonHint |
+                                       Qt::WindowMaximizeButtonHint);
+    monitorSettings = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName("monitorSettingsWindow");
+    dialog->setWindowTitle((ui::english() ? QString("System Configuration · Channel %1")
+                                         : QString("参数设置 · 通道 %1")).arg(channel));
+    auto *layout = new QVBoxLayout(dialog);
+    auto *home = qobject_cast<QScrollArea *>(stack->widget(1));
+    QScrollArea *scroll = nullptr;
+    if (live) {
+        // A single controller owns the login, pending reads and heartbeat. Return
+        // the same widget synchronously before navigation or session teardown.
+        scroll = new QScrollArea;
+        scroll->setWidgetResizable(true);
+        scroll->setFrameShape(QFrame::NoFrame);
+        device->setMonitorSettingsMode(true);
+        scroll->setWidget(home->takeWidget());
+        layout->addWidget(scroll);
+    } else {
+        // A preview alone must never expose another channel's values or controls.
+        auto *note = new QLabel(ui::english()
+            ? "Parameter list only. Sign in to the control session for this channel to read or edit settings."
+            : "当前仅显示参数目录。登录本通道的控制会话后可读取和修改参数。");
+        note->setWordWrap(true);
+        layout->addWidget(note);
+        auto *catalog = new QListWidget;
+        catalog->setObjectName("monitorSettingsCatalog");
+        for (const auto &item : CameraWire::catalog())
+            catalog->addItem(CameraWire::hex(item.code, 4) + "    " + ui::text(QString::fromUtf8(item.name)));
+        layout->addWidget(catalog);
+    }
+    connect(dialog, &QDialog::finished, this, [this, home, scroll, dialog, live] {
+        if (dialog != monitorSettings)
+            return;
+        monitorSettings.clear();
+        dialog->setObjectName({});
+        if (live) {
+            home->setWidget(scroll->takeWidget());
+            device->setMonitorSettingsMode(false);
+        }
+    });
+    auto validate = [this, dialog, channel, generation, user, permissions, live] {
+        if (dialog == monitorSettings &&
+            (video->selectedChannel() != channel || video->selectedGeneration() != generation ||
+             user != store.operatorName || permissions != store.permissions || live != selectedControlReady()))
+            closeMonitorSettings();
+    };
+    connect(video, &VideoPage::selectedSourceChanged, dialog, validate);
+    connect(device, &DevicePage::monitorReady, dialog, validate);
+    auto *guard = new QTimer(dialog);
+    connect(guard, &QTimer::timeout, dialog, validate);
+    guard->start(150);
+    dialog->resize((live ? QSize(1100, 660) : QSize(540, 570))
+                       .boundedTo(screen()->availableGeometry().size() - QSize(36, 70)));
+    dialog->show();
+}
+#endif
 
 void Workbench::displayTarget() {
     auto ip = video->selectedHost();
@@ -1477,6 +1575,10 @@ void Workbench::setPage(int i) {
     }
     if (immersive && i != page)
         setImmersive(false);
+#ifdef Q_OS_WIN
+    if (i != 0)
+        closeMonitorSettings();
+#endif
     if (i != 0 && testPanel)
         testPanel->stopPractice();
     ensureAuxiliaryPage(i);
@@ -1525,6 +1627,9 @@ void Workbench::setPage(int i) {
 void Workbench::setImmersive(bool on) {
     if (on == immersive)
         return;
+#ifdef Q_OS_WIN
+    closeMonitorSettings();
+#endif
     if (on)
         previousFull = isFullScreen();
     immersive = on;

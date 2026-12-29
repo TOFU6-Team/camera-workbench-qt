@@ -100,5 +100,11 @@ class Workbench final : public QMainWindow {
     void cancelAccess();
     int eventChannel(const QString &ip, int dataPort = 0) const;
     void displayTarget();
+    bool selectedControlReady() const;
+#ifdef Q_OS_WIN
+    QPointer<QDialog> monitorSettings;
+    void showMonitorSettings();
+    void closeMonitorSettings();
+#endif
     void lookup();
 };

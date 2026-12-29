@@ -1039,6 +1039,16 @@ struct VideoPage::Impl {
         audioDefault->setToolTip("已有单独音频偏好的地址沿用该偏好。静音仅影响播放，启用后录像可包含声音。");
         auto *audioRow = new QHBoxLayout;
         audioRow->addWidget(audioDefault);
+#ifdef Q_OS_WIN
+        // frmVideoPanelTool::initSound hides btnSound. Keep the monitor mixer available by opt-in.
+        auto *showSound = new QCheckBox(ui::english() ? "Show volume button" : "显示音量按钮");
+        showSound->setObjectName("videoShowSoundButton");
+        showSound->setChecked(saved.value("video/showSoundButton", false).toBool());
+        showSound->setToolTip(ui::english()
+                                  ? "Only changes the monitor toolbar. Volume, mute and channel audio stay the same."
+                                  : "只控制监控工具栏按钮的显示，不改变音量、静音或本路音频。");
+        audioRow->addWidget(showSound);
+#endif
         audioRow->addStretch();
         auto *cycleHint = new QLabel(ui::text("轮巡会切换当前通道和关联设备"));
         cycleHint->setWordWrap(ui::english());
@@ -1108,6 +1118,13 @@ struct VideoPage::Impl {
         sound = new media::SoundButton("video", strip);
 #ifdef Q_OS_WIN
         sound->setFixedHeight(patrol->minimumHeight());
+        sound->setVisible(showSound->isChecked());
+        QObject::connect(showSound, &QCheckBox::toggled, page, [this](bool on) {
+            if (!on)
+                sound->dismiss();
+            sound->setVisible(on);
+            QSettings().setValue("video/showSoundButton", on);
+        });
 #endif
         tools->addWidget(sound);
         // frmVideoPanelTool::initIcon hides this control. Only its dedicated start/stop

@@ -316,6 +316,12 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     check("videoDirectPreview")->click();
     check("videoAudioDefault")->click();
     REQUIRE(check("videoAudioDefault")->isChecked());
+#ifdef Q_OS_WIN
+    auto *showSound = check("videoShowSoundButton");
+    REQUIRE(sound && sound->isHidden() && showSound && showSound->isVisible() && !showSound->isChecked());
+    showSound->click();
+    REQUIRE(sound->isVisible());
+#endif
     dialog->reject();
     auto *state = page.findChild<QLabel *>("videoAudioState");
     auto *volume = page.findChild<QSlider *>("videoVolume");
@@ -409,6 +415,14 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull() && state->text() == "已接收本路音频"; }));
     REQUIRE(channelAudio->isChecked());
     popup->hide();
+#ifdef Q_OS_WIN
+    configure->click();
+    showSound->click();
+    dialog->reject();
+    REQUIRE(sound->isHidden() && !popup->isVisible() && channelAudio->isChecked());
+    REQUIRE(mute->isChecked() && volume->value() == 37 && QSettings().value("video/soundValue").toInt() == 37 &&
+            QSettings().value("video/soundMute", false).toBool());
+#endif
     tool("videoEnd")->click();
     REQUIRE(waitFor([&] { return page.channelIdle(1); }));
     configure->click();

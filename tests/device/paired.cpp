@@ -704,6 +704,19 @@ int main(int argc, char **argv) {
     auto *controller = window.findChild<DevicePage *>();
     if (!video || !controller)
         return fail("monitor pages");
+#ifdef Q_OS_WIN
+    auto *settings = window.findChild<QAbstractButton *>("monitorParameters");
+    auto settingsWindow = [&] { return window.findChild<QDialog *>("monitorSettingsWindow"); };
+    // Supply a selected preview address without creating a control session.
+    controller->setMonitorTarget(profile.ip);
+    if (!clickVisible(settings) || !settingsWindow() || settingsWindow()->isAncestorOf(controller) ||
+        !settingsWindow()->findChild<QListWidget *>("monitorSettingsCatalog") ||
+        settingsWindow()->findChild<QPushButton *>("deviceWriteItem") || !settingsWindow()->close() ||
+        settingsWindow() || control.hasPendingConnections() || data.hasPendingConnections())
+        return fail("preview-only settings must not connect or expose a previous session");
+    controller->setMonitorTarget({});
+    qInfo() << "PASS Windows preview-only monitor settings show catalog without borrowing controls";
+#endif
     const auto channel = video->selectedChannel();
     bool dropChecked = false;
     QTimer::singleShot(20, &window, [&] {
@@ -842,10 +855,40 @@ int main(int argc, char **argv) {
     };
     if (!joinMonitor())
         return fail("monitor login, control readback or image");
+#ifdef Q_OS_WIN
+    {
+        auto *home = controller->parentWidget();
+        if (!clickVisible(settings) || !settingsWindow())
+            return fail("monitor settings dialog did not open");
+        auto *dialog = settingsWindow();
+        auto *catalog = controller->findChild<QListWidget *>("deviceCatalog");
+        if (!dialog->isVisible() || dialog->isModal() || !quick->isVisible() || !preview->isVisible() ||
+            !dialog->isAncestorOf(controller) || !catalog || !catalog->isVisible() || open->isVisible() ||
+            !clickVisible(settings) || settingsWindow() != dialog || control.hasPendingConnections() ||
+            data.hasPendingConnections() || controlBytes(peer))
+            return fail("monitor settings must reuse the active session and stay modeless");
+        if (auto path = qEnvironmentVariable("TOFU6_SETTINGS_TEST"); !path.isEmpty() && !dialog->grab().save(path))
+            return fail("save monitor settings capture");
+        if (!dialog->close() || settingsWindow() || controller->parentWidget() != home ||
+            controller->isVisible() || !apply->isEnabled() || !tofuPage->hasPreview() || controlBytes(peer))
+            return fail("closing monitor settings must restore the page without stopping preview");
+        if (!clickVisible(settings) || !settingsWindow())
+            return fail("reopen monitor settings");
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QApplication::sendEvent(settingsWindow(), &escape);
+        if (settingsWindow() || controller->parentWidget() != home || controlBytes(peer))
+            return fail("escape monitor settings");
+        qInfo() << "PASS Windows modeless monitor settings reuse login, close, reopen and Escape";
+    }
+#endif
     Profile denied = store.profiles().first();
     denied.ip = "127.0.0.2";
     const int oldMask = store.permissions;
     store.permissions = 1;
+#ifdef Q_OS_WIN
+    if (!clickVisible(settings) || settingsWindow() || !quick->isVisible())
+        return fail("monitor settings permission");
+#endif
     for (int destination : {0, 1, 4, 5})
         fleet->selected(denied, destination);
     store.permissions = oldMask;
@@ -873,8 +916,17 @@ int main(int argc, char **argv) {
         const auto jpeg = frame.mid(25, frame.size() - 29);
         style->setCurrentIndex(1);
         const auto last = alerts->item(0, 0)->data(Qt::UserRole);
+#ifdef Q_OS_WIN
+        if (!clickVisible(settings) || !settingsWindow())
+            return fail("settings before channel switch");
+#endif
         tofuPage->alarmImage(profile.ip, profile.data, jpeg);
         video->selectChannel(channel == 1 ? 2 : 1);
+#ifdef Q_OS_WIN
+        if (settingsWindow() || controller->isVisible() || controlBytes(peer))
+            return fail("changing monitor channel must dismiss settings");
+        qInfo() << "PASS Windows monitor settings respect permissions and close on channel switch";
+#endif
         tofuPage->alarmImage(profile.ip, profile.data, jpeg);
         QEventLoop loop;
         QTimer::singleShot(35, &loop, &QEventLoop::quit);
