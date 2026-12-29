@@ -2,6 +2,7 @@
 #include "FleetCsv.h"
 #include "Access.h"
 #include "Language.h"
+#include "MapPreview.h"
 #include "Operators.h"
 #include "TableOutput.h"
 #include "WorldLayer.h"
@@ -2058,12 +2059,21 @@ Atlas::Atlas(Store &s, bool deferLocal, QWidget *imageView) : pendingLocal(defer
         list->setCurrentIndex(index);
         nearby->setText(list->currentText());
     });
-    for (auto *b : {open, feed})
-        connect(b, &QPushButton::clicked, this, [this, list, b, open] {
-            int i = list->currentIndex();
-            if (i >= 0 && i < canvas->devices.size())
-                emit selected(canvas->devices[i], b == open ? 0 : 2);
-        });
+    connect(open, &QPushButton::clicked, this, [this, list] {
+        const int i = list->currentIndex();
+        if (i >= 0 && i < canvas->devices.size())
+            emit selected(canvas->devices[i], 0);
+    });
+    connect(feed, &QPushButton::clicked, this, [this, list, &s] {
+        const int i = list->currentIndex();
+        if (i < 0 || i >= canvas->devices.size())
+            return;
+#ifdef Q_OS_WIN
+        maps::showPreview(this, s, canvas->devices[i]);
+#else
+        emit selected(canvas->devices[i], 2);
+#endif
+    });
     connect(folder, &QPushButton::clicked, this, [this, &s, showLayer] {
         auto dir = QFileDialog::getExistingDirectory(this, "选择安装目录、地图内核目录或 XYZ 瓦片目录");
         if (dir.isEmpty())

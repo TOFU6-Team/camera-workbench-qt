@@ -74,7 +74,7 @@ class GlyphButton final : public QToolButton {
         setAutoRaise(true);
         setCursor(Qt::PointingHandCursor);
 #ifdef Q_OS_WIN
-        setFixedHeight(26);
+        setFixedHeight(22);
 #else
         setFixedHeight(32);
 #endif

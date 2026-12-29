@@ -1,11 +1,14 @@
 #include "simulation/Isolation.h"
 #include "VideoChannel.h"
+#include "PlaybackTools.h"
+#include "MjpegDuration.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QHostAddress>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QSettings>
 #include <QUrl>
@@ -23,6 +26,29 @@ namespace media {
 namespace {
 // FFmpeg 4.4 rejects the ffconcat "option" directive and has a different RTSP timeout key.
 // Probe only the selected local executable, never a camera. Cache by file and modification time.
+#ifdef Q_OS_WIN
+using playback::burstOption;
+using playback::initialBurst;
+
+playback::Features playbackFeatures(const QString &exe) {
+    static playback::ToolCache cache;
+    return cache.lookup(exe, [&](const QStringList &args) -> QByteArray {
+        QProcess probe;
+        probe.setProcessEnvironment(toolEnvironment());
+        probe.start(exe, args);
+        if (!probe.waitForFinished(2500)) {
+            probe.kill();
+            probe.waitForFinished(500);
+            return {};
+        }
+        if (probe.exitStatus() != QProcess::NormalExit || probe.exitCode() != 0)
+            return {};
+        return probe.readAllStandardOutput();
+    });
+}
+bool legacyFFmpeg(const QString &exe) { return playbackFeatures(exe).legacy; }
+bool supportsInitialBurst(const QString &exe) { return playbackFeatures(exe).burst; }
+#else
 bool legacyFFmpeg(const QString &exe) {
     static QHash<QString, bool> versions;
     const QString id = exe + QString::number(QFileInfo(exe).lastModified().toMSecsSinceEpoch());
@@ -42,34 +68,6 @@ bool legacyFFmpeg(const QString &exe) {
     return legacy;
 }
 
-#ifdef Q_OS_WIN
-// Zero restores FFmpeg's default half-second burst. A small positive value keeps
-// the displayed frames near playbackMs() after opening, seeking or changing rate.
-constexpr auto burstOption = "-readrate_initial_burst";
-constexpr auto initialBurst = "0.001";
-
-bool supportsInitialBurst(const QString &exe) {
-    static QHash<QString, bool> capabilities;
-    const QFileInfo file(exe);
-    const auto id = file.absoluteFilePath() + '|' + QString::number(file.lastModified().toMSecsSinceEpoch()) +
-                    '|' + QString::number(file.size());
-    if (capabilities.contains(id))
-        return capabilities.value(id);
-    // Check the option itself, not a version threshold. No media or connection
-    // details are passed to this short-lived probe.
-    QProcess probe;
-    probe.setProcessEnvironment(toolEnvironment());
-    probe.start(exe, {"-hide_banner", "-loglevel", "error", burstOption, initialBurst, "-version"});
-    const bool finished = probe.waitForFinished(2500);
-    if (!finished) {
-        probe.kill();
-        probe.waitForFinished(500);
-    }
-    const bool supported = finished && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0 &&
-                           probe.readAllStandardOutput().startsWith("ffmpeg version ");
-    capabilities.insert(id, supported);
-    return supported;
-}
 #endif
 
 QString newPath(const QString &folder, int number, const QString &extension, bool alarm) {
@@ -106,7 +104,12 @@ void discardNewRecording(HANDLE handle) {
 
 // A forced stop can interrupt the muxer. Keep every complete moof/mdat pair.
 // Read or resize failures must not be mistaken for a file with no frames.
-bool closeFragments(QFile &file, bool &empty) {
+bool closeFragments(QFile &file, bool &empty, bool manualJpeg = false) {
+#ifdef Q_OS_WIN
+    MjpegDuration timing;
+#else
+    Q_UNUSED(manualJpeg)
+#endif
     const qint64 total = file.size();
     if (total < 0)
         return false;
@@ -121,6 +124,10 @@ bool closeFragments(QFile &file, bool &empty) {
         const quint32 size = qFromBigEndian<quint32>(h.constData());
         if (size < 8 || size > total - pos)
             break;
+#ifdef Q_OS_WIN
+        if (manualJpeg)
+            manualJpeg = timing.observe(file, h, size);
+#endif
         pos += size;
         const QByteArray type = h.mid(4);
         if (type == "moov")
@@ -135,6 +142,10 @@ bool closeFragments(QFile &file, bool &empty) {
             end = pos;
     }
     empty = end == 0;
+#ifdef Q_OS_WIN
+    if (manualJpeg && !empty && end == total)
+        return timing.finish(file);
+#endif
     return !empty && (end == total || file.resize(end));
 }
 } // namespace
@@ -620,6 +631,10 @@ bool Channel::readAvi(QByteArray &latest) {
                 return true;
         }
         bytes.remove(0, span);
+#ifdef Q_OS_WIN
+        if (current.mode == Source::Local && !latest.isEmpty())
+            return true; // Leave any following AVI chunks for the next frame.
+#endif
     }
     return true;
 }
@@ -646,34 +661,47 @@ void Channel::pumpFrames() {
     qsizetype search = qMax(qsizetype(0), bytes.size() - 1);
     bytes += player.readAllStandardOutput();
     const QByteArray eoi = QByteArray::fromHex("ffd9");
-    QByteArray latest;
-    // Only decode the newest complete frame if multiple frames arrived in one event.
-    if (current.audio) {
-        if (!readAvi(latest)) {
-            shutdown(false, "音视频预览格式无效，请检查 FFmpeg");
+#ifdef Q_OS_WIN
+    // A delayed pipe notification can contain multiple local playback frames.
+    // Keep their order. Live preview still prioritizes the most recent image.
+    const bool sequential = current.mode == Source::Local;
+#else
+    constexpr bool sequential = false;
+#endif
+    for (;;) {
+        QByteArray latest;
+        if (current.audio) {
+            if (!readAvi(latest)) {
+                shutdown(false, "音视频预览格式无效，请检查 FFmpeg");
+                return;
+            }
+        } else {
+            do {
+                const qsizetype marker = bytes.indexOf(eoi, search);
+                if (marker < 0)
+                    break;
+                latest = bytes.left(marker + 2);
+                bytes.remove(0, marker + 2);
+                search = 0;
+            } while (!sequential);
+        }
+        if (bytes.size() > 8 * 1024 * 1024 && (!sequential || latest.isEmpty())) {
+            shutdown(false, "预览帧过大或流无效");
             return;
         }
-    } else {
-        for (;;) {
-            const qsizetype marker = bytes.indexOf(eoi, search);
-            if (marker < 0)
-                break;
-            latest = bytes.left(marker + 2);
-            bytes.remove(0, marker + 2);
-            search = 0;
+        if (latest.isEmpty() || stopRequested)
+            return;
+        const QImage image = QImage::fromData(latest, "JPEG");
+        if (!image.isNull()) {
+            lastFrame = latest;
+            const QPointer<Channel> self(this);
+            publish(image);
+            if (!self || stopRequested)
+                return;
         }
+        if (!sequential || bytes.isEmpty())
+            return;
     }
-    if (bytes.size() > 8 * 1024 * 1024) {
-        shutdown(false, "预览帧过大或流无效");
-        return;
-    }
-    if (latest.isEmpty())
-        return;
-    const QImage image = QImage::fromData(latest, "JPEG");
-    if (image.isNull())
-        return;
-    lastFrame = latest;
-    publish(image);
 }
 
 void Channel::publish(const QImage &image) {
@@ -974,7 +1002,7 @@ void Channel::finalize() {
     const bool flushed = output.flush();
     bool empty = false;
 #ifdef Q_OS_WIN
-    const bool complete = flushed && closeFragments(output, empty);
+    const bool complete = flushed && closeFragments(output, empty, !writeError && tail == MjpegTail::Sealed);
     if (empty)
         discardNewRecording(reinterpret_cast<HANDLE>(_get_osfhandle(output.handle())));
     output.close();

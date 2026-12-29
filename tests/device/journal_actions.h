@@ -784,6 +784,22 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
         auto *lastDay = dlg->findChild<QDateEdit *>("tofuHistoryEnd");
         EXPECT_CHANNEL(range && range->isVisible() && !range->isChecked() && day && lastDay &&
                        !lastDay->isVisible() && day->date() == QDate::currentDate());
+#ifdef Q_OS_WIN
+        auto *channels = dlg->findChild<QComboBox *>("tofuHistoryChannel");
+        EXPECT_CHANNEL(channels && channels->isVisible() && channels->isEnabled() &&
+                       channels->count() == 64 && channels->currentData().toInt() == 4);
+        for (int i = 0; i < channels->count(); ++i)
+            EXPECT_CHANNEL(channels->itemData(i).toInt() == i + 1);
+        for (int i : {0, 63}) {
+            channels->setCurrentIndex(i);
+            EXPECT_CHANNEL(!fetch->isEnabled() && !day->isEnabled() && !range->isEnabled() &&
+                           status->text().contains("通道 4"));
+            fetch->click();
+            EXPECT_CHANNEL(!peer->readAll().contains("TargetCount"));
+        }
+        channels->setCurrentIndex(3);
+        EXPECT_CHANNEL(fetch->isEnabled() && day->isEnabled() && range->isEnabled());
+#endif
         day->setDate(QDate(2025, 12, 31));
         const auto single = tofu::request(
             0x10, {{"ControlType", "TargetCount"}, {"StartDate", "20251231"}, {"EndDate", "20251231"}});
@@ -793,6 +809,9 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
             incoming += peer->readAll();
             return incoming.contains(single);
         }));
+#ifdef Q_OS_WIN
+        EXPECT_CHANNEL(!channels->isEnabled());
+#endif
         peer->write(tofu::request(0x10, {{"ControlType", "TargetCount"}, {"Content", QJsonArray{}}}));
         EXPECT_CHANNEL(waitFor([&] { return range->isEnabled(); }) &&
                        !store.db.tables().contains("device_hourly"));
@@ -822,6 +841,15 @@ static bool checkJournalChannels(const QString &root, const QDir &out) {
         EXPECT_CHANNEL(query() && reply(2) && result->rowCount() == 72 &&
                        result->item(0, 6)->text() == first && result->item(0, 7)->text().toInt() == port &&
                        result->item(0, 8)->text() == "4");
+#ifdef Q_OS_WIN
+        EXPECT_CHANNEL(channels->isEnabled());
+        channels->setCurrentIndex(0);
+        EXPECT_CHANNEL(result->rowCount() == 0 && !fetch->isEnabled() &&
+                       !dlg->findChild<QPushButton *>("tofuHistoryExport")->isEnabled());
+        channels->setCurrentIndex(3);
+        EXPECT_CHANNEL(fetch->isEnabled() && result->rowCount() == 0);
+        qInfo() << "PASS Windows statistics date dialog 64 channels, paired selection, in-flight lock and result reset";
+#endif
         EXPECT_CHANNEL(query() && reply(2) && query() && reply(5));
         EXPECT_CHANNEL(value("SELECT count(*) FROM device_hourly") == 72 &&
                        value("SELECT sum(c1) FROM device_hourly WHERE channel=4") == 360 &&

@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Stream.h"
+#ifdef Q_OS_WIN
+#include "desk/Language.h"
+#endif
 #include <QtWidgets>
 #include <array>
 #include <functional>
@@ -22,6 +25,9 @@ class TargetHistory final : public QDialog {
     QCheckBox *range = new QCheckBox("连续日期");
     QLabel *toLabel = new QLabel("至");
     QLabel *context = new QLabel;
+#ifdef Q_OS_WIN
+    QComboBox *channels = new QComboBox;
+#endif
     QDateEdit *first = new QDateEdit(QDate::currentDate()), *last = new QDateEdit(QDate::currentDate());
     QPushButton *fetch = new QPushButton("读取设备记录"), *save = new QPushButton("导出 CSV…");
     QPushButton *apply = new QPushButton("应用到仪表盘…");
@@ -35,7 +41,13 @@ class TargetHistory final : public QDialog {
     QByteArray csv;
     bool expired = false;
 
-    bool bound() const { return !routeChannel || (host == routeIp && valid && valid()); }
+    bool bound() const {
+#ifdef Q_OS_WIN
+        if (routeChannel && channels->currentData().toInt() != routeChannel)
+            return false;
+#endif
+        return !routeChannel || (host == routeIp && valid && valid());
+    }
     void clearResult(const QString &text) {
         ++revision;
         available.clear();
@@ -58,6 +70,9 @@ class TargetHistory final : public QDialog {
             routePort = 0;
             context->clear();
             context->hide();
+#ifdef Q_OS_WIN
+            channels->setEnabled(false);
+#endif
             range->setEnabled(false);
             first->setEnabled(false);
             last->setEnabled(false);
@@ -69,6 +84,9 @@ class TargetHistory final : public QDialog {
             return;
         }
         range->setEnabled(true);
+#ifdef Q_OS_WIN
+        channels->setEnabled(routeChannel != 0);
+#endif
         first->setEnabled(true);
         last->setEnabled(true);
         fetch->setEnabled(!host.isEmpty() && !expired && bound());
@@ -115,6 +133,33 @@ class TargetHistory final : public QDialog {
         body->addWidget(context);
         context->hide();
         auto *line = new QHBoxLayout;
+#ifdef Q_OS_WIN
+        // Only the statistics read dialog has a channel selector. TargetCount
+        // has no channel field, so a different choice can never be relabelled
+        // as data from the one currently authenticated session.
+        channels->setObjectName("tofuHistoryChannel");
+        channels->setAccessibleName(ui::text("通道"));
+        channels->hide();
+        line->addWidget(channels);
+        connect(channels, &QComboBox::currentIndexChanged, this, [this] {
+            if (!routeChannel || !channels->isEnabled())
+                return;
+            if (!valid || !valid() || timeout.isActive())
+                return detach();
+            if (bound()) {
+                clearResult({});
+                finish(host + (ui::english() ? " · Select a date to read" : " · 选择日期后读取"));
+                return;
+            }
+            range->setEnabled(false);
+            first->setEnabled(false);
+            last->setEnabled(false);
+            fetch->setEnabled(false);
+            clearResult((ui::english() ? QString("Only channel %1 is connected. Select it or connect the other device from the monitor.")
+                                       : QString("当前仅接通通道 %1。请选择该通道，或在监控页切换设备后重新打开。"))
+                            .arg(routeChannel));
+        });
+#endif
         first->setObjectName("tofuHistoryStart");
         last->setObjectName("tofuHistoryEnd");
         fetch->setObjectName("tofuHistoryRead");
@@ -201,6 +246,9 @@ class TargetHistory final : public QDialog {
             const auto span = begin.daysTo(end);
             if (span < 0 || span >= 366)
                 return finish("请按日期顺序选择，单次最多显示 366 天。");
+#ifdef Q_OS_WIN
+            channels->setEnabled(false);
+#endif
             range->setEnabled(false);
             first->setEnabled(false);
             last->setEnabled(false);
@@ -231,6 +279,9 @@ class TargetHistory final : public QDialog {
             store = {};
             context->hide();
             range->hide();
+#ifdef Q_OS_WIN
+            channels->hide();
+#endif
             toLabel->show();
             last->show();
             table->setColumnCount(6);
@@ -243,11 +294,22 @@ class TargetHistory final : public QDialog {
         show();
         raise();
     }
-    bool openChannel(const QString &ip, int port, int channel, QDate from, QDate until,
+    bool openChannel(const QString &ip, int port, int channel, int channelCount, QDate from, QDate until,
                      std::function<bool()> guard, std::function<bool(const Days &)> saveDays,
                      Apply submit = {}) {
-        if (timeout.isActive() || expired || ip.isEmpty() || ip != host || channel < 1 || !guard())
+        if (timeout.isActive() || expired || ip.isEmpty() || ip != host || channel < 1 ||
+            channel > channelCount || !guard())
             return false;
+#ifdef Q_OS_WIN
+        {
+            const QSignalBlocker blocker(channels);
+            channels->clear();
+            for (int n = 1; n <= channelCount; ++n)
+                channels->addItem((ui::english() ? QString("Ch %1") : QString("通道 %1")).arg(n), n);
+            channels->setCurrentIndex(channel - 1);
+            channels->show();
+        }
+#endif
         routeIp = ip;
         routePort = port;
         routeChannel = channel;

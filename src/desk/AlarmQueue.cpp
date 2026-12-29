@@ -79,7 +79,11 @@ AlarmQueue::AlarmQueue(QTableWidget *table, QWidget *owner)
     owner->installEventFilter(this);
     list->setRowCount(0);
     list->horizontalHeader()->hide();
+#ifdef Q_OS_WIN
+    list->setColumnWidth(0, 66);
+#else
     list->setColumnWidth(0, 92);
+#endif
     list->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     list->setSelectionMode(QAbstractItemView::SingleSelection);
     list->setItemDelegate(new AlarmRow(list));
@@ -92,6 +96,11 @@ AlarmQueue::AlarmQueue(QTableWidget *table, QWidget *owner)
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(3);
     auto *bar = new QHBoxLayout;
+#ifdef Q_OS_WIN
+    // The hidden alarm page also sets the minimum width of the device list.
+    if (ui::english())
+        bar->setDirection(QBoxLayout::TopToBottom);
+#endif
     auto *follow = new QPushButton(ui::text("最新告警图"));
     follow->setObjectName("alarmFollowLatest");
     auto *event = new QPushButton(ui::text("查看记录"));

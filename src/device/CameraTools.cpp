@@ -169,8 +169,22 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     view->addWidget(presets);
     restoreRows();
     const QStringList actions{"调用", "设置", "清除"};
+#ifdef Q_OS_WIN
+    // Keep all three actions on screen. Grow the number column if the operator
+    // assigns a longer preset ID, instead of reserving five digits on every row.
+    presets->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+#endif
     for (int col = 2; col < 5; ++col) {
+#ifdef Q_OS_WIN
+        presets->setColumnWidth(col, 28);
+        if (ui::english()) {
+            auto *header = presets->horizontalHeaderItem(col);
+            header->setToolTip(ui::text(header->text()));
+            header->setText(QStringList{"Go", "Set", "Del"}[col - 2]);
+        }
+#else
         presets->setColumnWidth(col, 34);
+#endif
         for (int row = 0; row < 20; ++row) {
             const auto title = actions[col - 2];
             auto *b = key(QStringList{"▶", "+", "×"}[col - 2],

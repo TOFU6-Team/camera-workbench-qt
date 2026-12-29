@@ -48,12 +48,36 @@ static int checkMonitorLanguage(Workbench &w, bool english, const QDir &out) {
     auto *wiper = combo("monitorWiperMode");
     auto *grid = w.findChild<QWidget *>("videoMonitor");
     EXPECT(mast && strip && wiper && grid);
-    EXPECT(mast->height() <= 62 && strip->height() <= 30 && wiper->width() >= (english ? 92 : 72));
+    EXPECT(mast->height() <= 50 && strip->height() <= 25 && wiper->width() >= (english ? 92 : 72));
     EXPECT(button("stopAll")->isVisible() && button("goto视频监控")->isVisible());
     const auto initialSize = w.size();
-    w.resize(1024, 760);
+    w.resize(1024, 620);
+    qApp->processEvents();
+    auto *panel = w.findChild<QScrollArea *>("monitorPanel");
+    auto *readings = w.findChild<QTableWidget *>("monitorReadings");
+    auto *presets = w.findChild<QTableWidget *>("monitorPresets");
+    EXPECT(panel && readings && presets && readings->isVisible());
+    EXPECT(panel->horizontalScrollBar()->maximum() == 0 && panel->verticalScrollBar()->maximum() > 0);
+    auto reachable = [panel](QWidget *widget) {
+        if (!widget || !widget->isVisible())
+            return false;
+        if (panel->isAncestorOf(widget))
+            panel->ensureWidgetVisible(widget, 0, 0);
+        qApp->processEvents();
+        return widget->visibleRegion().contains(widget->rect().center());
+    };
+    EXPECT(reachable(button("motionStop")) && reachable(wiper) && reachable(readings));
+    EXPECT(reachable(button("stopAll")) && button("stopAll")->isEnabled());
+    EXPECT(click("showAlerts") && reachable(button("alarmFollowLatest")) &&
+           reachable(button("alarmOpenEvent")) && click("showMessages"));
+    EXPECT(reachable(button("monitorPanorama")) && click("monitorPanorama"));
+    EXPECT(reachable(presets) && presets->horizontalScrollBar()->maximum() == 0);
+    EXPECT(reachable(button("monitorArchive")) && reachable(button("monitorMotion")) &&
+           click("monitorMotion"));
+    panel->verticalScrollBar()->setValue(0);
     qApp->processEvents();
     const int narrow = grid->width();
+    EXPECT(narrow >= 1024 - 390);
     w.resize(initialSize);
     qApp->processEvents();
     // Extra desktop space should reach the channel grid instead of

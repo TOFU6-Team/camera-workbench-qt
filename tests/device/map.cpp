@@ -2,6 +2,8 @@
 #include "desk/Fleet.h"
 #include "desk/ConsoleStyle.h"
 #include "desk/ImageMap.h"
+#include "video/VideoChannel.h"
+#include <QNetworkProxy>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <array>
@@ -294,6 +296,107 @@ bool exerciseSources(Store &store, const QDir &out) {
 #undef CHECK_SOURCE
 }
 
+#ifdef Q_OS_WIN
+// No camera, public URL or driver. Keep publishing until each preview closes its own socket.
+class PreviewFeed : public QTcpServer {
+  public:
+    int viewers = 0;
+    bool start() {
+        setProxy(QNetworkProxy::NoProxy);
+        QImage image(320, 180, QImage::Format_RGB32);
+        image.fill(QColor("#2ab18f"));
+        QByteArray jpeg;
+        QBuffer buffer(&jpeg);
+        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG") ||
+            !listen(QHostAddress::LocalHost))
+            return false;
+        const QByteArray part = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                                QByteArray::number(jpeg.size()) + "\r\n\r\n" + jpeg + "\r\n";
+        connect(this, &QTcpServer::newConnection, this, [this, part] {
+            auto *client = nextPendingConnection();
+            ++viewers;
+            connect(client, &QTcpSocket::disconnected, this, [this, client] {
+                --viewers;
+                client->deleteLater();
+            });
+            connect(client, &QTcpSocket::readyRead, client, [client, part] {
+                if (!client->canReadLine() || client->property("started").toBool())
+                    return;
+                client->setProperty("started", true);
+                client->readAll();
+                client->write("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame"
+                              "\r\nConnection: close\r\n\r\n");
+                auto *pulse = new QTimer(client);
+                QObject::connect(pulse, &QTimer::timeout, client, [client, part] {
+                    if (client->state() == QAbstractSocket::ConnectedState && client->bytesToWrite() < 65536)
+                        client->write(part);
+                });
+                pulse->start(25);
+            });
+        });
+        return true;
+    }
+    QString url(const QString &path) const { return QString("http://127.0.0.1:%1/").arg(serverPort()) + path; }
+};
+
+bool waitPreview(const std::function<bool()> &ready) {
+    QElapsedTimer clock;
+    clock.start();
+    while (!ready() && clock.elapsed() < 11000) {
+        QApplication::processEvents();
+        QThread::msleep(8);
+    }
+    return ready();
+}
+
+QDialog *preview(QWidget &page) {
+    for (auto *box : page.findChildren<QDialog *>("frmVideoPreview"))
+        if (box->isVisible())
+            return box;
+    return nullptr;
+}
+
+bool exercisePreview(Atlas &atlas, QPushButton *video, PreviewFeed &feed, const QDir &out) {
+#define CHECK_PREVIEW(expr) do { if (!(expr)) { qCritical() << "Preview failed" << __LINE__ << #expr; return false; } } while (0)
+    video->click();
+    QPointer<QDialog> first = preview(atlas);
+    CHECK_PREVIEW(first && first->isWindow() && !first->isModal() && first->minimumSize() == QSize(400, 300));
+    auto *close = first->findChild<QToolButton *>("btnMenu_Close");
+    auto *one = first->findChild<media::Channel *>("mapPreviewChannel");
+    CHECK_PREVIEW(close && close->isVisible() && one);
+    const bool decoder = !media::tool("ffmpeg").isEmpty();
+    if (decoder) {
+        CHECK_PREVIEW(waitPreview([&] { return one->ready() && feed.viewers == 1; }));
+        CHECK_PREVIEW(!one->recording() && !one->source().audio && one->source().location == feed.url("main"));
+        const auto shot = first->grab().toImage();
+        CHECK_PREVIEW(closeColor(shot.pixelColor(shot.rect().center()), QColor("#2ab18f"), 22) &&
+                      shot.save(out.filePath("map-preview.png")));
+    }
+    video->click();
+    QPointer<QDialog> second;
+    for (auto *box : atlas.findChildren<QDialog *>("frmVideoPreview"))
+        if (box != first && box->isVisible())
+            second = box;
+    CHECK_PREVIEW(second);
+    auto *two = second->findChild<media::Channel *>("mapPreviewChannel");
+    CHECK_PREVIEW(two && two != one);
+    if (decoder)
+        CHECK_PREVIEW(waitPreview([&] { return two->ready() && feed.viewers == 2; }));
+    close->click();
+    CHECK_PREVIEW((!first || !first->isVisible()) && second->isVisible() && atlas.isVisible());
+    if (decoder) {
+        const int before = two->frameCount();
+        CHECK_PREVIEW(waitPreview([&] { return feed.viewers == 1 && two->frameCount() > before; }));
+    }
+    CHECK_PREVIEW(second->close());
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    CHECK_PREVIEW(!first && !second && waitPreview([&] { return !feed.viewers; }));
+    qInfo() << "PASS independent map preview, title close and window close, loopback decoded:" << decoder;
+    return true;
+#undef CHECK_PREVIEW
+}
+#endif
+
 bool exerciseSidebar(Store &store, const QDir &out, const QString &root) {
     View v(store, out);
     auto button = [&](const QString &title) -> QPushButton * {
@@ -318,6 +421,12 @@ bool exerciseSidebar(Store &store, const QDir &out, const QString &root) {
     a.lon = 179.9;
     a.lat = 2;
     a.located = true;
+#ifdef Q_OS_WIN
+    PreviewFeed feed;
+    if (!feed.start())
+        return false;
+    a.main = feed.url("main");
+#endif
     auto b = a;
     b.name = "West";
     b.ip = "127.0.0.2";
@@ -338,10 +447,70 @@ bool exerciseSidebar(Store &store, const QDir &out, const QString &root) {
     QObject::connect(&v.atlas, &Atlas::selected, &v.atlas,
                      [&](const Profile &p, int action) { routes.append({p.ip, action}); });
     open->click();
+#ifdef Q_OS_WIN
+    QSettings settings;
+    settings.setValue("desktop/stream", 1);
+    list->setCurrentIndex(list->findText(b.name));
+    // West's stream belongs to a different host. Do not start any decoder.
+    video->click();
+    if (preview(v.atlas))
+        return false;
+    list->setCurrentIndex(list->findText(a.name));
+    settings.setValue("desktop/stream", 2);
+    video->click();
+    if (preview(v.atlas))
+        return false;
+    settings.setValue("desktop/stream", 1);
+    store.permissions = 4;
+    video->click();
+    if (preview(v.atlas))
+        return false;
+    store.permissions = 127;
+    if (!exercisePreview(v.atlas, video, feed, out) || routes != QList<QPair<QString, int>>{{a.ip, 0}})
+        return false;
+    const auto user = store.operatorName;
+    for (int change = 0; change < 3; ++change) {
+        video->click();
+        if (!preview(v.atlas))
+            return false;
+        if (change == 0)
+            store.operatorName = "other operator";
+        else
+            store.permissions = change == 1 ? 4 : 1;
+        if (!waitPreview([&] { return !preview(v.atlas) && !feed.viewers; }))
+            return false;
+        store.permissions = 127;
+        store.operatorName = user;
+    }
+    qInfo() << "PASS preview revoked on operator change, video permission loss and map permission loss";
+    auto saved = store.profiles().at(list->currentIndex());
+    if (saved.ip != a.ip)
+        return false;
+    saved.main = feed.url("rtsp").replace("http:", "rtsp:");
+    if (!store.save(saved))
+        return false;
+    const QString auth = QString("access/profile-%1/auth").arg(saved.id);
+    settings.setValue(auth, true);
+    bool prompted = false;
+    QTimer::singleShot(35, &v.atlas, [&] {
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        if (!dialog || dialog->objectName() != "mapPreviewLogin")
+            qFatal("Missing temporary preview login");
+        auto *buttons = dialog->findChild<QDialogButtonBox *>();
+        prompted = buttons && !buttons->button(QDialogButtonBox::Ok)->isEnabled();
+        dialog->reject();
+    });
+    video->click();
+    if (!prompted || preview(v.atlas) || feed.viewers)
+        return false;
+    settings.remove(auth);
+    settings.remove("desktop/stream");
+#else
     list->setCurrentIndex(list->findText(b.name));
     video->click();
     if (routes != QList<QPair<QString, int>>{{a.ip, 0}, {b.ip, 2}})
         return false;
+#endif
     for (const auto &p : store.profiles())
         if (!store.remove(p.id))
             return false;
@@ -587,6 +756,12 @@ bool exerciseImageMap(const QString &db, const QDir &out) {
     p.kind = "IPC";
     p.name = "一层东门";
     p.ip = "127.0.0.1";
+#ifdef Q_OS_WIN
+    PreviewFeed feed;
+    CHECK_PLAN(feed.start());
+    p.main = feed.url("main");
+    p.sub = feed.url("sub");
+#endif
     CHECK_PLAN(store.save(p));
     p = store.profiles().first();
     QSqlQuery sql(store.db);
@@ -710,14 +885,35 @@ bool exerciseImageMap(const QString &db, const QDir &out) {
                 actions << action;
         });
         QSettings settings;
+#ifdef Q_OS_WIN
+        auto verify = [&](const QString &url) {
+            auto *popup = preview(page);
+            if (!popup)
+                return false;
+            auto *channel = popup->findChild<media::Channel *>("mapPreviewChannel");
+            if (!channel || (!media::tool("ffmpeg").isEmpty() && channel->source().location != url))
+                return false;
+            return popup->close();
+        };
+#endif
         settings.setValue("desktop/stream", 1);
         video->click();
+#ifdef Q_OS_WIN
+        CHECK_PLAN(verify(p.main));
+#endif
         settings.setValue("desktop/stream", 2);
         mouse(canvas, QEvent::MouseButtonDblClick, moved);
+#ifdef Q_OS_WIN
+        CHECK_PLAN(verify(p.sub));
+#endif
         settings.setValue("desktop/stream", 0);
         settings.setValue(QString("access/profile-%1/sub").arg(p.id), true);
         video->click();
+#ifdef Q_OS_WIN
+        CHECK_PLAN(verify(p.sub) && actions.isEmpty());
+#else
         CHECK_PLAN(actions == QList<int>({2, 3, 3}));
+#endif
         browse(folder, {});
         browse(folder, files.path());
         CHECK_PLAN(maps->count() == 2 && maps->currentRow() == 1 && !video->isEnabled());
@@ -778,14 +974,20 @@ bool exerciseImageMap(const QString &db, const QDir &out) {
         const auto point =
             canvas->rect().center() + QPoint(qRound((value("x") - 500) * canvas->width() / 1000.), 0);
         mouse(canvas, QEvent::MouseButtonDblClick, point);
+#ifdef Q_OS_WIN
+        CHECK_PLAN(!opens && preview(page) && preview(page)->close());
+        auto unchanged = [&] { return !opens && !preview(page); };
+#else
         CHECK_PLAN(opens == 1);
+        auto unchanged = [&] { return opens == 1; };
+#endif
         page.hide();
         reopened.permissions = 4;
         page.show();
         QApplication::processEvents();
         CHECK_PLAN(!video->isEnabled() && !page.findChild<QPushButton *>("imageMapAdd")->isEnabled());
         mouse(canvas, QEvent::MouseButtonDblClick, point);
-        CHECK_PLAN(opens == 1 && reopened.remove(p.id) && value("count(*)") == 1);
+        CHECK_PLAN(unchanged() && reopened.remove(p.id) && value("count(*)") == 1);
         reopened.permissions = 127;
         page.hide();
         page.show();
@@ -794,7 +996,7 @@ bool exerciseImageMap(const QString &db, const QDir &out) {
         const int other = reopened.profiles().first().id;
         CHECK_PLAN(store.remove(other) && value("count(*)") == 0);
         video->click();
-        CHECK_PLAN(opens == 1 && !video->isEnabled());
+        CHECK_PLAN(unchanged() && !video->isEnabled());
     }
     qApp->setStyleSheet(style);
     qApp->setPalette(palette);

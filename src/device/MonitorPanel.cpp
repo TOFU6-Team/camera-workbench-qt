@@ -16,9 +16,11 @@ namespace {
 #ifdef Q_OS_WIN
 constexpr int actionHeight = 23;
 constexpr int wiperApplyWidth = 43;
+constexpr int idWidth = 43;
 #else
 constexpr int actionHeight = 25;
 constexpr int wiperApplyWidth = 52;
+constexpr int idWidth = 52;
 #endif
 
 QPushButton *action(const QString &text, const QString &key) {
@@ -145,6 +147,10 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     auto *title = heading("设备控制");
+#ifdef Q_OS_WIN
+    title->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    title->setMargin(5);
+#endif
     auto *actions = new QHBoxLayout(title);
     actions->setContentsMargins(0, 0, 8, 0);
     actions->addStretch();
@@ -196,12 +202,23 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     });
 
     row = fieldset(upper, "识别类型");
+#ifdef Q_OS_WIN
+    auto *classGrid = new QGridLayout;
+    classGrid->setSpacing(2);
+    row->addLayout(classGrid, 1);
+#endif
     for (int i = 0; i < 4; ++i) {
         categories[i] = new QCheckBox;
         categories[i]->setObjectName("monitorClass" + QString::number(i));
+#ifdef Q_OS_WIN
+        classGrid->addWidget(categories[i], i / 2, i % 2);
+#else
         row->addWidget(categories[i]);
+#endif
     }
+#ifndef Q_OS_WIN
     row->addStretch();
+#endif
     row->addWidget(writeClasses = action("应用", "monitorSetClasses"));
     writeClasses->setFixedWidth(43);
     connect(writeClasses, &QPushButton::clicked, this, [this] {
@@ -227,7 +244,11 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     row->addWidget(drawFence = action("绘制围栏", "monitorDrawFence"), 1);
     drawFence->setToolTip("先读取当前围栏，再点选主码流图像。清除操作也在此处。");
     connect(drawFence, &QPushButton::clicked, this, &MonitorPanel::drawFenceRequested);
+#ifdef Q_OS_WIN
+    upper->addWidget(area);
+#else
     row->addWidget(area, 1);
+#endif
     connect(fence, &QPushButton::clicked, this, &MonitorPanel::fenceRequested);
     connect(area, &QPushButton::clicked, this, &MonitorPanel::regions);
     row = new QHBoxLayout;
@@ -259,20 +280,28 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     row->addWidget(writePicture = action("应用", "monitorSetPip"), 1);
     connect(writePicture, &QPushButton::clicked, this,
             [this] { emit modify(0x0B20, {picture->currentData().toInt()}); });
-    row = new QHBoxLayout;
-    row->setSpacing(5);
-    upper->addLayout(row);
     info = new QLabel;
     info->setObjectName("monitorStatus");
     info->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     info->setTextFormat(Qt::PlainText);
     info->setStyleSheet("color:#b5dffa; font-size:12px;");
+#ifdef Q_OS_WIN
+    upper->addWidget(info);
+    info->setAlignment(Qt::AlignCenter);
+#endif
+    row = new QHBoxLayout;
+    row->setSpacing(5);
+    upper->addLayout(row);
+#ifndef Q_OS_WIN
     row->addWidget(info, 1);
+#endif
     row->addWidget(query = action("读取控制项", "monitorRefresh"));
-    query->setFixedWidth(80);
     connect(query, &QPushButton::clicked, this, &MonitorPanel::refresh);
     auto *params = action("参数设置", "monitorParameters");
+#ifndef Q_OS_WIN
+    query->setFixedWidth(80);
     params->setFixedWidth(68);
+#endif
     row->addWidget(params);
     connect(params, &QPushButton::clicked, this, &MonitorPanel::parameters);
 
@@ -415,17 +444,24 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     focusIn->setToolTip("聚焦 +，松开停止");
     focusOut->setToolTip("聚焦 −，松开停止");
     auto *ids = new QHBoxLayout;
-    ids->addWidget(new QLabel("云台 ID"));
+    auto *ptzTitle = new QLabel("云台 ID");
+    auto *lensTitle = new QLabel("镜头 ID");
+#ifdef Q_OS_WIN
+    ptzTitle->setStyleSheet("font-size:12px");
+    lensTitle->setStyleSheet("font-size:12px");
+    ids->setSpacing(2);
+#endif
+    ids->addWidget(ptzTitle);
     addressId = new QSpinBox;
     addressId->setObjectName("monitorPtzId");
     addressId->setRange(0, 15);
-    addressId->setFixedWidth(52);
+    addressId->setFixedWidth(idWidth);
     ids->addWidget(addressId);
-    ids->addWidget(new QLabel("镜头 ID"));
+    ids->addWidget(lensTitle);
     cameraId = new QSpinBox;
     cameraId->setObjectName("monitorCameraId");
     cameraId->setRange(0, 15);
-    cameraId->setFixedWidth(52);
+    cameraId->setFixedWidth(idWidth);
     cameraId->setReadOnly(true);
     ids->addWidget(cameraId);
     bottom->addLayout(ids);
@@ -455,6 +491,10 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
 #ifdef Q_OS_WIN
     // Keep the selected value readable next to the two wiper controls,
     // even with the wider simulator button in place of the wiper label.
+    rain->setSpacing(2);
+    rain->addStretch();
+    bottom->addLayout(rain);
+    rain = new QHBoxLayout;
     rain->setSpacing(2);
     wiperMode->setMinimumWidth(ui::english() ? 92 : 72);
     if (auto *selector = wiperMode->findChild<QComboBox *>("monitorWiperMode"))
@@ -490,6 +530,12 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     readingsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     readingsTable->setAlternatingRowColors(true);
     readingsTable->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+#ifdef Q_OS_WIN
+    // The outer scroll area must include the readings even on small displays.
+    readingsTable->setMinimumHeight(86);
+    readingsTable->setStyleSheet("QTableWidget, QHeaderView::section {font-size:12px; padding:0}");
+    readingsTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+#endif
     for (int i = 0; i < titles.size(); ++i) {
         readingsTable->setItem(i, 0, new QTableWidgetItem(ui::text(titles[i])));
         readingsTable->setItem(i, 1, new QTableWidgetItem("—"));
@@ -508,7 +554,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *view = new QVBoxLayout(local);
 #ifdef Q_OS_WIN
     // The stack also reserves the size of the hidden panorama page.
-    view->setContentsMargins(6, 4, 6, 4);
+    view->setContentsMargins(2, 4, 2, 4);
 #endif
     view->setSpacing(4);
     mosaic = new QLabel("尚未加载拼接图");
@@ -521,7 +567,17 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     positions->setObjectName("monitorPositions");
     positions->setHorizontalHeaderLabels({"时间", "上报姿态"});
     positions->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+#ifdef Q_OS_WIN
+    positions->setColumnWidth(0, 59);
+    positions->setStyleSheet("QTableWidget, QHeaderView::section {font-size:12px; padding:0}");
+    if (ui::english()) {
+        auto *orientation = positions->horizontalHeaderItem(1);
+        orientation->setToolTip(ui::text(orientation->text()));
+        orientation->setText("Orientation");
+    }
+#else
     positions->setColumnWidth(0, 77);
+#endif
     positions->verticalHeader()->hide();
     positions->setEditTriggers(QAbstractItemView::NoEditTriggers);
     positions->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -529,7 +585,11 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     positions->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     positions->setMinimumHeight(68);
     view->addWidget(positions, 2);
+#ifdef Q_OS_WIN
+    auto *buttons = new QVBoxLayout;
+#else
     auto *buttons = new QHBoxLayout;
+#endif
     buttons->addWidget(record = action("记录最近上报位置", "monitorRecord"));
     auto *remove = action("删除记录", "monitorDelete");
     buttons->addWidget(remove);
@@ -560,11 +620,18 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     archive->setToolButtonStyle(Qt::ToolButtonTextOnly);
     archive->setPopupMode(QToolButton::MenuButtonPopup);
     archive->setFixedHeight(25);
+#ifdef Q_OS_WIN
+    archive->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+#endif
     auto *archiveMenu = new QMenu(archive);
     archive->setMenu(archiveMenu);
     auto *folder = archiveMenu->addAction(ui::text("选择 masaic 目录…"));
     folder->setObjectName("monitorArchiveDirectory");
+#ifdef Q_OS_WIN
+    auto *loaders = new QVBoxLayout;
+#else
     auto *loaders = new QHBoxLayout;
+#endif
     loaders->addWidget(load, 1);
     loaders->addWidget(archive);
     view->addLayout(loaders);
@@ -677,7 +744,9 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
 void MonitorPanel::resizeEvent(QResizeEvent *event) {
     QScrollArea::resizeEvent(event);
     if (readingsTable) {
+#ifndef Q_OS_WIN
         readingsTable->setVisible(height() >= 687);
+#endif
         readingsTable->verticalHeader()->setSectionResizeMode(height() > 790 ? QHeaderView::Stretch
                                                                            : QHeaderView::Fixed);
     }

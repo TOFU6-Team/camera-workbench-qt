@@ -102,9 +102,9 @@ QToolButton *tab(const QString &text, console::Symbol icon, bool top = true) {
     button->setIcon(console::symbol(icon));
     button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
     if (top && compactMast) {
-        button->setIconSize({22, 22});
-        button->setStyleSheet("QToolButton{font-size:13px;padding:1px 3px}");
-        button->setFixedSize(74, 52);
+        button->setIconSize({18, 18});
+        button->setStyleSheet("QToolButton{font-size:12px;padding:0 1px}");
+        button->setFixedSize(69, 44);
     } else {
         button->setIconSize({30, 30});
         button->setFixedSize(top ? 79 : 116, 65);
@@ -121,15 +121,24 @@ QLabel *heading(QString caption) {
 QTableWidget *timeline() {
     auto *table = new QTableWidget(0, 2);
     table->setHorizontalHeaderLabels({"时间", "消息"});
+#ifdef Q_OS_WIN
+    // Stretch the actual section. stretchLastSection keeps Qt's initial 100 px
+    // width and can put the message header outside a narrow viewport.
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->setColumnWidth(0, 61);
+    table->setStyleSheet("QTableWidget{font-size:12px;border:none}"
+                         "QHeaderView::section{font-size:12px;padding:3px 0}");
+#else
     table->horizontalHeader()->setStretchLastSection(true);
     table->setColumnWidth(0, 69);
+    table->setStyleSheet("QTableWidget{font-size:12px;border:none}");
+#endif
     table->verticalHeader()->setDefaultSectionSize(25);
     table->verticalHeader()->hide();
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setWordWrap(false);
     table->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    table->setStyleSheet("QTableWidget{font-size:12px;border:none}");
     return table;
 }
 } // namespace
@@ -146,9 +155,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     mast = new QWidget;
     mast->setObjectName("mast");
     // Keep the logo at its configured size and both title lines legible.
-    mast->setFixedHeight(compactMast ? 58 : 76);
+    mast->setFixedHeight(compactMast ? 48 : 76);
     auto *header = new QHBoxLayout(mast);
-    header->setContentsMargins(compactMast ? QMargins(8, 2, 3, 2) : QMargins(15, 4, 3, 5));
+    header->setContentsMargins(compactMast ? QMargins(6, 0, 3, 0) : QMargins(15, 4, 3, 5));
     header->setSpacing(6);
     auto *logo = new QLabel;
     logo->setObjectName("headerLogo");
@@ -162,7 +171,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     const int inset = compactMast ? 1 : 4;
     name->setContentsMargins(0, inset, 0, inset);
     auto *title = new HeaderText("TOFU6指挥系统");
-    title->setStyleSheet(QString("font-size:%1px;font-weight:550;color:white").arg(compactMast ? 20 : 24));
+    title->setStyleSheet(QString("font-size:%1px;font-weight:550;color:white").arg(compactMast ? 17 : 24));
     auto *second = new HeaderText("TOFU6 Video Management Platform");
     second->setStyleSheet("font-size:12px;color:#d0d7df");
     name->addWidget(title);
@@ -294,7 +303,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
 #ifdef Q_OS_WIN
     // Give added desktop width to the channel grid. The panel can still
     // grow for wider translated labels or a different system font below.
-    controls->setMinimumWidth(ui::english() ? 282 : 240);
+    controls->setMinimumWidth(ui::english() ? 214 : 182);
 #else
     controls->setMinimumWidth(ui::english() ? 347 : 259);
     controls->setMaximumWidth(ui::english() ? 386 : 325);
@@ -321,7 +330,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
 #ifdef Q_OS_WIN
     // A nonzero stretch uses each panel's minimum size hint, so extra
     // controls (including a live 48M thumbnail) can claim the space they need.
-    tree->setMinimumWidth(192);
+    tree->setMinimumWidth(ui::english() ? 130 : 122);
     layout->addWidget(devices, 1);
     layout->addWidget(video, 100);
     layout->addWidget(controls, 1);
@@ -782,8 +791,15 @@ QWidget *Workbench::buildDevices() {
     auto *area = new QFrame;
     area->setObjectName("side");
     auto *body = new QVBoxLayout(area);
+#ifdef Q_OS_WIN
+    body->setContentsMargins(2, 0, 2, 3);
+    body->setSpacing(2);
+    area->setStyleSheet("QPushButton,QLabel[section=\"true\"]{padding:3px 1px;font-size:12px}"
+                        "QToolButton{padding:3px} QTreeWidget,QLineEdit{font-size:12px}");
+#else
     body->setContentsMargins(4, 0, 4, 3);
     body->setSpacing(4);
+#endif
     auto *bar = new QHBoxLayout;
     bar->addWidget(heading("设备列表"), 1);
     auto *newEntry = new QToolButton;
@@ -834,6 +850,11 @@ QWidget *Workbench::buildDevices() {
     body->addLayout(bar);
     search = new QLineEdit;
     search->setPlaceholderText("搜索设备或输入 IP");
+#ifdef Q_OS_WIN
+    search->setToolTip(ui::text("搜索设备或输入 IP"));
+    if (ui::english())
+        search->setPlaceholderText("Device or IP");
+#endif
     search->setClearButtonEnabled(true);
     search->setObjectName("deviceSearch");
     body->addWidget(search);
@@ -847,9 +868,15 @@ QWidget *Workbench::buildDevices() {
     tree->setObjectName("deviceTree");
 #ifdef Q_OS_WIN
     // Double-clicking a camera opens its preferred stream without collapsing it.
+    tree->setIndentation(10);
     tree->setExpandsOnDoubleClick(false);
-#endif
+    tree->header()->setStretchLastSection(false);
+    tree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    tree->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+#else
     tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+#endif
     tree->setTextElideMode(Qt::ElideRight);
     tree->setMinimumHeight(85);
 #ifdef Q_OS_WIN
@@ -908,9 +935,12 @@ QWidget *Workbench::buildDevices() {
         options.exec(tree->viewport()->mapToGlobal(pt));
     });
     auto *buttons = new QGridLayout;
-    buttons->setSpacing(4);
+    buttons->setSpacing(body->spacing());
     auto action = [buttons](int row, int col, console::Symbol icon, QString title, QString id) {
-        auto *b = new QPushButton(console::symbol(icon), title);
+        auto *b = new QPushButton(title);
+        // Reserve both columns for complete captions at the narrower Windows width.
+        if (!compactMast)
+            b->setIcon(console::symbol(icon));
         b->setObjectName(id);
         buttons->addWidget(b, row, col);
         return b;
@@ -976,7 +1006,13 @@ QWidget *Workbench::buildDevices() {
         }
     });
     auto *caption = heading("窗口信息");
+#ifdef Q_OS_WIN
+    auto *messageHeader = new QHBoxLayout;
+    messageHeader->addWidget(caption, 1);
+    body->addLayout(messageHeader);
+#else
     body->addWidget(caption);
+#endif
     auto *info = new QStackedWidget;
     messages = timeline();
     alerts = timeline();
@@ -994,7 +1030,7 @@ QWidget *Workbench::buildDevices() {
         auto *test = new QPushButton(ui::text("设备测试"));
         test->setObjectName("showDeviceTest");
         bottom->setSpacing(2);
-        bottom->addWidget(test);
+        messageHeader->addWidget(test);
         connect(test, &QPushButton::clicked, this, [this] {
             if (page != 0 || !Operators::allowed(store.permissions, 1))
                 return;
@@ -1030,9 +1066,6 @@ QWidget *Workbench::buildDevices() {
     for (int i : {1, 0}) {
         auto *b = new QPushButton(i ? "图文警情" : "窗口信息");
         b->setObjectName(i ? "showAlerts" : "showMessages");
-#ifdef Q_OS_WIN
-        b->setStyleSheet("QPushButton{padding:4px 3px; font-size:12px}");
-#endif
         b->setCheckable(true);
         b->setChecked(!i);
         group->addButton(b, i);
@@ -1066,7 +1099,9 @@ void Workbench::renderProfiles() {
     const auto selected = view->remember(filtering);
     tree->clear();
     auto *root = new QTreeWidgetItem(tree, {"Network Video"});
+#ifndef Q_OS_WIN
     root->setIcon(0, console::symbol(console::Tree));
+#endif
     root->setFlags(root->flags() & ~Qt::ItemIsDragEnabled);
     if (selected.root)
         tree->setCurrentItem(root);

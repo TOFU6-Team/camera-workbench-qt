@@ -2,6 +2,7 @@
 
 #include "video/VideoChannel.h"
 #include <QScopeGuard>
+#include <QtEndian>
 #include <qt_windows.h>
 #include <fcntl.h>
 #include <io.h>
@@ -123,7 +124,30 @@ static int checkRecordingFiles() {
     REQUIRE(channel.start({media::Source::Http, "http://127.0.0.1/camera.mjpg", 3},
                           QCoreApplication::applicationFilePath()));
     REQUIRE(waitFor([&] { return channel.ready(); }));
-    for (const bool stalled : {false, true}) {
+    // At 25 fps the muxer's default is 512 ticks on its 12800 Hz clock.
+    // Compare the entire file to catch edits outside the last duration.
+    const auto duration = complete.indexOf("tfhd", second) + 12;
+    const auto timestamp = complete.indexOf("tfdt", second) + 8;
+    const auto codec = complete.indexOf("esds") + 21;
+    const auto jpeg = complete.indexOf("mdat", second) + 4;
+    REQUIRE(duration > second && duration + 4 < third && timestamp > second && timestamp + 8 < third);
+    REQUIRE(codec > 20 && codec < first && complete.at(codec) == 0x6c && jpeg > second && jpeg < third);
+    REQUIRE(qFromBigEndian<quint32>(complete.constData() + duration) == 512);
+    REQUIRE(qFromBigEndian<quint64>(complete.constData() + timestamp) == 512);
+    enum Case { Normal, Stalled, VariableRate, OtherCodec, InvalidMarker };
+    for (const auto test : {Normal, Stalled, VariableRate, OtherCodec, InvalidMarker}) {
+        auto input = complete;
+        if (test == VariableRate)
+            qToBigEndian<quint64>(513, input.data() + timestamp);
+        if (test == OtherCodec)
+            input[codec] = 0x20;
+        if (test == InvalidMarker)
+            input[jpeg] = 0;
+        REQUIRE(qputenv(recordingFixture, "x" + input.toHex()));
+        const bool stalled = test == Stalled;
+        auto expected = input.left(stalled ? second : third);
+        if (test == Normal)
+            qToBigEndian<quint32>(1, expected.data() + duration);
         const auto gate = folder.filePath(stalled ? "stall" : "release");
         REQUIRE(qputenv(recordingGate, gate.toLocal8Bit()));
         warnings = 0;
@@ -139,10 +163,11 @@ static int checkRecordingFiles() {
         REQUIRE(waitFor([&] { return !channel.recording(); }, 1000));
         REQUIRE(channel.ready() && !warnings && saved == QStringList{file});
         QFile closed(file);
-        REQUIRE(closed.open(QIODevice::ReadOnly) && closed.readAll() == complete.left(stalled ? second : third));
+        REQUIRE(closed.open(QIODevice::ReadOnly) && closed.readAll() == expected);
     }
     channel.stop();
     channel.waitForStop(0);
     qInfo() << "PASS Windows MJPEG single pending frame, excess bytes discarded, stalled stop bounded";
+    qInfo() << "PASS Windows MJPEG one-tick tail, unchanged variable timing, codec and marker mismatches";
     return 0;
 }

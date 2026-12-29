@@ -443,6 +443,10 @@ static int checkAlarmIndicator(VideoPage &page) {
 
 int main(int argc, char **argv) {
 #ifdef Q_OS_WIN
+    if (qEnvironmentVariableIsSet(batchFixture)) {
+        QCoreApplication fixture(argc, argv);
+        return writePlaybackBatch();
+    }
     if (qEnvironmentVariableIsSet(recordingFixture)) {
         QCoreApplication fixture(argc, argv);
         return runRecordingFixture();

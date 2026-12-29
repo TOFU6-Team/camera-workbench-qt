@@ -855,7 +855,8 @@ void Journal::bindHistory(TofuPage *device, std::function<int(const QString &, i
                 return result;
             };
         }
-        if (!device->targetHistory()->openChannel(ip, port, ch, qMin(from->date(), until->date()),
+        if (!device->targetHistory()->openChannel(ip, port, ch, VideoPage::ChannelCount,
+                                                  qMin(from->date(), until->date()),
                                                   qMax(from->date(), until->date()), valid, persist, submit))
             summary->setText(
                 ui::text("请确认同一设备已登录并接通数据通道。查询进行中请稍候，中断后请重连。"));

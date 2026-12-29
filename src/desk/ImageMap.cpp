@@ -1,5 +1,6 @@
 #include "ImageMap.h"
 #include "Access.h"
+#include "MapPreview.h"
 #include "ConsoleStyle.h"
 #include "Language.h"
 #include "Operators.h"
@@ -584,9 +585,13 @@ void ImageMap::preview(int id) {
     for (const auto &p : store.profiles()) {
         if (p.id != id || !p.enabled || p.toJson() != snapshot.toJson())
             continue;
+#ifdef Q_OS_WIN
+        maps::showPreview(this, store, p);
+#else
         const int mode = QSettings().value("desktop/stream", 0).toInt();
         const bool sub = mode == 2 || (mode != 1 && Access::from(store, p).sub);
         emit selected(p, sub ? 3 : 2);
+#endif
         return;
     }
     refreshDevices();
