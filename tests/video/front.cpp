@@ -47,6 +47,9 @@ class AlarmEvents final : public QObject {
 #include "sampling.h"
 #include "direct_preview.h"
 #include "playback_views.h"
+#ifdef Q_OS_WIN
+#include "local_pacing.h"
+#endif
 
 static int checkMediaSeparation() {
     QTemporaryDir temp;
@@ -410,6 +413,10 @@ int main(int argc, char **argv) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, folder.path());
     REQUIRE(folder.isValid());
+#ifdef Q_OS_WIN
+    if (argc == 2 && QString::fromLatin1(argv[1]) == "--pacing")
+        return checkLocalPacing();
+#endif
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--archive-limit")
         return checkArchiveLimit();
     if (argc == 4 && QString::fromLatin1(argv[1]) == "--extensions")
@@ -433,6 +440,9 @@ int main(int argc, char **argv) {
     if (argc == 2 && QString::fromLatin1(argv[1]) == "--controls")
         return 0;
     REQUIRE(argc == 4);
+#ifdef Q_OS_WIN
+    REQUIRE(checkLocalPacing() == 0);
+#endif
     const int port = QString::fromLatin1(argv[1]).toUShort();
     const int denied = QString::fromLatin1(argv[2]).toUShort();
     REQUIRE(port && denied);

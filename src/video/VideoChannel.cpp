@@ -37,6 +37,36 @@ bool legacyFFmpeg(const QString &exe) {
     return legacy;
 }
 
+#ifdef Q_OS_WIN
+// Zero restores FFmpeg's default half-second burst. A small positive value keeps
+// the displayed frames near playbackMs() after opening, seeking or changing rate.
+constexpr auto burstOption = "-readrate_initial_burst";
+constexpr auto initialBurst = "0.001";
+
+bool supportsInitialBurst(const QString &exe) {
+    static QHash<QString, bool> capabilities;
+    const QFileInfo file(exe);
+    const auto id = file.absoluteFilePath() + '|' + QString::number(file.lastModified().toMSecsSinceEpoch()) +
+                    '|' + QString::number(file.size());
+    if (capabilities.contains(id))
+        return capabilities.value(id);
+    // Check the option itself, not a version threshold. No media or connection
+    // details are passed to this short-lived probe.
+    QProcess probe;
+    probe.setProcessEnvironment(toolEnvironment());
+    probe.start(exe, {"-hide_banner", "-loglevel", "error", burstOption, initialBurst, "-version"});
+    const bool finished = probe.waitForFinished(2500);
+    if (!finished) {
+        probe.kill();
+        probe.waitForFinished(500);
+    }
+    const bool supported = finished && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0 &&
+                           probe.readAllStandardOutput().startsWith("ffmpeg version ");
+    capabilities.insert(id, supported);
+    return supported;
+}
+#endif
+
 QString newPath(const QString &folder, int number, const QString &extension, bool alarm) {
     QDir dir(folder);
     if (folder.isEmpty() || !dir.mkpath("."))
@@ -227,6 +257,12 @@ QStringList Source::arguments(bool record, int segmentSeconds, int clipSeconds) 
     const qint64 lead = still ? qMin<qint64>(offsetMs, 1000) : 0;
     QStringList args{"-nostdin", "-hide_banner",    "-loglevel", "error", "-threads",
                      "2",        "-filter_threads", "1"};
+#ifdef Q_OS_WIN
+    // A generated source has a private, otherwise unused QProcess input pipe.
+    // Network inputs instead consume a confidential ffconcat manifest there.
+    if (record && mode == Demo)
+        args[0] = "-stdin";
+#endif
     if (!record && mode != Demo && !hardware.isEmpty() && hardware != "none")
         args << "-hwaccel" << hardware;
     // The original Fastest mode bypasses its timestamp wait for live RTSP. The CLI already
@@ -235,6 +271,10 @@ QStringList Source::arguments(bool record, int segmentSeconds, int clipSeconds) 
     const bool direct = imageFlag == 3 && !record && !replay && (mode == Tcp || mode == Udp);
     if (direct)
         args << "-thread_type:v" << "slice";
+#ifdef Q_OS_WIN
+    if (limitInitialBurst && ((mode == Local && !record && !still) || (mode == Demo && record && !clipSeconds)))
+        args << burstOption << initialBurst;
+#endif
     if (mode == Demo) {
         args << "-re"
              << "-f"
@@ -310,18 +350,27 @@ QStringList Source::arguments(bool record, int segmentSeconds, int clipSeconds) 
                  << "copy";
         }
         args << "-avoid_negative_ts" << "make_zero";
+        QString fragmentUs = "750000";
+#ifdef Q_OS_WIN
+        // Network recorders have no command pipe. Keep the uncommitted tail
+        // short when a user stops the process between two key frames.
+        if (mode != Demo) {
+            fragmentUs = "100000";
+            args << "-flush_packets" << "1";
+        }
+#endif
         if (segmentSeconds > 0) {
             // Same pipe for every segment. No extra RTSP sessions at segment boundaries.
             args << "-f" << "segment" << "-segment_format" << "mp4"
                  << "-segment_time" << QString::number(segmentSeconds) << "-reset_timestamps" << "1"
                  << "-segment_format_options"
-                 << "movflags=+frag_keyframe+empty_moov+default_base_moof:frag_duration=750000"
+                 << ("movflags=+frag_keyframe+empty_moov+default_base_moof:frag_duration=" + fragmentUs)
                  << "-strftime" << "1";
         } else {
             if (clipSeconds > 0)
                 args << "-t" << QString::number(clipSeconds);
             args << "-movflags" << "+frag_keyframe+empty_moov+default_base_moof"
-                 << "-frag_duration" << "750000" << "-f" << "mp4";
+                 << "-frag_duration" << fragmentUs << "-f" << "mp4";
         }
         args << "pipe:1";
     } else {
@@ -363,7 +412,9 @@ QStringList Source::arguments(bool record, int segmentSeconds, int clipSeconds) 
 Channel::Channel(QObject *parent) : QObject(parent) {
     alarmStop.setSingleShot(true);
     alarmStop.setTimerType(Qt::PreciseTimer);
-    connect(&alarmStop, &QTimer::timeout, this, &Channel::stopRecording);
+    connect(&alarmStop, &QTimer::timeout, this, [this] { finishRecording(true); });
+    recorderKill.setSingleShot(true);
+    connect(&recorderKill, &QTimer::timeout, &recorder, &QProcess::kill);
     watchdog.setSingleShot(true);
     connect(&watchdog, &QTimer::timeout, this, [this] {
         shutdown(false, QString("%1 秒未收到画面，请检查网络和视频地址").arg(watchdog.interval() / 1000.));
@@ -393,6 +444,7 @@ Channel::Channel(QObject *parent) : QObject(parent) {
         shutdown(false, complete ? QString() : playerError);
     });
     connect(&recorder, &QProcess::finished, this, [this] {
+        recorderKill.stop();
         pumpMovie();
         finalize();
     });
@@ -413,6 +465,10 @@ void Channel::launch(QProcess &process, bool recordMode, int clipSeconds) {
     const QByteArray input = current.manifest();
     if (!input.isEmpty())
         process.write(input);
+#ifdef Q_OS_WIN
+    if (recordMode && current.mode == Source::Demo)
+        return;
+#endif
     process.closeWriteChannel();
 }
 
@@ -452,6 +508,10 @@ bool Channel::start(const Source &source, const QString &program) {
     if (current.mode == Source::Demo && !current.demoPattern)
         current.demoPattern = source.channel;
     current.legacy = old;
+#ifdef Q_OS_WIN
+    current.limitInitialBurst = current.mode == Source::Local && !current.singleFrame && !old &&
+                                supportsInitialBurst(program);
+#endif
     executable = program;
     frames = 0;
     movi = false;
@@ -763,13 +823,15 @@ bool Channel::record(const QString &directory, bool fromAlarm, int seconds) {
     boxHeader.clear();
     leftInBox = 0;
     recordingTime.start();
-    // On Windows terminate() can leave FFmpeg writing through the 1.8 s kill grace period.
-    // Limit the output timestamps as well, while retaining the timer for stalled inputs.
+    // A timed alarm can finish its own trailer at the requested output timestamp.
     int clipSeconds = 0;
 #ifdef Q_OS_WIN
     if (fromAlarm)
         clipSeconds = seconds;
+    if (current.mode == Source::Demo)
+        current.limitInitialBurst = !fromAlarm && supportsInitialBurst(executable);
 #endif
+    recorderKill.stop();
     launch(recorder, true, clipSeconds);
     return recording();
 }
@@ -840,15 +902,42 @@ void Channel::finalize() {
 }
 
 void Channel::stopRecording() {
+    finishRecording(false);
+}
+
+void Channel::finishRecording(bool reachedAlarmDeadline) {
     alarmStop.stop();
     if (!recording())
         return;
+#ifdef Q_OS_WIN
+    if (reachedAlarmDeadline) {
+        // The alarm's -t already limits the file. Allow a late input to drain,
+        // but keep the watchdog in case the stream has stalled.
+        recorderKill.start(1800);
+        return;
+    }
+    if (current.mode == Source::Demo) {
+        // Ask FFmpeg to close its trailer without the 1.8 s WM_CLOSE delay.
+        constexpr int drainTimeout = 900;
+        if (!recorderKill.isActive() || recorderKill.remainingTime() > drainTimeout) {
+            recorderKill.start(drainTimeout);
+            if (recorder.isWritable()) {
+                recorder.write("q", 1);
+                recorder.closeWriteChannel();
+            }
+        }
+        return;
+    }
+    // FFmpeg on Windows is a console process. terminate() normally does
+    // nothing and leaves a live camera writing after Stop. finished() drains
+    // the pipe and closeFragments() discards any incomplete moof/mdat pair.
+    recorderKill.stop();
+    recorder.kill();
+#else
+    Q_UNUSED(reachedAlarmDeadline)
+    recorderKill.start(1800);
     recorder.terminate();
-    const qint64 pid = recorder.processId();
-    QTimer::singleShot(1800, this, [this, pid] {
-        if (recording() && recorder.processId() == pid)
-            recorder.kill();
-    });
+#endif
 }
 
 void Channel::shutdown(bool userRequest, const QString &error) {

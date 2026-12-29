@@ -82,6 +82,12 @@ class GlyphButton final : public QToolButton {
 
     int id() const { return glyph; }
     QSize sizeHint() const override { return {28, 32}; }
+    void setIndicatorColor(const QColor &color) {
+        if (indicatorColor != color) {
+            indicatorColor = color;
+            update();
+        }
+    }
 
   protected:
     void paintEvent(QPaintEvent *) override {
@@ -89,6 +95,7 @@ class GlyphButton final : public QToolButton {
         if (underMouse() || hasFocus())
             p.fillRect(rect().adjusted(1, 1, -1, -1), QColor("#555e6c"));
         QColor ink = !isEnabled()                     ? QColor("#858c96")
+                     : indicatorColor.isValid()       ? indicatorColor
                      : glyph == Record && isChecked() ? QColor("#ff827a")
                      : glyph == Lightning && isChecked() ? QColor("#ff81b0")
                      : isChecked()                    ? QColor("#77d0ef")
@@ -202,6 +209,7 @@ class GlyphButton final : public QToolButton {
 
   private:
     const int glyph;
+    QColor indicatorColor;
 };
 
 class Tile final : public QWidget {
@@ -220,10 +228,6 @@ class Tile final : public QWidget {
         queued.setSingleShot(true);
         queued.setTimerType(Qt::PreciseTimer);
         acquisition.setTimerType(Qt::PreciseTimer);
-        connect(&indicator, &QTimer::timeout, this, [this] {
-            blinking = !blinking;
-            update();
-        });
         expiry.setSingleShot(true);
         connect(&expiry, &QTimer::timeout, this, &Tile::clearResults);
         connect(&channel, &Channel::frame, this, [this](const QImage &image) {
@@ -267,6 +271,18 @@ class Tile final : public QWidget {
     }
 
     int index() const { return number - 1; }
+    QColor captureColor() const {
+        if (!acquisition.isActive())
+            return {};
+        return blinking ? QColor("#ffb454") : QColor("#70edb4");
+    }
+#ifdef Q_OS_WIN
+    QColor captureIconColor() const {
+        // The TVMS camera glyph alternates between orange and its normal
+        // light ink. The separate badge keeps its own high-contrast colors.
+        return acquisition.isActive() && !blinking ? QColor("#ff9900") : QColor();
+    }
+#endif
     void assign(int n) {
         number = n;
         setObjectName(QString("videoTile%1").arg(n));
@@ -446,8 +462,7 @@ class Tile final : public QWidget {
                                  painter.fontMetrics().elidedText(caption, Qt::ElideRight, width() - 12));
             }
         }
-        if (acquisition.isActive()) {
-            const auto light = blinking ? QColor("#ffb454") : QColor("#70edb4");
+        if (const auto light = captureColor(); light.isValid()) {
             if (width() >= 120 && height() >= 60)
                 badge(painter, QPoint(5, height() - painter.fontMetrics().height() - 12),
                       ui::text("采集 · %1 秒").arg(acquisition.interval() / 1000), light);
@@ -1165,6 +1180,10 @@ struct VideoPage::Impl {
             });
             tile->border = border->currentIndex();
             QObject::connect(&tile->resume, &QTimer::timeout, tile, [this, tile] { resumePreview(tile); });
+            QObject::connect(&tile->indicator, &QTimer::timeout, tile, [this, tile] {
+                tile->blinking = !tile->blinking;
+                updateCaptureIndicator(tile);
+            });
             QObject::connect(&tile->acquisition, &QTimer::timeout, tile, [this, tile] {
                 if (!tile->isVisible() || !tile->channel.ready()) {
                     stopAcquisition(tile);
@@ -1660,12 +1679,20 @@ struct VideoPage::Impl {
             selectedChanged();
         update();
     }
+    void updateCaptureIndicator(Tile *tile) {
+        tile->update();
+#ifdef Q_OS_WIN
+        // The shared toolbar can hover over a different channel from the selected one.
+        if (flow->target == tile)
+            flowPhoto->setIndicatorColor(tile->captureIconColor());
+#endif
+    }
     void stopAcquisition(Tile *tile) {
         if (!tile->acquisition.isActive())
             return;
         tile->acquisition.stop();
         tile->indicator.stop();
-        tile->update();
+        updateCaptureIndicator(tile);
         emit page->activity(QString("通道 %1 已停止数据采集").arg(tile->index() + 1), tile->index() + 1);
     }
     void startAcquisition(Tile *tile, const std::function<bool()> &prepare) {
@@ -1717,7 +1744,7 @@ struct VideoPage::Impl {
         tile->blinking = false;
         tile->indicator.start(1200);
         tile->acquisition.start(sec * 1000);
-        tile->update();
+        updateCaptureIndicator(tile);
         emit page->activity(
             QString("通道 %1 已开始数据采集，每 %2 秒保存一帧").arg(tile->index() + 1).arg(sec),
             tile->index() + 1);
@@ -1755,6 +1782,7 @@ struct VideoPage::Impl {
         flowRate->setChecked(tile->showingRate());
         flowAlarm->setEnabled(allowed);
         flowPhoto->setEnabled(allowed && input.ready());
+        flowPhoto->setIndicatorColor(tile->captureIconColor());
         flowRecord->setEnabled(allowed && canRecord(input));
         flowRecord->setChecked(input.recording());
         flowRecord->setToolTip(recordTip(input));

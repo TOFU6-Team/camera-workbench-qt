@@ -32,6 +32,9 @@ struct Source {
     bool replay = false; // NVR playback over RTSP keeps its normal timing.
     bool directPreview = false;
     bool singleFrame = false; // Decode one silent frame for a paused local seek.
+#ifdef Q_OS_WIN
+    bool limitInitialBurst = false; // Resolved for this operation and the selected FFmpeg executable.
+#endif
     bool rgbPreview() const { return directPreview && !audio && !replay && mode != Local; }
     bool valid() const;
     Source withCredentials(const QString &username, const QString &password) const;
@@ -102,6 +105,7 @@ class Channel final : public QObject {
     void publish(const QImage &image);
     void pumpMovie();
     void finalize();
+    void finishRecording(bool reachedAlarmDeadline);
     bool writeSegments(QByteArrayView chunk);
     QString segmentFolder;
     QByteArray boxHeader;
@@ -114,7 +118,7 @@ class Channel final : public QObject {
     AudioOutput sound;
     qint64 decoded = 0;
     bool movi = false;
-    QTimer watchdog, alarmStop;
+    QTimer watchdog, alarmStop, recorderKill;
     QElapsedTimer alarmPhotoTime, alarmMovieTime;
     QElapsedTimer previewTime, recordingTime;
     Source current;

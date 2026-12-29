@@ -8,6 +8,13 @@ static int checkWindowsAlarmDuration() {
     REQUIRE(folder.isValid());
     const media::Source source{media::Source::Demo, {}, 8};
     REQUIRE(!source.arguments(true).contains("-t") && !source.arguments(true, 60).contains("-t"));
+    REQUIRE(source.arguments(true).startsWith("-stdin"));
+    REQUIRE(source.arguments(false).startsWith("-nostdin"));
+    const media::Source network{media::Source::Http, "http://127.0.0.1:8080/media"};
+    const auto args = network.arguments(true);
+    REQUIRE(args.startsWith("-nostdin") && args.contains("pipe:0") && !args.contains(network.location));
+    REQUIRE(args.value(args.indexOf("-frag_duration") + 1) == "100000");
+    REQUIRE(network.arguments(true, 60).join(' ').contains("frag_duration=100000"));
     QString failure;
     media::Channel channel;
     QObject::connect(&channel, &media::Channel::status, &channel, [&](const QString &text, bool warning) {
@@ -44,6 +51,28 @@ static int checkWindowsAlarmDuration() {
     }
     REQUIRE(QDir(folder.path()).entryList({"ALARM-*.mp4"}).size() == 2);
     REQUIRE(QDir(folder.path()).entryList({"ALARM-*.jpg"}).size() == 2);
+    // Manual stop must leave the preview running, and a pending timeout from
+    // the prior recording must never terminate a new one on the same channel.
+    for (int take = 0; take < 2; ++take) {
+        REQUIRE(channel.record(folder.path()));
+        const QString file = channel.writingFile();
+        REQUIRE(!file.isEmpty() && file != previous);
+        spin(2150);
+        REQUIRE(channel.recording() && channel.ready());
+        QElapsedTimer stopped;
+        stopped.start();
+        channel.stopRecording();
+        channel.stopRecording();
+        REQUIRE(waitFor([&] { return !channel.recording(); }, 1400));
+        REQUIRE(channel.ready() && channel.lastMovie() == file && failure.isEmpty());
+        qInfo() << "Windows manual recording stop ms" << stopped.elapsed();
+        QProcess decode;
+        decode.start(media::tool("ffmpeg"), {"-nostdin", "-v", "error", "-xerror", "-i", file,
+                                            "-map", "0:v:0", "-f", "null", "-"});
+        REQUIRE(decode.waitForFinished(5000) && decode.exitCode() == 0);
+        previous = file;
+    }
+    qInfo() << "PASS Windows consecutive manual stops, preview retained and full decode";
     channel.stop();
     channel.waitForStop(2000);
     qInfo() << "PASS Windows fixed alarm clips (2 s, 1 s), independent snapshots and rearming after close";
@@ -344,8 +373,17 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     record->click();
     REQUIRE(waitFor([&] { return record->isChecked() && !channelAudio->isEnabled(); }));
     spin(3500);
+#ifdef Q_OS_WIN
+    QElapsedTimer rtspStop;
+    rtspStop.start();
+#endif
     record->click();
     REQUIRE(waitFor([&] { return !record->isChecked() && channelAudio->isEnabled(); }));
+#ifdef Q_OS_WIN
+    qInfo() << "Windows RTSP recording stop ms" << rtspStop.elapsed();
+    REQUIRE(rtspStop.elapsed() < 1400);
+    REQUIRE(!page.previewFrame(1).isNull());
+#endif
     REQUIRE(movies().size() == 2);
     QProcess probe;
     probe.start(media::tool("ffprobe"), {"-v", "error", "-show_entries", "stream=codec_name", "-of",
@@ -353,6 +391,14 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     REQUIRE(probe.waitForFinished(5000) && probe.exitCode() == 0);
     const auto codecs = probe.readAllStandardOutput();
     REQUIRE(codecs.contains("aac") && codecs.contains("h264"));
+#ifdef Q_OS_WIN
+    QProcess verifyMovie;
+    verifyMovie.start(media::tool("ffmpeg"), {"-nostdin", "-v", "error", "-xerror", "-i",
+                                             media.filePath(movies().last()), "-map", "0:v:0", "-map",
+                                             "0:a:0", "-f", "null", "-"});
+    REQUIRE(verifyMovie.waitForFinished(5000) && verifyMovie.exitCode() == 0);
+    qInfo() << "PASS Windows RTSP stop, live preview retained and complete H264/AAC decode";
+#endif
     sound->click();
     channelAudio->click();
     REQUIRE(waitFor([&] { return !page.previewFrame(1).isNull() && state->text() == "本路未接收音频"; }));

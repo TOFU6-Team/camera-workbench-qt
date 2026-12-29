@@ -53,6 +53,28 @@ static bool collectionName(const QString &path, int channel) {
                        .arg(stamp.toString("yyyy-MM-dd"), QString::number(channel), stamp.toString(format));
 }
 
+#ifdef Q_OS_WIN
+// Inspect the rendered camera strokes, not the tile's separate capture badge.
+static bool captureInk(QWidget *tile, QColor expected) {
+    auto *panel = hoverTools(tile);
+    auto *snap = panel ? panel->findChild<QToolButton *>("btnFlowSnap") : nullptr;
+    if (!snap || !snap->isVisible() || !snap->isEnabled() || snap->isCheckable())
+        return false;
+    const auto image = snap->grab().toImage();
+    int strokes = 0;
+    for (int y = 0; y < image.height(); ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const auto color = image.pixelColor(x, y);
+            // Pale video and the translucent toolbar can be close to white.
+            // Count only the fully painted interior of the glyph strokes.
+            if (color.rgb() == expected.rgb() && ++strokes >= 8)
+                return true;
+        }
+    }
+    return false;
+}
+#endif
+
 static int checkCollectionFiles() {
     QTemporaryDir tmp, outside;
     REQUIRE(tmp.isValid() && outside.isValid());
@@ -299,20 +321,33 @@ static int checkSamplingControls() {
     REQUIRE(chooseAcquisition(tile(1), false, &page));
     REQUIRE(chooseAcquisition(tile(1), false));
     REQUIRE(!QSettings().contains("video/acquisitionInterval") && files().isEmpty());
+#ifdef Q_OS_WIN
+    const QColor idle("#eef1f5"), orange("#ff9900");
+    REQUIRE(waitFor([&] { return captureInk(tile(1), idle); }));
+#endif
     QElapsedTimer captureClock;
     captureClock.start();
     REQUIRE(chooseAcquisition(tile(1), true));
     REQUIRE(files().isEmpty());
+#ifdef Q_OS_WIN
+    REQUIRE(waitFor([&] { return captureInk(tile(1), orange); }, 900));
+#endif
     REQUIRE(waitFor([&] { return files().size() == 1; }, 2300));
     const auto firstCaptureMs = captureClock.elapsed();
     REQUIRE(firstCaptureMs >= 1000);
     REQUIRE(collectionName(files().first(), 1));
     dragTo(tile(1), centerOf(tile(4)));
+#ifdef Q_OS_WIN
+    REQUIRE(waitFor([&] { return captureInk(tile(4), orange); }, 1800));
+#endif
     REQUIRE(waitFor([&] { return files().size() == 2; }, 2200));
     REQUIRE(collectionName(files().last(), 4));
     REQUIRE(captureClock.elapsed() >= 2000);
     qInfo() << "PASS delayed sampling from menu open (ms)" << firstCaptureMs << captureClock.elapsed();
     REQUIRE(context(tile(4), "videoAcquisition"));
+#ifdef Q_OS_WIN
+    REQUIRE(waitFor([&] { return captureInk(tile(4), idle); }));
+#endif
     for (const auto &path : files())
         REQUIRE(QImage(tmp.filePath(path)).size() == QSize(640, 360));
     spin(1150);
@@ -339,6 +374,44 @@ static int checkSamplingControls() {
     REQUIRE(waitFor([&] { return !page.previewFrame(4).isNull(); }));
     spin(1150);
     REQUIRE(files().size() == 2);
+#ifdef Q_OS_WIN
+    REQUIRE(captureInk(tile(4), idle));
+    page.selectChannel(2);
+    tool("videoConfigure")->click();
+    combo("videoMode")->setCurrentIndex(3);
+    button("videoStart")->click();
+    REQUIRE(waitFor([&] { return !page.previewFrame(2).isNull(); }));
+    page.selectChannel(4);
+    REQUIRE(chooseAcquisition(tile(4), true));
+    REQUIRE(waitFor([&] { return captureInk(tile(4), orange); }, 900));
+    REQUIRE(clickFlow(tile(4), "btnFlowSnap"));
+    const auto manual = QDir(tmp.path()).entryList({"CH04-*.jpg"}, QDir::Files);
+    REQUIRE(manual.size() == 1 && QImage(tmp.filePath(manual.first())).size() == QSize(640, 360));
+    QElapsedTimer phase;
+    phase.start();
+    REQUIRE(captureInk(tile(2), idle) && page.selectedChannel() == 4);
+    REQUIRE(waitFor([&] { return captureInk(tile(4), idle); }, 2400));
+    const auto firstPhase = phase.elapsed();
+    REQUIRE(captureInk(tile(2), idle));
+    REQUIRE(waitFor([&] { return captureInk(tile(4), orange); }, 2400));
+    const auto secondPhase = phase.elapsed() - firstPhase;
+    qInfo() << "Windows capture icon phases ms" << firstPhase << secondPhase;
+    REQUIRE(secondPhase > 850);
+    const auto timed = [&] {
+        int total = 0;
+        for (const auto &path : files())
+            total += collectionName(path, 4);
+        return total;
+    };
+    // There was one Ch4 capture before reopening. At least two more must
+    // have been written by the timer, independently of the ordinary photo.
+    REQUIRE(waitFor([&] { return timed() >= 3; }, 1500));
+    page.stopAcquisition();
+    REQUIRE(captureInk(tile(4), idle));
+    REQUIRE(QDir(tmp.path()).entryList({"CH04-*.jpg"}).size() == 1);
+    qInfo() << "PASS Windows capture icon blinks only on its channel, follows swaps, resets on stop and "
+               "reopen, manual snapshot keeps timed capture running";
+#endif
     page.stopAll();
     if (QCoreApplication::arguments().contains("--sampling")) {
         // A local HTTP camera sends decodable frames then stalls without closing TCP.
