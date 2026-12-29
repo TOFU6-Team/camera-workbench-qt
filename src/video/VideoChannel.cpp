@@ -871,6 +871,11 @@ bool Channel::record(const QString &directory, bool fromAlarm, int seconds) {
     // A timed alarm can finish its own trailer at the requested output timestamp.
     int clipSeconds = 0;
 #ifdef Q_OS_WIN
+    // Only silent, manually stopped HTTP video is eligible. Do not change
+    // timed alarms, segment boundaries, RTSP or audio interleaving.
+    tail = !fromAlarm && !interval && current.mode == Source::Http && !current.audio
+               ? MjpegTail::Probe
+               : MjpegTail::Off;
     if (fromAlarm)
         clipSeconds = seconds;
     if (current.mode == Source::Demo)
@@ -883,18 +888,36 @@ bool Channel::record(const QString &directory, bool fromAlarm, int seconds) {
 
 // Parse only the top-level MP4 boxes produced here. A literal "ftyp" inside
 // camera payload must never be mistaken for the beginning of a new file.
-bool Channel::writeSegments(QByteArrayView chunk) {
-    while (!chunk.empty()) {
-        if (leftInBox == 0) {
-            const auto take = qMin(qsizetype(8) - boxHeader.size(), chunk.size());
+bool Channel::writeMovieBoxes(QByteArrayView chunk) {
+    // The pipe may split even a header or a JPEG signature between reads.
+    const auto havePrefix = [&](qsizetype needed) {
+        if (boxHeader.size() < needed) {
+            const auto take = qMin(needed - boxHeader.size(), chunk.size());
             boxHeader.append(chunk.data(), take);
             chunk = chunk.sliced(take);
-            if (boxHeader.size() < 8)
+        }
+        return boxHeader.size() >= needed;
+    };
+    while (!chunk.empty()) {
+        if (leftInBox == 0) {
+            if (!havePrefix(8))
                 return true;
             const auto size = qFromBigEndian<quint32>(boxHeader.constData());
             if (size < 8)
                 return false;
-            if (boxHeader.endsWith("ftyp") && output.pos()) {
+#ifdef Q_OS_WIN
+            if (size >= 11 && QByteArrayView(boxHeader).sliced(4, 4) == "mdat") {
+                if (tail == MjpegTail::Probe) {
+                    if (!havePrefix(11))
+                        return true;
+                    if (boxHeader.endsWith("\xff\xd8\xff"))
+                        tail = MjpegTail::Detected;
+                } else if (tail == MjpegTail::Pending) {
+                    tail = MjpegTail::LastFrame;
+                }
+            }
+#endif
+            if (interval && boxHeader.endsWith("ftyp") && output.pos()) {
                 finalize();
                 if (movie.isEmpty())
                     return false;
@@ -906,7 +929,7 @@ bool Channel::writeSegments(QByteArrayView chunk) {
             }
             if (output.write(boxHeader) != boxHeader.size())
                 return false;
-            leftInBox = size - 8;
+            leftInBox = size - quint32(boxHeader.size());
             boxHeader.clear();
         }
         const auto take = qMin(qsizetype(leftInBox), chunk.size());
@@ -914,14 +937,30 @@ bool Channel::writeSegments(QByteArrayView chunk) {
             return false;
         leftInBox -= quint32(take);
         chunk = chunk.sliced(take);
+#ifdef Q_OS_WIN
+        if (tail == MjpegTail::LastFrame && !leftInBox) {
+            // Even if one read contains several frames, commit just the
+            // pending one. Ignore queued bytes when finished() drains the pipe.
+            tail = MjpegTail::Sealed;
+            recorderKill.stop();
+            recorder.kill();
+            return true;
+        }
+#endif
     }
     return true;
 }
 
 void Channel::pumpMovie() {
     const QByteArray chunk = recorder.readAllStandardOutput();
+    bool parse = interval > 0;
+#ifdef Q_OS_WIN
+    if (tail == MjpegTail::Sealed)
+        return;
+    parse = parse || tail != MjpegTail::Off;
+#endif
     if (output.isOpen() && !writeError &&
-        (interval > 0 ? !writeSegments(chunk) : output.write(chunk) != chunk.size())) {
+        (parse ? !writeMovieBoxes(chunk) : output.write(chunk) != chunk.size())) {
         writeError = true;
         recorder.kill();
     }
@@ -981,6 +1020,21 @@ void Channel::finishRecording(bool reachedAlarmDeadline) {
             }
         }
         return;
+    }
+    if (!stopRequested && !writeError) {
+        // With frag_keyframe every MJPEG frame is a fragment. FFmpeg emits
+        // it when the next packet arrives. On a manual stop only, drain the
+        // pipe and allow one pending frame, bounded even if the camera stalls.
+        if (tail == MjpegTail::Detected) {
+            pumpMovie();
+            if (!writeError) {
+                tail = MjpegTail::Pending;
+                recorderKill.start(90);
+                return;
+            }
+        }
+        if (tail == MjpegTail::Pending || tail == MjpegTail::LastFrame || tail == MjpegTail::Sealed)
+            return;
     }
     // FFmpeg on Windows is a console process. terminate() normally does
     // nothing and leaves a live camera writing after Stop. finished() drains

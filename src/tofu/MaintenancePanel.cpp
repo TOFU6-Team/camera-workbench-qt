@@ -1,4 +1,5 @@
 #include "MaintenancePanel.h"
+#include "FirmwareReview.h"
 #include "TofuPage.h"
 #include "device/DeviceWire.h"
 #include <QtWidgets>
@@ -440,7 +441,6 @@ void MaintenancePanel::chooseFirmware(bool simulate) {
         review.setWindowTitle("核对固件与设备");
         auto *form = new QFormLayout(&review);
         auto *addresses = new QComboBox;
-        addresses->addItems(options);
         auto *name = new QLineEdit(path);
         name->setReadOnly(true);
         name->setCursorPosition(path.size());
@@ -454,8 +454,7 @@ void MaintenancePanel::chooseFirmware(bool simulate) {
         auto *next = buttons->button(QDialogButtonBox::Ok);
         buttons->button(QDialogButtonBox::Cancel)->setText("取消");
         next->setText("下一步");
-        next->setEnabled(false);
-        connect(consent, &QCheckBox::toggled, next, &QPushButton::setEnabled);
+        bindFirmwareInterfaces(addresses, options, consent, next);
         connect(buttons, &QDialogButtonBox::accepted, &review, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &review, &QDialog::reject);
         form->addRow("设备地址", new QLabel(session.ip));
@@ -465,7 +464,7 @@ void MaintenancePanel::chooseFirmware(bool simulate) {
         form->addRow("文件大小", new QLabel(QString("%1 字节").arg(file.size)));
         form->addRow(consent);
         form->addRow(buttons);
-        if (review.exec() != QDialog::Accepted || !consent->isChecked())
+        if (review.exec() != QDialog::Accepted || !next->isEnabled())
             return;
         local = addresses->currentText();
     }

@@ -13,6 +13,14 @@
 using namespace CameraWire;
 
 namespace {
+#ifdef Q_OS_WIN
+constexpr int actionHeight = 23;
+constexpr int wiperApplyWidth = 43;
+#else
+constexpr int actionHeight = 25;
+constexpr int wiperApplyWidth = 52;
+#endif
+
 QPushButton *action(const QString &text, const QString &key) {
     auto *b = new QPushButton(text);
     b->setObjectName(key);
@@ -20,14 +28,14 @@ QPushButton *action(const QString &text, const QString &key) {
     b->setCursor(Qt::PointingHandCursor);
     b->setMinimumWidth(0);
     b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    b->setFixedHeight(25);
+    b->setFixedHeight(actionHeight);
     return b;
 }
 
 QLabel *heading(const QString &title) {
     auto *label = new QLabel(title);
     label->setAlignment(Qt::AlignCenter);
-    label->setFixedHeight(30);
+    label->setFixedHeight(actionHeight + 5);
     label->setObjectName("monitorHeading");
     return label;
 }
@@ -35,8 +43,13 @@ QLabel *heading(const QString &title) {
 QHBoxLayout *fieldset(QVBoxLayout *body, const QString &title) {
     auto *box = new QGroupBox(title);
     auto *row = new QHBoxLayout(box);
+#ifdef Q_OS_WIN
+    row->setContentsMargins(4, 10, 4, 2);
+    row->setSpacing(2);
+#else
     row->setContentsMargins(7, 13, 7, 6);
     row->setSpacing(4);
+#endif
     body->addWidget(box);
     return row;
 }
@@ -48,7 +61,7 @@ QComboBox *options(int code, const QString &key) {
     const auto values = decode(code, QByteArray(2, 0), 0).fields.first().choices;
     for (auto i = values.begin(); i != values.end(); ++i)
         input->addItem(i.value(), i.key());
-    input->setFixedHeight(25);
+    input->setFixedHeight(actionHeight);
     input->setPlaceholderText("未读取");
     input->setCurrentIndex(-1);
     return input;
@@ -149,8 +162,13 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     warning->hide();
     layout->addWidget(warning);
     auto *upper = new QVBoxLayout;
+#ifdef Q_OS_WIN
+    upper->setContentsMargins(5, 2, 5, 4);
+    upper->setSpacing(2);
+#else
     upper->setContentsMargins(9, 5, 9, 8);
     upper->setSpacing(3);
+#endif
     layout->addLayout(upper);
 
     auto *row = fieldset(upper, "AI 模式");
@@ -278,8 +296,13 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     controlLayout->setContentsMargins(0, 0, 0, 0);
     controlLayout->setSpacing(0);
     auto *bottom = new QVBoxLayout;
+#ifdef Q_OS_WIN
+    bottom->setContentsMargins(6, 3, 6, 4);
+    bottom->setSpacing(2);
+#else
     bottom->setContentsMargins(10, 6, 10, 8);
     bottom->setSpacing(5);
+#endif
     controlLayout->addLayout(bottom);
     disc = new Ring(content);
     bottom->addWidget(disc, 0, Qt::AlignHCenter);
@@ -428,13 +451,23 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     }
     wiperOn->setToolTip("打开雨刷");
     wiperOff->setToolTip("关闭雨刷");
+    auto *wiperMode = new WiperMode(wiper = new QSpinBox);
+#ifdef Q_OS_WIN
+    // Keep the selected value readable next to the two wiper controls,
+    // even with the wider simulator button in place of the wiper label.
+    rain->setSpacing(2);
+    wiperMode->setMinimumWidth(ui::english() ? 92 : 72);
+    if (auto *selector = wiperMode->findChild<QComboBox *>("monitorWiperMode"))
+        selector->setAccessibleName(ui::english() ? "Wiper mode" : "雨刷模式");
+#else
     rain->addWidget(new QLabel("模式"));
-    rain->addWidget(new WiperMode(wiper = new QSpinBox), 1);
+#endif
+    rain->addWidget(wiperMode, 1);
     wiper->setObjectName("monitorWiper");
     wiper->setRange(0, 255);
     wiper->setToolTip("设备原始参数，须按对应固件确认含义");
     rain->addWidget(writeWiper = action("应用", "monitorSetWiper"));
-    writeWiper->setFixedWidth(52);
+    writeWiper->setFixedWidth(wiperApplyWidth);
     connect(writeWiper, &QPushButton::clicked, this,
             [this] { emit modify(0x0B44, {wiper->value()}); });
     bottom->addLayout(rain);
@@ -473,6 +506,10 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
         stack->setCurrentIndex(1);
     });
     auto *view = new QVBoxLayout(local);
+#ifdef Q_OS_WIN
+    // The stack also reserves the size of the hidden panorama page.
+    view->setContentsMargins(6, 4, 6, 4);
+#endif
     view->setSpacing(4);
     mosaic = new QLabel("尚未加载拼接图");
     tools = new CameraTools(this, bottom, view, mosaic, zoomSpeed, zoomValue);

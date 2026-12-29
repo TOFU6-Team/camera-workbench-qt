@@ -1,6 +1,7 @@
 #include "MainMaintenance.h"
 #include <QtWidgets>
 #include "desk/Language.h"
+#include "tofu/FirmwareReview.h"
 #include <algorithm>
 
 namespace {
@@ -264,18 +265,12 @@ void MainMaintenance::chooseFile(bool simulate) {
         review.setWindowTitle("核对固件与设备");
         auto *form = new QFormLayout(&review);
         auto *choice = new QComboBox;
-        choice->addItems(addresses);
-        if (addresses.size() > 1)
-            choice->setCurrentIndex(-1);
         auto *consent = new QCheckBox("已核对厂商文件适用机型，并确认设备可停机维护");
         consent->setObjectName("deviceFirmwareConsent");
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
         auto *next = buttons->button(QDialogButtonBox::Ok);
         next->setText("下一步");
-        next->setEnabled(false);
-        auto ready = [=] { next->setEnabled(consent->isChecked() && choice->currentIndex() >= 0); };
-        connect(consent, &QCheckBox::toggled, &review, ready);
-        connect(choice, &QComboBox::currentIndexChanged, &review, ready);
+        tofu::bindFirmwareInterfaces(choice, addresses, consent, next);
         connect(buttons, &QDialogButtonBox::accepted, &review, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &review, &QDialog::reject);
         form->addRow("设备地址", new QLabel(s.ip));

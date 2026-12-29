@@ -43,6 +43,24 @@ static int checkMonitorLanguage(Workbench &w, bool english, const QDir &out) {
         return true;
     };
     EXPECT(click("goto视频监控") && button("quickAccess")->isVisible());
+    auto *mast = w.findChild<QWidget *>("mast");
+    auto *strip = w.findChild<QWidget *>("videoStrip");
+    auto *wiper = combo("monitorWiperMode");
+    auto *grid = w.findChild<QWidget *>("videoMonitor");
+    EXPECT(mast && strip && wiper && grid);
+    EXPECT(mast->height() <= 62 && strip->height() <= 30 && wiper->width() >= (english ? 92 : 72));
+    EXPECT(button("stopAll")->isVisible() && button("goto视频监控")->isVisible());
+    const auto initialSize = w.size();
+    w.resize(1024, 760);
+    qApp->processEvents();
+    const int narrow = grid->width();
+    w.resize(initialSize);
+    qApp->processEvents();
+    // Extra desktop space should reach the channel grid instead of
+    // stretching the device tree and controls by 40 percent in total.
+    EXPECT(grid->width() - narrow >= initialSize.width() - 1024 - 32);
+    qInfo() << "PASS compact Windows monitor" << (english ? "English" : "Chinese")
+            << narrow << grid->width() << wiper->width();
     EXPECT(button("showDeviceTest")->text() == (english ? "Test" : "设备测试") &&
            button("showAlerts")->text() == (english ? "Alarms" : "图文警情") &&
            button("showMessages")->text() == (english ? "Info" : "窗口信息"));

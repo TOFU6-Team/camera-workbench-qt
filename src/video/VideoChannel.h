@@ -107,7 +107,7 @@ class Channel final : public QObject {
     bool openRecording(const QString &name);
     void finalize();
     void finishRecording(bool reachedAlarmDeadline);
-    bool writeSegments(QByteArrayView chunk);
+    bool writeMovieBoxes(QByteArrayView chunk);
     QString segmentFolder;
     QByteArray boxHeader;
     quint32 leftInBox = 0;
@@ -130,6 +130,10 @@ class Channel final : public QObject {
     QFile output;
     bool stopRequested = false;
     bool writeError = false, permanentError = false;
+#ifdef Q_OS_WIN
+    enum class MjpegTail { Off, Probe, Detected, Pending, LastFrame, Sealed };
+    MjpegTail tail = MjpegTail::Off;
+#endif
     QByteArray diagnosticTail;
     int frames = 0;
 };

@@ -73,7 +73,11 @@ class GlyphButton final : public QToolButton {
         setToolTip(ui::text(name));
         setAutoRaise(true);
         setCursor(Qt::PointingHandCursor);
+#ifdef Q_OS_WIN
+        setFixedHeight(26);
+#else
         setFixedHeight(32);
+#endif
         setMinimumWidth(20);
         setMaximumWidth(30);
         setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
@@ -81,7 +85,7 @@ class GlyphButton final : public QToolButton {
     }
 
     int id() const { return glyph; }
-    QSize sizeHint() const override { return {28, 32}; }
+    QSize sizeHint() const override { return {28, minimumHeight()}; }
     void setIndicatorColor(const QColor &color) {
         if (indicatorColor != color) {
             indicatorColor = color;
@@ -450,10 +454,17 @@ class Tile final : public QWidget {
         } else {
             painter.setPen(QColor("#fafafa"));
             QFont font = painter.font();
+#ifdef Q_OS_WIN
+            // The Windows grid uses the short channel label even for a
+            // full-size empty tile. Leave the accessible name unabridged.
+            const auto text = ui::english() ? QString("Ch %1").arg(number) : ui::text("通道 %1").arg(number);
+            font.setPixelSize(qBound(11, qMin(width(), height()) / 8, 14));
+#else
+            const auto text = ui::text("通道 %1").arg(number);
             font.setPixelSize(qBound(11, qMin(width(), height()) / 8, 21));
+#endif
             painter.setFont(font);
-            painter.drawText(rect(), Qt::AlignCenter,
-                             width() < 60 ? QString::number(number) : ui::text("通道 %1").arg(number));
+            painter.drawText(rect(), Qt::AlignCenter, width() < 60 ? QString::number(number) : text);
             if (!caption.isEmpty() && height() >= 95) {
                 font.setPixelSize(12);
                 painter.setFont(font);
@@ -755,13 +766,21 @@ struct VideoPage::Impl {
         area->setContentsMargins(2, 2, 2, 0);
         area->setSpacing(2);
         grid = new QGridLayout;
+#ifdef Q_OS_WIN
+        grid->setSpacing(2);
+#else
         grid->setSpacing(3);
+#endif
         area->addLayout(grid, 1);
         auto *strip = new QWidget;
         strip->setObjectName("videoStrip");
         strip->setStyleSheet("QWidget#videoStrip{background:#42474f;}");
         auto *tools = new QHBoxLayout(strip);
+#ifdef Q_OS_WIN
+        tools->setContentsMargins(2, 1, 2, 1);
+#else
         tools->setContentsMargins(2, 3, 2, 3);
+#endif
         tools->setSpacing(0);
         area->addWidget(strip);
         tabs->addTab(monitor, "视频监看");
@@ -1087,6 +1106,9 @@ struct VideoPage::Impl {
         patrol->setCheckable(true);
         tools->addWidget(patrol);
         sound = new media::SoundButton("video", strip);
+#ifdef Q_OS_WIN
+        sound->setFixedHeight(patrol->minimumHeight());
+#endif
         tools->addWidget(sound);
         // frmVideoPanelTool::initIcon hides this control. Only its dedicated start/stop
         // events change the colour. It is independent of snapshots and the alarm list.

@@ -9,6 +9,7 @@
 // Let the test executable supply either a silent JPEG preview or an exact
 // prefix of a real MP4. The recorder exits abruptly at each chosen boundary.
 constexpr auto recordingFixture = "TOFU6_TEST_RECORDING_PREFIX";
+constexpr auto recordingGate = "TOFU6_TEST_RECORDING_GATE";
 static int runRecordingFixture() {
     const auto args = QCoreApplication::arguments();
     if (args.contains("-version"))
@@ -19,6 +20,31 @@ static int runRecordingFixture() {
         return 2;
     if (args.contains("mp4") || args.contains("segment")) {
         const auto prefix = QByteArray::fromHex(qgetenv(recordingFixture).mid(1));
+        if (qEnvironmentVariableIsSet(recordingGate)) {
+            const auto first = prefix.indexOf("mdat");
+            const auto next = prefix.indexOf("moof", first) - 4;
+            if (first < 0 || next <= first + 5)
+                return 5;
+            // Split the JPEG signature across pipe reads. Gate the next
+            // two fragments so they arrive together only after Stop.
+            pipe.write(prefix.left(first + 5));
+            pipe.flush();
+            QThread::msleep(30);
+            pipe.write(prefix.mid(first + 5, next - first - 5));
+            pipe.flush();
+            QFile gate(qEnvironmentVariable(recordingGate));
+            if (!gate.open(QIODevice::NewOnly | QIODevice::WriteOnly))
+                return 6;
+            gate.close();
+            QElapsedTimer elapsed;
+            elapsed.start();
+            while (gate.exists() && elapsed.elapsed() < 2500)
+                QThread::msleep(1);
+            pipe.write(prefix.mid(next));
+            pipe.flush();
+            QThread::sleep(2);
+            return 7;
+        }
         pipe.write(prefix);
         pipe.flush();
         return 3;
@@ -38,14 +64,15 @@ static int checkRecordingFiles() {
     encode.setProcessEnvironment(media::toolEnvironment());
     encode.start(media::tool("ffmpeg"),
                  {"-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=80x48:r=25",
-                  "-an", "-frames:v", "2", "-c:v", "mjpeg", "-threads", "1", "-movflags",
+                  "-an", "-frames:v", "3", "-c:v", "mjpeg", "-threads", "1", "-movflags",
                   "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"});
     REQUIRE(encode.waitForFinished(8000) && encode.exitCode() == 0);
     const auto complete = encode.readAllStandardOutput();
     const int first = complete.indexOf("moof") - 4;
     const int data = complete.indexOf("mdat") - 4;
     const int second = complete.indexOf("moof", data) - 4;
-    REQUIRE(first > 0 && data > first && second > data + 12 && complete.size() < 12000);
+    const int third = complete.indexOf("moof", second + 8) - 4;
+    REQUIRE(first > 0 && data > first && second > data + 12 && third > second && complete.size() < 12000);
     QFile existing(folder.filePath("existing.mp4"));
     REQUIRE(existing.open(QIODevice::WriteOnly | QIODevice::NewOnly) && existing.write(complete) == complete.size());
     existing.close();
@@ -89,5 +116,33 @@ static int checkRecordingFiles() {
     channel.waitForStop(0);
     REQUIRE(QDir(folder.path()).entryList({"*.mp4"}).size() == 3);
     qInfo() << "PASS Windows empty and short MP4 cleanup, complete fragment recovery and replacement protection";
+
+    // The child fixture supplies both pipes. No network request is made.
+    const auto resetGate = qScopeGuard([] { qunsetenv(recordingGate); });
+    REQUIRE(qputenv(recordingFixture, "x" + complete.toHex()));
+    REQUIRE(channel.start({media::Source::Http, "http://127.0.0.1/camera.mjpg", 3},
+                          QCoreApplication::applicationFilePath()));
+    REQUIRE(waitFor([&] { return channel.ready(); }));
+    for (const bool stalled : {false, true}) {
+        const auto gate = folder.filePath(stalled ? "stall" : "release");
+        REQUIRE(qputenv(recordingGate, gate.toLocal8Bit()));
+        warnings = 0;
+        saved.clear();
+        REQUIRE(channel.record(folder.path()));
+        REQUIRE(waitFor([&] { return QFileInfo::exists(gate); }));
+        spin(40);
+        const auto file = channel.writingFile();
+        channel.stopRecording();
+        channel.stopRecording();
+        if (!stalled)
+            REQUIRE(QFile::remove(gate));
+        REQUIRE(waitFor([&] { return !channel.recording(); }, 1000));
+        REQUIRE(channel.ready() && !warnings && saved == QStringList{file});
+        QFile closed(file);
+        REQUIRE(closed.open(QIODevice::ReadOnly) && closed.readAll() == complete.left(stalled ? second : third));
+    }
+    channel.stop();
+    channel.waitForStop(0);
+    qInfo() << "PASS Windows MJPEG single pending frame, excess bytes discarded, stalled stop bounded";
     return 0;
 }

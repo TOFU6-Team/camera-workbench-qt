@@ -23,6 +23,12 @@
 #include "device/DeviceWire.h"
 
 namespace {
+#ifdef Q_OS_WIN
+constexpr bool compactMast = true;
+#else
+constexpr bool compactMast = false;
+#endif
+
 // Rows are rebuilt on every profile change. Keep only stable keys, never
 // pointers into the previous tree. Search results expand temporarily.
 class ProfileTree final : public QTreeWidget {
@@ -94,9 +100,15 @@ QToolButton *tab(const QString &text, console::Symbol icon, bool top = true) {
     button->setAutoExclusive(true);
     button->setText(text);
     button->setIcon(console::symbol(icon));
-    button->setIconSize(QSize(30, 30));
     button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
-    button->setFixedSize(top ? 79 : 116, 65);
+    if (top && compactMast) {
+        button->setIconSize({22, 22});
+        button->setStyleSheet("QToolButton{font-size:13px;padding:1px 3px}");
+        button->setFixedSize(74, 52);
+    } else {
+        button->setIconSize({30, 30});
+        button->setFixedSize(top ? 79 : 116, 65);
+    }
     button->setCursor(Qt::PointingHandCursor);
     return button;
 }
@@ -133,9 +145,10 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     base->setSpacing(1);
     mast = new QWidget;
     mast->setObjectName("mast");
-    mast->setFixedHeight(76);
+    // Keep the logo at its configured size and both title lines legible.
+    mast->setFixedHeight(compactMast ? 58 : 76);
     auto *header = new QHBoxLayout(mast);
-    header->setContentsMargins(15, 4, 3, 5);
+    header->setContentsMargins(compactMast ? QMargins(8, 2, 3, 2) : QMargins(15, 4, 3, 5));
     header->setSpacing(6);
     auto *logo = new QLabel;
     logo->setObjectName("headerLogo");
@@ -145,10 +158,11 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     header->addWidget(logo);
     header->addSpacing(7);
     auto *name = new QVBoxLayout;
-    name->setSpacing(2);
-    name->setContentsMargins(0, 4, 0, 4);
+    name->setSpacing(compactMast ? 1 : 2);
+    const int inset = compactMast ? 1 : 4;
+    name->setContentsMargins(0, inset, 0, inset);
     auto *title = new HeaderText("TOFU6指挥系统");
-    title->setStyleSheet("font-size:24px;font-weight:550;color:white");
+    title->setStyleSheet(QString("font-size:%1px;font-weight:550;color:white").arg(compactMast ? 20 : 24));
     auto *second = new HeaderText("TOFU6 Video Management Platform");
     second->setStyleSheet("font-size:12px;color:#d0d7df");
     name->addWidget(title);
@@ -159,7 +173,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     primaryBar->setObjectName("primaryNavigation");
     auto *primaryLayout = new QBoxLayout(QBoxLayout::LeftToRight, primaryBar);
     primaryLayout->setContentsMargins(0, 0, 0, 0);
-    primaryLayout->setSpacing(6);
+    primaryLayout->setSpacing(compactMast ? 3 : 6);
     header->addWidget(primaryBar);
     auto nav = [&](int n, const QString &text, console::Symbol glyph) {
         auto *b = tab(text, glyph);
@@ -277,8 +291,14 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     device->setMonitorFrameProvider([this](const QString &ip) -> QImage {
         return video->selectedHost() == ip ? video->previewFrame(video->selectedChannel()) : QImage();
     });
+#ifdef Q_OS_WIN
+    // Give added desktop width to the channel grid. The panel can still
+    // grow for wider translated labels or a different system font below.
+    controls->setMinimumWidth(ui::english() ? 282 : 240);
+#else
     controls->setMinimumWidth(ui::english() ? 347 : 259);
     controls->setMaximumWidth(ui::english() ? 386 : 325);
+#endif
     if (auto *panel = qobject_cast<QScrollArea *>(controls)) {
         panel->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         // Native font metrics vary considerably. Fit the widest control row,
@@ -298,11 +318,20 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         connect(panel->horizontalScrollBar(), &QScrollBar::rangeChanged, panel, fitControls,
                 Qt::QueuedConnection);
     }
+#ifdef Q_OS_WIN
+    // A nonzero stretch uses each panel's minimum size hint, so extra
+    // controls (including a live 48M thumbnail) can claim the space they need.
+    tree->setMinimumWidth(192);
+    layout->addWidget(devices, 1);
+    layout->addWidget(video, 100);
+    layout->addWidget(controls, 1);
+#else
     devices->setMinimumWidth(233);
     devices->setMaximumWidth(330);
     layout->addWidget(devices, 19);
     layout->addWidget(video, 60);
     layout->addWidget(controls, 21);
+#endif
     // Scroll monitor and playback content instead of growing the window on small screens.
     // Keep navigation indices stable. A direct 48M launch need not query history,
     // enumerate serial devices or construct the operator editor before first use.
@@ -823,7 +852,11 @@ QWidget *Workbench::buildDevices() {
     tree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     tree->setTextElideMode(Qt::ElideRight);
     tree->setMinimumHeight(85);
+#ifdef Q_OS_WIN
+    body->addWidget(tree, 2);
+#else
     body->addWidget(tree, 5);
+#endif
     connect(search, &QLineEdit::textChanged, this, &Workbench::renderProfiles);
     auto selected = [this](QTreeWidgetItem *item) {
         int id = item ? item->data(0, Qt::UserRole).toInt() : 0;

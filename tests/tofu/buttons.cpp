@@ -1,6 +1,7 @@
 // Standalone, temporary, offscreen 48M front-end exercise. Only connects to a local test server.
 #include "../callback_guard.h"
 #include "tofu/TofuPage.h"
+#include "tofu/FirmwareReview.h"
 #include "tofu/Stream.h"
 #include "device/DeviceWire.h"
 #include "device/DevicePage.h"
@@ -477,6 +478,32 @@ int main(int argc, char **argv) {
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir.path());
     QStandardPaths::setTestModeEnabled(true);
     console::theme();
+    // No network or file operation. Use documentation addresses to simulate
+    // a multi-homed host independently of the test machine's adapters.
+    for (int count : {0, 1, 2}) {
+        const QStringList candidates{"192.0.2.10", "198.51.100.20"};
+        QComboBox addresses;
+        QCheckBox consent;
+        QPushButton next;
+        tofu::bindFirmwareInterfaces(&addresses, candidates.mid(0, count), &consent, &next);
+        VERIFY(addresses.currentIndex() == (count == 1 ? 0 : -1) && !next.isEnabled());
+        consent.click();
+        VERIFY(next.isEnabled() == (count == 1));
+        if (count == 2) {
+            VERIFY(!addresses.placeholderText().isEmpty());
+            addresses.setCurrentIndex(1);
+            VERIFY(addresses.currentText() == candidates.last() && next.isEnabled());
+            consent.click();
+            VERIFY(!next.isEnabled());
+            addresses.setCurrentIndex(0);
+            VERIFY(!next.isEnabled());
+            consent.click();
+            VERIFY(next.isEnabled() && addresses.currentText() == candidates.first());
+            addresses.setCurrentIndex(-1);
+            VERIFY(!next.isEnabled());
+        }
+    }
+    qInfo() << "PASS firmware interface review: zero, single, multiple, selection and consent";
     if (app.arguments().contains("--check-tvms-txt")) {
         VERIFY(app.arguments().size() == 4 && app.arguments().at(1) == "--check-tvms-txt");
         return checkTvmsTxt(app.arguments().at(2), app.arguments().at(3));
@@ -1833,7 +1860,8 @@ int main(int argc, char **argv) {
                 auto *consent = dialog->findChild<QCheckBox *>();
                 auto *network = dialog->findChild<QComboBox *>();
                 auto *buttons = dialog->findChild<QDialogButtonBox *>();
-                valid = consent && network && network->currentText() == ip && network->count() == 1 &&
+                valid = consent && network && network->objectName() == "firmwareLocalInterface" &&
+                        network->currentText() == ip && network->count() == 1 &&
                         buttons && !buttons->button(QDialogButtonBox::Ok)->isEnabled();
                 if (!valid)
                     return dialog->reject();
