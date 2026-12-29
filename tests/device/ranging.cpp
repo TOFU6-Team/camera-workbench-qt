@@ -101,6 +101,14 @@ bool run(const QString &tmp, const QString &screens) {
           status->text() == "未连接" && log->toPlainText() == "数据日志" && !distance->isVisible() &&
           !server.hasPendingConnections());
     CHECK(host->isReadOnly() && !click("Import") && !click("Simulate1"));
+#ifdef Q_OS_WIN
+    CHECK(button("Receive") && !button("Receive")->isVisible() && !mode->isVisible() &&
+          !click("Receive") && !server.hasPendingConnections());
+    CHECK(dialog.grab().save(screens + "/ranging-default.png"));
+    CHECK(click("Tools") && mode->isVisible() && button("Receive")->isVisible() &&
+          !server.hasPendingConnections());
+    CHECK(click("Tools") && !button("Receive")->isVisible() && click("Tools"));
+#endif
     port->setValue(server.serverPort());
     host->setText("not-an-ip");
     CHECK(click("Receive") && status->text().contains("IPv4") && !server.hasPendingConnections());
@@ -111,6 +119,9 @@ bool run(const QString &tmp, const QString &screens) {
     CHECK(until([&] { return server.hasPendingConnections() && status->text() == "已连接到服务器"; }));
     auto *peer = server.nextPendingConnection();
     CHECK(peer && !peer->bytesAvailable() && !click("Simulate2"));
+#ifdef Q_OS_WIN
+    CHECK(!click("Tools") && button("Receive")->isVisible());
+#endif
     auto sendReply = [&](const QByteArray &bytes) {
         return peer->write(bytes) == bytes.size() && peer->flush();
     };
@@ -154,6 +165,11 @@ bool run(const QString &tmp, const QString &screens) {
     CHECK(!peer->bytesAvailable() && click("Receive"));
     CHECK(until([&] { return peer->state() == QAbstractSocket::UnconnectedState; }));
     CHECK(!peer->bytesAvailable() && distance->text() == "—" && status->text() == "已停止接收");
+#ifdef Q_OS_WIN
+    CHECK(click("Tools") && !button("Receive")->isVisible() && !server.hasPendingConnections());
+    CHECK(click("Tools") && button("Receive")->isVisible());
+    qInfo() << "PASS Windows ranging tools collapsed by default, manual opt-in and visible Stop during reception";
+#endif
     CHECK(click("Receive") && until([&] { return server.hasPendingConnections(); }));
     peer = server.nextPendingConnection();
     peer->disconnectFromHost();
@@ -336,6 +352,11 @@ bool run(const QString &tmp, const QString &screens) {
           !peer->bytesAvailable());
     RangingDialog restored(ip, ip);
     auto *saved = restored.findChild<QTableWidget *>("rangingOrders");
+#ifdef Q_OS_WIN
+    restored.show();
+    spin();
+    CHECK(!restored.findChild<QPushButton *>("rangingReceive")->isVisible() && restored.close());
+#endif
     CHECK(saved && saved->item(0, 0)->text() == "模拟行" && saved->item(0, 1)->text() == "aB 01");
     CHECK(!server.hasPendingConnections());
     return true;

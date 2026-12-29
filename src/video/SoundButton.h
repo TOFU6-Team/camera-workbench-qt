@@ -30,6 +30,7 @@ class SoundButton final : public QToolButton {
     QString key;
     QFrame *popup;
     QSlider *volume;
+    int gain = 100;
     QPushButton *mute;
     QLabel *value, *info;
     QCheckBox *channel = nullptr;

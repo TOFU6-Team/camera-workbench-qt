@@ -16,6 +16,9 @@
 #include "video/MediaReview.h"
 #include "Journal.h"
 #include "device/DevicePage.h"
+#ifdef Q_OS_WIN
+#include "device/MonitorConfiguration.h"
+#endif
 #include "tofu/TofuPage.h"
 #include "video/VideoPage.h"
 #include "video/VideoDrop.h"
@@ -102,9 +105,9 @@ QToolButton *tab(const QString &text, console::Symbol icon, bool top = true) {
     button->setIcon(console::symbol(icon));
     button->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
     if (top && compactMast) {
-        button->setIconSize({18, 18});
-        button->setStyleSheet("QToolButton{font-size:12px;padding:0 1px}");
-        button->setFixedSize(69, 44);
+        button->setIconSize({16, 16});
+        button->setStyleSheet("QToolButton{font-size:11px;padding:0 1px}");
+        button->setFixedSize(64, 38);
     } else {
         button->setIconSize({30, 30});
         button->setFixedSize(top ? 79 : 116, 65);
@@ -125,9 +128,9 @@ QTableWidget *timeline() {
     // Stretch the actual section. stretchLastSection keeps Qt's initial 100 px
     // width and can put the message header outside a narrow viewport.
     table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
-    table->setColumnWidth(0, 61);
-    table->setStyleSheet("QTableWidget{font-size:12px;border:none}"
-                         "QHeaderView::section{font-size:12px;padding:3px 0}");
+    table->setColumnWidth(0, 54);
+    table->setStyleSheet("QTableWidget{font-size:11px;border:none}"
+                         "QHeaderView::section{font-size:11px;padding:1px 0}");
 #else
     table->horizontalHeader()->setStretchLastSection(true);
     table->setColumnWidth(0, 69);
@@ -154,16 +157,15 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     base->setSpacing(1);
     mast = new QWidget;
     mast->setObjectName("mast");
-    // Keep the logo at its configured size and both title lines legible.
-    mast->setFixedHeight(compactMast ? 48 : 76);
+    mast->setFixedHeight(compactMast ? 41 : 76);
     auto *header = new QHBoxLayout(mast);
     header->setContentsMargins(compactMast ? QMargins(6, 0, 3, 0) : QMargins(15, 4, 3, 5));
     header->setSpacing(6);
     auto *logo = new QLabel;
     logo->setObjectName("headerLogo");
-    logo->setFixedSize(48, 48);
+    logo->setFixedSize(48, compactMast ? 36 : 48);
     logo->setAlignment(Qt::AlignCenter);
-    logo->setPixmap(console::brand(48));
+    logo->setPixmap(console::brand(logo->height()));
     header->addWidget(logo);
     header->addSpacing(7);
     auto *name = new QVBoxLayout;
@@ -171,9 +173,9 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
     const int inset = compactMast ? 1 : 4;
     name->setContentsMargins(0, inset, 0, inset);
     auto *title = new HeaderText("TOFU6指挥系统");
-    title->setStyleSheet(QString("font-size:%1px;font-weight:550;color:white").arg(compactMast ? 17 : 24));
+    title->setStyleSheet(QString("font-size:%1px;font-weight:550;color:white").arg(compactMast ? 15 : 24));
     auto *second = new HeaderText("TOFU6 Video Management Platform");
-    second->setStyleSheet("font-size:12px;color:#d0d7df");
+    second->setStyleSheet(QString("font-size:%1px;color:#d0d7df").arg(compactMast ? 11 : 12));
     name->addWidget(title);
     name->addWidget(second);
     subtitle = second;
@@ -303,7 +305,7 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
 #ifdef Q_OS_WIN
     // Give added desktop width to the channel grid. The panel can still
     // grow for wider translated labels or a different system font below.
-    controls->setMinimumWidth(ui::english() ? 214 : 182);
+    controls->setMinimumWidth(ui::english() ? 146 : 138);
 #else
     controls->setMinimumWidth(ui::english() ? 347 : 259);
     controls->setMaximumWidth(ui::english() ? 386 : 325);
@@ -312,25 +314,30 @@ Workbench::Workbench(Store &s, int initial, bool test) : store(s), checking(test
         panel->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         // Native font metrics vary considerably. Fit the widest control row,
         // reserving room for vertical scrolling without hiding the fallback bar.
-        auto fitControls = [panel] {
-            if (!panel->isVisible() || !panel->widget() || !panel->horizontalScrollBar()->maximum())
+        auto fitControls = [panel, minimum = panel->minimumWidth()] {
+            if (!panel->isVisible() || !panel->widget())
                 return;
             const int content = qMax(panel->widget()->minimumSizeHint().width(),
                                      panel->widget()->minimumWidth());
-            const int chrome = 2 * panel->frameWidth() + panel->verticalScrollBar()->sizeHint().width();
-            const int width = qMin(520, content + chrome);
-            if (width > panel->minimumWidth()) {
+            const int scroll = !compactMast || panel->verticalScrollBar()->maximum()
+                                   ? panel->verticalScrollBar()->sizeHint().width()
+                                   : 0;
+            const int width = qBound(minimum, content + 2 * panel->frameWidth() + scroll, 520);
+            if (width > panel->minimumWidth() || (compactMast && width < panel->minimumWidth())) {
                 panel->setMaximumWidth(qMax(panel->maximumWidth(), width));
                 panel->setMinimumWidth(width);
             }
         };
         connect(panel->horizontalScrollBar(), &QScrollBar::rangeChanged, panel, fitControls,
                 Qt::QueuedConnection);
+#ifdef Q_OS_WIN
+        connect(panel->verticalScrollBar(), &QScrollBar::rangeChanged, panel, fitControls, Qt::QueuedConnection);
+#endif
     }
 #ifdef Q_OS_WIN
     // A nonzero stretch uses each panel's minimum size hint, so extra
     // controls (including a live 48M thumbnail) can claim the space they need.
-    tree->setMinimumWidth(ui::english() ? 130 : 122);
+    tree->setMinimumWidth(ui::english() ? 114 : 107);
     layout->addWidget(devices, 1);
     layout->addWidget(video, 100);
     layout->addWidget(controls, 1);
@@ -798,10 +805,11 @@ QWidget *Workbench::buildDevices() {
     area->setObjectName("side");
     auto *body = new QVBoxLayout(area);
 #ifdef Q_OS_WIN
-    body->setContentsMargins(2, 0, 2, 3);
+    body->setContentsMargins(1, 0, 1, 3);
     body->setSpacing(2);
-    area->setStyleSheet("QPushButton,QLabel[section=\"true\"]{padding:3px 1px;font-size:12px}"
-                        "QToolButton{padding:3px} QTreeWidget,QLineEdit{font-size:12px}");
+    area->setStyleSheet("QPushButton,QLabel[section=\"true\"]{padding:2px 1px;font-size:11px}"
+                        "QPushButton#alarmFollowLatest,QPushButton#alarmOpenEvent{padding:2px 0}"
+                        "QToolButton{padding:2px} QTreeWidget,QLineEdit{font-size:11px}");
 #else
     body->setContentsMargins(4, 0, 4, 3);
     body->setSpacing(4);
@@ -1439,7 +1447,15 @@ void Workbench::showMonitorSettings() {
         scroll->setFrameShape(QFrame::NoFrame);
         device->setMonitorSettingsMode(true);
         scroll->setWidget(home->takeWidget());
-        layout->addWidget(scroll);
+        auto *pages = new QTabWidget;
+        pages->setObjectName("monitorSettingsViews");
+        auto *overview = new MonitorConfiguration(device, [this, dialog, pages](int code) {
+            if (monitorSettings == dialog && selectedControlReady() && device->selectMonitorParameter(code))
+                pages->setCurrentIndex(1);
+        });
+        pages->addTab(overview, ui::english() ? "Configuration" : "参数总览");
+        pages->addTab(scroll, ui::english() ? "Details" : "详细设置");
+        layout->addWidget(pages);
     } else {
         // A preview alone must never expose another channel's values or controls.
         auto *note = new QLabel(ui::english()
@@ -1447,11 +1463,7 @@ void Workbench::showMonitorSettings() {
             : "当前仅显示参数目录。登录本通道的控制会话后可读取和修改参数。");
         note->setWordWrap(true);
         layout->addWidget(note);
-        auto *catalog = new QListWidget;
-        catalog->setObjectName("monitorSettingsCatalog");
-        for (const auto &item : CameraWire::catalog())
-            catalog->addItem(CameraWire::hex(item.code, 4) + "    " + ui::text(QString::fromUtf8(item.name)));
-        layout->addWidget(catalog);
+        layout->addWidget(new MonitorConfiguration(nullptr, [](int) {}));
     }
     connect(dialog, &QDialog::finished, this, [this, home, scroll, dialog, live] {
         if (dialog != monitorSettings)
@@ -1474,7 +1486,7 @@ void Workbench::showMonitorSettings() {
     auto *guard = new QTimer(dialog);
     connect(guard, &QTimer::timeout, dialog, validate);
     guard->start(150);
-    dialog->resize((live ? QSize(1100, 660) : QSize(540, 570))
+    dialog->resize((live ? QSize(1190, 740) : QSize(1050, 510))
                        .boundedTo(screen()->availableGeometry().size() - QSize(36, 70)));
     dialog->show();
 }

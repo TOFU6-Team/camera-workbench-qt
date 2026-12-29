@@ -46,6 +46,9 @@ struct RangingDialog::Impl {
     QComboBox *mode = new QComboBox;
     QComboBox *filter = new QComboBox;
     QPushButton *receive = action("只读接收", "rangingReceive");
+#ifdef Q_OS_WIN
+    QPushButton *extras = new QPushButton(ui::english() ? "Receive and simulate" : "接收与模拟");
+#endif
     QPushButton *importData = action("导入接收数据…", "rangingImport");
     QTableWidget *table = new QTableWidget(rows, 3);
     QTextEdit *log = new QTextEdit;
@@ -103,11 +106,22 @@ struct RangingDialog::Impl {
         top->addWidget(port);
         top->addWidget(osd);
         auto *saveLog = action("导出日志…", "rangingExportLog");
+#ifdef Q_OS_WIN
+        // TVMS hides both legacy connection buttons. Keep the read-only
+        // receiver as an explicit extension, separate from the title-bar X.
+        extras->setAutoDefault(false);
+        extras->setObjectName("rangingTools");
+        extras->setCheckable(true);
+        extras->setVisible(!boundAddress.isEmpty());
+        top->addWidget(extras);
+#endif
         top->addWidget(saveLog);
         top->addWidget(clear);
         QObject::connect(saveLog, &QPushButton::clicked, window, [this] { exportLog(); });
-        auto *controls = new QHBoxLayout;
-        root->addLayout(controls);
+        auto *tools = new QWidget;
+        auto *controls = new QHBoxLayout(tools);
+        controls->setContentsMargins(0, 0, 0, 0);
+        root->addWidget(tools);
         mode->setObjectName("rangingMode");
         mode->addItems({"设备只读", "本机模拟"});
         if (boundAddress.isEmpty()) {
@@ -170,8 +184,10 @@ struct RangingDialog::Impl {
         auto *right = new QVBoxLayout;
         body->addLayout(left, 6);
         body->addLayout(right, 5);
-        auto *templates = new QHBoxLayout;
-        left->addLayout(templates);
+        auto *templateBar = new QWidget;
+        auto *templates = new QHBoxLayout(templateBar);
+        templates->setContentsMargins(0, 0, 0, 0);
+        left->addWidget(templateBar);
         templates->addWidget(new QLabel("命令模板（仅本机）"));
         templates->addStretch();
         auto *load = action("载入模板…", "rangingLoad");
@@ -289,12 +305,29 @@ struct RangingDialog::Impl {
         QObject::connect(importData, &QPushButton::clicked, window, [this] { loadCapture(); });
         QObject::connect(load, &QPushButton::clicked, window, [this] { loadTemplate(); });
         QObject::connect(save, &QPushButton::clicked, window, [this] { saveTemplate(); });
+#ifdef Q_OS_WIN
+        if (!boundAddress.isEmpty()) {
+            auto expand = [this, tools, templateBar, saveLog](bool show) {
+                if (!show && local())
+                    mode->setCurrentIndex(0);
+                for (QWidget *part : QList<QWidget *>{tools, notice, templateBar, saveLog, filter})
+                    part->setVisible(show);
+                table->verticalHeader()->setVisible(show);
+            };
+            QObject::connect(extras, &QPushButton::toggled, window, expand);
+            expand(false);
+        }
+#endif
         resetMode();
         showHistory();
     }
 
     bool local() const { return boundAddress.isEmpty() || mode->currentIndex() == 1; }
     void refresh() {
+#ifdef Q_OS_WIN
+        // Never hide Stop while the socket is opening or receiving.
+        extras->setEnabled(!listening);
+#endif
         address->setEnabled(!local() && !listening);
         port->setEnabled(!local() && !listening);
         receive->setEnabled(!local());

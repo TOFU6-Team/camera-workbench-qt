@@ -14,9 +14,9 @@ using namespace CameraWire;
 
 namespace {
 #ifdef Q_OS_WIN
-constexpr int actionHeight = 23;
-constexpr int wiperApplyWidth = 43;
-constexpr int idWidth = 43;
+constexpr int actionHeight = 20;
+constexpr int wiperApplyWidth = 35;
+constexpr int idWidth = 36;
 #else
 constexpr int actionHeight = 25;
 constexpr int wiperApplyWidth = 52;
@@ -46,8 +46,8 @@ QHBoxLayout *fieldset(QVBoxLayout *body, const QString &title) {
     auto *box = new QGroupBox(title);
     auto *row = new QHBoxLayout(box);
 #ifdef Q_OS_WIN
-    row->setContentsMargins(4, 10, 4, 2);
-    row->setSpacing(2);
+    row->setContentsMargins(2, 8, 2, 1);
+    row->setSpacing(1);
 #else
     row->setContentsMargins(7, 13, 7, 6);
     row->setSpacing(4);
@@ -143,19 +143,36 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
         QSlider::handle:horizontal {width:13px; background:#f3f5f8; margin:-5px 0;
             border:2px solid #478fb9; border-radius:8px;}
     )");
+#ifdef Q_OS_WIN
+    content->setStyleSheet(R"(
+        QLabel, QGroupBox, QComboBox, QSpinBox, QPushButton, QToolButton, QCheckBox, QRadioButton {
+            font-size:11px; }
+        QGroupBox { margin-top:5px; padding-top:0; }
+        QGroupBox::title { left:3px; padding:0 2px; }
+        QComboBox, QSpinBox { padding:0 1px; min-height:18px; }
+        QPushButton { padding:0 1px; }
+        QPushButton[round="true"] { font-size:18px; padding:0; }
+        QCheckBox, QRadioButton { spacing:2px; }
+        QCheckBox::indicator, QRadioButton::indicator { width:11px; height:11px; }
+    )");
+#endif
     auto *layout = new QVBoxLayout(content);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
     auto *title = heading("设备控制");
 #ifdef Q_OS_WIN
     title->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-    title->setMargin(5);
+    title->setMargin(3);
 #endif
     auto *actions = new QHBoxLayout(title);
     actions->setContentsMargins(0, 0, 8, 0);
     actions->addStretch();
     summary = action("设备信息", "monitorOverview");
+#ifdef Q_OS_WIN
+    summary->setFixedSize(53, 20);
+#else
     summary->setFixedSize(68, 23);
+#endif
     summary->setToolTip("查看设备型号、固件和算法版本");
     actions->addWidget(summary);
     connect(summary, &QPushButton::clicked, this, &MonitorPanel::overview);
@@ -169,8 +186,8 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     layout->addWidget(warning);
     auto *upper = new QVBoxLayout;
 #ifdef Q_OS_WIN
-    upper->setContentsMargins(5, 2, 5, 4);
-    upper->setSpacing(2);
+    upper->setContentsMargins(2, 1, 2, 2);
+    upper->setSpacing(1);
 #else
     upper->setContentsMargins(9, 5, 9, 8);
     upper->setSpacing(3);
@@ -220,7 +237,11 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     row->addStretch();
 #endif
     row->addWidget(writeClasses = action("应用", "monitorSetClasses"));
+#ifdef Q_OS_WIN
+    writeClasses->setFixedWidth(27);
+#else
     writeClasses->setFixedWidth(43);
+#endif
     connect(writeClasses, &QPushButton::clicked, this, [this] {
         QList<int> values;
         for (auto *c : categories)
@@ -255,6 +276,12 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     upper->addLayout(row);
     row->addWidget(drawIgnore = action("绘制屏蔽区", "btnIgnoreArea"));
     row->addWidget(clearIgnore = action("清空屏蔽区", "btnClearIgnoreArea"));
+#ifdef Q_OS_WIN
+    if (ui::english()) {
+        drawIgnore->setText("Draw mask");
+        clearIgnore->setText("Clear masks");
+    }
+#endif
     for (auto *key : {drawIgnore, clearIgnore})
         key->setToolTip(
             "限 AI-Camera 或 Littro-IPC 的当前视频。请先登录同一设备。此操作没有已验证的读回指令。");
@@ -308,6 +335,10 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *tabs = new QHBoxLayout;
     auto *motion = action("云台控制", "monitorMotion");
     auto *panorama = action("预置全景", "monitorPanorama");
+#ifdef Q_OS_WIN
+    if (ui::english())
+        motion->setText("PTZ");
+#endif
     auto *group = new QButtonGroup(this);
     for (auto *button : {motion, panorama}) {
         button->setCheckable(true);
@@ -326,8 +357,8 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     controlLayout->setSpacing(0);
     auto *bottom = new QVBoxLayout;
 #ifdef Q_OS_WIN
-    bottom->setContentsMargins(6, 3, 6, 4);
-    bottom->setSpacing(2);
+    bottom->setContentsMargins(2, 1, 2, 2);
+    bottom->setSpacing(1);
 #else
     bottom->setContentsMargins(10, 6, 10, 8);
     bottom->setSpacing(5);
@@ -363,7 +394,8 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     }
 
     auto *velocityRow = new QHBoxLayout;
-    velocityRow->addWidget(new QLabel("手动速度"));
+    auto *speedLabel = new QLabel("手动速度");
+    velocityRow->addWidget(speedLabel);
     auto *slider = new QSlider(Qt::Horizontal);
     slider->setObjectName("monitorHandSpeed");
     slider->setRange(1, 63);
@@ -372,6 +404,11 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     velocity = new QSpinBox;
     velocity->setRange(1, 63);
     velocity->setValue(clientDefaults::handSpeed);
+#ifdef Q_OS_WIN
+    speedLabel->setText(ui::english() ? "Speed" : "速度");
+    speedLabel->setToolTip(ui::text("手动速度"));
+    slider->setMinimumWidth(46);
+#endif
     velocity->setFixedWidth(52);
     velocityRow->addWidget(velocity);
     connect(velocity, &QSpinBox::valueChanged, slider, &QSlider::setValue);
@@ -409,6 +446,10 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
         auto *minus = action("−", "btnPtzApertureOut");
         const auto idle = ui::english() ? QString("Demo only") : QString("仅演练");
         auto *indicator = new QLabel(idle);
+#ifdef Q_OS_WIN
+        row->setSpacing(0);
+        indicator->setStyleSheet("font-size:10px");
+#endif
         indicator->setObjectName("practiceSpotStatus");
         indicator->setAlignment(Qt::AlignCenter);
         row->addWidget(plus);
@@ -420,7 +461,11 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
             key->setAccessibleName((ui::english() ? "Spot demo " : "激光按键演练 ") + key->text());
             key->setToolTip(ui::english() ? "Practice only. No device command." : "仅演练按键，不发送设备指令");
             connect(key, &QPushButton::pressed, indicator, [key, indicator] {
+#ifdef Q_OS_WIN
+                indicator->setText((ui::english() ? "Demo held " : "演练按住 ") + key->text());
+#else
                 indicator->setText((ui::english() ? "Demo · Held " : "演练 · 按住 ") + key->text());
+#endif
             });
             connect(key, &QPushButton::released, indicator, [indicator, idle] { indicator->setText(idle); });
         }
@@ -447,9 +492,7 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *ptzTitle = new QLabel("云台 ID");
     auto *lensTitle = new QLabel("镜头 ID");
 #ifdef Q_OS_WIN
-    ptzTitle->setStyleSheet("font-size:12px");
-    lensTitle->setStyleSheet("font-size:12px");
-    ids->setSpacing(2);
+    ids->setSpacing(1);
 #endif
     ids->addWidget(ptzTitle);
     addressId = new QSpinBox;
@@ -461,7 +504,12 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     cameraId = new QSpinBox;
     cameraId->setObjectName("monitorCameraId");
     cameraId->setRange(0, 15);
+#ifdef Q_OS_WIN
+    cameraId->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    cameraId->setFixedWidth(21);
+#else
     cameraId->setFixedWidth(idWidth);
+#endif
     cameraId->setReadOnly(true);
     ids->addWidget(cameraId);
     bottom->addLayout(ids);
@@ -514,6 +562,9 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     telemetry = new QLabel("等待设备上报姿态");
     telemetry->setObjectName("monitorTelemetry");
     telemetry->setAlignment(Qt::AlignCenter);
+#ifdef Q_OS_WIN
+    telemetry->setWordWrap(true);
+#endif
     telemetry->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     telemetry->setStyleSheet("color:#c1cbd6; font-size:12px;");
     bottom->addWidget(telemetry);
@@ -532,12 +583,23 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     readingsTable->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
 #ifdef Q_OS_WIN
     // The outer scroll area must include the readings even on small displays.
-    readingsTable->setMinimumHeight(86);
-    readingsTable->setStyleSheet("QTableWidget, QHeaderView::section {font-size:12px; padding:0}");
+    readingsTable->setMinimumHeight(70);
+    readingsTable->setStyleSheet("QTableWidget, QHeaderView::section {font-size:11px; padding:0}");
     readingsTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    if (ui::english()) {
+        readingsTable->horizontalHeaderItem(1)->setText("Value");
+        readingsTable->horizontalHeaderItem(1)->setToolTip(ui::text("当前读数"));
+    }
 #endif
     for (int i = 0; i < titles.size(); ++i) {
         readingsTable->setItem(i, 0, new QTableWidgetItem(ui::text(titles[i])));
+#ifdef Q_OS_WIN
+        if (ui::english()) {
+            auto *item = readingsTable->item(i, 0);
+            item->setToolTip(item->text());
+            item->setText(QStringList{"Model", "Algorithm", "Software", "Band", "Firmware", "Name"}[i]);
+        }
+#endif
         readingsTable->setItem(i, 1, new QTableWidgetItem("—"));
     }
     controlLayout->addWidget(readingsTable, 1);
@@ -554,15 +616,21 @@ MonitorPanel::MonitorPanel(QWidget *parent) : QScrollArea(parent) {
     auto *view = new QVBoxLayout(local);
 #ifdef Q_OS_WIN
     // The stack also reserves the size of the hidden panorama page.
-    view->setContentsMargins(2, 4, 2, 4);
-#endif
+    view->setContentsMargins(1, 1, 1, 1);
+    view->setSpacing(2);
+#else
     view->setSpacing(4);
+#endif
     mosaic = new QLabel("尚未加载拼接图");
     tools = new CameraTools(this, bottom, view, mosaic, zoomSpeed, zoomValue);
     connect(tools, &CameraTools::transmissionRequested, this, &MonitorPanel::transmissionRequested);
     connect(wiperOn, &QPushButton::clicked, this, [this] { tools->setWiper(true); });
     connect(wiperOff, &QPushButton::clicked, this, [this] { tools->setWiper(false); });
-    view->addWidget(new QLabel("会话记录 · 保存在本地"));
+    auto *history = new QLabel("会话记录 · 保存在本地");
+#ifdef Q_OS_WIN
+    history->setWordWrap(true);
+#endif
+    view->addWidget(history);
     positions = new QTableWidget(0, 2);
     positions->setObjectName("monitorPositions");
     positions->setHorizontalHeaderLabels({"时间", "上报姿态"});

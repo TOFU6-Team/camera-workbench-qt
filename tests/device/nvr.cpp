@@ -3,6 +3,12 @@
 #include "desk/ConsoleStyle.h"
 #include <QThread>
 #include <QtWidgets>
+#include <QtEndian>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 namespace {
 void spin(int ms) {
     QEventLoop loop;
@@ -16,6 +22,56 @@ bool until(std::function<bool()> ok) {
         spin(40);
     }
     return ok();
+}
+// The preview and recorder use independent RTSP sessions. Pause closes the
+// replay recorder, so wait for its first complete fragment before clicking.
+bool hasRecordedFragment(const QString &folder) {
+    const QDir dir(folder);
+    const auto movies = dir.entryList({"CH12-*.mp4"}, QDir::Files);
+    if (movies.size() != 1)
+        return false;
+    QFile file(dir.filePath(movies.first()));
+#ifdef Q_OS_WIN
+    // The recorder has DELETE access for empty-file cleanup. A normal QFile
+    // open omits FILE_SHARE_DELETE and cannot read the in-progress file.
+    const auto path = QDir::toNativeSeparators(file.fileName());
+    const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return false;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd == -1) {
+        CloseHandle(handle);
+        return false;
+    }
+    if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+        _close(fd);
+        return false;
+    }
+#else
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+#endif
+    const auto end = file.size();
+    bool initialized = false, fragment = false;
+    while (file.pos() + 8 <= end) {
+        const auto start = file.pos();
+        const auto header = file.read(8);
+        if (header.size() != 8)
+            return false;
+        const auto size = qFromBigEndian<quint32>(header.constData());
+        if (size <= 8 || size > end - start)
+            return false;
+        if (fragment && header.endsWith("mdat"))
+            return true;
+        if (header.endsWith("moov"))
+            initialized = true;
+        fragment = initialized && header.endsWith("moof");
+        if (!file.seek(start + size))
+            return false;
+    }
+    return false;
 }
 #define CHECK(x)                                                                                             \
     do {                                                                                                     \
@@ -105,7 +161,7 @@ int check(Nvr *view, int port, int denied, const QString &folder, bool old) {
     CHECK(until([&] { return button("Pause")->isEnabled(); }));
     auto *status = view->findChild<QLabel *>("nvrStatus");
     CHECK(status && status->text().contains("CH12") && !status->text().contains("等待画面"));
-    spin(2400);
+    CHECK(until([&] { return hasRecordedFragment(folder); }));
     CHECK(pane(1)->accessibleName().contains("录像"));
     CHECK(view->grab().save(folder + "/nvr.png"));
     auto frozen = [&](int index, bool waitForSave) -> int {

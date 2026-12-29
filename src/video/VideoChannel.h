@@ -10,6 +10,10 @@
 
 namespace media {
 
+#ifdef Q_OS_WIN
+class HttpRecording;
+#endif
+
 QProcessEnvironment toolEnvironment();
 QString tool(const QString &name, const QString &preferred = {});
 QString clockText(qint64 milliseconds);
@@ -60,7 +64,7 @@ class Channel final : public QObject {
     bool active() const { return player.state() != QProcess::NotRunning; }
     bool ready() const { return active() && (!lastFrame.isEmpty() || !lastRgb.isNull()); }
     bool retryAllowed() const { return !permanentError; }
-    bool recording() const { return recorder.state() != QProcess::NotRunning; }
+    bool recording() const;
     const Source &source() const { return current; }
     void setChannelNumber(int number) { current.channel = number; }
     void setSound(int percent) { sound.setVolume(percent); }
@@ -104,6 +108,8 @@ class Channel final : public QObject {
     bool saveFrame(QFile &file) const;
     void publish(const QImage &image);
     void pumpMovie();
+    void writeMovie(const QByteArray &chunk);
+    void killRecorder();
     bool openRecording(const QString &name);
     void finalize();
     void finishRecording(bool reachedAlarmDeadline);
@@ -131,7 +137,9 @@ class Channel final : public QObject {
     bool stopRequested = false;
     bool writeError = false, permanentError = false;
 #ifdef Q_OS_WIN
-    enum class MjpegTail { Off, Probe, Detected, Pending, LastFrame, Sealed };
+    HttpRecording *httpRecording = nullptr;
+    void finishHttpRecording();
+    enum class MjpegTail { Off, Probe, Detected, Pending, LastFrame, Sealed, Discard };
     MjpegTail tail = MjpegTail::Off;
 #endif
     QByteArray diagnosticTail;

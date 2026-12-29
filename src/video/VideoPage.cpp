@@ -2042,18 +2042,41 @@ struct VideoPage::Impl {
         arrange();
     }
 
+    void stopHardwareProbe() {
+        if (!hardwareProbe)
+            return;
+        auto *process = hardwareProbe.data();
+        hardwareProbe.clear();
+        // QObject children are normally destroyed after Impl and the decoder
+        // combo. A late QProcess::finished must not touch either of them.
+        QObject::disconnect(process, nullptr, page, nullptr);
+        if (process->state() != QProcess::NotRunning) {
+            process->kill();
+            process->waitForFinished(500);
+        }
+        process->deleteLater();
+    }
+
     void probeHardware() {
         const auto program = media::tool("ffmpeg", preferred);
         if (program.isEmpty() || probed == program)
             return;
+        stopHardwareProbe();
         probed = program;
         auto *process = new QProcess(page);
+        hardwareProbe = process;
+        process->setObjectName("videoHardwareProbe");
         process->setProcessEnvironment(media::toolEnvironment());
         process->setStandardErrorFile(QProcess::nullDevice());
         QObject::connect(process, &QProcess::finished, page, [this, process, program](int code) {
             process->deleteLater();
-            if (code || probed != program)
+            if (process != hardwareProbe || probed != program)
                 return;
+            hardwareProbe.clear();
+            if (code || process->exitStatus() != QProcess::NormalExit) {
+                probed.clear();
+                return;
+            }
             const auto names = QString::fromLatin1(process->readAllStandardOutput())
                                    .split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
             auto *model = qobject_cast<QStandardItemModel *>(hardware->model());
@@ -2068,9 +2091,12 @@ struct VideoPage::Impl {
                 }
             }
         });
-        QObject::connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError e) {
-            if (e == QProcess::FailedToStart)
+        QObject::connect(process, &QProcess::errorOccurred, page, [this, process](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart && hardwareProbe == process) {
+                probed.clear();
+                hardwareProbe.clear();
                 process->deleteLater();
+            }
         });
         QTimer::singleShot(3500, process, [process] {
             if (process->state() != QProcess::NotRunning)
@@ -2324,6 +2350,7 @@ struct VideoPage::Impl {
     QCheckBox *autoRecord, *audioDefault;
     QComboBox *segment, *hardware, *imageFlag, *checkTime, *transport;
     QString probed;
+    QPointer<QProcess> hardwareProbe;
     QSpinBox *patrolSeconds;
     QTimer patrolTimer, inspector;
     QComboBox *openGap;
@@ -2342,6 +2369,7 @@ VideoPage::VideoPage(QWidget *parent) : QWidget(parent), d(std::make_unique<Impl
 }
 VideoPage::~VideoPage() {
     QSignalBlocker block(this);
+    d->stopHardwareProbe();
     stopAll();
 }
 

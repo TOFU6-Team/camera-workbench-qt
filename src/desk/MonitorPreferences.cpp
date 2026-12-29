@@ -165,8 +165,8 @@ void Workbench::monitorPreferences(QFormLayout *form) {
         if (data.size() <= 262144 && !data.isEmpty())
             image.loadFromData(data, "PNG");
         reset->setEnabled(!image.isNull());
-        logo->setPixmap(image.isNull() ? console::brand(48)
-                                       : image.scaled(48, 48, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        logo->setPixmap(image.isNull() ? console::brand(logo->height())
+                                       : image.scaled(logo->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
     };
     applyLogo(settings.value("desktop/logo").toByteArray());
     connect(pick, &QPushButton::clicked, this, [this, applyLogo] {

@@ -216,6 +216,29 @@ static int checkWindowsFlow(VideoPage &page, const QDir &base) {
 #endif
 
 static int checkDragControls() {
+#ifdef Q_OS_WIN
+    if (!media::tool("ffmpeg").isEmpty()) {
+        // Close settings immediately, before the asynchronous -hwaccels
+        // probe returns. The child process must finish before page teardown.
+        for (int i = 0; i < 4; ++i) {
+            QPointer<QProcess> probe;
+            bool stopped = false;
+            QObject listener;
+            {
+                VideoPage early;
+                auto *configure = early.findChild<QToolButton *>("videoConfigure");
+                REQUIRE(configure);
+                configure->click();
+                probe = early.findChild<QProcess *>("videoHardwareProbe");
+                REQUIRE(probe);
+                QObject::connect(probe, &QProcess::finished, &listener, [&stopped] { stopped = true; });
+                stopped = probe->state() == QProcess::NotRunning;
+            }
+            REQUIRE(probe.isNull() && stopped);
+        }
+        qInfo() << "PASS Windows immediate video settings teardown with four FFmpeg probes";
+    }
+#endif
     QTemporaryDir root;
     REQUIRE(root.isValid());
     QSettings().clear(); // test process writes to a private temporary INI

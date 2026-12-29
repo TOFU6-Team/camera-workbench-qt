@@ -367,7 +367,18 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     dragTo(rtsp, centerOf(blank));
     REQUIRE(page.selectedChannel() == 1 && page.selectedHost() == "127.0.0.1" && page.channelIdle(4));
     sound->click();
+#ifdef Q_OS_WIN
+    REQUIRE(volume->isVisible() && volume->minimum() == 0 && volume->maximum() == 99 &&
+            volume->value() == 99 && mute->isChecked() && channelAudio->isChecked());
+    REQUIRE(QSettings().value("video/soundValue", 100).toInt() == 100);
+    volume->setValue(0);
+    REQUIRE(QSettings().value("video/soundValue").toInt() == 0);
+    volume->setValue(100);
+    REQUIRE(QSettings().value("video/soundValue").toInt() == 99);
+    qInfo() << "PASS Windows monitor slider 0..99, unmodified startup gain 100";
+#else
     REQUIRE(volume->isVisible() && volume->value() == 100 && mute->isChecked() && channelAudio->isChecked());
+#endif
     volume->setValue(37);
     mute->click();
     spin(350);
@@ -539,6 +550,7 @@ static int checkExtensionButtons(const QString &folder, const QString &url, bool
     auto *playMute = page.findChild<QPushButton *>("playbackMute");
     auto *playVolume = page.findChild<QSlider *>("playbackVolume");
     REQUIRE(playSound && playSound->isVisible() && !playPanel->isVisible());
+    REQUIRE(playVolume && playVolume->maximum() == 100);
     playSound->click();
     REQUIRE(playPanel->isVisible() && playMute->isVisible() && playMute->isChecked());
     auto *playState = page.findChild<QLabel *>("playbackAudioState");

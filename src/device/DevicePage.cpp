@@ -633,6 +633,42 @@ class DevicePanel : public QWidget {
         connectionBar->setVisible(!enabled);
     }
 
+    bool selectMonitorParameter(int code) {
+        return matches() && loggedIn && announced && openParameter(code, false);
+    }
+
+    QStringList settingReadback(int code) const {
+        if (!matches() || !loggedIn || !announced || !cache.contains(code))
+            return {};
+        const auto bytes = cache.value(code);
+        if (code == 0x0E05) {
+            const auto data = inspect(encode(code, bytes)).value("versions").toArray();
+            QStringList result;
+            const QStringList names = ui::english() ? QStringList{"Firmware", "Software", "Algorithm", "Device"}
+                                                     : QStringList{"固件", "软件", "算法", "设备"};
+            for (int i = 0; i < 4; ++i)
+                result << names.at(i) + "   " + data.at(i).toString().simplified();
+            return result;
+        }
+        if (code == 0x0B10)
+            return {QString::fromLatin1(bytes.mid(1, 14))};
+        const auto setting = decode(code, bytes, algorithm);
+        if (setting.fields.isEmpty())
+            return setting.detail.split('\n', Qt::SkipEmptyParts);
+        QStringList result;
+        for (const auto &field : setting.fields) {
+            const auto value = field.choices.value(field.value, QString::number(field.value));
+            const auto text = code == 0x0B1E ? ui::codedCaption(value) : ui::text(value);
+            result << (setting.fields.size() == 1 ? text : ui::text(field.title) + "   " + text);
+            // The four coordinates are input placeholders, not a device reply.
+            if (code == 0x0B09)
+                break;
+        }
+        if (code == 0x0B1E)
+            result << setting.detail.section('\n', 0, 0);
+        return result;
+    }
+
     void resetAreaSelection() {
         ++areaRevision;
         areaNotice.clear();
@@ -1174,7 +1210,7 @@ class DevicePanel : public QWidget {
                             : QString("已载入 %1 组草稿，请逐组确认高亮项并核对读回。")).arg(drafts.size()));
     }
 
-    bool openParameter(int code) {
+    bool openParameter(int code, bool readMissing = true) {
         for (int row = 0; row < catalogList->count(); ++row) {
             if (catalogList->item(row)->data(Qt::UserRole).toInt() != code)
                 continue;
@@ -1182,7 +1218,7 @@ class DevicePanel : public QWidget {
             catalogList->setCurrentRow(row);
             folded = false;
             updateGroup();
-            if (!cache.contains(code) && session.idle() && !pendingQuery && !pendingMaintenance && !firmware)
+            if (readMissing && !cache.contains(code) && session.idle() && !pendingQuery && !pendingMaintenance && !firmware)
                 fetch(code);
             return true;
         }
@@ -2111,6 +2147,7 @@ class DevicePanel : public QWidget {
     void clearReading(int code) {
         discardDrafts(code);
         cache.remove(code);
+        emit owner->settingsReadbackChanged(code);
         queryFrames.remove(code);
         for (int i = 0; i < catalogList->count(); ++i) {
             auto *item = catalogList->item(i);
@@ -2351,6 +2388,7 @@ class DevicePanel : public QWidget {
                 enableTools(session.ready());
             } else
                 logLine(name + ui::text(" 已读取"));
+            emit owner->settingsReadbackChanged(code);
             if (selected() == code)
                 showSetting();
         }
@@ -2422,6 +2460,12 @@ void DevicePage::setMonitorTarget(const QString &ip) {
 }
 void DevicePage::setMonitorSettingsMode(bool enabled) {
     panel->setMonitorSettingsMode(enabled);
+}
+QStringList DevicePage::settingReadback(int code) const {
+    return panel->settingReadback(code);
+}
+bool DevicePage::selectMonitorParameter(int code) {
+    return panel->selectMonitorParameter(code);
 }
 void DevicePage::setMonitorDeviceType(const QString &ip, const QString &type, int channel, int direction) {
     panel->setMonitorDeviceType(ip, type, channel, direction);

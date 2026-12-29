@@ -21,6 +21,69 @@
 #include <windows.h>
 #endif
 namespace {
+#ifdef Q_OS_WIN
+// The handoff QUIAbout window uses a movable title strip and one close key.
+// Show only information belonging to this build, without external links.
+class AboutWindow final : public QDialog {
+  public:
+    explicit AboutWindow(QWidget *owner) : QDialog(owner, Qt::Dialog | Qt::FramelessWindowHint) {
+        const bool en = ui::english();
+        setObjectName("QUIAbout");
+        setWindowTitle(en ? "About TOFU6" : "关于 TOFU6");
+        setAttribute(Qt::WA_DeleteOnClose);
+        setAttribute(Qt::WA_QuitOnClose, false);
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(10, 0, 4, 14);
+        auto *bar = new QHBoxLayout;
+        bar->addWidget(new QLabel(windowTitle()), 1);
+        auto *closeButton = new QToolButton;
+        closeButton->setObjectName("btnMenu_Close");
+        closeButton->setText(QString(QChar(0x00d7)));
+        closeButton->setAccessibleName(ui::text("关闭"));
+        closeButton->setToolTip(closeButton->accessibleName());
+        closeButton->setFixedSize(32, 32);
+        closeButton->setStyleSheet("QToolButton{font-size:20px;padding:0;border:0;background:transparent}"
+                                   "QToolButton:hover{background:#be3941;color:white}");
+        connect(closeButton, &QToolButton::clicked, this, &QDialog::reject);
+        bar->addWidget(closeButton);
+        layout->addLayout(bar);
+        auto *body = new QHBoxLayout;
+        body->setContentsMargins(20, 0, 30, 0);
+        body->setSpacing(28);
+        auto *logo = new QLabel;
+        logo->setPixmap(console::brand(88));
+        body->addWidget(logo);
+        auto *info = new QVBoxLayout;
+        info->addStretch();
+        auto *name = new QLabel("TOFU6");
+        name->setStyleSheet("font-size:26px;font-weight:bold");
+        info->addWidget(name);
+        auto *version = new QLabel(QString("%1   ·   Windows %2   ·   Qt %3")
+                                       .arg(WORKBENCH_VERSION, QSysInfo::buildCpuArchitecture(), qVersion()));
+        version->setObjectName("aboutVersion");
+        version->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        info->addWidget(version);
+        info->addSpacing(10);
+        auto *description = new QLabel(en ? "Video monitoring, device configuration and 48M camera management"
+                                          : "视频监控、设备配置与 48M 相机管理");
+        description->setWordWrap(true);
+        info->addWidget(description);
+        info->addStretch();
+        body->addLayout(info, 1);
+        layout->addLayout(body, 1);
+        setFixedSize(QSize(720, 300).boundedTo(owner->screen()->availableGeometry().size()));
+    }
+
+  protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton && event->position().y() < 32 && windowHandle() &&
+            windowHandle()->startSystemMove())
+            return;
+        QDialog::mousePressEvent(event);
+    }
+};
+#endif
+
 class MonitorKeyEdit final : public QKeySequenceEdit {
   public:
     using QKeySequenceEdit::QKeySequenceEdit;
@@ -769,7 +832,22 @@ QWidget *Workbench::buildPreferences() {
     auto *runtime = panel(right, "软件信息");
     runtime->addRow("当前版本", new QLabel(QString("TOFU6  %1    Qt %2").arg(WORKBENCH_VERSION, qVersion())));
     auto *location = cmd("打开本机数据目录", "openDatabaseFolder");
+#ifdef Q_OS_WIN
+    auto *about = cmd(ui::english() ? "About TOFU6" : "关于 TOFU6", "showAboutInfo");
+    runtime->addRow(bar({about, location}));
+    connect(about, &QPushButton::clicked, w, [this] {
+        auto *info = findChild<QDialog *>("QUIAbout");
+        if (!info) {
+            info = new AboutWindow(this);
+            connect(info, &QDialog::finished, info, [info] { info->setObjectName({}); });
+        }
+        info->show();
+        info->raise();
+        info->activateWindow();
+    });
+#else
     runtime->addRow(location);
+#endif
     connect(location, &QPushButton::clicked, w, [this] {
         QDesktopServices::openUrl(
             QUrl::fromLocalFile(QFileInfo(store.accounts().databaseName()).absolutePath()));

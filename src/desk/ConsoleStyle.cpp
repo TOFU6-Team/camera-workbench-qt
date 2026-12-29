@@ -212,7 +212,12 @@ QWidget *clockPanel() {
     details->setObjectName("clockDetails");
     clock->setAlignment(Qt::AlignCenter);
     details->setAlignment(Qt::AlignCenter);
+#ifdef Q_OS_WIN
+    v->setContentsMargins(6, 0, 6, 0);
+    clock->setStyleSheet("font:18px 'Consolas',monospace; color:#ffffff");
+#else
     clock->setStyleSheet("font:23px 'Menlo','Consolas',monospace; color:#ffffff");
+#endif
     details->setStyleSheet("font-size:11px;color:#d7dce4");
     v->addWidget(clock);
     v->addWidget(details);

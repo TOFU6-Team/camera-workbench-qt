@@ -27,8 +27,15 @@ SoundButton::SoundButton(const QString &name, QWidget *parent) : QToolButton(par
     volume = new QSlider(Qt::Vertical);
     volume->setObjectName(name + "Volume");
     volume->setAccessibleName("音量");
+    gain = qBound(0, QSettings().value(key + "soundValue", 100).toInt(), 100);
+#ifdef Q_OS_WIN
+    // WidgetSound uses the slider's default 0..99 range. Its saved startup
+    // gain can still be 100 until the user actually moves the slider.
+    volume->setRange(0, name == "video" ? 99 : 100);
+#else
     volume->setRange(0, 100);
-    volume->setValue(QSettings().value(key + "soundValue", 100).toInt());
+#endif
+    volume->setValue(gain);
     volume->setFixedHeight(116);
     stack->addWidget(volume, 0, Qt::AlignHCenter);
     mute = new QPushButton;
@@ -52,6 +59,7 @@ SoundButton::SoundButton(const QString &name, QWidget *parent) : QToolButton(par
     stack->addWidget(info);
     updateLevel();
     connect(volume, &QSlider::valueChanged, this, [this](int v) {
+        gain = v;
         QSettings().setValue(key + "soundValue", v);
         updateLevel();
     });
@@ -85,11 +93,11 @@ void SoundButton::dismiss() {
     popup->hide();
 }
 int SoundButton::level() const {
-    return mute->isChecked() ? 0 : volume->value();
+    return mute->isChecked() ? 0 : gain;
 }
 void SoundButton::updateLevel() {
     const bool silent = mute->isChecked();
-    value->setText(ui::text("音量  %1%").arg(volume->value()));
+    value->setText(ui::text("音量  %1%").arg(gain));
     mute->setText(ui::text(silent ? "取消静音" : "静音"));
     setToolTip(silent ? ui::text("音量和静音 · 已静音") : value->text());
     update();

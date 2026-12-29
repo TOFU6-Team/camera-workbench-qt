@@ -1,11 +1,13 @@
 #pragma once
 
 #include "video/VideoChannel.h"
+#include "video/HttpRecording.h"
 #include <QScopeGuard>
 #include <QtEndian>
 #include <qt_windows.h>
 #include <fcntl.h>
 #include <io.h>
+#include "recording_mjpeg.h"
 
 // Let the test executable supply either a silent JPEG preview or an exact
 // prefix of a real MP4. The recorder exits abruptly at each chosen boundary.
@@ -20,6 +22,13 @@ static int runRecordingFixture() {
     if (!pipe.open(stdout, QIODevice::WriteOnly))
         return 2;
     if (args.contains("mp4") || args.contains("segment")) {
+        if (qgetenv(recordingFixture) == "overflow") {
+            const QByteArray block(1024 * 1024, 'x');
+            for (int i = 0; i < 17; ++i)
+                if (pipe.write(block) != block.size() || !pipe.flush())
+                    break;
+            return 0;
+        }
         const auto prefix = QByteArray::fromHex(qgetenv(recordingFixture).mid(1));
         if (qEnvironmentVariableIsSet(recordingGate)) {
             const auto first = prefix.indexOf("mdat");
@@ -121,7 +130,7 @@ static int checkRecordingFiles() {
     // The child fixture supplies both pipes. No network request is made.
     const auto resetGate = qScopeGuard([] { qunsetenv(recordingGate); });
     REQUIRE(qputenv(recordingFixture, "x" + complete.toHex()));
-    REQUIRE(channel.start({media::Source::Http, "http://127.0.0.1/camera.mjpg", 3},
+    REQUIRE(channel.start({media::Source::Http, "http://127.0.0.1/camera", 3},
                           QCoreApplication::applicationFilePath()));
     REQUIRE(waitFor([&] { return channel.ready(); }));
     // At 25 fps the muxer's default is 512 ticks on its 12800 Hz clock.
@@ -134,8 +143,40 @@ static int checkRecordingFiles() {
     REQUIRE(codec > 20 && codec < first && complete.at(codec) == 0x6c && jpeg > second && jpeg < third);
     REQUIRE(qFromBigEndian<quint32>(complete.constData() + duration) == 512);
     REQUIRE(qFromBigEndian<quint64>(complete.constData() + timestamp) == 512);
-    enum Case { Normal, Stalled, VariableRate, OtherCodec, InvalidMarker };
-    for (const auto test : {Normal, Stalled, VariableRate, OtherCodec, InvalidMarker}) {
+    warnings = 0;
+    REQUIRE(!channel.record(existing.fileName()) && warnings == 1 && !channel.recording());
+    REQUIRE(existing.open(QIODevice::ReadOnly) && existing.readAll() == complete);
+    existing.close();
+    // A genuine MPEG-4 Part 2 stream shares the mp4v sample entry with
+    // MJPEG. Even with independent draining its bytes must stay unchanged.
+    encode.start(media::tool("ffmpeg"),
+                 {"-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=80x48:r=25",
+                  "-an", "-frames:v", "3", "-c:v", "mpeg4", "-g", "1", "-threads", "1", "-movflags",
+                  "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"});
+    REQUIRE(encode.waitForFinished(8000) && encode.exitCode() == 0);
+    const auto otherVideo = encode.readAllStandardOutput();
+    REQUIRE(otherVideo.contains("mp4v") && otherVideo.contains("mdat") && otherVideo.size() < 12000);
+    REQUIRE(qputenv(recordingFixture, "x" + otherVideo.toHex()));
+    warnings = 0;
+    saved.clear();
+    REQUIRE(channel.record(folder.path()));
+    REQUIRE(waitFor([&] { return !channel.recording(); }) && warnings == 0 && saved.size() == 1);
+    QFile unchanged(saved.first());
+    REQUIRE(unchanged.open(QIODevice::ReadOnly) && unchanged.readAll() == otherVideo);
+    unchanged.close();
+    for (int i = 0; i < 3; ++i) {
+        warnings = 0;
+        saved.clear();
+        REQUIRE(qputenv(recordingFixture, "x"));
+        REQUIRE(channel.record(folder.path()));
+        const auto file = channel.writingFile();
+        channel.stopRecording();
+        channel.stopRecording();
+        REQUIRE(waitFor([&] { return !channel.recording(); }, 1500));
+        REQUIRE(channel.ready() && warnings == 1 && saved.isEmpty() && !QFile::exists(file));
+    }
+    enum Case { Normal, Busy, Delayed, Stalled, VariableRate, OtherCodec, InvalidMarker, NoJpeg };
+    for (const auto test : {Normal, Busy, Delayed, Stalled, VariableRate, OtherCodec, InvalidMarker, NoJpeg}) {
         auto input = complete;
         if (test == VariableRate)
             qToBigEndian<quint64>(513, input.data() + timestamp);
@@ -143,21 +184,40 @@ static int checkRecordingFiles() {
             input[codec] = 0x20;
         if (test == InvalidMarker)
             input[jpeg] = 0;
+        if (test == NoJpeg)
+            input[data + 8] = 0;
         REQUIRE(qputenv(recordingFixture, "x" + input.toHex()));
-        const bool stalled = test == Stalled;
+        const bool stalled = test == Stalled || test == NoJpeg;
         auto expected = input.left(stalled ? second : third);
-        if (test == Normal)
+        if (test == Normal || test == Busy || test == Delayed)
             qToBigEndian<quint32>(1, expected.data() + duration);
-        const auto gate = folder.filePath(stalled ? "stall" : "release");
+        const auto gate = folder.filePath(QString("gate-%1").arg(int(test)));
         REQUIRE(qputenv(recordingGate, gate.toLocal8Bit()));
         warnings = 0;
         saved.clear();
         REQUIRE(channel.record(folder.path()));
-        REQUIRE(waitFor([&] { return QFileInfo::exists(gate); }));
-        spin(40);
+        if (test == Busy) {
+            // No event processing on the owner thread until Stop. The worker
+            // must still capture the first fragment before releasing the rest.
+            QElapsedTimer wait;
+            wait.start();
+            while (!QFileInfo::exists(gate) && wait.elapsed() < 2000)
+                QThread::msleep(1);
+            REQUIRE(QFileInfo::exists(gate));
+            QThread::msleep(80);
+        } else {
+            REQUIRE(waitFor([&] { return QFileInfo::exists(gate); }));
+            spin(40);
+        }
         const auto file = channel.writingFile();
         channel.stopRecording();
         channel.stopRecording();
+        if (test == Delayed) {
+            // Keep processing timers while the next input is unavailable.
+            // Once released the child sends two fragments; only one belongs.
+            spin(115);
+            REQUIRE(channel.recording());
+        }
         if (!stalled)
             REQUIRE(QFile::remove(gate));
         REQUIRE(waitFor([&] { return !channel.recording(); }, 1000));
@@ -167,6 +227,36 @@ static int checkRecordingFiles() {
     }
     channel.stop();
     channel.waitForStop(0);
+    qunsetenv(recordingGate);
+    REQUIRE(qputenv(recordingFixture, "overflow"));
+    for (const auto &program : {folder.filePath("missing.exe"), QCoreApplication::applicationFilePath()}) {
+        media::HttpRecording job(nullptr, program, {"mp4"}, {}, media::toolEnvironment());
+        job.start();
+        const bool joined = job.wait(5000);
+        if (!joined) {
+            job.cancel();
+            job.wait(1000);
+        }
+        REQUIRE(joined && job.failed);
+        qsizetype size = 0;
+        for (const auto &item : job.take())
+            size += item.bytes.size();
+        REQUIRE(size <= 16 * 1024 * 1024);
+    }
+    REQUIRE(qputenv(recordingFixture, "x"));
+    QElapsedTimer lifetime;
+    {
+        media::Channel temporary;
+        REQUIRE(temporary.start({media::Source::Http, "http://127.0.0.1/camera", 4},
+                                QCoreApplication::applicationFilePath()));
+        REQUIRE(waitFor([&] { return temporary.ready(); }));
+        REQUIRE(temporary.record(folder.path()));
+        lifetime.start();
+    }
+    REQUIRE(lifetime.elapsed() < 3000);
+    qunsetenv(recordingFixture);
+    REQUIRE(checkMjpegStopBoundary() == 0);
+    qInfo() << "PASS Windows HTTP MPEG-4, busy owner, early stop, failed launch, bounded queue and active teardown";
     qInfo() << "PASS Windows MJPEG single pending frame, excess bytes discarded, stalled stop bounded";
     qInfo() << "PASS Windows MJPEG one-tick tail, unchanged variable timing, codec and marker mismatches";
     return 0;

@@ -710,7 +710,7 @@ int main(int argc, char **argv) {
     // Supply a selected preview address without creating a control session.
     controller->setMonitorTarget(profile.ip);
     if (!clickVisible(settings) || !settingsWindow() || settingsWindow()->isAncestorOf(controller) ||
-        !settingsWindow()->findChild<QListWidget *>("monitorSettingsCatalog") ||
+        !settingsWindow()->findChild<QScrollArea *>("monitorSettingsCatalog") ||
         settingsWindow()->findChild<QPushButton *>("deviceWriteItem") || !settingsWindow()->close() ||
         settingsWindow() || control.hasPendingConnections() || data.hasPendingConnections())
         return fail("preview-only settings must not connect or expose a previous session");
@@ -862,13 +862,42 @@ int main(int argc, char **argv) {
             return fail("monitor settings dialog did not open");
         auto *dialog = settingsWindow();
         auto *catalog = controller->findChild<QListWidget *>("deviceCatalog");
+        auto *views = dialog->findChild<QTabWidget *>("monitorSettingsViews");
+        auto *summary = dialog->findChild<QScrollArea *>("monitorSettingsCatalog");
         if (!dialog->isVisible() || dialog->isModal() || !quick->isVisible() || !preview->isVisible() ||
-            !dialog->isAncestorOf(controller) || !catalog || !catalog->isVisible() || open->isVisible() ||
+            !dialog->isAncestorOf(controller) || !catalog || !views || !summary || !summary->isVisible() ||
+            views->currentIndex() != 0 || open->isVisible() ||
             !clickVisible(settings) || settingsWindow() != dialog || control.hasPendingConnections() ||
             data.hasPendingConnections() || controlBytes(peer))
             return fail("monitor settings must reuse the active session and stay modeless");
+        dialog->resize(1190, 740);
+        QCoreApplication::processEvents();
+        if (summary->findChildren<QGroupBox *>().size() != 4 || summary->horizontalScrollBar()->maximum())
+            return fail("monitor settings columns");
+        for (const auto &item : CameraWire::catalog()) {
+            const auto id = CameraWire::hex(item.code, 4);
+            auto *link = summary->findChild<QPushButton *>("monitorParameter" + id);
+            auto *reading = summary->findChild<QLabel *>("monitorValue" + id);
+            if (!link || !reading || reading->text().isEmpty() ||
+                (item.code == 0x0B13 && !reading->text().contains(profile.ip)) ||
+                (item.code == 0x0B09 && reading->text().contains("中心")) ||
+                (item.code == 0x0B0D && reading->text() != "未读取"))
+                return fail("monitor configuration must display only actual replies");
+        }
         if (auto path = qEnvironmentVariable("TOFU6_SETTINGS_TEST"); !path.isEmpty() && !dialog->grab().save(path))
             return fail("save monitor settings capture");
+        for (const auto &item : CameraWire::catalog()) {
+            auto *link = summary->findChild<QPushButton *>("monitorParameter" + CameraWire::hex(item.code, 4));
+            if (!clickVisible(link) || views->currentIndex() != 1 || !catalog->isVisible() || open->isVisible() ||
+                catalog->currentItem()->data(Qt::UserRole).toInt() != item.code || controlBytes(peer))
+                return fail("monitor configuration links must select without sending");
+            views->setCurrentIndex(0);
+        }
+        dialog->resize(610, 460);
+        QCoreApplication::processEvents();
+        if (summary->horizontalScrollBar()->maximum() || !summary->verticalScrollBar()->maximum())
+            return fail("monitor settings compact reflow");
+        qInfo() << "PASS Windows monitor configuration four columns, 23 reply groups and no implicit queries";
         if (!dialog->close() || settingsWindow() || controller->parentWidget() != home ||
             controller->isVisible() || !apply->isEnabled() || !tofuPage->hasPreview() || controlBytes(peer))
             return fail("closing monitor settings must restore the page without stopping preview");

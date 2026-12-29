@@ -2,6 +2,9 @@
 #include "VideoChannel.h"
 #include "PlaybackTools.h"
 #include "MjpegDuration.h"
+#ifdef Q_OS_WIN
+#include "HttpRecording.h"
+#endif
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -439,7 +442,7 @@ Channel::Channel(QObject *parent) : QObject(parent) {
     alarmStop.setTimerType(Qt::PreciseTimer);
     connect(&alarmStop, &QTimer::timeout, this, [this] { finishRecording(true); });
     recorderKill.setSingleShot(true);
-    connect(&recorderKill, &QTimer::timeout, &recorder, &QProcess::kill);
+    connect(&recorderKill, &QTimer::timeout, this, &Channel::killRecorder);
     watchdog.setSingleShot(true);
     connect(&watchdog, &QTimer::timeout, this, [this] {
         shutdown(false, QString("%1 秒未收到画面，请检查网络和视频地址").arg(watchdog.interval() / 1000.));
@@ -910,6 +913,22 @@ bool Channel::record(const QString &directory, bool fromAlarm, int seconds) {
         current.limitInitialBurst = !fromAlarm && supportsInitialBurst(executable);
 #endif
     recorderKill.stop();
+#ifdef Q_OS_WIN
+    if (tail == MjpegTail::Probe) {
+        auto *job = new HttpRecording(this, executable, current.arguments(true), current.manifest(),
+                                      toolEnvironment());
+        httpRecording = job;
+        if (!current.legacy)
+            job->setInput(QUrl(current.location), current.networkTimeoutMs);
+        job->ready = [this] { pumpMovie(); };
+        connect(job, &QThread::finished, this, [this, job = QPointer<HttpRecording>(job)] {
+            if (job && httpRecording == job)
+                finishHttpRecording();
+        }, Qt::QueuedConnection);
+        job->start();
+        return true;
+    }
+#endif
     launch(recorder, true, clipSeconds);
     return recording();
 }
@@ -971,7 +990,7 @@ bool Channel::writeMovieBoxes(QByteArrayView chunk) {
             // pending one. Ignore queued bytes when finished() drains the pipe.
             tail = MjpegTail::Sealed;
             recorderKill.stop();
-            recorder.kill();
+            killRecorder();
             return true;
         }
 #endif
@@ -979,18 +998,71 @@ bool Channel::writeMovieBoxes(QByteArrayView chunk) {
     return true;
 }
 
+bool Channel::recording() const {
+#ifdef Q_OS_WIN
+    if (httpRecording)
+        return true;
+#endif
+    return recorder.state() != QProcess::NotRunning;
+}
+
+void Channel::killRecorder() {
+#ifdef Q_OS_WIN
+    if (httpRecording) {
+        httpRecording->cancel();
+        return;
+    }
+#endif
+    recorder.kill();
+}
+
+#ifdef Q_OS_WIN
+void Channel::finishHttpRecording() {
+    auto *job = httpRecording;
+    recorderKill.stop();
+    job->ready = {};
+    if (job->wait(500)) {
+        pumpMovie();
+        writeError |= job->failed;
+        if (job->forwardsJpeg() && tail == MjpegTail::Detected)
+            tail = MjpegTail::Sealed;
+        job->deleteLater();
+    } else {
+        // Even a blocked process launch must not hang Channel destruction.
+        // The worker only owns its process and queue, never the output file.
+        writeError = true;
+        job->setParent(nullptr);
+        connect(job, &QThread::finished, job, &QObject::deleteLater, Qt::QueuedConnection);
+        if (job->isFinished())
+            job->deleteLater();
+    }
+    httpRecording = nullptr;
+    finalize();
+}
+#endif
+
 void Channel::pumpMovie() {
-    const QByteArray chunk = recorder.readAllStandardOutput();
+#ifdef Q_OS_WIN
+    if (httpRecording) {
+        for (const auto &block : httpRecording->take())
+            writeMovie(block.bytes);
+        return;
+    }
+#endif
+    writeMovie(recorder.readAllStandardOutput());
+}
+
+void Channel::writeMovie(const QByteArray &chunk) {
     bool parse = interval > 0;
 #ifdef Q_OS_WIN
-    if (tail == MjpegTail::Sealed)
+    if (tail == MjpegTail::Sealed || tail == MjpegTail::Discard)
         return;
     parse = parse || tail != MjpegTail::Off;
 #endif
     if (output.isOpen() && !writeError &&
         (parse ? !writeMovieBoxes(chunk) : output.write(chunk) != chunk.size())) {
         writeError = true;
-        recorder.kill();
+        killRecorder();
     }
 }
 
@@ -1027,6 +1099,9 @@ void Channel::stopRecording() {
 }
 
 void Channel::finishRecording(bool reachedAlarmDeadline) {
+#ifdef Q_OS_WIN
+    const auto cutoff = HttpRecording::Clock::now();
+#endif
     alarmStop.stop();
     if (!recording())
         return;
@@ -1050,16 +1125,30 @@ void Channel::finishRecording(bool reachedAlarmDeadline) {
         return;
     }
     if (!stopRequested && !writeError) {
+        if (httpRecording && httpRecording->forwardsJpeg()) {
+            if (httpRecording->stopInput())
+                recorderKill.start(650);
+            return;
+        }
         // With frag_keyframe every MJPEG frame is a fragment. FFmpeg emits
-        // it when the next packet arrives. On a manual stop only, drain the
-        // pipe and allow one pending frame, bounded even if the camera stalls.
-        if (tail == MjpegTail::Detected) {
-            pumpMovie();
-            if (!writeError) {
+        // it when the next packet arrives. Consume only blocks received before
+        // Stop, then allow one pending frame even if the GUI had a backlog.
+        if (httpRecording && (tail == MjpegTail::Probe || tail == MjpegTail::Detected)) {
+            for (const auto &block : httpRecording->take(cutoff))
+                writeMovie(block.bytes);
+            if (tail == MjpegTail::Detected && !writeError) {
                 tail = MjpegTail::Pending;
-                recorderKill.start(90);
+                // Allow a delayed next packet to release the one in-flight
+                // fragment. Count any time spent draining the backlog.
+                constexpr int pendingTimeoutMs = 180;
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    HttpRecording::Clock::now() - cutoff);
+                recorderKill.start(qMax(0, pendingTimeoutMs - int(elapsed.count())));
                 return;
             }
+            // With no confirmed JPEG, the first Stop is final. Ignore late
+            // output, including when a second Stop races process startup.
+            tail = MjpegTail::Discard;
         }
         if (tail == MjpegTail::Pending || tail == MjpegTail::LastFrame || tail == MjpegTail::Sealed)
             return;
@@ -1068,7 +1157,7 @@ void Channel::finishRecording(bool reachedAlarmDeadline) {
     // nothing and leaves a live camera writing after Stop. finished() drains
     // the pipe and closeFragments() discards any incomplete moof/mdat pair.
     recorderKill.stop();
-    recorder.kill();
+    killRecorder();
 #else
     Q_UNUSED(reachedAlarmDeadline)
     recorderKill.start(1800);
@@ -1107,8 +1196,15 @@ void Channel::stop() {
 }
 
 void Channel::waitForStop(int timeoutMs) {
-    if (recording() && !recorder.waitForFinished(qMax(0, timeoutMs))) {
-        recorder.kill();
+#ifdef Q_OS_WIN
+    if (httpRecording) {
+        if (!httpRecording->wait(qMax(0, timeoutMs)))
+            httpRecording->cancel();
+        finishHttpRecording();
+    }
+#endif
+    if (recorder.state() != QProcess::NotRunning && !recorder.waitForFinished(qMax(0, timeoutMs))) {
+        killRecorder();
         recorder.waitForFinished(400);
     }
     if (active()) {

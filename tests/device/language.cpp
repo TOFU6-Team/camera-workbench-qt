@@ -16,6 +16,7 @@
 #include "device/MonitorPanel.h"
 #include "desk/MonitorKeys.h"
 #include "restart.h"
+#include <QSlider>
 #include <QTreeWidget>
 
 #define EXPECT(x)                                                                                            \
@@ -48,15 +49,28 @@ static int checkMonitorLanguage(Workbench &w, bool english, const QDir &out) {
     auto *wiper = combo("monitorWiperMode");
     auto *grid = w.findChild<QWidget *>("videoMonitor");
     EXPECT(mast && strip && wiper && grid);
-    EXPECT(mast->height() <= 50 && strip->height() <= 25 && wiper->width() >= (english ? 92 : 72));
+    EXPECT(mast->height() <= 42 && strip->height() <= 25 && wiper->width() >= (english ? 92 : 72));
     EXPECT(button("stopAll")->isVisible() && button("goto视频监控")->isVisible());
     const auto initialSize = w.size();
-    w.resize(1024, 620);
-    qApp->processEvents();
     auto *panel = w.findChild<QScrollArea *>("monitorPanel");
     auto *readings = w.findChild<QTableWidget *>("monitorReadings");
     auto *presets = w.findChild<QTableWidget *>("monitorPresets");
     EXPECT(panel && readings && presets && readings->isVisible());
+    w.resize(1440, 852);
+    qApp->processEvents();
+    qApp->processEvents();
+    auto *speed = w.findChild<QSlider *>("monitorHandSpeed");
+    EXPECT(speed && speed->width() >= 46);
+    EXPECT(grid->width() >= 1160 && grid->height() >= 775);
+    EXPECT(panel->horizontalScrollBar()->maximum() == 0 && panel->verticalScrollBar()->maximum() == 0);
+    for (int col = 0; col < 2; ++col)
+        EXPECT(readings->columnWidth(col) >= readings->horizontalHeader()->fontMetrics().horizontalAdvance(
+                   readings->horizontalHeaderItem(col)->text()) + 2);
+    qInfo() << "PASS Windows monitor without outer scrolling" << (english ? "English" : "Chinese")
+            << grid->size();
+    w.resize(1024, 620);
+    qApp->processEvents();
+    qApp->processEvents();
     EXPECT(panel->horizontalScrollBar()->maximum() == 0 && panel->verticalScrollBar()->maximum() > 0);
     auto reachable = [panel](QWidget *widget) {
         if (!widget || !widget->isVisible())
@@ -77,7 +91,7 @@ static int checkMonitorLanguage(Workbench &w, bool english, const QDir &out) {
     panel->verticalScrollBar()->setValue(0);
     qApp->processEvents();
     const int narrow = grid->width();
-    EXPECT(narrow >= 1024 - 390);
+    EXPECT(narrow >= 1024 - 310);
     w.resize(initialSize);
     qApp->processEvents();
     // Extra desktop space should reach the channel grid instead of

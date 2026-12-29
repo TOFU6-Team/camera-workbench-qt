@@ -145,6 +145,14 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     tools->addWidget(calibrate = key("101 校准", "cameraCalibrate"), 0, 1);
     tools->addWidget(diagnostics = key("透传查询…", "cameraDiagnostics"), 1, 0);
     tools->addWidget(podButton = key("光电吊舱…", "cameraPod"), 1, 1);
+#ifdef Q_OS_WIN
+    if (ui::english())
+        diagnostics->setText("PTZ query…");
+    for (auto *button : {focusMode, calibrate, diagnostics, podButton}) {
+        button->setFixedHeight(21);
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+#endif
     makePodDialog();
     motion->addLayout(tools);
     calibrate->setToolTip("仅适用于支持原版 101 号聚焦校准的镜头，需确认并等待五步应答");
@@ -157,15 +165,12 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     presets->setHorizontalHeaderLabels({"编号", "名称", "运动", "添加", "删除"});
     presets->verticalHeader()->hide();
     presets->verticalHeader()->setDefaultSectionSize(27);
-    presets->horizontalHeader()->setMinimumSectionSize(28);
     presets->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     presets->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     presets->setColumnWidth(0, 47);
     presets->setSelectionBehavior(QTableWidget::SelectRows);
     presets->setSelectionMode(QTableWidget::SingleSelection);
     presets->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-    presets->setFixedHeight(153);
-    presets->setStyleSheet("QTableWidget, QHeaderView::section { font-size:12px; padding:0px; }");
     view->addWidget(presets);
     restoreRows();
     const QStringList actions{"调用", "设置", "清除"};
@@ -173,10 +178,21 @@ CameraTools::CameraTools(QWidget *owner, QVBoxLayout *motion, QVBoxLayout *view,
     // Keep all three actions on screen. Grow the number column if the operator
     // assigns a longer preset ID, instead of reserving five digits on every row.
     presets->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    auto *id = presets->horizontalHeaderItem(0);
+    id->setToolTip(ui::text(id->text()));
+    id->setText("ID");
+    presets->setMinimumWidth(136);
+    presets->setFixedHeight(126);
+    presets->horizontalHeader()->setMinimumSectionSize(24);
+    presets->setStyleSheet("QTableWidget, QHeaderView::section { font-size:11px; padding:0; }");
+#else
+    presets->setFixedHeight(153);
+    presets->horizontalHeader()->setMinimumSectionSize(28);
+    presets->setStyleSheet("QTableWidget, QHeaderView::section { font-size:12px; padding:0px; }");
 #endif
     for (int col = 2; col < 5; ++col) {
 #ifdef Q_OS_WIN
-        presets->setColumnWidth(col, 28);
+        presets->setColumnWidth(col, 24);
         if (ui::english()) {
             auto *header = presets->horizontalHeaderItem(col);
             header->setToolTip(ui::text(header->text()));

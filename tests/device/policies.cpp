@@ -769,6 +769,21 @@ int main(int argc, char **argv) {
     REQUIRE(globalSpeed->isChecked() && !sessionSpeed->isChecked() &&
             QSettings().value("desktop/proportionalSpeed", false).toBool());
     qInfo() << "PASS original proportional speed preference and reverse synchronization";
+#ifdef Q_OS_WIN
+    {
+        auto about = [&w] { return w.findChild<QDialog *>("QUIAbout"); };
+        REQUIRE(press("showAboutInfo"));
+        auto *info = about();
+        REQUIRE(info && info->isVisible() && !info->isModal() && info->size() == QSize(720, 300));
+        auto *close = info->findChild<QToolButton *>("btnMenu_Close");
+        auto *version = info->findChild<QLabel *>("aboutVersion");
+        REQUIRE(close && close->isVisible() && version && version->text().contains(qVersion()));
+        REQUIRE(press("showAboutInfo") && info == about() && info->grab().save(app.arguments()[1] + "/about.png"));
+        close->click();
+        REQUIRE(!about() && press("showAboutInfo") && about() && about()->close() && !about());
+        qInfo() << "PASS Windows About window version, single instance, title close and reopen";
+    }
+#endif
     auto *theme = combo("desktop/style");
     REQUIRE(theme && theme->count() == 18 && theme->currentIndex() == 2);
     const QList<QRgb> surfaces{0x1b3149, 0x444444, 0x44494f, 0x1f2026, 0x0e1a32, 0xebecf0,
