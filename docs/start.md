@@ -1,11 +1,13 @@
 # 安装、更新与首次使用
 
+普通用户可到 [README 的安装说明](../README.md#下载安装包) 下载对应平台运行包。下文介绍从源码构建。
+
 ## 获取源码
 
-有访问权限的成员可直接克隆 [tbw121/camera-workbench-qt](https://github.com/tbw121/camera-workbench-qt)。
+有访问权限的成员可直接克隆 [TOFU6-Team/camera-workbench-qt](https://github.com/TOFU6-Team/camera-workbench-qt)。
 
 ```sh
-git clone https://github.com/tbw121/camera-workbench-qt.git
+git clone https://github.com/TOFU6-Team/camera-workbench-qt.git
 cd camera-workbench-qt
 ```
 

@@ -12,7 +12,7 @@
 
 ## 仓库与分支
 
-项目地址为 [tbw121/camera-workbench-qt](https://github.com/tbw121/camera-workbench-qt)，主分支为 `main`。首次克隆后先用 `git remote -v` 核对所有者。每人使用自己的 GitHub 身份，不共享部署密钥。以下示例假定 GitHub 远端名为 `origin`。保留本机镜像作为 origin 的维护者，请将示例中的远端名换为 `github`。
+项目地址为 [TOFU6-Team/camera-workbench-qt](https://github.com/TOFU6-Team/camera-workbench-qt)，主分支为 `main`。首次克隆后先用 `git remote -v` 核对所有者。每人使用自己的 GitHub 身份，不共享部署密钥。以下示例假定 GitHub 远端名为 `origin`。保留本机镜像作为 origin 的维护者，请将示例中的远端名换为 `github`。
 
 | 用途 | 做法 |
 |---|---|
@@ -24,7 +24,7 @@
 从离线包克隆后，先核对 `origin` 确实指向该快照，再切换到项目远端。
 
 ```sh
-git remote set-url origin https://github.com/tbw121/camera-workbench-qt.git
+git remote set-url origin https://github.com/TOFU6-Team/camera-workbench-qt.git
 git fetch origin --tags
 git branch --set-upstream-to=origin/main main
 git pull --ff-only
@@ -51,7 +51,7 @@ git push -u origin HEAD
 
 ## 自动化验证
 
-默认在本地测试。推送代码、创建拉取请求和合并都不会自动启动本项目的 GitHub Actions。需要云端补测时，先和仓库所有者确认用量，再在 [Qt build](https://github.com/tbw121/camera-workbench-qt/actions/workflows/build.yml) 手动选择一个系统。每次只运行所选系统，会使用账户额度。Windows 云端任务不含 FFmpeg 回归，完整 PyTorch、ONNX 与多路压力测试请在本地执行。准备测试新版本时请勿重跑旧记录，旧记录仍使用当时的工作流。
+默认在本地测试。推送代码、创建拉取请求和合并都不会自动启动本项目的 GitHub Actions。需要云端补测时，先和仓库所有者确认用量，再在 [Qt build](https://github.com/TOFU6-Team/camera-workbench-qt/actions/workflows/build.yml) 手动选择一个系统。测试只运行所选系统，会使用账户额度。另有手动触发的 [桌面版打包](https://github.com/TOFU6-Team/camera-workbench-qt/actions/workflows/desktop-packages.yml)，选择 linux、macos 或 both，产物临时保留三天。正式下载请用 [Releases](https://github.com/TOFU6-Team/camera-workbench-qt/releases)。Windows 云端任务不含 FFmpeg 回归，完整 PyTorch、ONNX 与多路压力测试请在本地执行。准备测试新版本时请勿重跑旧记录，旧记录仍使用当时的工作流。
 
 基础测试使用 Qt 及其 SQLite、图像和 offscreen 插件。安装 Python 3.9 或更高版本后，CMake 将自动纳入命令行及本机设备回环。开启 `CAMERA_MEDIA_TESTS` 还需要 FFmpeg 与 ffprobe。第一次运行启动脚本后若仅编译了某个入口，执行测试前请先编译完整项目。CTest 使用回环端口，TCP 8888 必须可用，不会访问实体设备。
 
