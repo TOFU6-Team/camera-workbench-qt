@@ -1,0 +1,74 @@
+name: Desktop packages
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        description: Build and test a private desktop download
+        required: true
+        options: [linux, macos, both]
+        default: linux
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: inputs.platform == 'linux' || inputs.platform == 'both'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qt6-base-dev libqt6sql6-sqlite qt6-qpa-plugins libgl-dev libxkbcommon-dev ffmpeg libsecret-1-dev libsdl2-dev
+      - name: Compile Linux x86_64
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --parallel 3
+      - name: Package and check Linux
+        run: bash scripts/linux/package.sh build dist/TOFU6-Linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/TOFU6-Linux-x86_64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  macos:
+    if: inputs.platform == 'macos' || inputs.platform == 'both'
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install macOS build dependencies
+        run: |
+          test "$(uname -m)" = arm64
+          brew install qtbase ffmpeg
+          echo "Qt6_ROOT=$(brew --prefix qtbase)" >> "$GITHUB_ENV"
+          echo "$(brew --prefix qtbase)/bin" >> "$GITHUB_PATH"
+      - name: Compile macOS arm64
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build --config Release --target camera --parallel 3
+      - name: Package and check macOS
+        run: bash scripts/mac/package.sh build dist/TOFU6-macOS-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/TOFU6-macOS-arm64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
